@@ -1421,8 +1421,9 @@ pub(crate) fn read_regular_file_with_stat_or_missing(
 pub(crate) fn read_probe_file_cached_with_version(
     path: &Path,
 ) -> Option<(Arc<Vec<u8>>, Option<String>)> {
+    type ProbeFlightResult = Arc<OnceLock<Option<(Arc<Vec<u8>>, Option<String>)>>>;
     enum ProbeFlight {
-        InFlight,
+        InFlight(ProbeFlightResult),
         Ready(StatFingerprint, Arc<Vec<u8>>, Option<String>),
         Failed,
     }
@@ -1432,14 +1433,16 @@ pub(crate) fn read_probe_file_cached_with_version(
 
     struct ProbeFlightGuard {
         slot: ProbeSlot,
+        result: ProbeFlightResult,
         done: bool,
     }
     impl Drop for ProbeFlightGuard {
         fn drop(&mut self) {
             if !self.done {
+                let _ = self.result.set(None);
                 let (lock, cv) = &*self.slot;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(*st, ProbeFlight::InFlight) {
+                if matches!(*st, ProbeFlight::InFlight(_)) {
                     *st = ProbeFlight::Failed;
                     cv.notify_all();
                 }
@@ -1448,7 +1451,7 @@ pub(crate) fn read_probe_file_cached_with_version(
     }
 
     let now = current_unix_secs();
-    let (slot, is_owner, cached_ready) = {
+    let (slot, is_owner, inflight_result, cached_ready) = {
         let mut map = PROBE_FILE_CACHE
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
@@ -1464,19 +1467,27 @@ pub(crate) fn read_probe_file_cached_with_version(
                     ProbeFlight::Ready(cst, bytes, ver) => (
                         Arc::clone(existing),
                         false,
+                        None,
                         Some((cst.clone(), Arc::clone(bytes), ver.clone())),
                     ),
-                    ProbeFlight::InFlight => (Arc::clone(existing), false, None),
+                    ProbeFlight::InFlight(res) => {
+                        (Arc::clone(existing), false, Some(Arc::clone(res)), None)
+                    }
                     ProbeFlight::Failed => {
-                        *st = ProbeFlight::InFlight;
-                        (Arc::clone(existing), true, None)
+                        let res = Arc::new(OnceLock::new());
+                        *st = ProbeFlight::InFlight(Arc::clone(&res));
+                        (Arc::clone(existing), true, Some(res), None)
                     }
                 }
             }
             None => {
-                let fresh = Arc::new((Mutex::new(ProbeFlight::InFlight), Condvar::new()));
+                let res = Arc::new(OnceLock::new());
+                let fresh = Arc::new((
+                    Mutex::new(ProbeFlight::InFlight(Arc::clone(&res))),
+                    Condvar::new(),
+                ));
                 map.insert(path.to_path_buf(), Arc::clone(&fresh));
-                (fresh, true, None)
+                (fresh, true, Some(res), None)
             }
         }
     };
@@ -1504,12 +1515,16 @@ pub(crate) fn read_probe_file_cached_with_version(
     if !is_owner {
         let (lock, cv) = &*slot;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while matches!(*st, ProbeFlight::InFlight) {
+        while matches!(*st, ProbeFlight::InFlight(_)) {
             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
+        // Share the exact flight's bytes even when the file's mtime was racy
+        // (e.g. fresh CI checkout), while keeping persistent caching disabled
+        // for subsequent non-concurrent calls.
+        if let Some(Some((bytes, ver))) = inflight_result.as_ref().and_then(|r| r.get()) {
+            return Some((Arc::clone(bytes), ver.clone()));
+        }
         if let ProbeFlight::Ready(_, bytes, ver) = &*st {
-            // The owner just read and validated this file moments ago on this
-            // exact flight; return it directly without a redundant `statx`.
             return Some((Arc::clone(bytes), ver.clone()));
         }
         drop(st);
@@ -1520,8 +1535,10 @@ pub(crate) fn read_probe_file_cached_with_version(
         return Some((Arc::new(bytes), ver));
     }
 
+    let result = inflight_result.expect("owner must have flight result");
     let mut guard = ProbeFlightGuard {
         slot: Arc::clone(&slot),
+        result: Arc::clone(&result),
         done: false,
     };
     let (st, bytes) = read_regular_file_with_stat(path)?;
@@ -1529,6 +1546,7 @@ pub(crate) fn read_probe_file_cached_with_version(
         .ok()
         .and_then(parse_probe_collector_version);
     let arc = Arc::new(bytes);
+    let _ = result.set(Some((Arc::clone(&arc), ver.clone())));
     {
         let (lock, cv) = &*slot;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1562,17 +1580,51 @@ pub(crate) fn read_probe_script_meta_cached(
     existing_xdg_dirs: &[Utf8PathBuf],
     write_xdg_dirs: &[Utf8PathBuf],
 ) -> Option<(ProbeScriptMeta, Option<PendingProbeScriptCache>)> {
-    read_probe_script_meta_cached_at(path, existing_xdg_dirs, write_xdg_dirs, current_unix_secs())
+    read_probe_script_meta_cached_with_roots_at(
+        path,
+        existing_xdg_dirs,
+        write_xdg_dirs,
+        None,
+        current_unix_secs(),
+    )
 }
 
+pub(crate) fn read_probe_script_meta_cached_with_roots(
+    path: &Path,
+    cache_roots: Option<&RailsExternalCacheRoots>,
+) -> Option<(ProbeScriptMeta, Option<PendingProbeScriptCache>)> {
+    let write_dirs = cache_roots
+        .map(|r| r.write_dirs(RAILS_PROBE_SCRIPT_CACHE_BUCKET))
+        .unwrap_or_default();
+    read_probe_script_meta_cached_with_roots_at(
+        path,
+        &[],
+        &write_dirs,
+        cache_roots,
+        current_unix_secs(),
+    )
+}
+
+#[cfg(test)]
 fn read_probe_script_meta_cached_at(
     path: &Path,
     existing_xdg_dirs: &[Utf8PathBuf],
     write_xdg_dirs: &[Utf8PathBuf],
     now: i64,
 ) -> Option<(ProbeScriptMeta, Option<PendingProbeScriptCache>)> {
+    read_probe_script_meta_cached_with_roots_at(path, existing_xdg_dirs, write_xdg_dirs, None, now)
+}
+
+fn read_probe_script_meta_cached_with_roots_at(
+    path: &Path,
+    existing_xdg_dirs: &[Utf8PathBuf],
+    write_xdg_dirs: &[Utf8PathBuf],
+    cache_roots: Option<&RailsExternalCacheRoots>,
+    now: i64,
+) -> Option<(ProbeScriptMeta, Option<PendingProbeScriptCache>)> {
+    type MetaFlightResult = Arc<OnceLock<Option<ProbeScriptMeta>>>;
     enum MetaFlight {
-        InFlight,
+        InFlight(MetaFlightResult),
         Ready(StatFingerprint, ProbeScriptMeta, Vec<Utf8PathBuf>),
         Failed,
     }
@@ -1582,14 +1634,16 @@ fn read_probe_script_meta_cached_at(
 
     struct MetaFlightGuard {
         slot: MetaSlot,
+        result: MetaFlightResult,
         done: bool,
     }
     impl Drop for MetaFlightGuard {
         fn drop(&mut self) {
             if !self.done {
+                let _ = self.result.set(None);
                 let (lock, cv) = &*self.slot;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(*st, MetaFlight::InFlight) {
+                if matches!(*st, MetaFlight::InFlight(_)) {
                     *st = MetaFlight::Failed;
                     cv.notify_all();
                 }
@@ -1597,27 +1651,51 @@ fn read_probe_script_meta_cached_at(
         }
     }
 
+    let read_from_dirs = |dirs: &[Utf8PathBuf],
+                          cur_stat: &StatFingerprint,
+                          now: i64|
+     -> Option<(String, String, ProbeScriptMeta)> {
+        if dirs.is_empty() || cur_stat.ino == 0 || is_stat_racy(cur_stat, now) {
+            return None;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        let cache_key = probe_script_cache_key(path);
+        let entry: ProbeScriptCacheEntry = read_checked_cache(dirs, &cache_key)?;
+        if entry.canonical_path != path_str
+            || entry.stat != *cur_stat
+            || is_stat_racy(&entry.stat, entry.written_at_sec)
+        {
+            return None;
+        }
+        let meta = ProbeScriptMeta {
+            size: entry.stat.size,
+            blake3: entry.blake3,
+            collector_version: entry.collector_version,
+        };
+        Some((path_str, cache_key, meta))
+    };
+
     let read_from_xdg =
         |cur_stat: &StatFingerprint, now: i64| -> Option<(String, String, ProbeScriptMeta)> {
-            if existing_xdg_dirs.is_empty() || cur_stat.ino == 0 || is_stat_racy(cur_stat, now) {
-                return None;
+            if let Some(roots) = cache_roots {
+                roots.read_bucket_with_lazy_fallback(RAILS_PROBE_SCRIPT_CACHE_BUCKET, |dirs| {
+                    read_from_dirs(dirs, cur_stat, now)
+                })
+            } else {
+                read_from_dirs(existing_xdg_dirs, cur_stat, now)
             }
-            let path_str = path.to_string_lossy().into_owned();
-            let cache_key = probe_script_cache_key(path);
-            let entry: ProbeScriptCacheEntry = read_checked_cache(existing_xdg_dirs, &cache_key)?;
-            if entry.canonical_path != path_str
-                || entry.stat != *cur_stat
-                || is_stat_racy(&entry.stat, entry.written_at_sec)
-            {
-                return None;
-            }
-            let meta = ProbeScriptMeta {
-                size: entry.stat.size,
-                blake3: entry.blake3,
-                collector_version: entry.collector_version,
-            };
-            Some((path_str, cache_key, meta))
         };
+
+    let has_xdg_reader = if let Some(roots) = cache_roots {
+        roots
+            .primary_existing_dir(RAILS_PROBE_SCRIPT_CACHE_BUCKET)
+            .is_some()
+            || roots
+                .git_fallback_existing_dir(RAILS_PROBE_SCRIPT_CACHE_BUCKET)
+                .is_some()
+    } else {
+        !existing_xdg_dirs.is_empty()
+    };
 
     let read_from_disk =
         |now: i64| -> Option<(
@@ -1647,7 +1725,7 @@ fn read_probe_script_meta_cached_at(
             Some((st, meta, pending))
         };
 
-    let (slot, is_owner, cached_ready) = {
+    let (slot, is_owner, inflight_result, cached_ready) = {
         let mut map = PROBE_SCRIPT_META_CACHE
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
@@ -1663,19 +1741,27 @@ fn read_probe_script_meta_cached_at(
                     MetaFlight::Ready(cst, meta, scheduled_dirs) => (
                         Arc::clone(existing),
                         false,
+                        None,
                         Some((cst.clone(), meta.clone(), scheduled_dirs.clone())),
                     ),
-                    MetaFlight::InFlight => (Arc::clone(existing), false, None),
+                    MetaFlight::InFlight(res) => {
+                        (Arc::clone(existing), false, Some(Arc::clone(res)), None)
+                    }
                     MetaFlight::Failed => {
-                        *st = MetaFlight::InFlight;
-                        (Arc::clone(existing), true, None)
+                        let res = Arc::new(OnceLock::new());
+                        *st = MetaFlight::InFlight(Arc::clone(&res));
+                        (Arc::clone(existing), true, Some(res), None)
                     }
                 }
             }
             None => {
-                let fresh = Arc::new((Mutex::new(MetaFlight::InFlight), Condvar::new()));
+                let res = Arc::new(OnceLock::new());
+                let fresh = Arc::new((
+                    Mutex::new(MetaFlight::InFlight(Arc::clone(&res))),
+                    Condvar::new(),
+                ));
                 map.insert(path.to_path_buf(), Arc::clone(&fresh));
-                (fresh, true, None)
+                (fresh, true, Some(res), None)
             }
         }
     };
@@ -1718,7 +1804,7 @@ fn read_probe_script_meta_cached_at(
         if let Some((_, _, xdg_meta)) = read_from_xdg(&cur_stat, now) {
             let (lock, cv) = &*slot;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *state = MetaFlight::Ready(cur_stat, xdg_meta.clone(), existing_xdg_dirs.to_vec());
+            *state = MetaFlight::Ready(cur_stat, xdg_meta.clone(), write_xdg_dirs.to_vec());
             cv.notify_all();
             return Some((xdg_meta, None));
         }
@@ -1742,37 +1828,49 @@ fn read_probe_script_meta_cached_at(
     if !is_owner {
         let (lock, cv) = &*slot;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while matches!(*st, MetaFlight::InFlight) {
+        while matches!(*st, MetaFlight::InFlight(_)) {
             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        // Share the active flight's metadata with concurrent waiters even when
+        // `vci_probe.rb` has a racy mtime (fresh checkout), while keeping
+        // persistent caching disabled for subsequent non-concurrent calls.
+        if let Some(Some(meta)) = inflight_result.as_ref().and_then(|r| r.get()) {
+            return Some((meta.clone(), None));
         }
         if let MetaFlight::Ready(_, meta, _) = &*st {
             return Some((meta.clone(), None));
         }
         drop(st);
-        let cur_stat = stat_fingerprint(path)?;
-        if let Some((_, _, xdg_meta)) = read_from_xdg(&cur_stat, now) {
-            return Some((xdg_meta, None));
+        if has_xdg_reader {
+            let cur_stat = stat_fingerprint(path)?;
+            if let Some((_, _, xdg_meta)) = read_from_xdg(&cur_stat, now) {
+                return Some((xdg_meta, None));
+            }
         }
         let (_, meta, pending) = read_from_disk(now)?;
         return Some((meta, pending));
     }
 
+    let result = inflight_result.expect("owner must have flight result");
     let mut guard = MetaFlightGuard {
         slot: Arc::clone(&slot),
+        result: Arc::clone(&result),
         done: false,
     };
-    if !existing_xdg_dirs.is_empty() {
+    if has_xdg_reader {
         let cur_stat = stat_fingerprint(path)?;
         if let Some((_, _, xdg_meta)) = read_from_xdg(&cur_stat, now) {
+            let _ = result.set(Some(xdg_meta.clone()));
             let (lock, cv) = &*slot;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *state = MetaFlight::Ready(cur_stat, xdg_meta.clone(), existing_xdg_dirs.to_vec());
+            *state = MetaFlight::Ready(cur_stat, xdg_meta.clone(), write_xdg_dirs.to_vec());
             cv.notify_all();
             guard.done = true;
             return Some((xdg_meta, None));
         }
     }
     let (st, meta, pending) = read_from_disk(now)?;
+    let _ = result.set(Some(meta.clone()));
     {
         let (lock, cv) = &*slot;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5442,19 +5540,51 @@ fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
 }
 
 #[derive(Debug, Clone)]
+struct GitCommonDirState {
+    exists: bool,
+    entries: Option<HashSet<OsString>>,
+    checked: Option<(Utf8PathBuf, Option<StatFingerprint>)>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct RailsExternalCacheRoots {
     working_tree_roots: Vec<Utf8PathBuf>,
+    explicit_xdg_active: bool,
     primary_user: Option<Utf8PathBuf>,
     primary_user_exists: bool,
     primary_user_entries: Option<HashSet<OsString>>,
+    primary_user_lazy_entries: Arc<OnceLock<Option<HashSet<OsString>>>>,
     primary_checked: Option<(Utf8PathBuf, Option<StatFingerprint>)>,
     git_common: Option<Utf8PathBuf>,
-    git_common_exists: bool,
-    git_common_entries: Option<HashSet<OsString>>,
-    git_common_checked: Option<(Utf8PathBuf, Option<StatFingerprint>)>,
+    git_common_lazy: Arc<OnceLock<GitCommonDirState>>,
 }
 
 impl RailsExternalCacheRoots {
+    fn probe_git_common_vci(vci_dir: &Utf8Path, read_entries_when_racy: bool) -> GitCommonDirState {
+        let now_sec = current_unix_secs();
+        let (exists, is_real_dir, st) = match std::fs::symlink_metadata(vci_dir.as_std_path()) {
+            Ok(m) if !m.file_type().is_symlink() => (
+                m.file_type().is_dir(),
+                m.file_type().is_dir(),
+                Some(stat_fingerprint_from_meta(&m)),
+            ),
+            Ok(_) => (true, false, None),
+            Err(_) => (false, false, None),
+        };
+        let entries = if is_real_dir
+            && (read_entries_when_racy || st.as_ref().is_some_and(|s| !is_stat_racy(s, now_sec)))
+        {
+            read_dir_entry_names(vci_dir.as_std_path())
+        } else {
+            None
+        };
+        GitCommonDirState {
+            exists,
+            entries,
+            checked: Some((vci_dir.to_owned(), st)),
+        }
+    }
+
     fn resolve(
         project_dir: &Utf8Path,
         raw_project_dir: &Utf8Path,
@@ -5532,6 +5662,7 @@ impl RailsExternalCacheRoots {
             .and_then(|v| Utf8PathBuf::from_path_buf(v.into()).ok())
             .filter(|p| p.is_absolute())
             .and_then(check_vci_dir);
+        let explicit_xdg_active = explicit_xdg.is_some();
 
         // Only inspect `$HOME/.cache` / `$LOCALAPPDATA` when explicit
         // `$XDG_CACHE_HOME` is unset or rejected as in-tree.
@@ -5558,42 +5689,59 @@ impl RailsExternalCacheRoots {
                 }) => (Some(dir), exists, entries, Some(checked)),
                 None => (None, false, None, None),
             };
-        let (git_common, git_common_exists, git_common_entries, git_common_checked) = match git_repo
-        {
-            Some(g) => {
-                let vci_dir = g.common_dir.join("vci");
-                let (exists, is_real_dir, st) =
-                    match std::fs::symlink_metadata(vci_dir.as_std_path()) {
-                        Ok(m) if !m.file_type().is_symlink() => (
-                            m.file_type().is_dir(),
-                            m.file_type().is_dir(),
-                            Some(stat_fingerprint_from_meta(&m)),
-                        ),
-                        Ok(_) => (true, false, None),
-                        Err(_) => (false, false, None),
-                    };
-                let entries =
-                    if is_real_dir && st.as_ref().is_some_and(|s| !is_stat_racy(s, now_sec)) {
-                        read_dir_entry_names(vci_dir.as_std_path())
-                    } else {
-                        None
-                    };
-                (Some(vci_dir.clone()), exists, entries, Some((vci_dir, st)))
-            }
-            None => (None, false, None, None),
-        };
+        let git_common = git_repo.map(|g| g.common_dir.join("vci"));
+        let git_common_lazy = Arc::new(OnceLock::new());
+        // Under explicit `$XDG_CACHE_HOME`, defer probing `<git-common>/vci`
+        // until an explicit XDG read actually misses. When explicit XDG is
+        // unset or rejected, probe `<git-common>/vci` eagerly as before.
+        if !explicit_xdg_active && let Some(ref vci_dir) = git_common {
+            let _ = git_common_lazy.set(Self::probe_git_common_vci(vci_dir, false));
+        }
 
         Self {
             working_tree_roots,
+            explicit_xdg_active,
             primary_user,
             primary_user_exists,
             primary_user_entries,
+            primary_user_lazy_entries: Arc::new(OnceLock::new()),
             primary_checked,
             git_common,
-            git_common_exists,
-            git_common_entries,
-            git_common_checked,
+            git_common_lazy,
         }
+    }
+
+    fn git_common_state(&self) -> Option<&GitCommonDirState> {
+        let vci_dir = self.git_common.as_ref()?;
+        Some(self.git_common_lazy.get_or_init(|| {
+            // Read entries once even when `<git-common>/vci` was just created
+            // (e.g. `repo-id` written in the same second) so all Rails cache
+            // buckets skip doomed `ENOENT` `statx` calls on `.git/vci/<bucket>`.
+            Self::probe_git_common_vci(vci_dir, true)
+        }))
+    }
+
+    fn primary_entries_for_lazy_read(&self) -> Option<&HashSet<OsString>> {
+        if let Some(ref entries) = self.primary_user_entries {
+            return Some(entries);
+        }
+        if !self.primary_user_exists {
+            return None;
+        }
+        let vci_dir = self.primary_user.as_ref()?;
+        // Only snapshot real directories (never symlinks) so a freshly-created
+        // `<xdg>/vci` (containing e.g. only `repo-id`) shares one `read_dir`
+        // across all 6 Rails cache buckets and both `rails`/`rspec` threads.
+        let is_real_dir = self
+            .primary_checked
+            .as_ref()
+            .is_some_and(|(_, st)| st.is_some());
+        if !is_real_dir {
+            return None;
+        }
+        self.primary_user_lazy_entries
+            .get_or_init(|| read_dir_entry_names(vci_dir.as_std_path()))
+            .as_ref()
     }
 
     fn still_valid(&self) -> bool {
@@ -5618,8 +5766,129 @@ impl RailsExternalCacheRoots {
                 }
                 true
             };
-        check_entry(&self.primary_checked, self.primary_user_entries.is_some())
-            && check_entry(&self.git_common_checked, self.git_common_entries.is_some())
+        let primary_has_entries = self.primary_user_entries.is_some()
+            || self
+                .primary_user_lazy_entries
+                .get()
+                .is_some_and(Option::is_some);
+        if !check_entry(&self.primary_checked, primary_has_entries) {
+            return false;
+        }
+        if let Some(git_state) = self.git_common_lazy.get()
+            && !check_entry(&git_state.checked, git_state.entries.is_some())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn check_bucket_under(
+        &self,
+        base: &Utf8Path,
+        base_exists: bool,
+        base_entries: Option<&HashSet<OsString>>,
+        check_symlink_containment: bool,
+        bucket: &str,
+    ) -> Option<(Utf8PathBuf, bool)> {
+        let dir = base.join(bucket);
+        if !base_exists {
+            return Some((dir, false));
+        }
+        if let Some(entries) = base_entries
+            && !entries.contains(OsStr::new(bucket))
+        {
+            return Some((dir, false));
+        }
+        match std::fs::symlink_metadata(dir.as_std_path()) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if check_symlink_containment && rails_is_inside_any(&dir, &self.working_tree_roots)
+                {
+                    return None;
+                }
+                let is_dir = dir.is_dir();
+                Some((dir, is_dir))
+            }
+            Ok(m) if m.file_type().is_dir() => Some((dir, true)),
+            _ => Some((dir, false)),
+        }
+    }
+
+    /// Ordered write destination directories for `bucket` (`primary_user`
+    /// before `<git-common>/vci`) without probing `<git-common>/vci` on disk.
+    pub(crate) fn write_dirs(&self, bucket: &str) -> Vec<Utf8PathBuf> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(ref d) = self.primary_user
+            && let Some((dir, _)) = self.check_bucket_under(
+                d,
+                self.primary_user_exists,
+                self.primary_entries_for_lazy_read(),
+                true,
+                bucket,
+            )
+        {
+            out.push(dir);
+        }
+        if let Some(ref d) = self.git_common {
+            let dir = d.join(bucket);
+            if !out.contains(&dir) {
+                out.push(dir);
+            }
+        }
+        out
+    }
+
+    /// Existing `primary_user/<bucket>` directory (if present on disk), without
+    /// touching `<git-common>/vci`.
+    pub(crate) fn primary_existing_dir(&self, bucket: &str) -> Option<Utf8PathBuf> {
+        let d = self.primary_user.as_ref()?;
+        let (dir, exists) = self.check_bucket_under(
+            d,
+            self.primary_user_exists,
+            self.primary_entries_for_lazy_read(),
+            true,
+            bucket,
+        )?;
+        exists.then_some(dir)
+    }
+
+    /// Lazily probe `<git-common>/vci/<bucket>` as a repo-local read fallback.
+    /// Under explicit `$XDG_CACHE_HOME`, this is only invoked when the primary
+    /// XDG directory misses, and shares one `read_dir` of `<git-common>/vci`
+    /// across all Rails cache buckets and sibling projects (`rails` + `rspec`).
+    pub(crate) fn git_fallback_existing_dir(&self, bucket: &str) -> Option<Utf8PathBuf> {
+        let d = self.git_common.as_ref()?;
+        let git_dir = d.join(bucket);
+        if self
+            .primary_user
+            .as_ref()
+            .is_some_and(|p| p.join(bucket) == git_dir)
+        {
+            return None;
+        }
+        let state = self.git_common_state()?;
+        let (dir, exists) =
+            self.check_bucket_under(d, state.exists, state.entries.as_ref(), false, bucket)?;
+        exists.then_some(dir)
+    }
+
+    /// Read from `primary_user/<bucket>` first, touching `<git-common>/vci`
+    /// lazily only on a primary miss. Preserves full repo-local fallback
+    /// semantics when explicit `$XDG_CACHE_HOME` misses or is unset, while
+    /// avoiding all `.git/vci/` syscalls on warm explicit XDG hits.
+    pub(crate) fn read_bucket_with_lazy_fallback<T>(
+        &self,
+        bucket: &str,
+        mut read: impl FnMut(&[Utf8PathBuf]) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(primary) = self.primary_existing_dir(bucket)
+            && let Some(hit) = read(std::slice::from_ref(&primary))
+        {
+            return Some(hit);
+        }
+        if let Some(fallback) = self.git_fallback_existing_dir(bucket) {
+            return read(std::slice::from_ref(&fallback));
+        }
+        None
     }
 
     pub(crate) fn xdg_first_dirs_with_existing_and_parent_status(
@@ -5637,52 +5906,18 @@ impl RailsExternalCacheRoots {
             if all.contains(&dir) {
                 return;
             }
-            if !base_exists {
-                // Parent `vci/` root was just confirmed absent; `<base>/<bucket>`
-                // cannot exist yet, avoiding doomed `ENOENT` `statx` calls.
-                all.push(dir);
-                parent_exists_flags.push(false);
-                return;
-            }
-            if let Some(entries) = base_entries
-                && !entries.contains(OsStr::new(bucket))
-            {
-                // Parent `vci/` root was just scanned in this pass and does not
-                // contain `bucket`; skip doomed `ENOENT` `statx`.
-                all.push(dir);
-                parent_exists_flags.push(true);
-                return;
-            }
-            match std::fs::symlink_metadata(dir.as_std_path()) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    if check_symlink_containment
-                        && rails_is_inside_any(&dir, &self.working_tree_roots)
-                    {
-                        return;
-                    }
-                    if dir.is_dir() {
-                        existing.push(dir.clone());
-                    }
-                    all.push(dir);
-                    parent_exists_flags.push(true);
+            if let Some((checked_dir, exists)) = self.check_bucket_under(
+                base,
+                base_exists,
+                base_entries,
+                check_symlink_containment,
+                bucket,
+            ) {
+                if exists {
+                    existing.push(checked_dir.clone());
                 }
-                Ok(m) if m.file_type().is_dir() => {
-                    existing.push(dir.clone());
-                    all.push(dir);
-                    parent_exists_flags.push(true);
-                }
-                Ok(_) => {
-                    all.push(dir);
-                    parent_exists_flags.push(true);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    all.push(dir);
-                    parent_exists_flags.push(true);
-                }
-                Err(_) => {
-                    all.push(dir);
-                    parent_exists_flags.push(true);
-                }
+                all.push(checked_dir);
+                parent_exists_flags.push(base_exists);
             }
         };
 
@@ -5694,13 +5929,10 @@ impl RailsExternalCacheRoots {
                 true,
             );
         }
-        if let Some(ref d) = self.git_common {
-            push_checked(
-                d,
-                self.git_common_exists,
-                self.git_common_entries.as_ref(),
-                false,
-            );
+        if let Some(ref d) = self.git_common
+            && let Some(state) = self.git_common_state()
+        {
+            push_checked(d, state.exists, state.entries.as_ref(), false);
         }
         (all, existing, parent_exists_flags)
     }
@@ -5711,6 +5943,31 @@ impl RailsExternalCacheRoots {
     ) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
         let (all, existing, _) = self.xdg_first_dirs_with_existing_and_parent_status(bucket);
         (all, existing)
+    }
+
+    /// Return `(write_dirs, existing_dirs)` for `bucket` using the lazy
+    /// `primary_user` snapshot and lazy `<git-common>/vci` fallback (when
+    /// primary does not exist, checks `<git-common>/vci` once via `OnceLock`).
+    pub(crate) fn lazy_dirs_for_bucket(
+        &self,
+        bucket: &str,
+    ) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
+        let write = self.write_dirs(bucket);
+        let mut existing = Vec::with_capacity(2);
+        if let Some(primary) = self.primary_existing_dir(bucket) {
+            existing.push(primary);
+        }
+        // Only check `.git/vci/<bucket>` eagerly when no explicit XDG dir
+        // exists for this bucket (or explicit XDG is inactive); when explicit
+        // XDG exists, callers using `read_bucket_with_lazy_fallback` fall back
+        // to `.git/vci` only if the primary XDG lookup misses.
+        if (!self.explicit_xdg_active || existing.is_empty())
+            && let Some(fallback) = self.git_fallback_existing_dir(bucket)
+            && !existing.contains(&fallback)
+        {
+            existing.push(fallback);
+        }
+        (write, existing)
     }
 }
 
@@ -7844,30 +8101,30 @@ fn write_ld_so_cache_xdg(
     // Deduplicate identical concurrent/repeated writes (e.g. `rails` + `rspec`
     // flushing the exact same `/etc/ld.so.cache` soname map to the same XDG
     // dir) while verifying the destination file still exists on disk so tests
-    // that wipe XDG directories always rewrite cleanly.
+    // that wipe XDG directories always rewrite cleanly. Note: `write_checked_cache`
+    // writes only to the first writable directory in `dirs`, so once any
+    // higher-priority dir already holds the identical entry on disk we must
+    // skip the whole write rather than spilling a duplicate into `.git/vci/`.
     type WrittenLdKey = (Utf8PathBuf, String, u64, u64, i64, i64);
     type WrittenLdMap = HashMap<WrittenLdKey, BTreeMap<String, Option<String>>>;
     static WRITTEN_LD_CACHE: OnceLock<Mutex<WrittenLdMap>> = OnceLock::new();
     let written_map = WRITTEN_LD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let target_dirs: Vec<Utf8PathBuf> = {
+    let already_persisted = {
         let guard = written_map.lock().unwrap_or_else(|e| e.into_inner());
-        dirs.iter()
-            .filter(|d| {
-                let k = (
-                    (*d).clone(),
-                    key.to_owned(),
-                    cur_stat.dev,
-                    cur_stat.ino,
-                    cur_stat.mtime_sec,
-                    cur_stat.ctime_sec,
-                );
-                let already_same = guard.get(&k).is_some_and(|prev| prev == &merged);
-                !(already_same && d.join(format!("{key}.json")).as_std_path().is_file())
-            })
-            .cloned()
-            .collect()
+        dirs.iter().any(|d| {
+            let k = (
+                d.clone(),
+                key.to_owned(),
+                cur_stat.dev,
+                cur_stat.ino,
+                cur_stat.mtime_sec,
+                cur_stat.ctime_sec,
+            );
+            guard.get(&k).is_some_and(|prev| prev == &merged)
+                && d.join(format!("{key}.json")).as_std_path().is_file()
+        })
     };
-    if target_dirs.is_empty() {
+    if already_persisted {
         return;
     }
     let entry = LdSoCacheXdgEntry {
@@ -7876,15 +8133,15 @@ fn write_ld_so_cache_xdg(
         ld_so_cache_stat: cur_stat.clone(),
         entries: merged.clone(),
     };
-    write_checked_cache(&target_dirs, key, &entry);
+    write_checked_cache(dirs, key, &entry);
     let mut guard = written_map.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= 32 {
         guard.clear();
     }
-    for d in target_dirs {
+    for d in dirs {
         guard.insert(
             (
-                d,
+                d.clone(),
                 key.to_owned(),
                 cur_stat.dev,
                 cur_stat.ino,
@@ -10702,22 +10959,41 @@ mod native_ruby_elf {
         nlibs: usize,
     }
 
+    enum LdFlight {
+        Empty,
+        InFlight(PathBuf, StatFingerprint),
+        Ready(PathBuf, StatFingerprint, std::sync::Arc<LdSoCache>),
+    }
+
+    fn ld_so_cache_cell() -> &'static (Mutex<LdFlight>, Condvar) {
+        static CACHE: OnceLock<(Mutex<LdFlight>, Condvar)> = OnceLock::new();
+        CACHE.get_or_init(|| (Mutex::new(LdFlight::Empty), Condvar::new()))
+    }
+
     impl LdSoCache {
         #[cfg(test)]
         pub(super) fn load_with_stat(st: &StatFingerprint) -> Option<std::sync::Arc<Self>> {
             Self::load_with_stat_at(Path::new("/etc/ld.so.cache"), st)
         }
 
+        pub(super) fn loaded_in_memory(
+            path: &Path,
+            st: &StatFingerprint,
+        ) -> Option<std::sync::Arc<Self>> {
+            let cell = ld_so_cache_cell();
+            let g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+            match &*g {
+                LdFlight::Ready(prev_p, prev_st, arc) if prev_p == path && prev_st == st => {
+                    Some(std::sync::Arc::clone(arc))
+                }
+                _ => None,
+            }
+        }
+
         pub(super) fn load_with_stat_at(
             path: &Path,
             st: &StatFingerprint,
         ) -> Option<std::sync::Arc<Self>> {
-            enum LdFlight {
-                Empty,
-                InFlight(PathBuf, StatFingerprint),
-                Ready(PathBuf, StatFingerprint, std::sync::Arc<LdSoCache>),
-            }
-            static CACHE: OnceLock<(Mutex<LdFlight>, Condvar)> = OnceLock::new();
             struct LdFlightGuard<'a> {
                 cell: &'a (Mutex<LdFlight>, Condvar),
                 done: bool,
@@ -10734,7 +11010,7 @@ mod native_ruby_elf {
                 }
             }
 
-            let cell = CACHE.get_or_init(|| (Mutex::new(LdFlight::Empty), Condvar::new()));
+            let cell = ld_so_cache_cell();
             let is_owner = {
                 let mut g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
@@ -14390,7 +14666,7 @@ mod native_ruby_elf {
     /// `tzinfo` resolution) BEFORE entering `try_probe` / blocking on the
     /// shared base-Ruby singleflight condvar when another thread (`rails`) is
     /// already probing the shared base Ruby.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn run_pre_singleflight_speculative_work(
         input: &DirectProbeInput<'_>,
         bundle_cfg: &BundleConfig,
@@ -14403,24 +14679,27 @@ mod native_ruby_elf {
         light_cache_dirs: Option<&[Utf8PathBuf]>,
         light_cache_parent_exists: Option<&[bool]>,
         light_cache_roots: Option<&RailsExternalCacheRoots>,
-    ) -> Option<SpeculativeWorkResult> {
+    ) -> (
+        Option<SpeculativeWorkResult>,
+        Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)>,
+    ) {
         if !any_base_ruby_flight_in_flight()
             || !input.rails_app
             || !skip_db
             || native_direct_probe_disabled(input.env)
         {
-            return None;
+            return (None, None);
         }
         if bundle_cfg.path.is_none() || (!sqlite_autoreq && spec_inputs.is_none()) {
-            return None;
+            return (None, None);
         }
-        let (hint_api_ver, hint_minor_ver) = ruby_version_hint?;
+        let Some((hint_api_ver, hint_minor_ver)) = ruby_version_hint else {
+            return (None, None);
+        };
         let sqlite_cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
-        let existing_sqlite_cache_dirs = if sqlite_autoreq && !sqlite_cache_disabled {
-            if let Some(roots) = light_cache_roots {
-                roots
-                    .xdg_first_dirs_with_existing(RAILS_SQLITE3_DSO_CACHE_BUCKET)
-                    .1
+        let sqlite_dirs = if sqlite_autoreq && !sqlite_cache_disabled {
+            let pair = if let Some(roots) = light_cache_roots {
+                roots.lazy_dirs_for_bucket(RAILS_SQLITE3_DSO_CACHE_BUCKET)
             } else {
                 sibling_rails_cache_dirs_with_existing(
                     light_cache_dirs,
@@ -14430,11 +14709,16 @@ mod native_ruby_elf {
                     input.env,
                     RAILS_SQLITE3_DSO_CACHE_BUCKET,
                 )
-                .1
-            }
+            };
+            Some(pair)
         } else {
-            Vec::new()
+            None
         };
+        let empty_dirs: &[Utf8PathBuf] = &[];
+        let existing_sqlite_cache_dirs = sqlite_dirs
+            .as_ref()
+            .map(|(_, e)| e.as_slice())
+            .unwrap_or(empty_dirs);
         let args = SpeculativeWorkArgs {
             project_dir: input.project_dir,
             repo_root: input.repo_root,
@@ -14447,9 +14731,9 @@ mod native_ruby_elf {
             hint_api_ver,
             hint_minor_ver,
             spec_inputs,
-            existing_sqlite_cache_dirs: &existing_sqlite_cache_dirs,
+            existing_sqlite_cache_dirs,
         };
-        run_speculative_work(&args)
+        (run_speculative_work(&args), sqlite_dirs)
     }
 
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -14475,7 +14759,7 @@ mod native_ruby_elf {
         let ld_cache_path = Path::new("/etc/ld.so.cache");
         let resolve_bucket_dirs = |bucket: &str| -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
             if let Some(roots) = light_cache_roots {
-                roots.xdg_first_dirs_with_existing(bucket)
+                roots.lazy_dirs_for_bucket(bucket)
             } else {
                 sibling_rails_cache_dirs_with_existing(
                     light_cache_dirs,
@@ -14594,15 +14878,28 @@ mod native_ruby_elf {
         }
 
         let guard = BaseRubyFlightGuard::new(slot);
-        let (cache_dirs, existing_cache_dirs) = resolve_bucket_dirs(RAILS_BASE_RUBY_CACHE_BUCKET);
-        if !existing_cache_dirs.is_empty()
-            && let Some(hit) =
+        let base_hit = if let Some(roots) = light_cache_roots {
+            roots.read_bucket_with_lazy_fallback(RAILS_BASE_RUBY_CACHE_BUCKET, |dirs| {
+                read_base_ruby_cache(dirs, &cache_key, ruby_bin, ld_so_cache_stat)
+            })
+        } else {
+            let (_, existing_cache_dirs) = resolve_bucket_dirs(RAILS_BASE_RUBY_CACHE_BUCKET);
+            if !existing_cache_dirs.is_empty() {
                 read_base_ruby_cache(&existing_cache_dirs, &cache_key, ruby_bin, ld_so_cache_stat)
-        {
+            } else {
+                None
+            }
+        };
+        if let Some(hit) = base_hit {
             let arc = Arc::new(hit);
             guard.complete(Some(Arc::clone(&arc)));
             return Ok((arc, None, "hit_cache", pre_spec));
         }
+        let cache_dirs = if let Some(roots) = light_cache_roots {
+            roots.write_dirs(RAILS_BASE_RUBY_CACHE_BUCKET)
+        } else {
+            resolve_bucket_dirs(RAILS_BASE_RUBY_CACHE_BUCKET).0
+        };
 
         let (ld_write_dirs, ld_existing_dirs) = resolve_bucket_dirs(RAILS_LD_CACHE_BUCKET);
         let (rbcfg_write_dirs, rbcfg_existing_dirs) =
@@ -14660,6 +14957,7 @@ mod native_ruby_elf {
         light_cache_parent_exists: Option<&[bool]>,
         light_cache_roots: Option<&RailsExternalCacheRoots>,
         pre_spec: Option<SpeculativeWorkResult>,
+        pre_sqlite_dirs: Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)>,
     ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
         let _s = vci_core::span!(
             info,
@@ -14702,23 +15000,24 @@ mod native_ruby_elf {
         };
 
         let sqlite_cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
-        let (sqlite_cache_dirs, existing_sqlite_cache_dirs) =
-            if sqlite_autoreq && !sqlite_cache_disabled {
-                if let Some(roots) = light_cache_roots {
-                    roots.xdg_first_dirs_with_existing(RAILS_SQLITE3_DSO_CACHE_BUCKET)
-                } else {
-                    sibling_rails_cache_dirs_with_existing(
-                        light_cache_dirs,
-                        light_cache_parent_exists,
-                        input.project_dir,
-                        input.raw_project_dir,
-                        input.env,
-                        RAILS_SQLITE3_DSO_CACHE_BUCKET,
-                    )
-                }
+        let (sqlite_cache_dirs, existing_sqlite_cache_dirs) = if let Some(dirs) = pre_sqlite_dirs {
+            dirs
+        } else if sqlite_autoreq && !sqlite_cache_disabled {
+            if let Some(roots) = light_cache_roots {
+                roots.lazy_dirs_for_bucket(RAILS_SQLITE3_DSO_CACHE_BUCKET)
             } else {
-                (Vec::new(), Vec::new())
-            };
+                sibling_rails_cache_dirs_with_existing(
+                    light_cache_dirs,
+                    light_cache_parent_exists,
+                    input.project_dir,
+                    input.raw_project_dir,
+                    input.env,
+                    RAILS_SQLITE3_DSO_CACHE_BUCKET,
+                )
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let spec_args = if (sqlite_autoreq || spec_inputs.is_some())
             && bundle_cfg.path.is_some()
@@ -14866,7 +15165,18 @@ mod native_ruby_elf {
             let init_sqlite_ld_dirs = || -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
                 if !sqlite_cache_disabled {
                     if let Some(roots) = light_cache_roots {
-                        roots.xdg_first_dirs_with_existing(RAILS_LD_CACHE_BUCKET)
+                        if LdSoCache::loaded_in_memory(
+                            Path::new("/etc/ld.so.cache"),
+                            &ld_so_cache_stat,
+                        )
+                        .is_some()
+                        {
+                            // `/etc/ld.so.cache` is already parsed in RAM; only
+                            // resolve write destinations without probing disk.
+                            (roots.write_dirs(RAILS_LD_CACHE_BUCKET), Vec::new())
+                        } else {
+                            roots.lazy_dirs_for_bucket(RAILS_LD_CACHE_BUCKET)
+                        }
                     } else {
                         sibling_rails_cache_dirs_with_existing(
                             light_cache_dirs,
@@ -15210,7 +15520,7 @@ fn try_native_direct_ruby(
 ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        let pre_spec = native_ruby_elf::run_pre_singleflight_speculative_work(
+        let (pre_spec, pre_sqlite_dirs) = native_ruby_elf::run_pre_singleflight_speculative_work(
             input,
             bundle_cfg,
             sqlite_autoreq,
@@ -15237,6 +15547,7 @@ fn try_native_direct_ruby(
             light_cache_parent_exists,
             light_cache_roots,
             pre_spec,
+            pre_sqlite_dirs,
         )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -22423,5 +22734,180 @@ end
         assert_eq!(cap8k_elf.soname, default_elf.soname);
         assert_eq!(cap8k_elf.rpaths, default_elf.rpaths);
         assert_eq!(cap8k_elf.runpaths, default_elf.runpaths);
+    }
+
+    #[test]
+    fn explicit_xdg_lazy_git_vci_fallback_avoids_git_probe_on_hit_and_falls_back_on_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("demo/rails-app");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(repo.join(".git/vci")).unwrap();
+        std::fs::write(repo.join(".git/vci/repo-id"), b"v1\nrepo\n").unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(xdg.join("vci/rails-light-v3")).unwrap();
+        std::fs::write(xdg.join("vci/rails-light-v3/warm.json"), b"\"from-xdg\"").unwrap();
+
+        let env: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), xdg.as_str().into())]);
+
+        // 1) Explicit XDG hit must NEVER touch `<repo>/.git/vci`.
+        let roots_warm =
+            RailsExternalCacheRoots::resolve(&proj, &proj, Some(&repo), None, true, &env);
+        assert!(roots_warm.explicit_xdg_active);
+        assert!(
+            roots_warm.git_common_lazy.get().is_none(),
+            "resolve() must not eagerly probe .git/vci under explicit XDG_CACHE_HOME"
+        );
+        let hit: Option<String> =
+            roots_warm.read_bucket_with_lazy_fallback("rails-light-v3", |dirs| {
+                let p = dirs[0].join("warm.json");
+                std::fs::read_to_string(p.as_std_path())
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            });
+        assert_eq!(hit.as_deref(), Some("from-xdg"));
+        assert!(
+            roots_warm.git_common_lazy.get().is_none(),
+            "warm explicit XDG hit must leave .git/vci completely unprobed"
+        );
+
+        // 2) Cold explicit XDG miss lazily probes `<repo>/.git/vci` once, skips
+        //    absent buckets via its entry snapshot, and hits populated repo-local
+        //    fallback buckets.
+        let xdg_cold = root.join("xdg-cold");
+        std::fs::create_dir_all(xdg_cold.join("vci")).unwrap();
+        std::fs::write(xdg_cold.join("vci/repo-id"), b"v1\nrepo\n").unwrap();
+        let env_cold: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), xdg_cold.as_str().into())]);
+
+        let roots_cold =
+            RailsExternalCacheRoots::resolve(&proj, &proj, Some(&repo), None, true, &env_cold);
+        assert!(roots_cold.git_common_lazy.get().is_none());
+        let miss: Option<String> =
+            roots_cold.read_bucket_with_lazy_fallback("rails-light-v3", |_| Some("nope".into()));
+        assert!(miss.is_none());
+        let git_state = roots_cold
+            .git_common_lazy
+            .get()
+            .expect("cold miss must lazily probe .git/vci once");
+        assert!(git_state.exists);
+        assert!(
+            git_state
+                .entries
+                .as_ref()
+                .is_some_and(|e| e.contains(OsStr::new("repo-id"))
+                    && !e.contains(OsStr::new("rails-light-v3"))),
+            ".git/vci snapshot must record existing entries so absent buckets skip ENOENT statx"
+        );
+
+        // Populate a repo-local fallback bucket in `.git/vci/rails-light-v3`
+        // (even within the same second): `still_valid()` must invalidate
+        // immediately and a fresh resolve must read the repo-local fallback.
+        std::fs::create_dir_all(repo.join(".git/vci/rails-light-v3")).unwrap();
+        std::fs::write(
+            repo.join(".git/vci/rails-light-v3/fallback.json"),
+            b"\"from-git-vci\"",
+        )
+        .unwrap();
+        assert!(
+            !roots_cold.still_valid(),
+            "racy .git/vci with entry snapshot must invalidate fail-closed"
+        );
+        let roots_fb =
+            RailsExternalCacheRoots::resolve(&proj, &proj, Some(&repo), None, true, &env_cold);
+        let fb_hit: Option<String> =
+            roots_fb.read_bucket_with_lazy_fallback("rails-light-v3", |dirs| {
+                let p = dirs[0].join("fallback.json");
+                std::fs::read_to_string(p.as_std_path())
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            });
+        assert_eq!(fb_hit.as_deref(), Some("from-git-vci"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn write_ld_so_cache_xdg_does_not_spill_duplicate_into_git_vci() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let xdg_bucket = root.join("xdg/vci/rails-ld-cache-v1");
+        let git_bucket = root.join("repo/.git/vci/rails-ld-cache-v1");
+        let ld_file = root.join("ld.so.cache");
+        std::fs::write(&ld_file, b"synthetic-ld-cache-bytes").unwrap();
+        // Backdate ld_file so `is_stat_racy` is false.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(ld_file.as_std_path())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let st = stat_fingerprint(ld_file.as_std_path()).unwrap();
+        // Skip only if ctime is still in the same second (cannot backdate ctime);
+        // in that case wait 1.1s so `write_ld_so_cache_xdg` actually writes.
+        if is_stat_racy(&st, current_unix_secs()) {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+
+        let dirs = vec![xdg_bucket.clone(), git_bucket.clone()];
+        let key = ld_cache_xdg_key(ld_file.as_std_path(), &st);
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "libdl.so.2".to_owned(),
+            Some("/usr/lib/x86_64-linux-gnu/libdl.so.2".to_owned()),
+        );
+
+        // Two sequential/concurrent writers with `[xdg_bucket, git_bucket]` must
+        // persist ONLY into `xdg_bucket` and NEVER create `git_bucket`.
+        write_ld_so_cache_xdg(&dirs, &key, ld_file.as_std_path(), &st, &entries, false);
+        write_ld_so_cache_xdg(&dirs, &key, ld_file.as_std_path(), &st, &entries, false);
+
+        assert!(
+            xdg_bucket.join(format!("{key}.json")).is_file(),
+            "primary XDG bucket must contain the persisted ld.so.cache entry"
+        );
+        assert!(
+            !git_bucket.exists(),
+            "second writer must NOT spill a duplicate rails-ld-cache-v1 entry into .git/vci"
+        );
+    }
+
+    #[test]
+    fn probe_script_meta_racy_concurrent_singleflight_shares_and_invalidates_sequential() {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("vci_probe_racy_conc.rb");
+        std::fs::write(&probe, b"VERSION = \"1.0.0\"\n# fresh checkout\n").unwrap();
+
+        // Newly written file is racy (`mtime_sec == now`), yet concurrent
+        // threads joining the same active flight must share the result cleanly.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|s| {
+            (0..4)
+                .map(|_| {
+                    let b = Arc::clone(&barrier);
+                    let p = &probe;
+                    s.spawn(move || {
+                        b.wait();
+                        read_probe_script_meta_cached_with_roots(p, None).unwrap().0
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        for meta in &results {
+            assert_eq!(meta.collector_version.as_deref(), Some("1.0.0"));
+            assert_eq!(
+                meta.size,
+                b"VERSION = \"1.0.0\"\n# fresh checkout\n".len() as u64
+            );
+        }
+
+        // Same-second sequential mutation MUST be observed immediately (fail-closed).
+        std::fs::write(&probe, b"VERSION = \"2.0.0\"\n# updated\n").unwrap();
+        let (after, _) = read_probe_script_meta_cached_with_roots(&probe, None).unwrap();
+        assert_eq!(after.collector_version.as_deref(), Some("2.0.0"));
+        assert_ne!(after.blake3, results[0].blake3);
     }
 }
