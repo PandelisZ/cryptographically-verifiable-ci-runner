@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+#[cfg(any(test, not(target_os = "linux")))]
+use crate::cache_util::read_checked_cache;
 use crate::cache_util::{
-    ExternalCacheRoots, GitRepo, NativeBinaryIdentity, StatFingerprint, canonicalize_path_cached,
-    canonicalize_utf8_cached, env_var_pub, find_git_repo, find_git_root_fast, hash_env_matching,
-    looks_like_shim_path, probe_cache_disabled, read_checked_cache, stat_fingerprint,
-    stat_fingerprint_from_meta, write_checked_cache,
+    ExternalCacheRoots, GitRepo, NativeBinaryIdentity, PROBE_CACHE_ENVELOPE_VERSION,
+    StatFingerprint, canonicalize_path_cached, canonicalize_utf8_cached, env_var_pub,
+    find_git_repo, find_git_root_fast, hash_env_matching, looks_like_shim_path,
+    probe_cache_disabled, stat_fingerprint, stat_fingerprint_from_meta, write_checked_cache,
 };
 pub(crate) use crate::cache_util::{apply_env, describe};
 use crate::{
@@ -459,16 +461,214 @@ fn vitest_stat_memo_key(project_dir: &Utf8Path) -> String {
     hex::encode(h.finalize())
 }
 
-fn native_binary_identity_file_and_edges_resolved(
-    original: &Path,
-    canonical: PathBuf,
-) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
-    if looks_like_shim_path(original, &canonical) {
+#[cfg(target_os = "linux")]
+fn readlink_proc_fd_linux(fd: std::os::fd::RawFd) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Format `/proc/self/fd/<fd>\0` on the stack with zero heap allocation.
+    let mut path_buf = [0u8; 40];
+    let prefix = b"/proc/self/fd/";
+    path_buf[..prefix.len()].copy_from_slice(prefix);
+    let mut pos = prefix.len();
+    let mut digits = [0u8; 12];
+    let mut n = u32::try_from(fd).ok()?;
+    let mut dlen = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+    }
+    for i in (0..dlen).rev() {
+        path_buf[pos] = digits[i];
+        pos += 1;
+    }
+    path_buf[pos] = 0;
+
+    let mut out = std::mem::MaybeUninit::<[u8; 4096]>::uninit();
+    let out_ptr = out.as_mut_ptr().cast::<libc::c_char>();
+    let out_cap = std::mem::size_of::<[u8; 4096]>();
+    // SAFETY: `path_buf` is NUL-terminated and `out_ptr` points to `out_cap`
+    // writable bytes.
+    let len = unsafe { libc::readlink(path_buf.as_ptr().cast(), out_ptr, out_cap) };
+    if len <= 0 {
         return None;
     }
-    let f = std::fs::File::open(&canonical).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() {
+    let len = usize::try_from(len).ok()?;
+    if len >= out_cap {
+        return None;
+    }
+    // SAFETY: kernel initialized the first `len` bytes of `out`.
+    let bytes = unsafe { std::slice::from_raw_parts(out_ptr.cast::<u8>().cast_const(), len) };
+    if bytes.first() != Some(&b'/') || bytes.ends_with(b" (deleted)") || bytes.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+fn fast_canonicalize_utf8(path: &Utf8Path) -> std::io::Result<Utf8PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        if let Ok(c_path) = CString::new(path.as_std_path().as_os_str().as_bytes()) {
+            // SAFETY: `c_path` is a valid NUL-terminated path; `O_PATH`
+            // resolves every symlink component in a single kernel walk without
+            // requiring read permissions or faulting file pages.
+            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                // SAFETY: `fd` is a freshly opened owned descriptor; `OwnedFd`
+                // guarantees `close(fd)` on every return path.
+                let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+                let resolved = readlink_proc_fd_linux(fd);
+                drop(owned);
+                if let Some(canon) = resolved
+                    && let Ok(utf8) = Utf8PathBuf::from_path_buf(canon)
+                {
+                    return Ok(utf8);
+                }
+            }
+        }
+    }
+    canonicalize_utf8_cached(path)
+}
+
+#[derive(Debug, Deserialize)]
+struct VitestCheckedCacheEnvelope {
+    version: u32,
+    sha256: String,
+    payload: String,
+}
+
+fn parse_and_verify_checked_envelope<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Option<T> {
+    let env = serde_json::from_slice::<VitestCheckedCacheEnvelope>(bytes).ok()?;
+    if env.version != PROBE_CACHE_ENVELOPE_VERSION {
+        return None;
+    }
+    let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
+    if actual != env.sha256 {
+        return None;
+    }
+    serde_json::from_str::<T>(&env.payload).ok()
+}
+
+/// Fast checked-cache reader for `vitest` XDG probe buckets. On Linux, avoids
+/// `std::fs::read`'s extra `statx(fd)` + trailing EOF `read() == 0` syscalls
+/// by reading up to 16 KiB into an uninitialized stack buffer (`O_NOFOLLOW |
+/// O_NONBLOCK | O_CLOEXEC`) and verifying the SHA-256 envelope immediately,
+/// draining to EOF if the entry exceeds 16 KiB or a short read occurs.
+fn read_checked_cache_fast<T: for<'de> Deserialize<'de>>(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+) -> Option<T> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::io::Read as _;
+        use std::mem::MaybeUninit;
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        const STACK_READ_CAP: usize = 16 * 1024;
+        const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+        let fname = format!("{key}.json");
+        for dir in dirs {
+            let path = dir.join(&fname);
+            let Ok(c_path) = CString::new(path.as_std_path().as_os_str().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW`
+            // rejects symlinks and `O_NONBLOCK` avoids blocking on FIFOs.
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                continue;
+            }
+            // SAFETY: `fd` is a freshly opened owned descriptor; `File`
+            // guarantees `close(fd)` on every return path.
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+
+            let mut stack_buf = MaybeUninit::<[u8; STACK_READ_CAP]>::uninit();
+            let buf_ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
+            let first_n = loop {
+                // SAFETY: `fd` is open for reading and `buf_ptr` points to
+                // `STACK_READ_CAP` writable bytes.
+                let n = unsafe { libc::read(fd, buf_ptr, STACK_READ_CAP) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break None;
+                }
+                break usize::try_from(n).ok();
+            };
+            let Some(first_n) = first_n else {
+                continue;
+            };
+            if first_n == 0 {
+                continue;
+            }
+            // SAFETY: kernel initialized the first `first_n` bytes of `stack_buf`.
+            let first_slice =
+                unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>().cast_const(), first_n) };
+            if first_n < STACK_READ_CAP
+                && let Some(entry) = parse_and_verify_checked_envelope::<T>(first_slice)
+            {
+                return Some(entry);
+            }
+            let mut full = Vec::with_capacity(first_n.saturating_mul(2).min(MAX_CACHE_BYTES));
+            full.extend_from_slice(first_slice);
+            let mut chunk = [0u8; 16 * 1024];
+            let mut ok = true;
+            loop {
+                match file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if full.len().saturating_add(n) > MAX_CACHE_BYTES {
+                            ok = false;
+                            break;
+                        }
+                        full.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && let Some(entry) = parse_and_verify_checked_envelope::<T>(&full) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        read_checked_cache::<T>(dirs, key)
+    }
+}
+
+fn native_binary_identity_from_open_file(
+    original: &Path,
+    canonical: PathBuf,
+    f: std::fs::File,
+    meta: &std::fs::Metadata,
+) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
+    if looks_like_shim_path(original, &canonical) || !meta.is_file() {
         return None;
     }
     #[cfg(target_os = "linux")]
@@ -480,7 +680,7 @@ fn native_binary_identity_file_and_edges_resolved(
             let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
         }
     }
-    let stat = stat_fingerprint_from_meta(&meta);
+    let stat = stat_fingerprint_from_meta(meta);
     let file_len = meta.len();
     const EDGE: usize = 4096;
     let mut head = vec![0u8; EDGE.min(file_len as usize)];
@@ -535,6 +735,18 @@ fn native_binary_identity_file_and_edges_resolved(
     ))
 }
 
+fn native_binary_identity_file_and_edges_resolved(
+    original: &Path,
+    canonical: PathBuf,
+) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
+    if looks_like_shim_path(original, &canonical) {
+        return None;
+    }
+    let f = std::fs::File::open(&canonical).ok()?;
+    let meta = f.metadata().ok()?;
+    native_binary_identity_from_open_file(original, canonical, f, &meta)
+}
+
 #[cfg(test)]
 fn native_binary_identity_file_and_edges(
     original: &Path,
@@ -543,13 +755,36 @@ fn native_binary_identity_file_and_edges(
     native_binary_identity_file_and_edges_resolved(original, canonical)
 }
 
-/// Locate the enclosing git repository starting from a known-canonical
-/// directory without repeating `canonicalize` on every ancestor. Falls back to
-/// `cache_util::find_git_repo` for worktrees, submodules, symlinks, or
-/// non-canonical start directories.
-fn find_git_repo_from_canonical(canonical_start: &Utf8Path, is_canonical: bool) -> Option<GitRepo> {
+#[derive(Debug, Clone)]
+enum GitRootProbe {
+    /// Non-symlink `.git` directory found directly under a canonical ancestor
+    /// `root`. `.git/commondir` is NOT probed yet; `cached_git_repo()` resolves
+    /// it lazily only if `<git-common-dir>/vci` is actually needed.
+    PendingCommonDir { root: Utf8PathBuf },
+    /// Fully resolved `GitRepo` (worktree, submodule, symlink, or already
+    /// resolved `commondir`).
+    Resolved(GitRepo),
+}
+
+impl GitRootProbe {
+    fn roots(&self) -> (&Utf8Path, &Utf8Path) {
+        match self {
+            Self::PendingCommonDir { root } => (root.as_path(), root.as_path()),
+            Self::Resolved(repo) => (repo.root.as_path(), repo.raw_root.as_path()),
+        }
+    }
+}
+
+/// Locate the enclosing git repository root starting from a known-canonical
+/// directory without probing `.git/commondir` until `common_dir` is actually
+/// needed. Falls back immediately to `cache_util::find_git_repo` for gitfile
+/// worktrees, submodules, symlinks, or non-canonical start directories.
+fn find_git_root_probe_from_canonical(
+    canonical_start: &Utf8Path,
+    is_canonical: bool,
+) -> Option<GitRootProbe> {
     if !is_canonical {
-        return find_git_repo(canonical_start);
+        return find_git_repo(canonical_start).map(GitRootProbe::Resolved);
     }
     for dir in canonical_start.ancestors() {
         let dot_git = dir.join(".git");
@@ -557,22 +792,41 @@ fn find_git_repo_from_canonical(canonical_start: &Utf8Path, is_canonical: bool) 
             continue;
         };
         if lmeta.file_type().is_dir() {
-            match std::fs::read_to_string(dot_git.join("commondir")) {
-                Ok(s) if !s.trim().is_empty() => return find_git_repo(canonical_start),
-                _ => {
-                    return Some(GitRepo {
-                        root: dir.to_owned(),
-                        raw_root: dir.to_owned(),
-                        common_dir: dot_git,
-                    });
-                }
-            }
+            return Some(GitRootProbe::PendingCommonDir {
+                root: dir.to_owned(),
+            });
         }
         if lmeta.file_type().is_file() || lmeta.file_type().is_symlink() {
-            return find_git_repo(canonical_start);
+            return find_git_repo(canonical_start).map(GitRootProbe::Resolved);
         }
     }
     None
+}
+
+/// Resolve `common_dir` for a previously discovered `PendingCommonDir` root.
+fn resolve_git_repo_from_pending(canonical_start: &Utf8Path, root: &Utf8Path) -> Option<GitRepo> {
+    let dot_git = root.join(".git");
+    match std::fs::read_to_string(dot_git.join("commondir")) {
+        Ok(s) if !s.trim().is_empty() => find_git_repo(canonical_start),
+        _ => Some(GitRepo {
+            root: root.to_owned(),
+            raw_root: root.to_owned(),
+            common_dir: dot_git,
+        }),
+    }
+}
+
+/// Locate the enclosing git repository starting from a known-canonical
+/// directory without repeating `canonicalize` on every ancestor. Falls back to
+/// `cache_util::find_git_repo` for worktrees, submodules, symlinks, or
+/// non-canonical start directories.
+fn find_git_repo_from_canonical(canonical_start: &Utf8Path, is_canonical: bool) -> Option<GitRepo> {
+    match find_git_root_probe_from_canonical(canonical_start, is_canonical)? {
+        GitRootProbe::Resolved(repo) => Some(repo),
+        GitRootProbe::PendingCommonDir { root } => {
+            resolve_git_repo_from_pending(canonical_start, &root)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -593,64 +847,24 @@ enum FastReadDirError {
     Io,
 }
 
-/// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
-/// optionally `fstat` its descriptor for `StatFingerprint`, and stream entries
-/// via direct `SYS_getdents64` using an uninitialized 4 KiB stack buffer
-/// (eliminating separate path-walk `statx` calls, stack zero-init, and glibc
-/// `fdopendir` allocations).
 #[cfg(target_os = "linux")]
-fn for_each_dir_entry_no_symlink<F>(
-    dir: &Path,
-    need_stat: bool,
+fn stream_dir_entries_from_fd<F>(
+    fd: std::os::fd::RawFd,
     mut on_entry: F,
-) -> Result<Option<StatFingerprint>, FastReadDirError>
+) -> Result<(), FastReadDirError>
 where
     F: FnMut(&[u8], FastDirEntryType) -> Result<(), FastReadDirError>,
 {
-    use std::ffi::CString;
     use std::mem::MaybeUninit;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| FastReadDirError::Io)?;
-    // SAFETY: `c_path` is a valid NUL-terminated path string; flags open a
-    // directory descriptor atomically without following symlinks.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(match err.raw_os_error() {
-            Some(libc::ENOENT) => FastReadDirError::NotFound,
-            Some(libc::ELOOP | libc::ENOTDIR) => FastReadDirError::NotDirOrSymlink,
-            _ => FastReadDirError::Io,
-        });
-    }
-    // SAFETY: `fd` is a freshly opened owned file descriptor; `File` guarantees
-    // `close(fd)` on every return or unwind path.
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let dir_stat = if need_stat {
-        let meta = file.metadata().map_err(|_| FastReadDirError::Io)?;
-        if !meta.file_type().is_dir() {
-            return Err(FastReadDirError::NotDirOrSymlink);
-        }
-        Some(stat_fingerprint_from_meta(&meta))
-    } else {
-        None
-    };
 
     let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
     let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
     let buf_len = std::mem::size_of::<[u64; 512]>();
 
     loop {
-        // SAFETY: `file.as_raw_fd()` is a valid open directory fd and
+        // SAFETY: `fd` is a valid open directory descriptor and
         // `[buf_ptr, buf_ptr + buf_len)` is valid writable memory.
-        let nread =
-            unsafe { libc::syscall(libc::SYS_getdents64, file.as_raw_fd(), buf_ptr, buf_len) };
+        let nread = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
         if nread < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -698,7 +912,58 @@ where
             on_entry(name, entry_type)?;
         }
     }
+    Ok(())
+}
 
+/// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+/// optionally `fstat` its descriptor for `StatFingerprint`, and stream entries
+/// via direct `SYS_getdents64` using an uninitialized 4 KiB stack buffer
+/// (eliminating separate path-walk `statx` calls, stack zero-init, and glibc
+/// `fdopendir` allocations).
+#[cfg(target_os = "linux")]
+fn for_each_dir_entry_no_symlink<F>(
+    dir: &Path,
+    need_stat: bool,
+    on_entry: F,
+) -> Result<Option<StatFingerprint>, FastReadDirError>
+where
+    F: FnMut(&[u8], FastDirEntryType) -> Result<(), FastReadDirError>,
+{
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| FastReadDirError::Io)?;
+    // SAFETY: `c_path` is a valid NUL-terminated path string; flags open a
+    // directory descriptor atomically without following symlinks.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ENOENT) => FastReadDirError::NotFound,
+            Some(libc::ELOOP | libc::ENOTDIR) => FastReadDirError::NotDirOrSymlink,
+            _ => FastReadDirError::Io,
+        });
+    }
+    // SAFETY: `fd` is a freshly opened owned file descriptor; `File` guarantees
+    // `close(fd)` on every return or unwind path.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let dir_stat = if need_stat {
+        let meta = file.metadata().map_err(|_| FastReadDirError::Io)?;
+        if !meta.file_type().is_dir() {
+            return Err(FastReadDirError::NotDirOrSymlink);
+        }
+        Some(stat_fingerprint_from_meta(&meta))
+    } else {
+        None
+    };
+
+    stream_dir_entries_from_fd(file.as_raw_fd(), on_entry)?;
     Ok(dir_stat)
 }
 
@@ -820,6 +1085,78 @@ fn scan_bucket_parent_dir(parent: &Path) -> BucketDirScan {
     BucketDirScan::Entries(slots)
 }
 
+#[cfg(target_os = "linux")]
+enum OpenVciDirOutcome {
+    /// `vci_dir` exists as a non-symlink directory; returns its canonical path
+    /// (resolved via `/proc/self/fd/<fd>`) and, when `want_scan` is true, its
+    /// single-pass bucket directory scan from the same descriptor.
+    Opened {
+        canonical: Utf8PathBuf,
+        scan: Option<BucketDirScan>,
+    },
+    /// `vci_dir` does not exist yet (`ENOENT`).
+    NotFound,
+    /// `vci_dir` is a symlink, non-directory, or unreadable.
+    InvalidParent,
+}
+
+#[cfg(target_os = "linux")]
+fn open_and_scan_vci_dir_linux(vci_dir: &Utf8Path, want_scan: bool) -> OpenVciDirOutcome {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Ok(c_path) = CString::new(vci_dir.as_std_path().as_os_str().as_bytes()) else {
+        return OpenVciDirOutcome::InvalidParent;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW` rejects
+    // symlinked `vci` dir while still following any symlinked parent dirs and
+    // returning their canonical path via `/proc/self/fd/<fd>`.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) => OpenVciDirOutcome::NotFound,
+            _ => OpenVciDirOutcome::InvalidParent,
+        };
+    }
+    // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes it on drop.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let canonical = readlink_proc_fd_linux(file.as_raw_fd())
+        .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
+        .or_else(|| canonicalize_utf8_cached(vci_dir).ok());
+    let Some(canonical) = canonical else {
+        return OpenVciDirOutcome::InvalidParent;
+    };
+    let scan = if want_scan {
+        let mut slots = [BucketEntryState::Missing; KNOWN_VITEST_BUCKET_COUNT];
+        match stream_dir_entries_from_fd(file.as_raw_fd(), |name, ty| {
+            if let Some(idx) = known_vitest_bucket_index(name) {
+                slots[idx] = match ty {
+                    FastDirEntryType::Dir => BucketEntryState::Dir,
+                    FastDirEntryType::Unknown => BucketEntryState::Unknown,
+                    FastDirEntryType::Symlink
+                    | FastDirEntryType::File
+                    | FastDirEntryType::Other => BucketEntryState::NonDirOrSymlink,
+                };
+            }
+            Ok(())
+        }) {
+            Ok(()) => Some(BucketDirScan::Entries(slots)),
+            Err(_) => Some(BucketDirScan::InvalidParent),
+        }
+    } else {
+        None
+    };
+    OpenVciDirOutcome::Opened { canonical, scan }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn executable_file_meta(p: &Path) -> Option<std::fs::Metadata> {
     let meta = std::fs::metadata(p).ok()?;
     if !meta.is_file() {
@@ -835,6 +1172,7 @@ fn executable_file_meta(p: &Path) -> Option<std::fs::Metadata> {
     Some(meta)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn resolve_executable_path_with_meta(
     program: &OsStr,
     env: &ChildEnv,
@@ -856,6 +1194,86 @@ fn resolve_executable_path_with_meta(
         let cand = dir.join(p);
         if let Some(meta) = executable_file_meta(&cand) {
             return Some((cand, meta));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxResolvedExecutable {
+    resolved_path: PathBuf,
+    canonical: PathBuf,
+    meta: std::fs::Metadata,
+    open_file: Option<std::fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+fn open_executable_candidate_linux(cand: &Path) -> Option<LinuxResolvedExecutable> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let c_path = CString::new(cand.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_NONBLOCK` avoids
+    // blocking on FIFOs and follows symlinks like `stat`/`canonicalize`.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    let (file, readable) = if fd >= 0 {
+        // SAFETY: `fd` is a freshly opened owned descriptor.
+        (unsafe { std::fs::File::from_raw_fd(fd) }, true)
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) {
+        // Execute-only binary: open with `O_PATH` so `fstat` and
+        // `/proc/self/fd` still work for warm validation or shim checks.
+        let pfd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if pfd < 0 {
+            return None;
+        }
+        // SAFETY: `pfd` is a freshly opened owned descriptor.
+        (unsafe { std::fs::File::from_raw_fd(pfd) }, false)
+    } else {
+        return None;
+    };
+
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    let canonical =
+        readlink_proc_fd_linux(file.as_raw_fd()).or_else(|| std::fs::canonicalize(cand).ok())?;
+    Some(LinuxResolvedExecutable {
+        resolved_path: cand.to_path_buf(),
+        canonical,
+        meta,
+        open_file: readable.then_some(file),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn open_executable_and_canonicalize_linux(
+    program: &OsStr,
+    env: &ChildEnv,
+) -> Option<LinuxResolvedExecutable> {
+    let p = Path::new(program);
+    let has_sep = program.to_string_lossy().contains(['/', '\\']);
+    if has_sep {
+        if !p.is_absolute() {
+            return None;
+        }
+        return open_executable_candidate_linux(p);
+    }
+    let path_env = env_var_pub(env, "PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(p);
+        if let Some(hit) = open_executable_candidate_linux(&cand) {
+            return Some(hit);
         }
     }
     None
@@ -1066,26 +1484,48 @@ impl NodeBinCache {
             key: key.clone(),
         };
 
-        let (resolved_path, resolved_meta) = resolve_executable_path_with_meta(program, env)?;
-        let canonical = std::fs::canonicalize(&resolved_path).ok()?;
+        #[cfg(target_os = "linux")]
+        let (resolved_path, canonical, resolved_meta, open_file) = {
+            let hit = open_executable_and_canonicalize_linux(program, env)?;
+            (hit.resolved_path, hit.canonical, hit.meta, hit.open_file)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (resolved_path, canonical, resolved_meta, open_file) = {
+            let (resolved_path, resolved_meta) = resolve_executable_path_with_meta(program, env)?;
+            let canonical = std::fs::canonicalize(&resolved_path).ok()?;
+            (
+                resolved_path,
+                canonical,
+                resolved_meta,
+                None::<std::fs::File>,
+            )
+        };
         if looks_like_shim_path(&resolved_path, &canonical) {
             return None;
         }
 
-        // Check stat-validated XDG `node-elf-v1` cache before opening `node` so
-        // warm-XDG runs issue 0 `openat`/`read`/`pread64` syscalls and fault 0
-        // pages on the `node` binary while invalidating on any stat change.
+        // Check stat-validated XDG `node-elf-v1` cache before reading `node` so
+        // warm-XDG runs issue 0 `read`/`pread64` syscalls and fault 0 pages on
+        // the `node` binary while invalidating on any stat change.
         let mut xdg_hit: Option<(NativeBinaryIdentity, Option<Option<String>>)> = None;
         if let Some(now_ts) = now {
-            let meta_opt = if canonical == resolved_path {
-                Some(resolved_meta)
+            let meta_opt = if cfg!(target_os = "linux") || canonical == resolved_path {
+                Some(&resolved_meta)
             } else {
-                std::fs::metadata(&canonical).ok()
+                None
             };
-            if let Some(meta) = meta_opt
+            let fallback_meta;
+            let meta_ref = match meta_opt {
+                Some(m) => Some(m),
+                None => {
+                    fallback_meta = std::fs::metadata(&canonical).ok();
+                    fallback_meta.as_ref()
+                }
+            };
+            if let Some(meta) = meta_ref
                 && meta.is_file()
             {
-                let st = stat_fingerprint_from_meta(&meta);
+                let st = stat_fingerprint_from_meta(meta);
                 if stat_is_stable_for_cache(&st, now_ts) {
                     let cache_key = node_elf_cache_key(&canonical);
                     if let Some(entry) = read_node_elf(&canonical, &cache_key) {
@@ -1109,6 +1549,8 @@ impl NodeBinCache {
         }
 
         let resolved = if let Some((identity, cached_elf_version)) = xdg_hit {
+            // Drop any open descriptor immediately without reading a single byte.
+            drop(open_file);
             ResolvedNodeBin {
                 identity,
                 file: None,
@@ -1117,8 +1559,15 @@ impl NodeBinCache {
                 from_xdg_hit: true,
             }
         } else {
-            let (identity, file, edges) =
-                native_binary_identity_file_and_edges_resolved(&resolved_path, canonical)?;
+            let (identity, file, edges) = match open_file {
+                Some(f) => native_binary_identity_from_open_file(
+                    &resolved_path,
+                    canonical,
+                    f,
+                    &resolved_meta,
+                )?,
+                None => native_binary_identity_file_and_edges_resolved(&resolved_path, canonical)?,
+            };
             ResolvedNodeBin {
                 identity,
                 file: Some(file),
@@ -1220,6 +1669,57 @@ struct CachedExplicitXdg {
     bucket_scan: Option<CachedBucketDirSnapshot>,
 }
 
+#[cfg(unix)]
+#[derive(Default)]
+struct ExplicitXdgState {
+    cached: Option<CachedExplicitXdg>,
+    in_flight: bool,
+    waiters: usize,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ExplicitXdgSync {
+    state: Mutex<ExplicitXdgState>,
+    notify: Condvar,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for ExplicitXdgSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.state.lock() {
+            Ok(g) => f
+                .debug_struct("ExplicitXdgSync")
+                .field("has_cached", &g.cached.is_some())
+                .field("in_flight", &g.in_flight)
+                .finish(),
+            Err(_) => f.write_str("ExplicitXdgSync(<poisoned>)"),
+        }
+    }
+}
+
+/// Shared project-level probe snapshot computed once per active snapshot wave
+/// and reused across `capture_tools_snapshot` and `capture_list_snapshot`.
+/// Deduplicates `stop_root`, `vitest/package.json`, `vite/package.json`,
+/// root directory snapshot, and ancestor `package.json` + lockfile checks
+/// across parallel adapter threads while strictly isolating waves so mutations
+/// between waves are always re-verified against live `stat`.
+#[derive(Clone)]
+struct VitestProbeSnapshot {
+    wave: u64,
+    stop_root: Utf8PathBuf,
+    project_rel: String,
+    vitest_pj_path: Utf8PathBuf,
+    vitest_pj_bytes: Option<Vec<u8>>,
+    vitest_pj_probes: PortableProbeList,
+    vitest_pj_portable: bool,
+    vite_pj_path: Utf8PathBuf,
+    vite_pj_bytes: Option<Vec<u8>>,
+    vite_pj_probes: PortableProbeList,
+    vite_pj_portable: bool,
+    manifest_checks: PortableProbeList,
+}
+
 /// Per-adapter stat-validated filesystem and root cache to eliminate repeated
 /// `statx`, `openat`, `read_dir`, and `canonicalize` (`readlink`) syscalls
 /// across `list_test_files`, `tool_versions_with_env`, `run_collect`, and
@@ -1228,7 +1728,7 @@ struct CachedExplicitXdg {
 /// window before reuse so mutations on the same adapter instance fail closed.
 #[derive(Default)]
 struct VitestFsCache {
-    git_repo: Option<GitRepo>,
+    git_root_probe: Option<GitRootProbe>,
     git_repo_in_flight: bool,
     raw_git_repo: Option<GitRepo>,
     ext_roots: Option<CachedExternalRoots>,
@@ -1239,6 +1739,9 @@ struct VitestFsCache {
     waiters: usize,
     dirs: BTreeMap<PathBuf, CachedDirEntry>,
     node_modules: BTreeMap<PathBuf, CachedNodeModulesEntry>,
+    probe_snapshot: Option<Arc<VitestProbeSnapshot>>,
+    probe_snapshot_in_flight: bool,
+    probe_waiters: usize,
     stat_memo_loaded: bool,
     stat_memo_in_flight: bool,
     stat_memo_dirty: bool,
@@ -1264,6 +1767,7 @@ impl VitestFsCache {
 struct VitestFsCacheSync {
     inner: Mutex<VitestFsCache>,
     notify: Condvar,
+    probe_notify: Condvar,
 }
 
 impl VitestFsCacheSync {
@@ -1284,8 +1788,9 @@ impl std::fmt::Debug for VitestFsCacheSync {
 impl std::fmt::Debug for VitestFsCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VitestFsCache")
-            .field("has_git_repo", &self.git_repo.is_some())
+            .field("has_git_repo", &self.git_root_probe.is_some())
             .field("has_ext_roots", &self.ext_roots.is_some())
+            .field("has_probe_snapshot", &self.probe_snapshot.is_some())
             .field("files", &self.files.len())
             .field("dirs", &self.dirs.len())
             .field("node_modules", &self.node_modules.len())
@@ -1323,6 +1828,7 @@ fn execute_bg_write_job(job: BgWriteJob) {
 struct BgCacheWriterState {
     queue: VecDeque<BgWriteJob>,
     in_progress: bool,
+    worker_waiting: bool,
     flush_waiters: usize,
     shutdown: bool,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -1337,10 +1843,10 @@ struct BgCacheWriterInner {
 /// Lazily-spawned single-thread background writer for cold-miss XDG probe
 /// caches. Warm hits enqueue nothing and spawn zero threads; cold misses
 /// overlap serialization + atomic temp-file/rename persistence with downstream
-/// `vci plan` verification, coalesce duplicate `(bucket, key)` writes, self-exit
-/// after a short idle window so `Drop` on longer plans pays zero wake/context
-/// switch overhead, and join cleanly on `Drop` so no `.tmp` files are ever left
-/// behind.
+/// `vci plan` verification, coalesce duplicate `(bucket, key)` writes, batch
+/// drain queued jobs under a single lock acquisition, only issue condvar wakes
+/// when the worker is actually parked (`worker_waiting`), and join cleanly on
+/// `Drop` so no `.tmp` files are ever left behind.
 #[derive(Default)]
 struct BgCacheWriter {
     inner: Arc<BgCacheWriterInner>,
@@ -1364,29 +1870,43 @@ impl std::fmt::Debug for BgCacheWriter {
 impl BgCacheWriter {
     const WORKER_STACK_BYTES: usize = 128 * 1024;
 
+    fn push_coalesced(queue: &mut VecDeque<BgWriteJob>, job: BgWriteJob) {
+        if let Some(existing) = queue
+            .iter_mut()
+            .find(|q| q.bucket == job.bucket && q.key == job.key)
+        {
+            let keep_existing = matches!(
+                (&existing.payload, &job.payload),
+                (
+                    BgWritePayload::NodeElf(old),
+                    BgWritePayload::NodeElf(new)
+                ) if old.elf_probed && !new.elf_probed
+            );
+            if !keep_existing {
+                *existing = job;
+            }
+        } else {
+            queue.push_back(job);
+        }
+    }
+
     fn enqueue(&self, job: BgWriteJob) {
-        let fallback = {
+        self.enqueue_many(std::iter::once(job));
+    }
+
+    fn enqueue_many(&self, jobs: impl IntoIterator<Item = BgWriteJob>) {
+        let mut iter = jobs.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let fallbacks: Vec<BgWriteJob> = {
             let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutdown {
-                Some(job)
+                iter.collect()
             } else {
-                if let Some(existing) = guard
-                    .queue
-                    .iter_mut()
-                    .find(|q| q.bucket == job.bucket && q.key == job.key)
-                {
-                    let keep_existing = matches!(
-                        (&existing.payload, &job.payload),
-                        (
-                            BgWritePayload::NodeElf(old),
-                            BgWritePayload::NodeElf(new)
-                        ) if old.elf_probed && !new.elf_probed
-                    );
-                    if !keep_existing {
-                        *existing = job;
-                    }
-                } else {
-                    guard.queue.push_back(job);
+                let before_len = guard.queue.len();
+                for job in iter {
+                    Self::push_coalesced(&mut guard.queue, job);
                 }
                 if guard.handle.is_none() {
                     let worker_inner = Arc::clone(&self.inner);
@@ -1397,18 +1917,19 @@ impl BgCacheWriter {
                     {
                         Ok(handle) => {
                             guard.handle = Some(handle);
-                            self.inner.notify.notify_one();
-                            None
+                            Vec::new()
                         }
-                        Err(_) => guard.queue.pop_back(),
+                        Err(_) => guard.queue.drain(before_len..).collect(),
                     }
                 } else {
-                    self.inner.notify.notify_one();
-                    None
+                    if guard.worker_waiting {
+                        self.inner.notify.notify_one();
+                    }
+                    Vec::new()
                 }
             }
         };
-        if let Some(job) = fallback {
+        for job in fallbacks {
             execute_bg_write_job(job);
         }
     }
@@ -1419,19 +1940,23 @@ impl BgCacheWriter {
             fn drop(&mut self) {
                 let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.in_progress = false;
+                guard.worker_waiting = false;
                 if guard.flush_waiters > 0 {
                     self.0.notify.notify_all();
                 }
             }
         }
         let _cleanup = PanicCleanup(Arc::clone(&inner));
+        let mut batch: Vec<BgWriteJob> = Vec::with_capacity(8);
         loop {
-            let job = {
+            batch.clear();
+            {
                 let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(job) = guard.queue.pop_front() {
+                    if !guard.queue.is_empty() {
+                        batch.extend(guard.queue.drain(..));
                         guard.in_progress = true;
-                        break Some(job);
+                        break;
                     }
                     if guard.in_progress {
                         guard.in_progress = false;
@@ -1440,15 +1965,19 @@ impl BgCacheWriter {
                         }
                     }
                     if guard.shutdown {
-                        break None;
+                        break;
                     }
+                    guard.worker_waiting = true;
                     guard = inner.notify.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    guard.worker_waiting = false;
                 }
-            };
-            let Some(job) = job else {
+            }
+            if batch.is_empty() {
                 break;
-            };
-            execute_bg_write_job(job);
+            }
+            for job in batch.drain(..) {
+                execute_bg_write_job(job);
+            }
         }
     }
 
@@ -1486,7 +2015,9 @@ impl Drop for BgCacheWriter {
         let handle = {
             let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutdown = true;
-            self.inner.notify.notify_all();
+            if guard.worker_waiting || guard.flush_waiters > 0 {
+                self.inner.notify.notify_all();
+            }
             guard.handle.take()
         };
         if let Some(h) = handle {
@@ -1505,7 +2036,7 @@ pub struct VitestAdapter {
     js_plugin: Option<Utf8PathBuf>,
     fs_cache: Arc<VitestFsCacheSync>,
     #[cfg(unix)]
-    explicit_xdg: Arc<Mutex<Option<CachedExplicitXdg>>>,
+    explicit_xdg: Arc<ExplicitXdgSync>,
     #[cfg(unix)]
     git_vci_buckets: Arc<Mutex<Option<CachedBucketDirSnapshot>>>,
     node_bin_cache: Arc<NodeBinCache>,
@@ -1866,6 +2397,7 @@ enum PortableFileCheck {
 }
 
 type PortableProbeList = Vec<(PortablePath, PortableFileCheck)>;
+type PortableProbeMap = BTreeMap<PortablePath, PortableFileCheck>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PortableDirCheck {
@@ -1880,12 +2412,20 @@ struct NodeVersionCacheEntry {
     node_version: String,
 }
 
+#[derive(Debug, Clone)]
+enum LazyGitFallback {
+    /// Bucket name under `<git-common-dir>/vci`, resolved lazily via
+    /// `cached_git_repo()` only when primary XDG reads miss so warm XDG hits
+    /// never probe `.git/commondir`.
+    RepoBucket(String),
+}
+
 struct NodeVersionCacheCtx {
     node_bin: NativeBinaryIdentity,
     key: String,
     read_dirs: Vec<Utf8PathBuf>,
     write_dirs: Vec<Utf8PathBuf>,
-    lazy_fb: Option<Utf8PathBuf>,
+    lazy_fb: Option<LazyGitFallback>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2325,6 +2865,201 @@ fn capture_portable_file_check_cached(
     )
 }
 
+#[cfg(target_os = "linux")]
+enum ColdRegularFileRead {
+    Absent,
+    Read {
+        stat: StatFingerprint,
+        sha256: String,
+        bytes: Option<Vec<u8>>,
+    },
+    /// Symlink, directory, non-regular file, or open error that should fall
+    /// back to the full `symlink_metadata` path.
+    Fallback,
+    /// Exceeded `MAX_RACY_HASH_BYTES` or failed I/O after opening a regular file.
+    Error,
+}
+
+/// On Linux, open a cold non-symlink regular file once (`O_NOFOLLOW |
+/// O_NONBLOCK | O_CLOEXEC`), `fstat` the descriptor, and hash/read it in a
+/// single `read(len + 1)` syscall for files `<= 64 KiB` (skipping separate
+/// path-walk `statx` and redundant trailing EOF `read() == 0` syscalls).
+#[cfg(target_os = "linux")]
+fn open_and_read_non_symlink_regular_linux(path: &Path, keep_bytes: bool) -> ColdRegularFileRead {
+    use std::ffi::CString;
+    use std::io::Read as _;
+    use std::mem::MaybeUninit;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return ColdRegularFileRead::Fallback;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW` guarantees
+    // symlinks fail with `ELOOP` and fall back to the symlink handler.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR) => ColdRegularFileRead::Absent,
+            _ => ColdRegularFileRead::Fallback,
+        };
+    }
+    // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes it on drop.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let Ok(meta) = file.metadata() else {
+        return ColdRegularFileRead::Fallback;
+    };
+    if !meta.is_file() {
+        return ColdRegularFileRead::Fallback;
+    }
+    let file_len = meta.len();
+    if file_len > MAX_RACY_HASH_BYTES {
+        return ColdRegularFileRead::Error;
+    }
+    let stat = stat_fingerprint_from_meta(&meta);
+    let want_bytes = keep_bytes && file_len <= MAX_CACHED_FILE_BYTES;
+
+    if file_len == 0 {
+        // Still probe once in case a zero-reported virtual file has bytes.
+        let mut probe = [0u8; 64];
+        match file.read(&mut probe) {
+            Ok(0) => {
+                let sha256 = hex::encode(Sha256::digest([]));
+                return ColdRegularFileRead::Read {
+                    stat,
+                    sha256,
+                    bytes: want_bytes.then(Vec::new),
+                };
+            }
+            Ok(_) | Err(_) => return ColdRegularFileRead::Fallback,
+        }
+    }
+
+    const SMALL_STACK_CAP: usize = 64 * 1024;
+    if (file_len as usize) < SMALL_STACK_CAP {
+        let req = (file_len as usize) + 1;
+        let mut stack_buf = MaybeUninit::<[u8; SMALL_STACK_CAP]>::uninit();
+        let buf_ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
+        let first_n = loop {
+            // SAFETY: `fd` is open for reading and `req <= SMALL_STACK_CAP`.
+            let n = unsafe { libc::read(fd, buf_ptr, req) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return ColdRegularFileRead::Error;
+            }
+            break match usize::try_from(n) {
+                Ok(v) => v,
+                Err(_) => return ColdRegularFileRead::Error,
+            };
+        };
+        // SAFETY: kernel initialized the first `first_n` bytes of `stack_buf`.
+        let first_slice =
+            unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>().cast_const(), first_n) };
+        if first_n == file_len as usize {
+            // Asked for `file_len + 1` bytes on a regular file and received
+            // exactly `file_len`: kernel reached EOF in one syscall.
+            let sha256 = hex::encode(Sha256::digest(first_slice));
+            let bytes = want_bytes.then(|| first_slice.to_vec());
+            return ColdRegularFileRead::Read {
+                stat,
+                sha256,
+                bytes,
+            };
+        }
+        // Short read or concurrent file growth: drain remaining bytes to EOF.
+        let mut data = Vec::with_capacity((file_len as usize).max(first_n));
+        data.extend_from_slice(first_slice);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if (data.len().saturating_add(n)) as u64 > MAX_RACY_HASH_BYTES {
+                        return ColdRegularFileRead::Error;
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return ColdRegularFileRead::Error,
+            }
+        }
+        let sha256 = hex::encode(Sha256::digest(&data));
+        let bytes = (keep_bytes && data.len() as u64 <= MAX_CACHED_FILE_BYTES).then_some(data);
+        return ColdRegularFileRead::Read {
+            stat,
+            sha256,
+            bytes,
+        };
+    }
+
+    // Larger files (> 64 KiB): stream directly from the already-open fd.
+    if !want_bytes {
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let buf_len = (file_len as usize).min(256 * 1024).saturating_add(1);
+        let mut buf = vec![0u8; buf_len];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n as u64);
+                    if total > MAX_RACY_HASH_BYTES {
+                        return ColdRegularFileRead::Error;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return ColdRegularFileRead::Error,
+            }
+        }
+        return ColdRegularFileRead::Read {
+            stat,
+            sha256: hex::encode(hasher.finalize()),
+            bytes: None,
+        };
+    }
+
+    let cap = (file_len as usize).saturating_add(1);
+    let mut bytes = vec![0u8; cap];
+    let mut filled = 0usize;
+    loop {
+        if filled == bytes.len() {
+            if bytes.len() as u64 > MAX_RACY_HASH_BYTES {
+                return ColdRegularFileRead::Error;
+            }
+            let next_len = bytes
+                .len()
+                .saturating_mul(2)
+                .max(4096)
+                .min((MAX_RACY_HASH_BYTES as usize).saturating_add(1));
+            bytes.resize(next_len, 0);
+        }
+        match file.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return ColdRegularFileRead::Error,
+        }
+    }
+    bytes.truncate(filled);
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    let keep = (bytes.len() as u64 <= MAX_CACHED_FILE_BYTES).then_some(bytes);
+    ColdRegularFileRead::Read {
+        stat,
+        sha256,
+        bytes: keep,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_portable_file_check_cached_mode(
     path: &Path,
@@ -2338,56 +3073,6 @@ fn capture_portable_file_check_cached_mode(
 ) -> Option<(PortableFileCheck, Option<Vec<u8>>)> {
     let keep_bytes_on_read = bytes_mode != CachedBytesMode::Discard;
     let require_bytes = bytes_mode == CachedBytesMode::Require;
-    // Fast path: if a sibling thread in the exact same active snapshot wave
-    // already live-validated (or is actively reading) this non-symlink regular
-    // file, reuse that verification without a duplicate `statx`.
-    if let (Some(c), Some(_now_ts)) = (cache, now)
-        && let Ok(mut guard) = c.lock()
-        && let Some(wave) = guard.current_wave()
-    {
-        loop {
-            if let Some(hit) = guard.files.get(path)
-                && hit.verified_wave == Some(wave)
-                && (!require_bytes || hit.bytes.is_some() || hit.stat.size > MAX_CACHED_FILE_BYTES)
-            {
-                return Some((
-                    hit.check.clone(),
-                    if keep_bytes_on_read {
-                        hit.bytes.clone()
-                    } else {
-                        None
-                    },
-                ));
-            }
-            if guard.in_flight_files.contains(path) {
-                guard.waiters += 1;
-                let Ok(mut next) = c.notify.wait(guard) else {
-                    break;
-                };
-                next.waiters = next.waiters.saturating_sub(1);
-                guard = next;
-                continue;
-            }
-            break;
-        }
-    }
-    let lmeta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Some((PortableFileCheck::Absent, None));
-        }
-        Err(_) => return None,
-    };
-    let is_symlink = lmeta.file_type().is_symlink();
-    // For non-symlink regular files, validate against our stat-keyed cache
-    // when the file's mtime/ctime are past the racy-timestamp window, and
-    // coalesce concurrent cold reads of the same file (e.g. `package-lock.json`
-    // shared between parallel `list_test_files` and `tool_versions_with_env`).
     struct InFlightFileGuard<'a> {
         cache: &'a VitestFsCacheSync,
         path: PathBuf,
@@ -2403,6 +3088,117 @@ fn capture_portable_file_check_cached_mode(
         }
     }
     let mut _in_flight_file: Option<InFlightFileGuard<'_>> = None;
+    let mut has_memo_candidate = false;
+    // Fast path: if a sibling thread in the exact same active snapshot wave
+    // already live-validated (or is actively reading/revalidating) this
+    // non-symlink regular file, reuse that verification without a duplicate
+    // `statx`. Claim `in_flight_files` BEFORE dropping the lock on both warm
+    // memo revalidation and cold misses so concurrent threads coalesce.
+    if let (Some(c), Some(_now_ts)) = (cache, now)
+        && let Ok(mut guard) = c.lock()
+    {
+        let wave = guard.current_wave();
+        loop {
+            if let Some(hit) = guard.files.get(path) {
+                let satisfies_bytes =
+                    !require_bytes || hit.bytes.is_some() || hit.stat.size > MAX_CACHED_FILE_BYTES;
+                if satisfies_bytes {
+                    if let Some(w) = wave
+                        && hit.verified_wave == Some(w)
+                    {
+                        return Some((
+                            hit.check.clone(),
+                            if keep_bytes_on_read {
+                                hit.bytes.clone()
+                            } else {
+                                None
+                            },
+                        ));
+                    }
+                    has_memo_candidate = true;
+                }
+            }
+            if guard.in_flight_files.contains(path) {
+                guard.waiters += 1;
+                let Ok(mut next) = c.notify.wait(guard) else {
+                    break;
+                };
+                next.waiters = next.waiters.saturating_sub(1);
+                guard = next;
+                continue;
+            }
+            guard.in_flight_files.insert(path.to_path_buf());
+            _in_flight_file = Some(InFlightFileGuard {
+                cache: c,
+                path: path.to_path_buf(),
+            });
+            break;
+        }
+    }
+
+    // Cold Linux fast path: open non-symlink regular file once (`O_NOFOLLOW`)
+    // + `fstat` + single `read(len + 1)` without a separate path-walk `statx`.
+    #[cfg(target_os = "linux")]
+    if !has_memo_candidate {
+        match open_and_read_non_symlink_regular_linux(path, keep_bytes_on_read) {
+            ColdRegularFileRead::Absent => {
+                return Some((PortableFileCheck::Absent, None));
+            }
+            ColdRegularFileRead::Error => return None,
+            ColdRegularFileRead::Read {
+                stat: st,
+                sha256,
+                bytes,
+            } => {
+                let check = PortableFileCheck::File {
+                    symlink_target: None,
+                    sha256,
+                };
+                if let Some(b) = bytes.as_deref()
+                    && let Ok(text) = std::str::from_utf8(b)
+                {
+                    shared_fs_bridge::store_utf8(path, &st, text);
+                }
+                if let Some(c) = cache
+                    && let Ok(mut guard) = c.lock()
+                {
+                    let verified_wave = now
+                        .filter(|now_ts| stat_is_stable_for_cache(&st, *now_ts))
+                        .and_then(|_| guard.current_wave());
+                    guard.files.insert(
+                        path.to_path_buf(),
+                        CachedFileEntry {
+                            stat: st,
+                            check: check.clone(),
+                            bytes: bytes.clone(),
+                            verified_wave,
+                        },
+                    );
+                    guard.stat_memo_dirty = true;
+                }
+                return Some((check, bytes));
+            }
+            ColdRegularFileRead::Fallback => {}
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = has_memo_candidate;
+
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Some((PortableFileCheck::Absent, None));
+        }
+        Err(_) => return None,
+    };
+    let is_symlink = lmeta.file_type().is_symlink();
+    // For non-symlink regular files, validate against our stat-keyed cache
+    // when the file's mtime/ctime are past the racy-timestamp window.
     if !is_symlink
         && lmeta.is_file()
         && let (Some(c), Some(now_ts)) = (cache, now)
@@ -2412,40 +3208,21 @@ fn capture_portable_file_check_cached_mode(
             && let Ok(mut guard) = c.lock()
         {
             let wave = guard.current_wave();
-            loop {
-                if let Some(hit) = guard.files.get_mut(path)
-                    && hit.stat == st
-                    && (!require_bytes
-                        || hit.bytes.is_some()
-                        || lmeta.len() > MAX_CACHED_FILE_BYTES)
-                {
-                    if let Some(w) = wave {
-                        hit.verified_wave = Some(w);
-                    }
-                    return Some((
-                        hit.check.clone(),
-                        if keep_bytes_on_read {
-                            hit.bytes.clone()
-                        } else {
-                            None
-                        },
-                    ));
+            if let Some(hit) = guard.files.get_mut(path)
+                && hit.stat == st
+                && (!require_bytes || hit.bytes.is_some() || lmeta.len() > MAX_CACHED_FILE_BYTES)
+            {
+                if let Some(w) = wave {
+                    hit.verified_wave = Some(w);
                 }
-                if guard.in_flight_files.contains(path) {
-                    guard.waiters += 1;
-                    let Ok(mut next) = c.notify.wait(guard) else {
-                        break;
-                    };
-                    next.waiters = next.waiters.saturating_sub(1);
-                    guard = next;
-                    continue;
-                }
-                guard.in_flight_files.insert(path.to_path_buf());
-                _in_flight_file = Some(InFlightFileGuard {
-                    cache: c,
-                    path: path.to_path_buf(),
-                });
-                break;
+                return Some((
+                    hit.check.clone(),
+                    if keep_bytes_on_read {
+                        hit.bytes.clone()
+                    } else {
+                        None
+                    },
+                ));
             }
         }
     }
@@ -3753,7 +4530,6 @@ fn read_dir_snapshot_cached_inner(
                 {
                     return Some(hit.clone());
                 }
-                break;
             }
             if guard.in_flight_dirs.contains(dir) {
                 guard.waiters += 1;
@@ -3764,8 +4540,9 @@ fn read_dir_snapshot_cached_inner(
                 guard = next;
                 continue;
             }
-            // Claim in-flight slot before cold Linux `open + fstat + getdents64`
-            // so concurrent readers coalesce without a duplicate `statx`.
+            // Claim in-flight slot before both cold Linux `open + fstat +
+            // getdents64` AND warm memo `symlink_metadata` revalidation so
+            // concurrent threads coalesce without a duplicate `statx`.
             guard.in_flight_dirs.insert(dir.to_path_buf());
             _in_flight_dir = Some(InFlightDirGuard {
                 cache: c,
@@ -3945,6 +4722,7 @@ fn capture_project_dir_checks_full(
     project_dir: &Utf8Path,
     cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
+    preloaded_root_snap: Option<CachedDirEntry>,
 ) -> Option<(
     Vec<PortableDirCheck>,
     CachedDirEntry,
@@ -3953,6 +4731,7 @@ fn capture_project_dir_checks_full(
     let mut out = Vec::new();
     let mut stack = vec![project_dir.to_owned()];
     let mut root_snap: Option<CachedDirEntry> = None;
+    let mut preloaded_root = preloaded_root_snap;
     let mut static_eligible = true;
     let mut static_files: Vec<Utf8PathBuf> = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -3973,7 +4752,10 @@ fn capture_project_dir_checks_full(
         let mut rows: Vec<(Vec<u8>, u8)> = Vec::new();
         let mut subdirs = Vec::new();
         if is_root {
-            let snap = read_dir_snapshot_cached(std_dir, cache, now)?;
+            let snap = match preloaded_root.take() {
+                Some(s) => s,
+                None => read_dir_snapshot_cached(std_dir, cache, now)?,
+            };
             if snap.has_non_utf8 {
                 return None;
             }
@@ -4085,7 +4867,7 @@ fn capture_project_dir_checks_full(
 /// count exceeds `MAX_WALKED_DIRS`.
 #[cfg(test)]
 fn capture_project_dir_checks(project_dir: &Utf8Path) -> Option<Vec<PortableDirCheck>> {
-    capture_project_dir_checks_full(project_dir, None, None).map(|(dirs, _, _)| dirs)
+    capture_project_dir_checks_full(project_dir, None, None, None).map(|(dirs, _, _)| dirs)
 }
 
 fn collect_manifest_checks_cached(
@@ -4094,8 +4876,9 @@ fn collect_manifest_checks_cached(
     stop_root: &Utf8Path,
     cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
-) -> Option<PortableProbeList> {
+) -> Option<(PortableProbeList, Option<CachedDirEntry>)> {
     let mut map = BTreeMap::new();
+    let mut root_snap = None;
     for dir in ancestors_up_to(project_dir, stop_root) {
         let dir_snap = read_dir_snapshot_cached(dir.as_std_path(), cache, now);
         let pj = dir.join("package.json");
@@ -4139,8 +4922,11 @@ fn collect_manifest_checks_cached(
             };
             map.insert(lpp, lcheck);
         }
+        if dir == project_dir {
+            root_snap = dir_snap;
+        }
     }
-    Some(map.into_iter().collect())
+    Some((map.into_iter().collect(), root_snap))
 }
 
 struct SnapshotOpGuard<'a> {
@@ -4216,7 +5002,7 @@ impl VitestAdapter {
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
         let raw_project_dir = project_dir.to_owned();
-        let (project_dir, project_dir_is_canonical) = match canonicalize_utf8_cached(project_dir) {
+        let (project_dir, project_dir_is_canonical) = match fast_canonicalize_utf8(project_dir) {
             Ok(canon) => (canon, true),
             Err(_) => (project_dir.to_owned(), false),
         };
@@ -4231,7 +5017,7 @@ impl VitestAdapter {
             js_plugin: None,
             fs_cache: Arc::new(VitestFsCacheSync::default()),
             #[cfg(unix)]
-            explicit_xdg: Arc::new(Mutex::new(None)),
+            explicit_xdg: Arc::new(ExplicitXdgSync::default()),
             #[cfg(unix)]
             git_vci_buckets: Arc::new(Mutex::new(None)),
             node_bin_cache: Arc::new(NodeBinCache::default()),
@@ -4255,13 +5041,24 @@ impl VitestAdapter {
         self
     }
 
-    fn cached_git_repo(&self) -> Option<GitRepo> {
+    /// Resolve enclosing git repository `(root, raw_root)` without probing
+    /// `.git/commondir` on standard repos. Negative results are never cached so
+    /// deferred `git init` is still observed.
+    fn cached_git_root(&self) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
         let Ok(mut guard) = self.fs_cache.lock() else {
-            return find_git_repo_from_canonical(&self.project_dir, self.project_dir_is_canonical);
+            return find_git_root_probe_from_canonical(
+                &self.project_dir,
+                self.project_dir_is_canonical,
+            )
+            .map(|p| {
+                let (r, raw) = p.roots();
+                (r.to_owned(), raw.to_owned())
+            });
         };
         loop {
-            if let Some(ref repo) = guard.git_repo {
-                return Some(repo.clone());
+            if let Some(ref probe) = guard.git_root_probe {
+                let (r, raw) = probe.roots();
+                return Some((r.to_owned(), raw.to_owned()));
             }
             if guard.git_repo_in_flight {
                 guard.waiters += 1;
@@ -4271,17 +5068,20 @@ impl VitestAdapter {
                         g
                     }
                     Err(_) => {
-                        return find_git_repo_from_canonical(
+                        return find_git_root_probe_from_canonical(
                             &self.project_dir,
                             self.project_dir_is_canonical,
-                        );
+                        )
+                        .map(|p| {
+                            let (r, raw) = p.roots();
+                            (r.to_owned(), raw.to_owned())
+                        });
                     }
                 };
-                if let Some(ref repo) = guard.git_repo {
-                    return Some(repo.clone());
+                if let Some(ref probe) = guard.git_root_probe {
+                    let (r, raw) = probe.roots();
+                    return Some((r.to_owned(), raw.to_owned()));
                 }
-                // Previous in-flight probe found no `.git`; do not cache
-                // negative results so deferred `git init` is still observed.
                 if !guard.git_repo_in_flight {
                     return None;
                 }
@@ -4303,9 +5103,83 @@ impl VitestAdapter {
             }
         }
         let _in_flight = GitRepoInFlight(&self.fs_cache);
-        let repo = find_git_repo_from_canonical(&self.project_dir, self.project_dir_is_canonical)?;
+        let probe =
+            find_git_root_probe_from_canonical(&self.project_dir, self.project_dir_is_canonical)?;
+        let roots = {
+            let (r, raw) = probe.roots();
+            (r.to_owned(), raw.to_owned())
+        };
+        if let Ok(mut guard) = self.fs_cache.lock()
+            && !matches!(guard.git_root_probe, Some(GitRootProbe::Resolved(_)))
+        {
+            guard.git_root_probe = Some(probe);
+        }
+        Some(roots)
+    }
+
+    fn cached_git_repo(&self) -> Option<GitRepo> {
+        let Ok(mut guard) = self.fs_cache.lock() else {
+            return find_git_repo_from_canonical(&self.project_dir, self.project_dir_is_canonical);
+        };
+        let mut pending_root: Option<Utf8PathBuf> = None;
+        loop {
+            match guard.git_root_probe {
+                Some(GitRootProbe::Resolved(ref repo)) => return Some(repo.clone()),
+                Some(GitRootProbe::PendingCommonDir { ref root }) if !guard.git_repo_in_flight => {
+                    pending_root = Some(root.clone());
+                    guard.git_repo_in_flight = true;
+                    drop(guard);
+                    break;
+                }
+                _ if guard.git_repo_in_flight => {
+                    guard.waiters += 1;
+                    guard = match self.fs_cache.notify.wait(guard) {
+                        Ok(mut g) => {
+                            g.waiters = g.waiters.saturating_sub(1);
+                            g
+                        }
+                        Err(_) => {
+                            return find_git_repo_from_canonical(
+                                &self.project_dir,
+                                self.project_dir_is_canonical,
+                            );
+                        }
+                    };
+                    if let Some(GitRootProbe::Resolved(ref repo)) = guard.git_root_probe {
+                        return Some(repo.clone());
+                    }
+                    // Previous in-flight probe found no `.git`; do not cache
+                    // negative results so deferred `git init` is still observed.
+                    if !guard.git_repo_in_flight && guard.git_root_probe.is_none() {
+                        return None;
+                    }
+                    continue;
+                }
+                _ => {
+                    guard.git_repo_in_flight = true;
+                    drop(guard);
+                    break;
+                }
+            }
+        }
+        struct GitRepoInFlight<'a>(&'a VitestFsCacheSync);
+        impl Drop for GitRepoInFlight<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.git_repo_in_flight = false;
+                    if guard.waiters > 0 {
+                        self.0.notify.notify_all();
+                    }
+                }
+            }
+        }
+        let _in_flight = GitRepoInFlight(&self.fs_cache);
+        let repo = match pending_root {
+            Some(root) => resolve_git_repo_from_pending(&self.project_dir, &root)?,
+            None => find_git_repo_from_canonical(&self.project_dir, self.project_dir_is_canonical)?,
+        };
         if let Ok(mut guard) = self.fs_cache.lock() {
-            guard.git_repo = Some(repo.clone());
+            guard.git_root_probe = Some(GitRootProbe::Resolved(repo.clone()));
         }
         Some(repo)
     }
@@ -4329,10 +5203,10 @@ impl VitestAdapter {
     }
 
     fn cached_stop_root(&self) -> Utf8PathBuf {
-        if let Some(repo) = self.cached_git_repo()
-            && self.project_dir.starts_with(&repo.raw_root)
+        if let Some((_, raw_root)) = self.cached_git_root()
+            && self.project_dir.starts_with(&raw_root)
         {
-            return repo.raw_root;
+            return raw_root;
         }
         stop_root_for(&self.project_dir)
     }
@@ -4341,7 +5215,7 @@ impl VitestAdapter {
         &self,
         env: &ChildEnv,
         canonical_node: &Path,
-    ) -> (Vec<Utf8PathBuf>, Option<Utf8PathBuf>) {
+    ) -> (Vec<Utf8PathBuf>, Option<LazyGitFallback>) {
         if !cfg!(unix) || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV) {
             return (Vec::new(), None);
         }
@@ -4412,22 +5286,51 @@ impl VitestAdapter {
             .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
     }
 
+    fn resolve_lazy_git_fallback(&self, fb: &LazyGitFallback) -> Option<Utf8PathBuf> {
+        let LazyGitFallback::RepoBucket(bucket) = fb;
+        let repo = self.cached_git_repo()?;
+        Some(if bucket.is_empty() {
+            repo.common_dir.join("vci")
+        } else {
+            repo.common_dir.join("vci").join(bucket)
+        })
+    }
+
+    fn with_git_fallback_write_dir(
+        &self,
+        mut dirs: Vec<Utf8PathBuf>,
+        bucket: &str,
+    ) -> Vec<Utf8PathBuf> {
+        if let Some(repo) = self.cached_git_repo() {
+            let git_bucket = if bucket.is_empty() {
+                repo.common_dir.join("vci")
+            } else {
+                repo.common_dir.join("vci").join(bucket)
+            };
+            if !dirs.contains(&git_bucket) {
+                dirs.push(git_bucket);
+            }
+        }
+        dirs
+    }
+
     fn read_checked_cache_with_git_fallback<T: for<'de> Deserialize<'de>>(
         &self,
         primary_dirs: &[Utf8PathBuf],
-        lazy_fallback: Option<&Utf8PathBuf>,
+        lazy_fallback: Option<&LazyGitFallback>,
         key: &str,
     ) -> Option<T> {
         if !primary_dirs.is_empty()
-            && let Some(hit) = read_checked_cache::<T>(primary_dirs, key)
+            && let Some(hit) = read_checked_cache_fast::<T>(primary_dirs, key)
         {
             return Some(hit);
         }
         if let Some(fb) = lazy_fallback
-            && !primary_dirs.contains(fb)
-            && self.git_vci_bucket_is_readable_dir(fb)
+            && let Some(fb_dir) = self.resolve_lazy_git_fallback(fb)
+            && !primary_dirs.contains(&fb_dir)
+            && self.git_vci_bucket_is_readable_dir(&fb_dir)
         {
-            return read_checked_cache::<T>(std::slice::from_ref(fb), key);
+            return read_checked_cache_fast::<T>(std::slice::from_ref(&fb_dir), key);
         }
         None
     }
@@ -4749,11 +5652,12 @@ impl VitestAdapter {
             (memo_opt, pending_node_elf)
         };
 
+        let mut jobs: Vec<BgWriteJob> = Vec::with_capacity(2);
         if let Some(memo) = memo_opt {
             let dirs = self.vitest_xdg_cache_dirs(env, VITEST_STAT_MEMO_BUCKET);
             if !dirs.is_empty() {
                 let key = vitest_stat_memo_key(&self.project_dir);
-                self.bg_writer.enqueue(BgWriteJob {
+                jobs.push(BgWriteJob {
                     bucket: VITEST_STAT_MEMO_BUCKET,
                     dirs,
                     key,
@@ -4765,8 +5669,33 @@ impl VitestAdapter {
             && self
                 .node_bin_cache
                 .needs_identity_persist(&bin.canonical_path, &bin.stat)
+            && !probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
+            && stat_is_stable_for_cache(&bin.stat, captured_now)
         {
-            self.persist_node_elf_cache(env, &bin, Some(captured_now), false, None);
+            let canonical = Path::new(&bin.canonical_path);
+            let dirs = self.node_elf_cache_dirs_for_write(env, canonical);
+            if !dirs.is_empty() {
+                let key = node_elf_cache_key(canonical);
+                let entry = NodeElfCacheEntry {
+                    canonical_path: bin.canonical_path.clone(),
+                    stat: bin.stat.clone(),
+                    edge_sha256: bin.edge_sha256.clone(),
+                    stable_at_write: true,
+                    elf_probed: false,
+                    elf_version: None,
+                };
+                self.node_bin_cache
+                    .record_elf_probe(&bin.canonical_path, &bin.stat, false, None);
+                jobs.push(BgWriteJob {
+                    bucket: NODE_ELF_CACHE_BUCKET,
+                    dirs,
+                    key,
+                    payload: BgWritePayload::NodeElf(entry),
+                });
+            }
+        }
+        if !jobs.is_empty() {
+            self.bg_writer.enqueue_many(jobs);
         }
     }
 
@@ -4986,7 +5915,8 @@ impl VitestAdapter {
         &self,
         env: &ChildEnv,
         bucket: &str,
-    ) -> Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>, Option<Utf8PathBuf>)> {
+        include_git_write_dir: bool,
+    ) -> Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>, Option<LazyGitFallback>)> {
         let synth = self.cache_env_for(env);
         let eff = synth.as_ref().unwrap_or(env);
         let xdg_os = env_var_pub(eff, "XDG_CACHE_HOME")?;
@@ -5004,222 +5934,284 @@ impl VitestAdapter {
         let mut write_dirs = Vec::with_capacity(2);
         let mut resolved_from_scan = false;
 
-        let fast_result: Option<Option<(Utf8PathBuf, bool, bool)>> = {
-            let mut guard = self.explicit_xdg.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached_xdg) = guard.as_mut().filter(|c| c.raw_xdg == xdg_os) {
-                match cached_xdg.vci_dir.as_ref() {
-                    None => Some(None),
-                    Some(vci_dir) => {
-                        let vci_dir_owned = vci_dir.clone();
-                        let existed = cached_xdg.vci_dir_existed;
-                        if !bucket.is_empty()
-                            && let Some(w) = wave
-                        {
-                            let scan = match cached_xdg.bucket_scan {
-                                Some(snap) if snap.wave == w => snap.scan,
-                                _ => {
-                                    let fresh = scan_bucket_parent_dir(vci_dir_owned.as_std_path());
-                                    cached_xdg.bucket_scan = Some(CachedBucketDirSnapshot {
-                                        wave: w,
-                                        scan: fresh,
-                                    });
-                                    fresh
-                                }
-                            };
-                            let bucket_dir = vci_dir_owned.join(bucket);
-                            match scan {
-                                BucketDirScan::InvalidParent => Some(None),
-                                BucketDirScan::Absent => {
-                                    write_dirs.push(bucket_dir);
-                                    Some(Some((vci_dir_owned, existed, true)))
-                                }
-                                BucketDirScan::Entries(_) => match scan.entry_state(bucket) {
-                                    Some(BucketEntryState::Dir) => {
-                                        read_dirs.push(bucket_dir.clone());
-                                        write_dirs.push(bucket_dir);
-                                        Some(Some((vci_dir_owned, existed, true)))
-                                    }
-                                    Some(BucketEntryState::NonDirOrSymlink) => Some(None),
-                                    Some(BucketEntryState::Missing) | None => {
-                                        write_dirs.push(bucket_dir);
-                                        Some(Some((vci_dir_owned, existed, true)))
-                                    }
-                                    Some(BucketEntryState::Unknown) => {
-                                        Some(Some((vci_dir_owned, existed, false)))
-                                    }
-                                },
-                            }
-                        } else {
-                            Some(Some((vci_dir_owned, existed, false)))
-                        }
+        // Lock-free-during-I/O singleflight for `XDG_CACHE_HOME/vci`
+        // validation + bucket directory scan.
+        struct XdgInFlightGuard<'a>(&'a ExplicitXdgSync);
+        impl Drop for XdgInFlightGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.state.lock() {
+                    g.in_flight = false;
+                    if g.waiters > 0 {
+                        self.0.notify.notify_all();
                     }
                 }
-            } else {
-                None
             }
-        };
+        }
 
-        let (vci_dir, vci_dir_existed) = if let Some(hit) = fast_result {
-            let (dir, existed, scanned) = hit?;
-            resolved_from_scan = scanned;
-            (dir, existed)
-        } else {
-            let git_repo = self.cached_git_repo();
-            let stop_root = self.cached_stop_root();
-            let mut guard = self.explicit_xdg.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached_xdg) = guard.as_mut().filter(|c| c.raw_xdg == xdg_os) {
-                let vci_dir_owned = cached_xdg.vci_dir.clone()?;
-                let existed = cached_xdg.vci_dir_existed;
-                if !bucket.is_empty()
-                    && let Some(w) = wave
-                {
-                    let scan = match cached_xdg.bucket_scan {
-                        Some(snap) if snap.wave == w => snap.scan,
-                        _ => {
-                            let fresh = scan_bucket_parent_dir(vci_dir_owned.as_std_path());
-                            cached_xdg.bucket_scan = Some(CachedBucketDirSnapshot {
-                                wave: w,
-                                scan: fresh,
-                            });
-                            fresh
-                        }
-                    };
-                    let bucket_dir = vci_dir_owned.join(bucket);
-                    match scan {
-                        BucketDirScan::InvalidParent => return None,
-                        BucketDirScan::Absent => {
-                            write_dirs.push(bucket_dir);
-                            resolved_from_scan = true;
-                        }
-                        BucketDirScan::Entries(_) => match scan.entry_state(bucket) {
-                            Some(BucketEntryState::Dir) => {
-                                read_dirs.push(bucket_dir.clone());
-                                write_dirs.push(bucket_dir);
-                                resolved_from_scan = true;
+        let (vci_dir, vci_dir_existed, wave_scan) = {
+            let mut in_flight_guard: Option<XdgInFlightGuard<'_>> = None;
+            let mut reuse_existing: Option<(Utf8PathBuf, bool)> = None;
+            let mut cached_hit: Option<(Option<Utf8PathBuf>, bool, Option<BucketDirScan>)> = None;
+
+            {
+                let mut guard = self
+                    .explicit_xdg
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(cached_xdg) = guard.cached.as_ref().filter(|c| c.raw_xdg == xdg_os)
+                    {
+                        match cached_xdg.vci_dir.as_ref() {
+                            None => {
+                                cached_hit = Some((None, false, None));
+                                break;
                             }
-                            Some(BucketEntryState::NonDirOrSymlink) => return None,
-                            Some(BucketEntryState::Missing) | None => {
-                                write_dirs.push(bucket_dir);
-                                resolved_from_scan = true;
+                            Some(vci_dir) => {
+                                if !bucket.is_empty()
+                                    && let Some(w) = wave
+                                {
+                                    if let Some(snap) = cached_xdg.bucket_scan
+                                        && snap.wave == w
+                                    {
+                                        cached_hit = Some((
+                                            Some(vci_dir.clone()),
+                                            cached_xdg.vci_dir_existed,
+                                            Some(snap.scan),
+                                        ));
+                                        break;
+                                    }
+                                    if guard.in_flight {
+                                        guard.waiters += 1;
+                                        guard = self
+                                            .explicit_xdg
+                                            .notify
+                                            .wait(guard)
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        guard.waiters = guard.waiters.saturating_sub(1);
+                                        continue;
+                                    }
+                                    let vci_dir_owned = vci_dir.clone();
+                                    let existed = cached_xdg.vci_dir_existed;
+                                    guard.in_flight = true;
+                                    in_flight_guard = Some(XdgInFlightGuard(&self.explicit_xdg));
+                                    reuse_existing = Some((vci_dir_owned, existed));
+                                    break;
+                                }
+                                cached_hit =
+                                    Some((Some(vci_dir.clone()), cached_xdg.vci_dir_existed, None));
+                                break;
                             }
-                            Some(BucketEntryState::Unknown) => {}
-                        },
+                        }
                     }
+                    if guard.in_flight {
+                        guard.waiters += 1;
+                        guard = self
+                            .explicit_xdg
+                            .notify
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.waiters = guard.waiters.saturating_sub(1);
+                        continue;
+                    }
+                    guard.in_flight = true;
+                    in_flight_guard = Some(XdgInFlightGuard(&self.explicit_xdg));
+                    break;
                 }
-                (vci_dir_owned, existed)
+            }
+
+            if let Some((validated, existed, scan)) = cached_hit {
+                (validated?, existed, scan)
+            } else if let Some((vci_dir_owned, existed)) = reuse_existing {
+                let fresh = scan_bucket_parent_dir(vci_dir_owned.as_std_path());
+                if let Some(w) = wave
+                    && let Ok(mut guard) = self.explicit_xdg.state.lock()
+                    && let Some(cached_xdg) = guard.cached.as_mut().filter(|c| c.raw_xdg == xdg_os)
+                {
+                    cached_xdg.bucket_scan = Some(CachedBucketDirSnapshot {
+                        wave: w,
+                        scan: fresh,
+                    });
+                }
+                drop(in_flight_guard);
+                (vci_dir_owned, existed, Some(fresh))
             } else {
+                // Full cold XDG validation + single-pass bucket scan performed
+                // completely outside the `explicit_xdg` lock.
+                let git_root = self.cached_git_root();
+                let stop_root = self.cached_stop_root();
                 let vci_dir = xdg_root.join("vci");
                 let inside_lexical = vci_dir.starts_with(&self.project_dir)
                     || vci_dir.starts_with(&self.raw_project_dir)
                     || vci_dir.starts_with(&stop_root)
-                    || git_repo.as_ref().is_some_and(|g| {
-                        vci_dir.starts_with(&g.root) || vci_dir.starts_with(&g.raw_root)
-                    });
-                let (validated, existed) = if inside_lexical {
-                    (None, false)
-                } else {
-                    let (resolved, existed) = match canonicalize_utf8_cached(&vci_dir) {
-                        Ok(canon) => (Some(canon), true),
-                        Err(_) => {
+                    || git_root
+                        .as_ref()
+                        .is_some_and(|(r, raw)| vci_dir.starts_with(r) || vci_dir.starts_with(raw));
+                let want_scan = wave.is_some() && !bucket.is_empty();
+                let mut validated: Option<Utf8PathBuf> = None;
+                let mut existed = false;
+                let mut initial_scan_raw: Option<BucketDirScan> = None;
+
+                if !inside_lexical {
+                    #[cfg(target_os = "linux")]
+                    let linux_outcome = Some(open_and_scan_vci_dir_linux(&vci_dir, want_scan));
+                    #[cfg(not(target_os = "linux"))]
+                    let linux_outcome: Option<()> = None;
+
+                    #[cfg(target_os = "linux")]
+                    match linux_outcome {
+                        Some(OpenVciDirOutcome::Opened { canonical, scan }) => {
+                            let inside_canon = is_canonical_inside_clone(
+                                canonical.as_std_path(),
+                                &self.project_dir,
+                                &self.raw_project_dir,
+                                &stop_root,
+                            ) || git_root.as_ref().is_some_and(|(r, raw)| {
+                                canonical.starts_with(r) || canonical.starts_with(raw)
+                            });
+                            if !inside_canon {
+                                validated = Some(vci_dir);
+                                existed = true;
+                                initial_scan_raw = scan;
+                            }
+                        }
+                        Some(OpenVciDirOutcome::InvalidParent) => {
+                            validated = Some(vci_dir);
+                            existed = false;
+                            initial_scan_raw = Some(BucketDirScan::InvalidParent);
+                        }
+                        Some(OpenVciDirOutcome::NotFound) | None => {
                             let mut tail: Vec<&str> = Vec::new();
                             let mut cur = vci_dir.as_path();
                             let mut base_canon = None;
                             while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
                                 tail.push(name);
-                                if let Ok(canon) = canonicalize_utf8_cached(parent) {
+                                if let Ok(canon) = fast_canonicalize_utf8(parent) {
                                     base_canon = Some(canon);
                                     break;
                                 }
                                 cur = parent;
                             }
-                            let resolved = base_canon.map(|mut base| {
+                            if let Some(mut resolved) = base_canon {
                                 for seg in tail.into_iter().rev() {
-                                    base.push(seg);
+                                    resolved.push(seg);
                                 }
-                                base
-                            });
-                            (resolved, false)
-                        }
-                    };
-                    let resolved = resolved?;
-                    let inside_canon = is_canonical_inside_clone(
-                        resolved.as_std_path(),
-                        &self.project_dir,
-                        &self.raw_project_dir,
-                        &stop_root,
-                    ) || git_repo.as_ref().is_some_and(|g| {
-                        resolved.starts_with(&g.root) || resolved.starts_with(&g.raw_root)
-                    });
-                    if inside_canon {
-                        (None, false)
-                    } else {
-                        (Some(vci_dir), existed)
-                    }
-                };
-                let initial_scan = if let (Some(dir), Some(w)) = (validated.as_ref(), wave)
-                    && !bucket.is_empty()
-                {
-                    Some(CachedBucketDirSnapshot {
-                        wave: w,
-                        scan: scan_bucket_parent_dir(dir.as_std_path()),
-                    })
-                } else {
-                    None
-                };
-                if let (Some(dir), Some(snap)) = (validated.as_ref(), initial_scan) {
-                    let bucket_dir = dir.join(bucket);
-                    match snap.scan {
-                        BucketDirScan::InvalidParent => {
-                            if git_repo.is_some() {
-                                *guard = Some(CachedExplicitXdg {
-                                    raw_xdg: xdg_os,
-                                    vci_dir: validated,
-                                    vci_dir_existed: existed,
-                                    bucket_scan: initial_scan,
-                                });
-                            }
-                            return None;
-                        }
-                        BucketDirScan::Absent => {
-                            write_dirs.push(bucket_dir);
-                            resolved_from_scan = true;
-                        }
-                        BucketDirScan::Entries(_) => match snap.scan.entry_state(bucket) {
-                            Some(BucketEntryState::Dir) => {
-                                read_dirs.push(bucket_dir.clone());
-                                write_dirs.push(bucket_dir);
-                                resolved_from_scan = true;
-                            }
-                            Some(BucketEntryState::NonDirOrSymlink) => {
-                                if git_repo.is_some() {
-                                    *guard = Some(CachedExplicitXdg {
-                                        raw_xdg: xdg_os,
-                                        vci_dir: validated,
-                                        vci_dir_existed: existed,
-                                        bucket_scan: initial_scan,
-                                    });
+                                let inside_canon = is_canonical_inside_clone(
+                                    resolved.as_std_path(),
+                                    &self.project_dir,
+                                    &self.raw_project_dir,
+                                    &stop_root,
+                                ) || git_root.as_ref().is_some_and(
+                                    |(r, raw)| resolved.starts_with(r) || resolved.starts_with(raw),
+                                );
+                                if !inside_canon {
+                                    validated = Some(vci_dir);
+                                    existed = false;
+                                    if want_scan {
+                                        initial_scan_raw = Some(BucketDirScan::Absent);
+                                    }
                                 }
+                            } else {
+                                drop(in_flight_guard);
                                 return None;
                             }
-                            Some(BucketEntryState::Missing) | None => {
-                                write_dirs.push(bucket_dir);
-                                resolved_from_scan = true;
+                        }
+                    }
+
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = linux_outcome;
+                        let (resolved, dir_existed) = match canonicalize_utf8_cached(&vci_dir) {
+                            Ok(canon) => (Some(canon), true),
+                            Err(_) => {
+                                let mut tail: Vec<&str> = Vec::new();
+                                let mut cur = vci_dir.as_path();
+                                let mut base_canon = None;
+                                while let (Some(parent), Some(name)) =
+                                    (cur.parent(), cur.file_name())
+                                {
+                                    tail.push(name);
+                                    if let Ok(canon) = canonicalize_utf8_cached(parent) {
+                                        base_canon = Some(canon);
+                                        break;
+                                    }
+                                    cur = parent;
+                                }
+                                let resolved = base_canon.map(|mut base| {
+                                    for seg in tail.into_iter().rev() {
+                                        base.push(seg);
+                                    }
+                                    base
+                                });
+                                (resolved, false)
                             }
-                            Some(BucketEntryState::Unknown) => {}
-                        },
+                        };
+                        let Some(resolved) = resolved else {
+                            drop(in_flight_guard);
+                            return None;
+                        };
+                        let inside_canon = is_canonical_inside_clone(
+                            resolved.as_std_path(),
+                            &self.project_dir,
+                            &self.raw_project_dir,
+                            &stop_root,
+                        ) || git_root.as_ref().is_some_and(|(r, raw)| {
+                            resolved.starts_with(r) || resolved.starts_with(raw)
+                        });
+                        if !inside_canon {
+                            if want_scan {
+                                initial_scan_raw =
+                                    Some(scan_bucket_parent_dir(vci_dir.as_std_path()));
+                            }
+                            validated = Some(vci_dir);
+                            existed = dir_existed;
+                        }
                     }
                 }
-                if git_repo.is_some() {
-                    *guard = Some(CachedExplicitXdg {
+
+                let initial_scan = wave
+                    .zip(initial_scan_raw)
+                    .map(|(w, scan)| CachedBucketDirSnapshot { wave: w, scan });
+                if git_root.is_some()
+                    && let Ok(mut guard) = self.explicit_xdg.state.lock()
+                {
+                    guard.cached = Some(CachedExplicitXdg {
                         raw_xdg: xdg_os,
                         vci_dir: validated.clone(),
                         vci_dir_existed: existed,
                         bucket_scan: initial_scan,
                     });
                 }
-                (validated?, existed)
+                drop(in_flight_guard);
+                (validated?, existed, initial_scan_raw)
             }
         };
+
+        if let Some(scan) = wave_scan
+            && !bucket.is_empty()
+        {
+            let bucket_dir = vci_dir.join(bucket);
+            match scan {
+                BucketDirScan::InvalidParent => return None,
+                BucketDirScan::Absent => {
+                    write_dirs.push(bucket_dir);
+                    resolved_from_scan = true;
+                }
+                BucketDirScan::Entries(_) => match scan.entry_state(bucket) {
+                    Some(BucketEntryState::Dir) => {
+                        read_dirs.push(bucket_dir.clone());
+                        write_dirs.push(bucket_dir);
+                        resolved_from_scan = true;
+                    }
+                    Some(BucketEntryState::NonDirOrSymlink) => return None,
+                    Some(BucketEntryState::Missing) | None => {
+                        write_dirs.push(bucket_dir);
+                        resolved_from_scan = true;
+                    }
+                    Some(BucketEntryState::Unknown) => {}
+                },
+            }
+        }
 
         if !resolved_from_scan {
             if !vci_dir_existed
@@ -5248,25 +6240,29 @@ impl VitestAdapter {
             }
         }
         let mut lazy_git_fallback = None;
-        if let Some(repo) = self.cached_git_repo() {
-            let git_bucket = if bucket.is_empty() {
-                repo.common_dir.join("vci")
-            } else {
-                repo.common_dir.join("vci").join(bucket)
-            };
-            if !write_dirs.contains(&git_bucket) {
-                write_dirs.push(git_bucket.clone());
+        if include_git_write_dir {
+            if let Some(repo) = self.cached_git_repo() {
+                let git_bucket = if bucket.is_empty() {
+                    repo.common_dir.join("vci")
+                } else {
+                    repo.common_dir.join("vci").join(bucket)
+                };
+                if !write_dirs.contains(&git_bucket) {
+                    write_dirs.push(git_bucket.clone());
+                }
+                if !read_dirs.contains(&git_bucket) {
+                    lazy_git_fallback = Some(LazyGitFallback::RepoBucket(bucket.to_owned()));
+                }
             }
-            if !read_dirs.contains(&git_bucket) {
-                lazy_git_fallback = Some(git_bucket);
-            }
+        } else if self.cached_git_root().is_some() {
+            lazy_git_fallback = Some(LazyGitFallback::RepoBucket(bucket.to_owned()));
         }
         Some((read_dirs, write_dirs, lazy_git_fallback))
     }
 
     fn vitest_xdg_cache_dirs(&self, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
         #[cfg(unix)]
-        if let Some((_, write_dirs, _)) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
+        if let Some((_, write_dirs, _)) = self.try_explicit_xdg_cache_dirs_rw(env, bucket, true) {
             return write_dirs;
         }
         self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket))
@@ -5276,9 +6272,11 @@ impl VitestAdapter {
         &self,
         env: &ChildEnv,
         bucket: &str,
-    ) -> (Vec<Utf8PathBuf>, Option<Utf8PathBuf>) {
+    ) -> (Vec<Utf8PathBuf>, Option<LazyGitFallback>) {
         #[cfg(unix)]
-        if let Some((read_dirs, _, lazy_fb)) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
+        if let Some((read_dirs, _, lazy_fb)) =
+            self.try_explicit_xdg_cache_dirs_rw(env, bucket, false)
+        {
             return (read_dirs, lazy_fb);
         }
         (self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket)), None)
@@ -5301,7 +6299,7 @@ impl VitestAdapter {
         env: &ChildEnv,
         bucket: &str,
         portable: bool,
-    ) -> (Vec<Utf8PathBuf>, Option<Utf8PathBuf>) {
+    ) -> (Vec<Utf8PathBuf>, Option<LazyGitFallback>) {
         if portable {
             self.vitest_xdg_cache_dirs_for_read_with_fallback(env, bucket)
         } else {
@@ -5314,10 +6312,10 @@ impl VitestAdapter {
         env: &ChildEnv,
         bucket: &str,
         portable: bool,
-    ) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>, Option<Utf8PathBuf>) {
+    ) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>, Option<LazyGitFallback>) {
         if portable {
             #[cfg(unix)]
-            if let Some(triple) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
+            if let Some(triple) = self.try_explicit_xdg_cache_dirs_rw(env, bucket, false) {
                 return triple;
             }
             let dirs = self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket));
@@ -5371,7 +6369,7 @@ impl VitestAdapter {
         node_bin: &NativeBinaryIdentity,
         key: &str,
         dirs: &[Utf8PathBuf],
-        lazy_fb: Option<&Utf8PathBuf>,
+        lazy_fb: Option<&LazyGitFallback>,
     ) -> Option<String> {
         let entry: NodeVersionCacheEntry =
             self.read_checked_cache_with_git_fallback(dirs, lazy_fb, key)?;
@@ -5388,6 +6386,7 @@ impl VitestAdapter {
         dirs: Vec<Utf8PathBuf>,
         node_version: &str,
     ) {
+        let dirs = self.with_git_fallback_write_dir(dirs, VITEST_NODE_CACHE_BUCKET);
         let entry = NodeVersionCacheEntry {
             node_bin,
             stable_at_write: true,
@@ -5401,27 +6400,65 @@ impl VitestAdapter {
         });
     }
 
-    fn capture_tools_snapshot(&self, env: &ChildEnv) -> Option<VitestToolsSnapshot> {
-        if !cfg!(unix)
-            || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
-            || node_options_non_empty(env)
-        {
-            return None;
+    /// Capture or reuse the shared wave-scoped project-level
+    /// `VitestProbeSnapshot` (`stop_root`, `vitest/package.json`,
+    /// `vite/package.json`, root directory snapshot, and ancestor
+    /// `package.json` + lockfile checks). Coalesces concurrent calls within
+    /// the same active snapshot wave via singleflight so `list_test_files` and
+    /// `tool_versions_with_env` never duplicate probes, while strictly
+    /// invalidating across waves so between-wave edits always re-stat live.
+    fn capture_or_reuse_probe_snapshot(&self, now: (i64, u32)) -> Option<Arc<VitestProbeSnapshot>> {
+        struct ProbeSnapInFlight<'a>(&'a VitestFsCacheSync);
+        impl Drop for ProbeSnapInFlight<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.probe_snapshot_in_flight = false;
+                    if guard.probe_waiters > 0 {
+                        self.0.probe_notify.notify_all();
+                    }
+                }
+            }
         }
-        let now = current_unix_time()?;
-        self.ensure_stat_memo_loaded(env);
-        // Resolve git root and manifest/package.json checks BEFORE resolving
-        // `node`: `list_test_files` runs concurrently and starts with
-        // `cached_resolve_node_bin`, so staging the work in opposite order
-        // overlaps both cores with zero singleflight `futex` stalls and still
-        // deduplicates every `$PATH` scan, `openat`, and file hash.
+
+        let mut _in_flight: Option<ProbeSnapInFlight<'_>> = None;
+        let wave = if let Ok(mut guard) = self.fs_cache.lock() {
+            let current_wave = guard.current_wave();
+            if let Some(w) = current_wave {
+                loop {
+                    if let Some(ref snap) = guard.probe_snapshot
+                        && snap.wave == w
+                    {
+                        return Some(Arc::clone(snap));
+                    }
+                    if guard.probe_snapshot_in_flight {
+                        guard.probe_waiters += 1;
+                        guard = match self.fs_cache.probe_notify.wait(guard) {
+                            Ok(mut g) => {
+                                g.probe_waiters = g.probe_waiters.saturating_sub(1);
+                                g
+                            }
+                            Err(_) => break,
+                        };
+                        continue;
+                    }
+                    guard.probe_snapshot_in_flight = true;
+                    _in_flight = Some(ProbeSnapInFlight(&self.fs_cache));
+                    break;
+                }
+            }
+            current_wave
+        } else {
+            None
+        };
+
         let stop_root = self.cached_stop_root();
         let project_rel = self
             .project_dir
             .strip_prefix(&stop_root)
             .ok()
             .map(Utf8Path::as_str)
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_owned();
         let (vitest_pj_path, vitest_pj_bytes, vitest_pj_probes, vitest_pj_portable) =
             capture_walk_up_portable_cached(
                 &self.project_dir,
@@ -5440,13 +6477,52 @@ impl VitestAdapter {
                 Some(&self.fs_cache),
                 Some(now),
             )?;
-        let manifest_checks = collect_manifest_checks_cached(
+        let (manifest_checks, _root_snap) = collect_manifest_checks_cached(
             &self.project_dir,
             &self.raw_project_dir,
             &stop_root,
             Some(&self.fs_cache),
             Some(now),
         )?;
+        let snap = Arc::new(VitestProbeSnapshot {
+            wave: wave.unwrap_or(0),
+            stop_root,
+            project_rel,
+            vitest_pj_path,
+            vitest_pj_bytes,
+            vitest_pj_probes,
+            vitest_pj_portable,
+            vite_pj_path,
+            vite_pj_bytes,
+            vite_pj_probes,
+            vite_pj_portable,
+            manifest_checks,
+        });
+        if let Some(w) = wave
+            && let Ok(mut guard) = self.fs_cache.lock()
+            && guard.current_wave() == Some(w)
+        {
+            guard.probe_snapshot = Some(Arc::clone(&snap));
+        }
+        Some(snap)
+    }
+
+    fn capture_tools_snapshot(&self, env: &ChildEnv) -> Option<VitestToolsSnapshot> {
+        if !cfg!(unix)
+            || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
+            || node_options_non_empty(env)
+        {
+            return None;
+        }
+        let now = current_unix_time()?;
+        self.ensure_stat_memo_loaded(env);
+        // Capture the shared project-level `VitestProbeSnapshot` BEFORE
+        // resolving `node`: `list_test_files` runs concurrently and starts
+        // with `cached_resolve_node_bin`, so staging the work in opposite
+        // order overlaps both cores with zero singleflight `futex` stalls and
+        // deduplicates every `$PATH` scan, `openat`, manifest, and package
+        // check across both threads.
+        let probe = self.capture_or_reuse_probe_snapshot(now)?;
         let resolved_node = self.cached_resolve_node_bin_full(env, Some(now))?;
         if !stat_is_stable_for_cache(&resolved_node.identity.stat, now) {
             return None;
@@ -5457,23 +6533,23 @@ impl VitestAdapter {
             resolved_node.from_xdg_hit,
         );
         let node_bin = resolved_node.identity;
-        let portable = vitest_pj_portable
-            && vite_pj_portable
+        let portable = probe.vitest_pj_portable
+            && probe.vite_pj_portable
             && !is_canonical_inside_clone(
                 Path::new(&node_bin.canonical_path),
                 &self.project_dir,
                 &self.raw_project_dir,
-                &stop_root,
+                &probe.stop_root,
             );
         let key = tools_cache_key(
             portable,
             &self.project_dir,
-            &stop_root,
-            project_rel,
+            &probe.stop_root,
+            &probe.project_rel,
             &node_bin,
-            &vitest_pj_probes,
-            &vite_pj_probes,
-            &manifest_checks,
+            &probe.vitest_pj_probes,
+            &probe.vite_pj_probes,
+            &probe.manifest_checks,
         );
         Some(VitestToolsSnapshot {
             key,
@@ -5482,20 +6558,20 @@ impl VitestAdapter {
             node_file: resolved_node.file,
             node_edges: resolved_node.edges,
             node_cached_elf_version: resolved_node.cached_elf_version,
-            vitest_pj_path,
-            vitest_pj_bytes,
-            vite_pj_path,
-            vite_pj_bytes,
-            vitest_pj_probes,
-            vite_pj_probes,
-            manifest_checks,
+            vitest_pj_path: probe.vitest_pj_path.clone(),
+            vitest_pj_bytes: probe.vitest_pj_bytes.clone(),
+            vite_pj_path: probe.vite_pj_path.clone(),
+            vite_pj_bytes: probe.vite_pj_bytes.clone(),
+            vitest_pj_probes: probe.vitest_pj_probes.clone(),
+            vite_pj_probes: probe.vite_pj_probes.clone(),
+            manifest_checks: probe.manifest_checks.clone(),
         })
     }
 
     fn read_tools_cache(
         &self,
         dirs: &[Utf8PathBuf],
-        lazy_fb: Option<&Utf8PathBuf>,
+        lazy_fb: Option<&LazyGitFallback>,
         snap: &VitestToolsSnapshot,
     ) -> Option<ToolVersions> {
         let entry: VitestToolsCacheEntry =
@@ -5523,6 +6599,7 @@ impl VitestAdapter {
         snap: &VitestToolsSnapshot,
         versions: &ToolVersions,
     ) {
+        let dirs = self.with_git_fallback_write_dir(dirs.to_vec(), VITEST_TOOLS_CACHE_BUCKET);
         let entry = VitestToolsCacheEntry {
             portable: snap.portable,
             node_bin: snap.node_bin.clone(),
@@ -5536,7 +6613,7 @@ impl VitestAdapter {
         };
         self.bg_writer.enqueue(BgWriteJob {
             bucket: VITEST_TOOLS_CACHE_BUCKET,
-            dirs: dirs.to_vec(),
+            dirs,
             key: snap.key.clone(),
             payload: BgWritePayload::Tools(entry),
         });
@@ -5562,18 +6639,6 @@ impl VitestAdapter {
         self.ensure_stat_memo_loaded(env);
         let node_bin = resolved_node.identity;
         let stop_root = self.cached_stop_root();
-        let project_rel = self
-            .project_dir
-            .strip_prefix(&stop_root)
-            .ok()
-            .map(Utf8Path::as_str)
-            .unwrap_or("");
-        let mut portable = !is_canonical_inside_clone(
-            Path::new(&node_bin.canonical_path),
-            &self.project_dir,
-            &self.raw_project_dir,
-            &stop_root,
-        );
         let (vitest_bin_path, vitest_bin_bytes, vitest_bin_probes, vitest_bin_portable) =
             capture_walk_up_portable_cached(
                 &self.project_dir,
@@ -5583,39 +6648,42 @@ impl VitestAdapter {
                 Some(&self.fs_cache),
                 Some(now),
             )?;
-        portable &= vitest_bin_portable;
-        let (vitest_pj_path, vitest_pj_bytes, vitest_pj_probes, vitest_pj_portable) =
-            capture_walk_up_portable_cached(
-                &self.project_dir,
-                &self.raw_project_dir,
-                &stop_root,
-                "node_modules/vitest/package.json",
-                Some(&self.fs_cache),
-                Some(now),
-            )?;
-        portable &= vitest_pj_portable;
-        let (_, _, vite_pj_probes, vite_pj_portable) = capture_vite_pj_portable_cached(
+        // Run list-specific directory walk and config/node_modules checks
+        // BEFORE joining the shared `VitestProbeSnapshot`: `tool_versions`
+        // concurrently builds `VitestProbeSnapshot` (`vitest/package.json`,
+        // `vite/package.json`, `package.json`, lockfiles), so staging the
+        // disjoint work first overlaps both cores and lets `list_test_files`
+        // reuse the completed `VitestProbeSnapshot` without blocking.
+        let (dir_checks, root_snap, static_walked_files) = capture_project_dir_checks_full(
             &self.project_dir,
-            &self.raw_project_dir,
-            &stop_root,
-            &vitest_pj_path,
             Some(&self.fs_cache),
             Some(now),
+            None,
         )?;
-        portable &= vite_pj_portable;
-        let (dir_checks, root_snap, static_walked_files) =
-            capture_project_dir_checks_full(&self.project_dir, Some(&self.fs_cache), Some(now))?;
-        let (file_checks, static_user_config) =
-            self.capture_list_file_checks(&stop_root, &root_snap, now)?;
+        let (mut checks_map, static_user_config) =
+            self.capture_list_file_checks_map(&stop_root, &root_snap, now)?;
+        let probe = self.capture_or_reuse_probe_snapshot(now)?;
+        let portable = !is_canonical_inside_clone(
+            Path::new(&node_bin.canonical_path),
+            &self.project_dir,
+            &self.raw_project_dir,
+            &probe.stop_root,
+        ) && vitest_bin_portable
+            && probe.vitest_pj_portable
+            && probe.vite_pj_portable;
+        for (pp, check) in &probe.manifest_checks {
+            checks_map.insert(pp.clone(), check.clone());
+        }
+        let file_checks: PortableProbeList = checks_map.into_iter().collect();
         let key = list_cache_key(
             portable,
             &self.project_dir,
-            &stop_root,
-            project_rel,
+            &probe.stop_root,
+            &probe.project_rel,
             &node_bin,
             &vitest_bin_probes,
-            &vitest_pj_probes,
-            &vite_pj_probes,
+            &probe.vitest_pj_probes,
+            &probe.vite_pj_probes,
             &file_checks,
             &dir_checks,
             env,
@@ -5626,13 +6694,13 @@ impl VitestAdapter {
             node_bin,
             vitest_bin_path,
             vitest_bin_bytes,
-            vitest_pj_path,
-            vitest_pj_bytes,
+            vitest_pj_path: probe.vitest_pj_path.clone(),
+            vitest_pj_bytes: probe.vitest_pj_bytes.clone(),
             static_walked_files,
             static_user_config,
             vitest_bin_probes,
-            vitest_pj_probes,
-            vite_pj_probes,
+            vitest_pj_probes: probe.vitest_pj_probes.clone(),
+            vite_pj_probes: probe.vite_pj_probes.clone(),
             file_checks,
             dir_checks,
         })
@@ -5641,7 +6709,7 @@ impl VitestAdapter {
     fn read_list_cache(
         &self,
         dirs: &[Utf8PathBuf],
-        lazy_fb: Option<&Utf8PathBuf>,
+        lazy_fb: Option<&LazyGitFallback>,
         snap: &VitestListSnapshot,
     ) -> Option<Vec<ListedFile>> {
         let entry: VitestListCacheEntry =
@@ -5715,6 +6783,7 @@ impl VitestAdapter {
             });
         }
 
+        let dirs = self.with_git_fallback_write_dir(dirs.to_vec(), VITEST_LIST_CACHE_BUCKET);
         let entry = VitestListCacheEntry {
             portable: snap.portable,
             node_bin: snap.node_bin.clone(),
@@ -5728,22 +6797,22 @@ impl VitestAdapter {
         };
         self.bg_writer.enqueue(BgWriteJob {
             bucket: VITEST_LIST_CACHE_BUCKET,
-            dirs: dirs.to_vec(),
+            dirs,
             key: snap.key.clone(),
             payload: BgWritePayload::List(entry),
         });
     }
 
-    fn capture_list_file_checks(
+    fn capture_list_file_checks_map(
         &self,
         stop_root: &Utf8Path,
         root_snap: &CachedDirEntry,
         now: (i64, u32),
-    ) -> Option<(PortableProbeList, Option<Option<String>>)> {
+    ) -> Option<(PortableProbeMap, Option<Option<String>>)> {
         let mut checks: BTreeMap<PortablePath, PortableFileCheck> = BTreeMap::new();
         let mut tsconfigs: Vec<(Utf8PathBuf, Option<Vec<u8>>)> = Vec::new();
 
-        // Package manifests, lockfiles, node_modules dirs & sentinels, ancestor tsconfigs.
+        // Ancestor tsconfigs, node_modules dirs & sentinels.
         for dir in ancestors_up_to(&self.project_dir, stop_root) {
             let owned_snap;
             let dir_snap = if dir == self.project_dir {
@@ -5753,10 +6822,8 @@ impl VitestAdapter {
                     read_dir_snapshot_cached(dir.as_std_path(), Some(&self.fs_cache), Some(now));
                 owned_snap.as_ref()
             };
-            for rel in ["package.json", "tsconfig.json"]
-                .into_iter()
-                .chain(LOCKFILE_NAMES.iter().copied())
             {
+                let rel = "tsconfig.json";
                 let p = dir.join(rel);
                 let pp = classify_portable_path(
                     &p,
@@ -5764,7 +6831,7 @@ impl VitestAdapter {
                     &self.raw_project_dir,
                     stop_root,
                 )?;
-                let is_proj_tsconfig = rel == "tsconfig.json" && dir == self.project_dir;
+                let is_proj_tsconfig = dir == self.project_dir;
                 let (check, bytes) = if dir_snap.is_some_and(|s| !s.may_contain(rel)) {
                     (PortableFileCheck::Absent, None)
                 } else {
@@ -6001,7 +7068,7 @@ impl VitestAdapter {
             )?;
         }
 
-        Some((checks.into_iter().collect(), static_user_config))
+        Some((checks, static_user_config))
     }
 
     fn resolve_node_version_with_bin(
@@ -10400,7 +11467,8 @@ mod tests {
         .unwrap();
         assert!(cfg_bytes_1.is_some());
         let (dirs_1, _, _) =
-            capture_project_dir_checks_full(&project, Some(a1.fs_cache.as_ref()), future).unwrap();
+            capture_project_dir_checks_full(&project, Some(a1.fs_cache.as_ref()), future, None)
+                .unwrap();
         // Wait past the 20 ms racy-timestamp guard so flush persists entries.
         std::thread::sleep(std::time::Duration::from_millis(30));
         a1.flush_persistent_memos_if_idle(&env);
@@ -10472,7 +11540,8 @@ mod tests {
         .unwrap();
         assert_eq!(cfg_check_2, cfg_check_1);
         let (dirs_2, _, _) =
-            capture_project_dir_checks_full(&project, Some(a2.fs_cache.as_ref()), future).unwrap();
+            capture_project_dir_checks_full(&project, Some(a2.fs_cache.as_ref()), future, None)
+                .unwrap();
         assert_eq!(dirs_2, dirs_1);
         a2.flush_persistent_memos_if_idle(&env);
         assert!(
@@ -10556,13 +11625,13 @@ mod tests {
         {
             let _wave1 = adapter.begin_snapshot_op(&env);
             let (read_list, write_list, _) = adapter
-                .try_explicit_xdg_cache_dirs_rw(&env, VITEST_LIST_CACHE_BUCKET)
+                .try_explicit_xdg_cache_dirs_rw(&env, VITEST_LIST_CACHE_BUCKET, true)
                 .expect("real bucket dir must resolve");
             assert_eq!(read_list, vec![real_bucket.clone()]);
             assert!(write_list.contains(&real_bucket));
 
             let (read_absent, write_absent, _) = adapter
-                .try_explicit_xdg_cache_dirs_rw(&env, VITEST_STAT_MEMO_BUCKET)
+                .try_explicit_xdg_cache_dirs_rw(&env, VITEST_STAT_MEMO_BUCKET, true)
                 .expect("absent bucket dir must stay writable without read dir");
             assert!(read_absent.is_empty());
             assert_eq!(
@@ -10572,13 +11641,13 @@ mod tests {
 
             assert!(
                 adapter
-                    .try_explicit_xdg_cache_dirs_rw(&env, NODE_ELF_CACHE_BUCKET)
+                    .try_explicit_xdg_cache_dirs_rw(&env, NODE_ELF_CACHE_BUCKET, true)
                     .is_none(),
                 "symlinked XDG bucket must fail closed"
             );
             assert!(
                 adapter
-                    .try_explicit_xdg_cache_dirs_rw(&env, VITEST_TOOLS_CACHE_BUCKET)
+                    .try_explicit_xdg_cache_dirs_rw(&env, VITEST_TOOLS_CACHE_BUCKET, true)
                     .is_none(),
                 "regular-file XDG bucket must fail closed"
             );
@@ -10601,7 +11670,7 @@ mod tests {
             let _wave2 = adapter.begin_snapshot_op(&env);
             assert!(
                 adapter
-                    .try_explicit_xdg_cache_dirs_rw(&env, VITEST_LIST_CACHE_BUCKET)
+                    .try_explicit_xdg_cache_dirs_rw(&env, VITEST_LIST_CACHE_BUCKET, true)
                     .is_none(),
                 "wave 2 must re-scan xdg/vci and fail closed on new bucket symlink"
             );
@@ -10809,5 +11878,294 @@ mod tests {
             check_w1, check_w2,
             "new snapshot wave must re-stat and detect mutated vitest.config.ts"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vitest_probe_snapshot_shared_within_wave_lazy_commondir_and_cross_wave_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/vitest")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/vite")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"probe-snap-test"}"#).unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{"lockfileVersion":3}"#).unwrap();
+        std::fs::write(
+            root.join("node_modules/vitest/package.json"),
+            r#"{"name":"vitest","version":"5.0.2"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("node_modules/vite/package.json"),
+            r#"{"name":"vite","version":"7.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/a.test.ts"), "export {};\n").unwrap();
+
+        let now = current_unix_time().unwrap();
+        let future = (now.0 + 3600, 0);
+        let adapter = VitestAdapter::new(&root);
+        let empty_env: ChildEnv = None;
+
+        // Wave 1: 4 concurrent threads share the exact same Arc<VitestProbeSnapshot>,
+        // and `cached_stop_root()` leaves `git_root_probe` in `PendingCommonDir`
+        // without opening `.git/commondir`.
+        let wave1_snap = {
+            let _w1 = adapter.begin_snapshot_op(&empty_env);
+            let snaps: Vec<Arc<VitestProbeSnapshot>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..4)
+                    .map(|_| {
+                        let a = &adapter;
+                        s.spawn(move || a.capture_or_reuse_probe_snapshot(future).unwrap())
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for other in &snaps[1..] {
+                assert!(
+                    Arc::ptr_eq(&snaps[0], other),
+                    "all concurrent threads in the same wave must share one VitestProbeSnapshot"
+                );
+            }
+            assert!(
+                matches!(
+                    adapter.fs_cache.lock().unwrap().git_root_probe,
+                    Some(GitRootProbe::PendingCommonDir { .. })
+                ),
+                "stop_root/probe snapshot must keep git_root_probe lazy without reading .git/commondir"
+            );
+            Arc::clone(&snaps[0])
+        };
+
+        // Explicit `cached_git_repo()` upgrades `PendingCommonDir` -> `Resolved`.
+        let repo = adapter
+            .cached_git_repo()
+            .expect("lazy git repo must resolve");
+        assert_eq!(repo.root, root);
+        assert_eq!(repo.common_dir, root.join(".git"));
+        assert!(matches!(
+            adapter.fs_cache.lock().unwrap().git_root_probe,
+            Some(GitRootProbe::Resolved(_))
+        ));
+
+        // Mutate `package.json` between waves: Wave 2 MUST build a new snapshot
+        // and observe the updated SHA-256.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"probe-snap-test","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        let wave2_snap = {
+            let _w2 = adapter.begin_snapshot_op(&empty_env);
+            adapter.capture_or_reuse_probe_snapshot(future).unwrap()
+        };
+        assert!(
+            !Arc::ptr_eq(&wave1_snap, &wave2_snap),
+            "new wave must construct a fresh VitestProbeSnapshot"
+        );
+        assert_ne!(
+            wave1_snap.manifest_checks, wave2_snap.manifest_checks,
+            "wave 2 must detect mutated package.json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_checked_cache_fast_handles_small_large_corrupt_truncated_and_symlink() {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct TestPayload {
+            tag: String,
+            blob: String,
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let dirs = vec![dir.clone()];
+
+        // 1. Small payload (< 16 KiB stack read fast path).
+        let small = TestPayload {
+            tag: "small".into(),
+            blob: "hello world".into(),
+        };
+        write_checked_cache(&dirs, "small", &small);
+        assert_eq!(
+            read_checked_cache_fast::<TestPayload>(&dirs, "small"),
+            Some(small.clone())
+        );
+
+        // 2. Large payload (> 32 KiB, exceeds 16 KiB stack cap -> full drain path).
+        let large = TestPayload {
+            tag: "large".into(),
+            blob: "x".repeat(40_000),
+        };
+        write_checked_cache(&dirs, "large", &large);
+        assert_eq!(
+            read_checked_cache_fast::<TestPayload>(&dirs, "large"),
+            Some(large)
+        );
+
+        // 3. Corrupt JSON / wrong version / tampered SHA-256 / empty / truncated all fail closed.
+        std::fs::write(dir.join("empty.json"), b"").unwrap();
+        assert_eq!(read_checked_cache_fast::<TestPayload>(&dirs, "empty"), None);
+
+        std::fs::write(dir.join("corrupt.json"), b"{not valid json").unwrap();
+        assert_eq!(
+            read_checked_cache_fast::<TestPayload>(&dirs, "corrupt"),
+            None
+        );
+
+        let raw_small = std::fs::read_to_string(dir.join("small.json")).unwrap();
+        std::fs::write(
+            dir.join("truncated.json"),
+            &raw_small[..raw_small.len() / 2],
+        )
+        .unwrap();
+        assert_eq!(
+            read_checked_cache_fast::<TestPayload>(&dirs, "truncated"),
+            None
+        );
+
+        let mut v: serde_json::Value = serde_json::from_str(&raw_small).unwrap();
+        v["sha256"] = serde_json::Value::String("0".repeat(64));
+        std::fs::write(dir.join("bad_sha.json"), serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(
+            read_checked_cache_fast::<TestPayload>(&dirs, "bad_sha"),
+            None
+        );
+
+        let mut v2: serde_json::Value = serde_json::from_str(&raw_small).unwrap();
+        v2["version"] = serde_json::Value::from(PROBE_CACHE_ENVELOPE_VERSION + 1);
+        std::fs::write(dir.join("bad_ver.json"), serde_json::to_vec(&v2).unwrap()).unwrap();
+        assert_eq!(
+            read_checked_cache_fast::<TestPayload>(&dirs, "bad_ver"),
+            None
+        );
+
+        // 4. On Linux, symlinked cache entry files fail closed via `O_NOFOLLOW`.
+        #[cfg(target_os = "linux")]
+        {
+            std::os::unix::fs::symlink(dir.join("small.json"), dir.join("sym.json")).unwrap();
+            assert_eq!(
+                read_checked_cache_fast::<TestPayload>(&dirs, "sym"),
+                None,
+                "symlinked checked-cache file must fail closed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_canonicalize_and_vci_dir_scan_parity_and_symlink_escape_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let real_dir = base.join("real/nested");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let link1 = base.join("link1");
+        std::os::unix::fs::symlink(base.join("real"), &link1).unwrap();
+        let via_link = link1.join("nested/../nested");
+        let fast = fast_canonicalize_utf8(&via_link).expect("fast canonicalize must succeed");
+        assert_eq!(fast, real_dir);
+
+        // Symlinked XDG_CACHE_HOME pointing inside a git repo must be rejected by
+        // `try_explicit_xdg_cache_dirs_rw`.
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("inner_xdg/vci")).unwrap();
+        let xdg_link = base.join("xdg_escape_link");
+        std::os::unix::fs::symlink(repo.join("inner_xdg"), &xdg_link).unwrap();
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            OsString::from(xdg_link.as_str()),
+        )]);
+        let adapter = VitestAdapter::new(&repo);
+        let _wave = adapter.begin_snapshot_op(&env);
+        assert!(
+            adapter
+                .try_explicit_xdg_cache_dirs_rw(&env, VITEST_LIST_CACHE_BUCKET, false)
+                .is_none(),
+            "symlinked XDG_CACHE_HOME resolving inside the git repo must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bg_cache_writer_batch_drain_and_coalesce_preserves_durability() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let writer = BgCacheWriter::default();
+        let dirs = vec![dir.clone()];
+
+        let make_elf = |probed: bool, ver: Option<&str>| NodeElfCacheEntry {
+            canonical_path: "/usr/bin/node".into(),
+            stat: StatFingerprint {
+                dev: 1,
+                ino: 2,
+                size: 3,
+                mtime_sec: 100,
+                mtime_nsec: 0,
+                ctime_sec: 100,
+                ctime_nsec: 0,
+                mode: 0o100755,
+            },
+            edge_sha256: "abc".into(),
+            stable_at_write: true,
+            elf_probed: probed,
+            elf_version: ver.map(str::to_owned),
+        };
+
+        writer.enqueue_many([
+            BgWriteJob {
+                bucket: NODE_ELF_CACHE_BUCKET,
+                dirs: dirs.clone(),
+                key: "k1".into(),
+                payload: BgWritePayload::NodeElf(make_elf(true, Some("v22.23.4"))),
+            },
+            // Unprobed update for same key must NOT overwrite probed entry.
+            BgWriteJob {
+                bucket: NODE_ELF_CACHE_BUCKET,
+                dirs: dirs.clone(),
+                key: "k1".into(),
+                payload: BgWritePayload::NodeElf(make_elf(false, None)),
+            },
+            BgWriteJob {
+                bucket: VITEST_NODE_CACHE_BUCKET,
+                dirs: dirs.clone(),
+                key: "k2".into(),
+                payload: BgWritePayload::NodeVersion(NodeVersionCacheEntry {
+                    node_bin: NativeBinaryIdentity {
+                        canonical_path: "/usr/bin/node".into(),
+                        stat: StatFingerprint {
+                            dev: 1,
+                            ino: 2,
+                            size: 3,
+                            mtime_sec: 100,
+                            mtime_nsec: 0,
+                            ctime_sec: 100,
+                            ctime_nsec: 0,
+                            mode: 0o100755,
+                        },
+                        edge_sha256: "abc".into(),
+                    },
+                    stable_at_write: true,
+                    node_version: "v22.23.4".into(),
+                }),
+            },
+        ]);
+        writer.flush();
+
+        let elf: NodeElfCacheEntry =
+            read_checked_cache_fast(&dirs, "k1").expect("persisted node elf");
+        assert!(elf.elf_probed);
+        assert_eq!(elf.elf_version.as_deref(), Some("v22.23.4"));
+        let nv: NodeVersionCacheEntry =
+            read_checked_cache_fast(&dirs, "k2").expect("persisted node version");
+        assert_eq!(nv.node_version, "v22.23.4");
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty(), "zero .tmp leftovers after flush");
     }
 }
