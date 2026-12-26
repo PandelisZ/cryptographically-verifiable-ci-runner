@@ -3211,7 +3211,6 @@ jobs:
           scripts/ci-bg.sh start go-warm --
           nice -n 10 scripts/ci-warm-gocache.sh --download-mods
       - name: Wait for the store CLI test compile
-        id: compile-wait
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
@@ -3275,7 +3274,6 @@ jobs:
             target/debug/deps/vci-*
           if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
             scripts/ci-ws-cache.sh save-manifest
-            scripts/ci-ws-cache.sh emit-save-paths >> "$GITHUB_OUTPUT"
           fi
           rm -f "$json"
       - name: Wait for Go build cache warmup
@@ -3292,9 +3290,11 @@ jobs:
         env:
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_STORE_BACKENDS_TEMPLATE_DIR: ${{ runner.temp }}/vci-sb-tmpl
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
         run: >-
+          rm -rf "${VCI_STORE_BACKENDS_TEMPLATE_DIR}" &&
           scripts/ci-bg.sh start store-cli-tests -- bash -euo pipefail -c
           'sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-cargo-test.sh --store-cli-lpt'
       - uses: actions/cache/save@v4
@@ -3302,7 +3302,11 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         with:
-          path: ${{ steps.compile-wait.outputs.ws_save_paths }}
+          path: |
+            target/debug/build/vci-*
+            target/debug/deps/libvci_*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       # store-cli-libsql owns saving the shared store-cli-bins-v14 and
       # store-cli-go-overlay-v1 caches on main (it has no ws-cache save and
@@ -3620,10 +3624,12 @@ jobs:
           VCI_PREBUILT_BINS: "1"
           VCI_SHARED_SQLD_DIR: ${{ runner.temp }}/vci-shared-sqld
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_STORE_BACKENDS_TEMPLATE_DIR: ${{ runner.temp }}/vci-sb-tmpl
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
         run: |
           set -euo pipefail
+          rm -rf "${VCI_STORE_BACKENDS_TEMPLATE_DIR}"
           scripts/ci-bg.sh wait libsql-sqld
           sqld_pid=$(cat "${{ runner.temp }}/vci-shared-sqld/sqld.pid" 2>/dev/null || true)
           if [ -n "$sqld_pid" ] && kill -0 "$sqld_pid" 2>/dev/null; then

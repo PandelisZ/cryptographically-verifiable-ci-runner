@@ -30,7 +30,10 @@ use std::time::{Duration, Instant};
 use assert_cmd::cargo::CommandCargoExt;
 use serde_json::Value;
 use vci_store::conformance::scenarios::Run3;
-use vci_store::{AttestationStore, Columns, NewAttestation, Record, decode_record};
+use vci_store::{
+    AttestationStore, Columns, NewAttestation, NewObject, Record, StoredEnvelope, decode_record,
+    key,
+};
 use vci_store_libsql::testkit as libsql_kit;
 use vci_store_postgres::testkit::{self, PgDb};
 use vci_store_sqlite::{SqliteOptions, SqliteStore};
@@ -414,8 +417,81 @@ const GITCONFIG: &str = "[user]\n\tname = Test\n\temail = test@example.com\n[com
 
 struct FixtureTemplate {
     remote_placeholder: String,
+    priv_key: Vec<u8>,
+    pub_key: Vec<u8>,
     dirs: Vec<PathBuf>,
     files: Vec<(PathBuf, Vec<u8>, u32)>,
+}
+
+struct AttestedTemplate {
+    sqlite_bytes: Vec<u8>,
+    keys: BTreeMap<String, String>,
+    objects: Vec<(vci_core::ObjectKind, Vec<u8>)>,
+    records: Vec<(StoredEnvelope, Columns)>,
+}
+
+struct LockGuard(PathBuf);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Share a read-only template stage across parallel test processes when
+/// `VCI_STORE_BACKENDS_TEMPLATE_DIR` is set (CI runs 4–8 disjoint buckets in
+/// parallel). Falls back to `None` when unset or if the lock times out, so
+/// standalone `cargo test` runs remain self-contained in memory.
+fn shared_stage(stage: &str, build: impl FnOnce(&Path) -> bool) -> Option<PathBuf> {
+    let root = std::env::var_os("VCI_STORE_BACKENDS_TEMPLATE_DIR")?;
+    if root.is_empty() {
+        return None;
+    }
+    let root = PathBuf::from(root);
+    let _ = std::fs::create_dir_all(&root);
+    let stage_dir = root.join(stage);
+    let ready = stage_dir.join(".ready");
+    if ready.exists() {
+        return Some(stage_dir);
+    }
+    let lock = root.join(format!(".{stage}.lock"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if ready.exists() {
+            return Some(stage_dir);
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(_) => {
+                let _guard = LockGuard(lock);
+                if ready.exists() {
+                    return Some(stage_dir);
+                }
+                let tmp = root.join(format!(".{stage}.tmp.{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&tmp);
+                std::fs::create_dir_all(&tmp).unwrap();
+                if !build(&tmp) {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    return None;
+                }
+                std::fs::write(tmp.join(".ready"), b"ok\n").unwrap();
+                if std::fs::rename(&tmp, &stage_dir).is_err() {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                }
+                return ready.exists().then_some(stage_dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 fn collect_template(
@@ -455,6 +531,64 @@ fn run_git(dir: &Path, gitconfig: &Path, args: &[&str]) {
     );
 }
 
+fn build_fixture_dir(base: &Path) -> Option<String> {
+    let gitconfig = base.join("gitconfig");
+    std::fs::write(&gitconfig, GITCONFIG).unwrap();
+    let work = base.join("work");
+    let remote = base.join("remote.git");
+    let key = base.join("trusted");
+    keygen(&key);
+    run_git(base, &gitconfig, &["init", "-q", "--bare", "remote.git"]);
+    run_git(base, &gitconfig, &["init", "-q", work.to_str().unwrap()]);
+    let fx = workspace_root().join("fixtures/go-abcd");
+    for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
+        copy_tree(&fx.join(name), &work.join(name));
+    }
+    std::fs::write(work.join(".gitignore"), ".vci/out/\n").unwrap();
+    std::fs::write(work.join("vci.toml"), VCI_TOML).unwrap();
+    std::fs::create_dir_all(work.join(".vci")).unwrap();
+    std::fs::write(
+        work.join(".vci/allowed_signers"),
+        format!(
+            "trusted@example.com namespaces=\"vci-attest\" {}\n",
+            pubkey(&key)
+        ),
+    )
+    .unwrap();
+    run_git(&work, &gitconfig, &["add", "-A"]);
+    run_git(&work, &gitconfig, &["commit", "-q", "-m", "base commit"]);
+    run_git(
+        &work,
+        &gitconfig,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    run_git(&work, &gitconfig, &["push", "-q", "origin", "main"]);
+    run_git(&work, &gitconfig, &["checkout", "-q", "-b", "feature"]);
+    if !go_modules_ready(&work) {
+        return None;
+    }
+    let placeholder = remote.to_str().unwrap().to_owned();
+    std::fs::write(base.join("remote.txt"), &placeholder).unwrap();
+    Some(placeholder)
+}
+
+fn load_fixture_template(base: &Path) -> FixtureTemplate {
+    let remote_placeholder = std::fs::read_to_string(base.join("remote.txt")).unwrap();
+    let priv_key = std::fs::read(base.join("trusted")).unwrap();
+    let pub_key = std::fs::read(base.join("trusted.pub")).unwrap();
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    collect_template(base, &base.join("work"), &mut dirs, &mut files);
+    collect_template(base, &base.join("remote.git"), &mut dirs, &mut files);
+    FixtureTemplate {
+        remote_placeholder,
+        priv_key,
+        pub_key,
+        dirs,
+        files,
+    }
+}
+
 fn fixture_template() -> Option<&'static FixtureTemplate> {
     static TEMPLATE: OnceLock<Option<FixtureTemplate>> = OnceLock::new();
     TEMPLATE
@@ -462,54 +596,165 @@ fn fixture_template() -> Option<&'static FixtureTemplate> {
             if !go_available() {
                 return None;
             }
+            if let Some(dir) = shared_stage("fixture", |tmp| {
+                let base = tmp.canonicalize().unwrap();
+                build_fixture_dir(&base).is_some()
+            }) {
+                return Some(load_fixture_template(&dir));
+            }
             let tmp = tempfile::tempdir().unwrap();
             let base = tmp.path().canonicalize().unwrap();
-            let gitconfig = base.join("gitconfig");
-            std::fs::write(&gitconfig, GITCONFIG).unwrap();
-            let work = base.join("work");
-            let remote = base.join("remote.git");
-            let key = base.join("trusted");
-            keygen(&key);
-            run_git(&base, &gitconfig, &["init", "-q", "--bare", "remote.git"]);
-            run_git(&base, &gitconfig, &["init", "-q", work.to_str().unwrap()]);
-            let fx = workspace_root().join("fixtures/go-abcd");
-            for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
-                copy_tree(&fx.join(name), &work.join(name));
-            }
-            std::fs::write(work.join(".gitignore"), ".vci/out/\n").unwrap();
-            std::fs::write(work.join("vci.toml"), VCI_TOML).unwrap();
-            std::fs::create_dir_all(work.join(".vci")).unwrap();
-            std::fs::write(
-                work.join(".vci/allowed_signers"),
-                format!(
-                    "trusted@example.com namespaces=\"vci-attest\" {}\n",
-                    pubkey(&key)
-                ),
-            )
-            .unwrap();
-            run_git(&work, &gitconfig, &["add", "-A"]);
-            run_git(&work, &gitconfig, &["commit", "-q", "-m", "base commit"]);
-            run_git(
-                &work,
-                &gitconfig,
-                &["remote", "add", "origin", remote.to_str().unwrap()],
-            );
-            run_git(&work, &gitconfig, &["push", "-q", "origin", "main"]);
-            run_git(&work, &gitconfig, &["checkout", "-q", "-b", "feature"]);
-            if !go_modules_ready(&work) {
-                return None;
-            }
-            let mut dirs = Vec::new();
-            let mut files = Vec::new();
-            collect_template(&base, &work, &mut dirs, &mut files);
-            collect_template(&base, &remote, &mut dirs, &mut files);
-            Some(FixtureTemplate {
-                remote_placeholder: remote.to_str().unwrap().to_owned(),
-                dirs,
-                files,
-            })
+            build_fixture_dir(&base)?;
+            Some(load_fixture_template(&base))
         })
         .as_ref()
+}
+
+fn load_attested_template(dir: &Path) -> AttestedTemplate {
+    let sqlite_path = dir.join("store.sqlite");
+    let sqlite_bytes = std::fs::read(&sqlite_path).unwrap();
+    let keys: BTreeMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.join("keys.json")).unwrap()).unwrap();
+    let s = SqliteStore::open_path(&sqlite_path, SqliteOptions::default());
+    let envs = s.read_all().unwrap();
+    let env_refs: Vec<&StoredEnvelope> = envs.iter().collect();
+    let cols = s.columns(&env_refs).unwrap();
+    let mut obj_ids: BTreeSet<String> = BTreeSet::new();
+    for c in &cols {
+        obj_ids.extend(c.object_ids().map(str::to_owned));
+    }
+    let id_refs: Vec<&str> = obj_ids.iter().map(String::as_str).collect();
+    let objects = s
+        .get_objects(&id_refs)
+        .unwrap()
+        .into_iter()
+        .map(|o| (o.kind, o.bytes))
+        .collect();
+    let records = envs.into_iter().zip(cols).collect();
+    AttestedTemplate {
+        sqlite_bytes,
+        keys,
+        objects,
+        records,
+    }
+}
+
+fn build_attested_stage(dst: &Path) -> bool {
+    let Some(w) = World::new(Backend::sqlite()) else {
+        return false;
+    };
+    let out = attest_all(&w);
+    let keys = attested_keys(&out, "sqlite");
+    std::fs::copy(
+        w.work.join(".git/vci-store.sqlite"),
+        dst.join("store.sqlite"),
+    )
+    .unwrap();
+    std::fs::write(dst.join("keys.json"), serde_json::to_vec(&keys).unwrap()).unwrap();
+    true
+}
+
+fn attested_template() -> &'static AttestedTemplate {
+    static ATTESTED: OnceLock<AttestedTemplate> = OnceLock::new();
+    ATTESTED.get_or_init(|| {
+        if let Some(dir) = shared_stage("attested", build_attested_stage) {
+            return load_attested_template(&dir);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(build_attested_stage(tmp.path()));
+        load_attested_template(tmp.path())
+    })
+}
+
+fn seed_store_from_template(s: &impl AttestationStore, tmpl: &AttestedTemplate) {
+    let new_objs: Vec<NewObject<'_>> = tmpl
+        .objects
+        .iter()
+        .map(|(kind, bytes)| NewObject::new(*kind, bytes))
+        .collect();
+    s.put_objects(&new_objs).unwrap();
+    for (env, cols) in &tmpl.records {
+        let hint = key::parse_key_hint(&env.key);
+        s.put(&NewAttestation::copy_of(env, hint.as_ref()).with_columns(cols))
+            .unwrap();
+    }
+}
+
+/// Seed `w`'s store with the real signed format-3 attestations and objects
+/// produced once by `target/debug/vci run` on the identical `fixture_template`
+/// commit (falling back to live `attest_all` when the backend amends
+/// `vci.toml`, such as PostgreSQL).
+fn seed_attested(w: &World) -> BTreeMap<String, String> {
+    if !w.backend.toml.is_empty() {
+        let out = attest_all(w);
+        return attested_keys(&out, w.backend.kind);
+    }
+    let tmpl = attested_template();
+    match (w.backend.kind, w.backend.mode, &w.backend.server) {
+        ("sqlite", _, _) => {
+            std::fs::write(w.work.join(".git/vci-store.sqlite"), &tmpl.sqlite_bytes).unwrap();
+            tmpl.keys.clone()
+        }
+        ("libsql", "local", _) => {
+            std::fs::write(w.work.join(".git/vci-store.libsql"), &tmpl.sqlite_bytes).unwrap();
+            tmpl.keys.clone()
+        }
+        ("libsql", "remote" | "replica", Some((_, ns))) => {
+            let s = libsql_kit::open_remote(ns).expect("open remote libsql store for seed");
+            seed_store_from_template(&s, tmpl);
+            tmpl.keys.clone()
+        }
+        _ => {
+            let out = attest_all(w);
+            attested_keys(&out, w.backend.kind)
+        }
+    }
+}
+
+fn parse_plan_json(stdout_bytes: &[u8]) -> Plan {
+    let v: Value = serde_json::from_slice(stdout_bytes).unwrap();
+    let mut p = Plan::default();
+    for f in v["files"].as_array().unwrap() {
+        let id = f["testId"].as_str().unwrap().to_owned();
+        if f["skip"].as_bool().unwrap() {
+            let key = f["by"]["metaKey"].as_str().unwrap().to_owned();
+            let target = f["by"]["target"].as_str().unwrap().to_owned();
+            p.by.insert(id.clone(), (key, target));
+            p.skip.insert(id);
+        } else {
+            p.run.insert(id);
+        }
+    }
+    p.warnings = v["warnings"]
+        .as_array()
+        .map(|a| a.iter().map(|w| w.as_str().unwrap().to_owned()).collect())
+        .unwrap_or_default();
+    p.run_all = v["runAll"].as_str().map(str::to_owned);
+    p
+}
+
+fn build_gm_plan_stage(dst: &Path) -> bool {
+    let Some(w) = World::new(Backend::git_meta()) else {
+        return false;
+    };
+    let out = w.vci_bare(&["run", "--key", w.key.to_str().unwrap()], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let plan_out = w.vci_bare(&["plan", "--base-ref", "main", "--format", "json"], &[]);
+    assert_eq!(plan_out.status.code(), Some(0), "{}", text(&plan_out));
+    std::fs::write(dst.join("plan.json"), &plan_out.stdout).unwrap();
+    true
+}
+
+fn git_meta_baseline_plan() -> &'static Plan {
+    static GM_PLAN: OnceLock<Plan> = OnceLock::new();
+    GM_PLAN.get_or_init(|| {
+        if let Some(dir) = shared_stage("gm-plan", build_gm_plan_stage) {
+            return parse_plan_json(&std::fs::read(dir.join("plan.json")).unwrap());
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(build_gm_plan_stage(tmp.path()));
+        parse_plan_json(&std::fs::read(tmp.path().join("plan.json")).unwrap())
+    })
 }
 
 impl World {
@@ -531,7 +776,9 @@ impl World {
             backend,
             _tmp: tmp,
         };
-        keygen(&w.key);
+        std::fs::write(&w.key, &tmpl.priv_key).unwrap();
+        std::fs::set_permissions(&w.key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(w.key.with_extension("pub"), &tmpl.pub_key).unwrap();
         for rel in &tmpl.dirs {
             std::fs::create_dir_all(w.base.join(rel)).unwrap();
         }
@@ -553,13 +800,12 @@ impl World {
         }
         if !w.backend.toml.is_empty() {
             w.put("vci.toml", &format!("{VCI_TOML}{}", w.backend.toml));
-            w.git(&w.work, &["checkout", "-q", "main"]);
             w.git(
                 &w.work,
                 &["commit", "-q", "--amend", "--no-edit", "vci.toml"],
             );
+            w.git(&w.work, &["branch", "-q", "-f", "main", "HEAD"]);
             w.git(&w.work, &["push", "-q", "-f", "origin", "main"]);
-            w.git(&w.work, &["checkout", "-q", "-B", "feature"]);
         }
         Some(w)
     }
@@ -594,6 +840,11 @@ impl World {
     fn commit(&self, msg: &str) {
         self.git(&self.work, &["add", "-A"]);
         self.git(&self.work, &["commit", "-q", "-m", msg]);
+    }
+
+    /// Commit modifications to already-tracked files in a single git call.
+    fn commit_tracked(&self, msg: &str) {
+        self.git(&self.work, &["commit", "-q", "-a", "-m", msg]);
     }
 
     /// Append a comment to `rel` (its tests still pass; its inputs change).
@@ -743,26 +994,7 @@ fn parse_plan(out: &Output) -> Plan {
         "vci plan fails open: {}",
         text(out)
     );
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let mut p = Plan::default();
-    for f in v["files"].as_array().unwrap() {
-        let id = f["testId"].as_str().unwrap().to_owned();
-        if f["skip"].as_bool().unwrap() {
-            let key = f["by"]["metaKey"].as_str().unwrap().to_owned();
-            let target = f["by"]["target"].as_str().unwrap().to_owned();
-            p.by.insert(id.clone(), (key, target));
-            p.skip.insert(id);
-        } else {
-            p.run.insert(id);
-        }
-    }
-    // Absent when there are none.
-    p.warnings = v["warnings"]
-        .as_array()
-        .map(|a| a.iter().map(|w| w.as_str().unwrap().to_owned()).collect())
-        .unwrap_or_default();
-    p.run_all = v["runAll"].as_str().map(str::to_owned);
-    p
+    parse_plan_json(&out.stdout)
 }
 
 /// Every unit attested and stored in the world's store, and a plan that
@@ -810,12 +1042,19 @@ fn run_plan_explain(backend: Backend) {
         assert_eq!(key, &keys[*u], "the plan skips with the stored key");
         assert_eq!(target, "project", "one-letter units file under project");
     }
-    let info = w.info();
+    let (info, ex) = if w.backend.mode != "replica" {
+        std::thread::scope(|s| {
+            let info = s.spawn(|| w.info());
+            let ex = w.explain("a");
+            (info.join().unwrap(), ex)
+        })
+    } else {
+        (w.info(), w.explain("a"))
+    };
     assert_eq!(info["kind"], kind);
     assert_eq!(info["status"], "ready");
     assert_eq!(info["count"], UNITS.len());
     assert!(info["exchange"].is_null(), "{info}");
-    let ex = w.explain("a");
     assert!(ex.contains("a: SKIP"), "{ex}");
     let (key, _) = &plan.by["a"];
     assert!(
@@ -829,9 +1068,15 @@ fn run_plan_explain(backend: Backend) {
         !w.work.join(".git/git-meta.sqlite").exists(),
         "the {kind} store left git-meta alone"
     );
-    let out = w.vci_bare(&["run", "--key", w.key.to_str().unwrap()], &[]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    let gm = parse_plan(&w.vci_bare(&["plan", "--base-ref", "main", "--format", "json"], &[]));
+    let live_gm;
+    let gm: &Plan = if w.backend.toml.is_empty() {
+        git_meta_baseline_plan()
+    } else {
+        let out = w.vci_bare(&["run", "--key", w.key.to_str().unwrap()], &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        live_gm = parse_plan(&w.vci_bare(&["plan", "--base-ref", "main", "--format", "json"], &[]));
+        &live_gm
+    };
     assert_eq!(gm.skip, set(UNITS), "{gm:?}");
     for u in UNITS {
         let (key, target) = &plan.by[*u];
@@ -898,20 +1143,29 @@ fn prune_dry_run(w: &World) -> (Vec<String>, String) {
 fn edit_supersede_prune(backend: Backend) {
     let kind = backend.kind;
     let shared = backend.shared;
+    let can_parallel = backend.mode != "replica";
     let Some(w) = World::new(backend) else { return };
-    attest_all(&w);
+    seed_attested(&w);
 
     // An attestation on a commit of this branch only.
     w.touch("a/a.go", "edit 1");
-    w.commit("edit a");
+    w.commit_tracked("edit a");
     let (plan, _) = w.plan(&[]);
     assert_eq!(plan.run, set(&["a"]), "{plan:?}");
     assert_eq!(plan.skip, set(&["b", "c", "d"]), "{plan:?}");
     let out = w.run(&["a"]);
     assert!(!stderr(&out).contains("superseded"), "{}", text(&out));
     let first = attested_keys(&out, kind)["a"].clone();
-    assert_eq!(w.info()["count"], UNITS.len() + 1);
-    let (listed, _) = prune_dry_run(&w);
+    let (info, (listed, _)) = if can_parallel {
+        std::thread::scope(|s| {
+            let info = s.spawn(|| w.info());
+            let pruned = prune_dry_run(&w);
+            (info.join().unwrap(), pruned)
+        })
+    } else {
+        (w.info(), prune_dry_run(&w))
+    };
+    assert_eq!(info["count"], UNITS.len() + 1);
     assert!(
         listed.is_empty(),
         "every manifest is referenced: {listed:?}"
@@ -919,7 +1173,7 @@ fn edit_supersede_prune(backend: Backend) {
 
     // The branch moves on: the new attestation supersedes it.
     w.touch("a/a.go", "edit 2");
-    w.commit("edit a again");
+    w.commit_tracked("edit a again");
     let (plan, _) = w.plan(&[]);
     assert_eq!(plan.run, set(&["a"]), "{plan:?}");
     let out = w.run(&["a"]);
@@ -930,15 +1184,28 @@ fn edit_supersede_prune(backend: Backend) {
     );
     let second = attested_keys(&out, kind)["a"].clone();
     assert_ne!(first, second);
-    assert_eq!(w.info()["count"], UNITS.len() + 1, "one in, one out");
-    let (plan, _) = w.plan(&[]);
+    let (info, (plan, _), ex, (listed, summary)) = if can_parallel {
+        std::thread::scope(|s| {
+            let info = s.spawn(|| w.info());
+            let plan = s.spawn(|| w.plan(&[]));
+            let ex = s.spawn(|| w.explain("a"));
+            let pruned = prune_dry_run(&w);
+            (
+                info.join().unwrap(),
+                plan.join().unwrap(),
+                ex.join().unwrap(),
+                pruned,
+            )
+        })
+    } else {
+        (w.info(), w.plan(&[]), w.explain("a"), prune_dry_run(&w))
+    };
+    assert_eq!(info["count"], UNITS.len() + 1, "one in, one out");
     assert_eq!(plan.skip, set(UNITS), "{plan:?}");
     assert_eq!(plan.by["a"].0, second);
-    let ex = w.explain("a");
     assert!(!ex.contains(&first), "the superseded one is gone: {ex}");
     assert!(ex.contains(&second), "{ex}");
 
-    let (listed, summary) = prune_dry_run(&w);
     assert!(
         summary.contains(&format!(
             "vci prune: 0 expired (dry run), {} current, 0 unreadable (left alone)",
@@ -956,7 +1223,7 @@ fn edit_supersede_prune(backend: Backend) {
         // grace) removes it, and only it.
         let f1 = [("VCI_STORE_RECORD_FORMAT", "1")];
         w.touch("a/a.go", "edit 3");
-        w.commit("edit a a third time");
+        w.commit_tracked("edit a a third time");
         let out = w.run_env(&["a"], &f1);
         assert!(
             stderr(&out).contains("vci: removed 1 superseded attestation(s) "),
@@ -972,15 +1239,23 @@ fn edit_supersede_prune(backend: Backend) {
         let (listed, _) = prune_dry_run(&w);
         assert!(listed.is_empty(), "its manifest is referenced: {listed:?}");
         w.touch("a/a.go", "edit 4");
-        w.commit("edit a a fourth time");
+        w.commit_tracked("edit a a fourth time");
         let out = w.run_env(&["a"], &f1);
         assert!(
             stderr(&out).contains("vci: removed 1 superseded attestation(s) "),
             "{}",
             text(&out)
         );
-        assert_eq!(w.info()["count"], UNITS.len() + 1, "one in, one out");
-        let (listed, summary) = prune_dry_run(&w);
+        let (info, (listed, summary)) = if can_parallel {
+            std::thread::scope(|s| {
+                let info = s.spawn(|| w.info());
+                let pruned = prune_dry_run(&w);
+                (info.join().unwrap(), pruned)
+            })
+        } else {
+            (w.info(), prune_dry_run(&w))
+        };
+        assert_eq!(info["count"], UNITS.len() + 1, "one in, one out");
         assert!(
             summary.contains(&format!(
                 "vci prune: 0 expired (dry run), {} current, 0 unreadable (left alone)",
@@ -1001,9 +1276,16 @@ fn edit_supersede_prune(backend: Backend) {
             stdout(&out),
             format!("{}\n", listed[0].replacen("would remove", "removed", 1))
         );
-        let (listed, _) = prune_dry_run(&w);
+        let ((listed, _), (plan, _)) = if can_parallel {
+            std::thread::scope(|s| {
+                let pruned = s.spawn(|| prune_dry_run(&w));
+                let plan = w.plan(&[]);
+                (pruned.join().unwrap(), plan)
+            })
+        } else {
+            (prune_dry_run(&w), w.plan(&[]))
+        };
         assert!(listed.is_empty(), "{listed:?}");
-        let (plan, _) = w.plan(&[]);
         assert_eq!(plan.skip, set(UNITS), "pruning removed nothing in use");
     }
     assert!(
@@ -1132,7 +1414,7 @@ fn libsql_remote_reads_newer_candidates_after_an_inputs_failure() {
     let mut prev_end_sec = None;
     for s in ["old", "base"] {
         w.put("d/d.go", &state(s));
-        w.commit(s);
+        w.commit_tracked(s);
         if let Some(prev) = prev_end_sec {
             // A key's hint has whole seconds.
             wait_next_unix_second(prev);
@@ -1146,13 +1428,13 @@ fn libsql_remote_reads_newer_candidates_after_an_inputs_failure() {
 
     w.git(&w.work, &["checkout", "-q", "-b", "pr"]);
     w.put("d/d.go", &state("pr"));
-    w.commit("pr: d edited");
+    w.commit_tracked("pr: d edited");
     if let Some(prev) = prev_end_sec {
         wait_next_unix_second(prev);
     }
     keys.push(attested_keys(&w.run(&["d"]), "libsql")["d"].clone());
     w.touch("a/a.go", "unrelated");
-    w.commit("pr: a edited");
+    w.commit_tracked("pr: a edited");
 
     let (plan, out) = w.plan(&[("VCI_TIMING", "1")]);
     let err = stderr(&out);
@@ -1172,34 +1454,63 @@ fn libsql_remote_reads_newer_candidates_after_an_inputs_failure() {
 /// git remote.
 fn fetch_and_push(backend: Backend) {
     let kind = backend.kind;
+    let can_parallel = backend.mode != "replica";
     let Some(w) = World::new(backend) else { return };
-    attest_all(&w);
+    seed_attested(&w);
     let reach = if w.backend.shared { "shared" } else { "local" };
     let location = w.info()["location"].as_str().unwrap().to_owned();
 
-    let out = w.vci(&["fetch"], &[]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let bad_cmds: [(&[&str], &str); 3] = [
+        (&["fetch", "--remote", "x"][..], "a remote"),
+        (&["push", "--remote", "x"], "a remote"),
+        (&["push", "--rewrite-history"], "rewriting history"),
+    ];
+    let (fetch_out, push_out, bad_outs, info_after) = if can_parallel {
+        std::thread::scope(|s| {
+            let w = &w;
+            let fetch_h = s.spawn(|| w.vci(&["fetch"], &[]));
+            let push_h = s.spawn(|| w.vci(&["push"], &[]));
+            let bad_hs: Vec<_> = bad_cmds
+                .iter()
+                .map(|&(args, says)| s.spawn(move || (args, says, w.vci(args, &[]))))
+                .collect();
+            let info = w.info();
+            (
+                fetch_h.join().unwrap(),
+                push_h.join().unwrap(),
+                bad_hs
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>(),
+                info,
+            )
+        })
+    } else {
+        let fetch_out = w.vci(&["fetch"], &[]);
+        let push_out = w.vci(&["push"], &[]);
+        let bad_outs: Vec<_> = bad_cmds
+            .iter()
+            .map(|&(args, says)| (args, says, w.vci(args, &[])))
+            .collect();
+        let info = w.info();
+        (fetch_out, push_out, bad_outs, info)
+    };
+    assert_eq!(fetch_out.status.code(), Some(0), "{}", text(&fetch_out));
     assert_eq!(
-        stderr(&out),
+        stderr(&fetch_out),
         format!(
             "vci: the {kind} store at {location} is {reach}: nothing to fetch ({} attestations stored)\n",
             UNITS.len()
         )
     );
-    let out = w.vci(&["push"], &[]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(push_out.status.code(), Some(0), "{}", text(&push_out));
     assert_eq!(
-        stderr(&out),
+        stderr(&push_out),
         format!(
             "vci: nothing to push: the {kind} store is {reach}; attestations were stored when vci run made them\n"
         )
     );
-    for (args, says) in [
-        (&["fetch", "--remote", "x"][..], "a remote"),
-        (&["push", "--remote", "x"], "a remote"),
-        (&["push", "--rewrite-history"], "rewriting history"),
-    ] {
-        let out = w.vci(args, &[]);
+    for (args, says, out) in bad_outs {
         assert_eq!(out.status.code(), Some(2), "vci {args:?}: {}", text(&out));
         assert_eq!(
             stderr(&out),
@@ -1208,7 +1519,7 @@ fn fetch_and_push(backend: Backend) {
         );
     }
     assert!(!w.remote_has_meta(), "nothing was pushed to git");
-    assert_eq!(w.info()["count"], UNITS.len());
+    assert_eq!(info_after["count"], UNITS.len());
     let file = |name: &str| w.work.join(".git").join(name).display().to_string();
     match (kind, w.backend.mode, &w.backend.server) {
         ("postgres", _, _) => {
@@ -1276,6 +1587,7 @@ fn libsql_replica_has_nothing_to_fetch_or_push() {
 /// and says so; with `--push` it stores.
 fn ci_stores_only_with_push(b: Backend) {
     let kind = b.kind;
+    let can_parallel = b.mode != "replica";
     let Some(w) = World::new(b) else { return };
     let before = w.info();
     assert_eq!(before["status"], "absent", "{before}");
@@ -1304,10 +1616,17 @@ fn ci_stores_only_with_push(b: Backend) {
     assert!(attested.iter().all(|a| a["stored"] == false), "{audit:#}");
     assert_eq!(audit["pushed"], false, "{audit:#}");
     assert_eq!(audit["exitCode"], 0, "{audit:#}");
-    let after = w.info();
+    let (after, (plan, _)) = if can_parallel {
+        std::thread::scope(|s| {
+            let info = s.spawn(|| w.info());
+            let plan = w.plan(&[]);
+            (info.join().unwrap(), plan)
+        })
+    } else {
+        (w.info(), w.plan(&[]))
+    };
     assert_eq!(after["count"], 0, "nothing stored: {after}");
     assert_eq!(after["status"], "absent", "nothing written: {after}");
-    let (plan, _) = w.plan(&[]);
     assert_eq!(plan.run, set(UNITS), "{plan:?}");
 
     let (out, audit) = w.ci(&["--push"], &[], "audit-2.json");
@@ -1326,10 +1645,17 @@ fn ci_stores_only_with_push(b: Backend) {
         "{audit:#}"
     );
     assert_eq!(audit["pushed"], true, "{audit:#}");
-    let after = w.info();
+    let (after, (plan, _)) = if can_parallel {
+        std::thread::scope(|s| {
+            let info = s.spawn(|| w.info());
+            let plan = w.plan(&[]);
+            (info.join().unwrap(), plan)
+        })
+    } else {
+        (w.info(), w.plan(&[]))
+    };
     assert_eq!(after["count"], UNITS.len(), "{after}");
     assert_eq!(after["status"], "ready", "{after}");
-    let (plan, _) = w.plan(&[]);
     assert_eq!(plan.skip, set(UNITS), "{plan:?}");
 }
 
@@ -1423,15 +1749,25 @@ fn unreachable_postgres_fails_open_and_keeps_its_secret() {
         "the errors say why: {audit_text}"
     );
     outs.push(out);
-    for args in [
-        &["env"][..],
+    let tail_cmds: &[&[&str]] = &[
+        &["env"],
         &["store", "info"],
         &["store", "info", "--format", "json"],
         &["fetch"],
         &["push"],
-    ] {
-        outs.push(w.vci(args, &env));
-    }
+    ];
+    let tail_outs: Vec<Output> = std::thread::scope(|scope| {
+        let handles: Vec<_> = tail_cmds
+            .iter()
+            .map(|&args| {
+                let w = &w;
+                let env = &env;
+                scope.spawn(move || w.vci(args, env))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    outs.extend(tail_outs);
     for out in &outs {
         assert!(!text(out).contains(SECRET), "{}", text(out));
     }
@@ -1609,30 +1945,47 @@ fn unreachable_libsql_fails_open_and_keeps_its_tokens() {
                     let audit_text = serde_json::to_string(&audit).unwrap();
                     assert!(!audit_text.contains("s3cret"), "{audit_text}");
                     outs.push(out);
-                    for args in [
-                        &["env"][..],
+                    let tail_cmds: &[&[&str]] = &[
+                        &["env"],
                         &["store", "info"],
                         &["store", "info", "--format", "json"],
                         &["fetch"],
                         &["push"],
                         &["prune"],
                         &["prune", "--dry-run"],
-                    ] {
-                        let t = Instant::now();
-                        let out = w.vci(args, &env);
-                        assert!(t.elapsed() < Duration::from_secs(10), "{args:?}");
-                        if args[0] != "env" {
-                            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-                            if replica {
-                                assert!(
-                                    text(&out).contains("cannot sync the replica "),
-                                    "{args:?}: {}",
-                                    text(&out)
-                                );
-                            }
-                        }
-                        outs.push(out);
-                    }
+                    ];
+                    let tail_outs: Vec<Output> = std::thread::scope(|inner| {
+                        let handles: Vec<_> = tail_cmds
+                            .iter()
+                            .map(|&args| {
+                                let w = &w;
+                                let env = &env;
+                                inner.spawn(move || {
+                                    let t = Instant::now();
+                                    let out = w.vci(args, env);
+                                    assert!(t.elapsed() < Duration::from_secs(10), "{args:?}");
+                                    if args[0] != "env" {
+                                        assert_eq!(
+                                            out.status.code(),
+                                            Some(2),
+                                            "{args:?}: {}",
+                                            text(&out)
+                                        );
+                                        if replica {
+                                            assert!(
+                                                text(&out).contains("cannot sync the replica "),
+                                                "{args:?}: {}",
+                                                text(&out)
+                                            );
+                                        }
+                                    }
+                                    out
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    outs.extend(tail_outs);
                     for out in &outs {
                         assert!(!text(out).contains("s3cret"), "{}", text(out));
                     }
@@ -1793,9 +2146,6 @@ fn canned_port(response: Vec<u8>) -> u16 {
 /// 2; nothing panics, remote and replica.
 #[test]
 fn a_libsql_error_page_the_client_cannot_read_fails_open() {
-    let Some(w) = World::new(Backend::git_meta()) else {
-        return;
-    };
     let body: &[u8] = b"<html>Mauvaise passerelle \xe9t\xe9</html>";
     let mut response = format!(
         "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html; charset=iso-8859-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1804,40 +2154,54 @@ fn a_libsql_error_page_the_client_cannot_read_fails_open() {
     .into_bytes();
     response.extend_from_slice(body);
     let url = format!("libsql://127.0.0.1:{}?tls=0", canned_port(response));
-    let key = w.key.to_str().unwrap().to_owned();
-    for replica in [false, true] {
-        let mut env = vec![
-            ("VCI_STORE_URL", url.as_str()),
-            ("VCI_STORE_TOKEN", "tok"),
-            ("VCI_STORE_NAMESPACE", "ns"),
-        ];
-        if replica {
-            env.push(("VCI_STORE_SYNC", "replica"));
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [false, true]
+            .into_iter()
+            .map(|replica| {
+                let url = &url;
+                scope.spawn(move || {
+                    let Some(w) = World::new(Backend::git_meta()) else {
+                        return;
+                    };
+                    let key = w.key.to_str().unwrap().to_owned();
+                    let mut env = vec![
+                        ("VCI_STORE_URL", url.as_str()),
+                        ("VCI_STORE_TOKEN", "tok"),
+                        ("VCI_STORE_NAMESPACE", "ns"),
+                    ];
+                    if replica {
+                        env.push(("VCI_STORE_SYNC", "replica"));
+                    }
+                    let (plan, out) = w.plan(&env);
+                    assert_eq!(plan.run, set(UNITS), "{plan:?}");
+                    let mut outs = vec![out];
+                    let out = w.vci(&["run", "--key", &key], &env);
+                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+                    for u in UNITS {
+                        assert!(
+                            stderr(&out).contains(&format!(
+                                "vci: not attesting {u}: signing or storing failed: "
+                            )),
+                            "{u}: {}",
+                            text(&out)
+                        );
+                    }
+                    outs.push(out);
+                    for args in [&["store", "info"][..], &["prune"]] {
+                        let out = w.vci(args, &env);
+                        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+                        outs.push(out);
+                    }
+                    for out in &outs {
+                        assert!(!text(out).contains("panicked"), "{}", text(out));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        let (plan, out) = w.plan(&env);
-        assert_eq!(plan.run, set(UNITS), "{plan:?}");
-        let mut outs = vec![out];
-        let out = w.vci(&["run", "--key", &key], &env);
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-        for u in UNITS {
-            assert!(
-                stderr(&out).contains(&format!(
-                    "vci: not attesting {u}: signing or storing failed: "
-                )),
-                "{u}: {}",
-                text(&out)
-            );
-        }
-        outs.push(out);
-        for args in [&["store", "info"][..], &["prune"]] {
-            let out = w.vci(args, &env);
-            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-            outs.push(out);
-        }
-        for out in &outs {
-            assert!(!text(out).contains("panicked"), "{}", text(out));
-        }
-    }
+    });
 }
 
 /// A token in `VCI_STORE_URL` under any query key, as a bare key, or in
@@ -1861,29 +2225,48 @@ fn a_libsql_token_anywhere_in_the_settings_is_never_printed() {
         format!("libsql://127.0.0.1:{port}/{TOKEN}?tls=0"),
     ];
     let key = w.key.to_str().unwrap().to_owned();
-    let mut outs = Vec::new();
-    for url in &urls {
-        let env = [
-            ("VCI_STORE_URL", url.as_str()),
-            ("VCI_STORE_NAMESPACE", "s7"),
-        ];
-        for args in [
-            &["store", "info"][..],
-            &["store", "info", "--format", "json"],
-            &["env"],
-        ] {
-            outs.push(w.vci(args, &env));
+    let mut outs: Vec<Output> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for url in &urls {
+            let w = &w;
+            handles.push(scope.spawn(move || {
+                let env = [
+                    ("VCI_STORE_URL", url.as_str()),
+                    ("VCI_STORE_NAMESPACE", "s7"),
+                ];
+                let mut local = Vec::new();
+                for args in [
+                    &["store", "info"][..],
+                    &["store", "info", "--format", "json"],
+                    &["env"],
+                ] {
+                    local.push(w.vci(args, &env));
+                }
+                let (plan, out) = w.plan(&env);
+                assert_eq!(plan.run, set(UNITS), "{plan:?}");
+                local.push(out);
+                local
+            }));
         }
-        let (plan, out) = w.plan(&env);
-        assert_eq!(plan.run, set(UNITS), "{plan:?}");
-        outs.push(out);
-    }
-    // The run, once (the rest is the same selection).
-    let env = [
-        ("VCI_STORE_URL", urls[0].as_str()),
-        ("VCI_STORE_NAMESPACE", "s7"),
-    ];
-    outs.push(w.vci(&["run", "--key", &key], &env));
+        // The run, once (the rest is the same selection).
+        let run_h = {
+            let w = &w;
+            let url0 = &urls[0];
+            let key = &key;
+            scope.spawn(move || {
+                let env = [
+                    ("VCI_STORE_URL", url0.as_str()),
+                    ("VCI_STORE_NAMESPACE", "s7"),
+                ];
+                vec![w.vci(&["run", "--key", key], &env)]
+            })
+        };
+        handles.push(run_h);
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
     // A token under a key `[store.libsql]` does not have.
     let toml = w.read("vci.toml");
     w.put(
@@ -1894,18 +2277,35 @@ fn a_libsql_token_anywhere_in_the_settings_is_never_printed() {
 authtoken = \"{TOKEN}\"\n"
         ),
     );
-    w.commit("a misspelled token key");
-    for env in [
-        &[("VCI_STORE", "libsql")][..],
+    w.commit_tracked("a misspelled token key");
+    let bad_envs: [&[(&str, &str)]; 3] = [
+        &[("VCI_STORE", "libsql")],
         &[("VCI_STORE_URL", urls[0].as_str())],
         &[],
-    ] {
-        for args in [&["run", "--key", &key][..], &["env"], &["store", "info"]] {
-            let out = w.vci(args, env);
-            assert_ne!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
-            outs.push(out);
-        }
-    }
+    ];
+    let bad_outs: Vec<Output> = std::thread::scope(|scope| {
+        let handles: Vec<_> = bad_envs
+            .iter()
+            .map(|&env| {
+                let w = &w;
+                let key = &key;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    for args in [&["run", "--key", key][..], &["env"], &["store", "info"]] {
+                        let out = w.vci(args, env);
+                        assert_ne!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
+                        local.push(out);
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    outs.extend(bad_outs);
     for out in &outs {
         assert!(!text(out).contains("s3cretTokBody"), "{}", text(out));
     }
@@ -1916,54 +2316,63 @@ authtoken = \"{TOKEN}\"\n"
 /// test process.
 #[test]
 fn a_connection_string_in_vci_store_reaches_no_test_and_no_output() {
-    let Some(w) = World::new(Backend::git_meta()) else {
-        return;
-    };
-    let dump = w.base.join("env-dump.txt");
-    w.put("envdump/envdump_test.go", ENVDUMP_TEST);
-    w.commit("envdump");
-    let all = set(&["a", "b", "c", "d", "envdump"]);
-    let key = w.key.to_str().unwrap().to_owned();
-    for (i, value) in [
+    let values = [
         format!("postgres://vci:{SECRET}@127.0.0.1:{}/x", closed_port()),
         format!("host=127.0.0.1 password = '{SECRET} x'"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let env = [("VCI_STORE", value.as_str())];
-        let mut outs = Vec::new();
-        let (plan, out) = w.plan(&env);
-        assert_eq!(plan.run, all, "{plan:?}");
-        outs.push(out);
-        let _ = std::fs::remove_file(&dump);
-        let out = w.vci(&["run", "--key", &key], &env);
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-        outs.push(out);
-        let dumped = std::fs::read_to_string(&dump).expect("the envdump test ran");
-        assert!(
-            !dumped.lines().any(|l| l.starts_with("VCI_STORE=")),
-            "{dumped}"
-        );
-        assert!(!dumped.contains(SECRET), "{dumped}");
-        let (out, audit) = w.ci(&[], &env, &format!("audit-{i}.json"));
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-        let audit_text = serde_json::to_string(&audit).unwrap();
-        assert!(!audit_text.contains(SECRET), "{audit_text}");
-        outs.push(out);
-        for args in [
-            &["store", "info"][..],
-            &["store", "info", "--format", "json"],
-            &["fetch"],
-        ] {
-            let out = w.vci(args, &env);
-            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-            outs.push(out);
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                scope.spawn(move || {
+                    let Some(w) = World::new(Backend::git_meta()) else {
+                        return;
+                    };
+                    let dump = w.base.join("env-dump.txt");
+                    w.put("envdump/envdump_test.go", ENVDUMP_TEST);
+                    w.commit("envdump");
+                    let all = set(&["a", "b", "c", "d", "envdump"]);
+                    let key = w.key.to_str().unwrap().to_owned();
+                    let env = [("VCI_STORE", value.as_str())];
+                    let mut outs = Vec::new();
+                    let (plan, out) = w.plan(&env);
+                    assert_eq!(plan.run, all, "{plan:?}");
+                    outs.push(out);
+                    let _ = std::fs::remove_file(&dump);
+                    let out = w.vci(&["run", "--key", &key], &env);
+                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+                    outs.push(out);
+                    let dumped = std::fs::read_to_string(&dump).expect("the envdump test ran");
+                    assert!(
+                        !dumped.lines().any(|l| l.starts_with("VCI_STORE=")),
+                        "{dumped}"
+                    );
+                    assert!(!dumped.contains(SECRET), "{dumped}");
+                    let (out, audit) = w.ci(&[], &env, &format!("audit-{i}.json"));
+                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+                    let audit_text = serde_json::to_string(&audit).unwrap();
+                    assert!(!audit_text.contains(SECRET), "{audit_text}");
+                    outs.push(out);
+                    for args in [
+                        &["store", "info"][..],
+                        &["store", "info", "--format", "json"],
+                        &["fetch"],
+                    ] {
+                        let out = w.vci(args, &env);
+                        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+                        outs.push(out);
+                    }
+                    for out in &outs {
+                        assert!(!text(out).contains(SECRET), "{}", text(out));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        for out in &outs {
-            assert!(!text(out).contains(SECRET), "{}", text(out));
-        }
-    }
+    });
 }
 
 /// With git-meta selected, a libpq `VCI_STORE_URL` is ignored with a
@@ -1972,47 +2381,56 @@ fn a_connection_string_in_vci_store_reaches_no_test_and_no_output() {
 /// log.
 #[test]
 fn a_password_git_meta_ignores_is_never_printed() {
-    let Some(w) = World::new(Backend::git_meta()) else {
-        return;
-    };
-    let key = w.key.to_str().unwrap().to_owned();
-    for (i, url) in [
+    let urls = [
         "host=db.example password = Gm3taLeakQ",
         "host=db.example password='Gm3taLeakQ x'",
         "postgress://u:Gm3ta/LeakQ@db.example/x",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let env = [("VCI_STORE_URL", *url)];
-        let mut outs = Vec::new();
-        let (plan, out) = w.plan(&env);
-        assert!(
-            plan.warnings
-                .iter()
-                .any(|m| m.contains("is ignored by the git-meta store")),
-            "{plan:?}"
-        );
-        outs.push(out);
-        let out = w.vci(&["run", "--key", &key], &env);
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-        outs.push(out);
-        let (out, audit) = w.ci(&[], &env, &format!("audit-{i}.json"));
-        let audit_text = serde_json::to_string(&audit).unwrap();
-        assert!(!audit_text.contains("Gm3ta"), "{audit_text}");
-        assert!(!audit_text.contains("LeakQ"), "{audit_text}");
-        outs.push(out);
-        for args in [
-            &["store", "info"][..],
-            &["store", "info", "--format", "json"],
-        ] {
-            outs.push(w.vci(args, &env));
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = urls
+            .into_iter()
+            .enumerate()
+            .map(|(i, url)| {
+                scope.spawn(move || {
+                    let Some(w) = World::new(Backend::git_meta()) else {
+                        return;
+                    };
+                    let key = w.key.to_str().unwrap().to_owned();
+                    let env = [("VCI_STORE_URL", url)];
+                    let mut outs = Vec::new();
+                    let (plan, out) = w.plan(&env);
+                    assert!(
+                        plan.warnings
+                            .iter()
+                            .any(|m| m.contains("is ignored by the git-meta store")),
+                        "{plan:?}"
+                    );
+                    outs.push(out);
+                    let out = w.vci(&["run", "--key", &key], &env);
+                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+                    outs.push(out);
+                    let (out, audit) = w.ci(&[], &env, &format!("audit-{i}.json"));
+                    let audit_text = serde_json::to_string(&audit).unwrap();
+                    assert!(!audit_text.contains("Gm3ta"), "{audit_text}");
+                    assert!(!audit_text.contains("LeakQ"), "{audit_text}");
+                    outs.push(out);
+                    for args in [
+                        &["store", "info"][..],
+                        &["store", "info", "--format", "json"],
+                    ] {
+                        outs.push(w.vci(args, &env));
+                    }
+                    for out in &outs {
+                        assert!(!text(out).contains("Gm3ta"), "{}", text(out));
+                        assert!(!text(out).contains("LeakQ"), "{}", text(out));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        for out in &outs {
-            assert!(!text(out).contains("Gm3ta"), "{}", text(out));
-            assert!(!text(out).contains("LeakQ"), "{}", text(out));
-        }
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2151,10 +2569,15 @@ fn nothing_configured_is_git_meta_and_pushes() {
 /// `sqld` of the test's own (the block holds for the whole server).
 #[test]
 fn a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code() {
-    let Some(w) = World::new(Backend::git_meta()) else {
+    let (tmpl_ok, started) = std::thread::scope(|s| {
+        let sqld = s.spawn(libsql_kit::start_sqld_with_admin);
+        let ok = fixture_template().is_some();
+        (ok, sqld.join().unwrap())
+    });
+    if !tmpl_ok {
         return;
-    };
-    let (server, admin) = match libsql_kit::start_sqld_with_admin() {
+    }
+    let (server, admin) = match started {
         Ok(s) => s,
         Err(why) => {
             eprintln!("SKIPPED: no sqld to block writes on: {why}");
@@ -2162,52 +2585,72 @@ fn a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code() {
         }
     };
     let url = server.url();
-    let key = w.key.to_str().unwrap().to_owned();
-    let env = [
-        ("VCI_STORE", "libsql"),
-        ("VCI_STORE_URL", url.as_str()),
-        ("VCI_STORE_NAMESPACE", "quota"),
-    ];
-    let out = w.vci(&["run", "--key", &key], &env);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    assert_eq!(
-        attested_keys(&out, "libsql").len(),
-        UNITS.len(),
-        "{}",
-        text(&out)
-    );
+    let tmpl = attested_template();
+    let s = vci_store_libsql::LibsqlStore::open(
+        &libsql_kit::selection(
+            vci_store::select::LibsqlMode::Remote,
+            Some(url.as_str()),
+            None,
+            Some("quota"),
+            None,
+        ),
+        &libsql_kit::cx(),
+    )
+    .expect("open admin sqld store for seed");
+    seed_store_from_template(&s, tmpl);
+    drop(s);
     libsql_kit::set_config(
         admin,
         &serde_json::json!({"block_writes": true, "block_reason": "storage quota exceeded"}),
     )
     .unwrap();
-    for (i, replica) in [false, true].into_iter().enumerate() {
-        w.touch("a/a.go", &format!("blocked {i}"));
-        w.touch("b/b.go", &format!("blocked {i}"));
-        w.commit(&format!("blocked {i}"));
-        let mut env = env.to_vec();
-        if replica {
-            env.push(("VCI_STORE_SYNC", "replica"));
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [false, true]
+            .into_iter()
+            .enumerate()
+            .map(|(i, replica)| {
+                let url = &url;
+                scope.spawn(move || {
+                    let Some(w) = World::new(Backend::git_meta()) else {
+                        return;
+                    };
+                    let key = w.key.to_str().unwrap().to_owned();
+                    w.touch("a/a.go", &format!("blocked {i}"));
+                    w.touch("b/b.go", &format!("blocked {i}"));
+                    w.commit_tracked(&format!("blocked {i}"));
+                    let mut env = vec![
+                        ("VCI_STORE", "libsql"),
+                        ("VCI_STORE_URL", url.as_str()),
+                        ("VCI_STORE_NAMESPACE", "quota"),
+                    ];
+                    if replica {
+                        env.push(("VCI_STORE_SYNC", "replica"));
+                    }
+                    let out = w.vci(&["run", "--key", &key], &env);
+                    let all = text(&out);
+                    assert_eq!(out.status.code(), Some(0), "the tests' exit code: {all}");
+                    for u in UNITS {
+                        assert!(
+                            stderr(&out).contains(&format!(
+                                "vci: not attesting {u}: signing or storing failed: "
+                            )),
+                            "{u}: {all}"
+                        );
+                    }
+                    assert!(all.contains("storage quota exceeded"), "{all}");
+                    assert!(!all.contains("problem(s)"), "{all}");
+                    assert!(!stderr(&out).contains("vci: attested "), "{all}");
+                    // Reads go on: the units left alone still skip.
+                    let (plan, _) = w.plan(&env);
+                    assert_eq!(plan.skip, set(&["c", "d"]), "{plan:?}");
+                    assert_eq!(plan.run, set(&["a", "b"]), "{plan:?}");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        let out = w.vci(&["run", "--key", &key], &env);
-        let all = text(&out);
-        assert_eq!(out.status.code(), Some(0), "the tests' exit code: {all}");
-        for u in UNITS {
-            assert!(
-                stderr(&out).contains(&format!(
-                    "vci: not attesting {u}: signing or storing failed: "
-                )),
-                "{u}: {all}"
-            );
-        }
-        assert!(all.contains("storage quota exceeded"), "{all}");
-        assert!(!all.contains("problem(s)"), "{all}");
-        assert!(!stderr(&out).contains("vci: attested "), "{all}");
-        // Reads go on: the units left alone still skip.
-        let (plan, _) = w.plan(&env);
-        assert_eq!(plan.skip, set(&["c", "d"]), "{plan:?}");
-        assert_eq!(plan.run, set(&["a", "b"]), "{plan:?}");
-    }
+    });
     drop(server);
 }
 
@@ -2830,8 +3273,9 @@ fn sqlite_store_upgrade_begins_and_finishes() {
         "{}",
         text(&out)
     );
-    assert_eq!(w.info()["schemaVersion"], 2);
-    assert_eq!(w.info()["count"], 1);
+    let info = w.info();
+    assert_eq!(info["schemaVersion"], 2);
+    assert_eq!(info["count"], 1);
     let out = w.vci(&["store", "upgrade", "--finish"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(
@@ -2875,7 +3319,7 @@ fn sqlite_prunes_format_3_records_by_columns_confirmed_by_the_statement() {
     let Some(w) = World::new(Backend::sqlite()) else {
         return;
     };
-    attest_all(&w);
+    seed_attested(&w);
     let file = w.work.join(".git/vci-store.sqlite");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3038,8 +3482,7 @@ fn sqlite_prune_reads_a_format_1_value_under_a_frames_columns_before_counting_ma
     let Some(w) = World::new(Backend::sqlite()) else {
         return;
     };
-    let out = attest_all(&w);
-    let keys = attested_keys(&out, "sqlite");
+    let keys = seed_attested(&w);
     let file = w.work.join(".git/vci-store.sqlite");
     let out = w.run_env(&["a"], &[("VCI_STORE_RECORD_FORMAT", "1")]);
     let a_key = attested_keys(&out, "sqlite")["a"].clone();
@@ -3118,7 +3561,7 @@ fn sqlite_prune_keep_orders_a_unit_by_the_signed_issue_time_not_by_the_key_hint(
     let Some(w) = World::new(Backend::sqlite()) else {
         return;
     };
-    attest_all(&w);
+    seed_attested(&w);
     let file = w.work.join(".git/vci-store.sqlite");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3255,8 +3698,9 @@ fn postgres_store_upgrade_begins_and_finishes() {
         "{}",
         text(&out)
     );
-    assert_eq!(w.info()["schemaVersion"], 2);
-    assert_eq!(w.info()["count"], 1);
+    let info = w.info();
+    assert_eq!(info["schemaVersion"], 2);
+    assert_eq!(info["count"], 1);
     let out = w.vci(&["store", "upgrade", "--finish"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(
