@@ -238,7 +238,7 @@ PY
 }
 
 run_store_cli_cred_lpt() {
-  local json err_log bucket_dir out_libsql out_select_heavy out_select_rest out_cred_top out_cred_mid out_cred_rest
+  local json err_log bucket_dir out_libsql out_select_heavy out_select_rest out_cred_top out_cred_rest
   json=$(mktemp)
   err_log=$(mktemp)
   bucket_dir=$(mktemp -d)
@@ -246,9 +246,8 @@ run_store_cli_cred_lpt() {
   out_select_heavy=$(mktemp)
   out_select_rest=$(mktemp)
   out_cred_top=$(mktemp)
-  out_cred_mid=$(mktemp)
   out_cred_rest=$(mktemp)
-  trap 'rm -rf "$bucket_dir" "$json" "$err_log" "$out_libsql" "$out_select_heavy" "$out_select_rest" "$out_cred_top" "$out_cred_mid" "$out_cred_rest"' EXIT
+  trap 'rm -rf "$bucket_dir" "$json" "$err_log" "$out_libsql" "$out_select_heavy" "$out_select_rest" "$out_cred_top" "$out_cred_rest"' EXIT
 
   local target_dir=${CARGO_TARGET_DIR:-target}
   local prebuilt_libsql="$target_dir/debug/.vci-ci-cred-libsql"
@@ -341,10 +340,6 @@ cred_top_set = {
     "the_token_command_supplies_the_token_and_nothing_else_sees_it",
     "an_environment_token_is_never_sent_to_a_url_from_vci_toml",
     "a_token_command_that_fails_fails_open_pipeline",
-}
-cred_mid_set = {
-    "a_token_command_that_fails_fails_open_exit_nonzero",
-    "a_token_command_that_fails_fails_open_two_lines",
     "a_token_command_that_fails_fails_open_wrapper",
 }
 
@@ -352,7 +347,6 @@ buckets = {
     "select_heavy": [],
     "select_rest": [],
     "cred_top": [],
-    "cred_mid": [],
     "cred_rest": [],
 }
 
@@ -365,13 +359,11 @@ for name in select_expected:
 for name in cred_expected:
     if name in cred_top_set:
         buckets["cred_top"].append(name)
-    elif name in cred_mid_set:
-        buckets["cred_mid"].append(name)
     else:
         buckets["cred_rest"].append(name)
 
 sel_assigned = buckets["select_heavy"] + buckets["select_rest"]
-cred_assigned = buckets["cred_top"] + buckets["cred_mid"] + buckets["cred_rest"]
+cred_assigned = buckets["cred_top"] + buckets["cred_rest"]
 if len(sel_assigned) != len(select_expected) or len(set(sel_assigned)) != len(select_expected):
     sys.exit("ci-cargo-test: store_select LPT partition mismatch")
 if len(cred_assigned) != len(cred_expected) or len(set(cred_assigned)) != len(cred_expected):
@@ -383,14 +375,13 @@ for key, items in buckets.items():
             f.write(item + "\n")
 PY
 
-  local select_heavy select_rest cred_top cred_mid cred_rest
+  local select_heavy select_rest cred_top cred_rest
   mapfile -t select_heavy < "$bucket_dir/select_heavy"
   mapfile -t select_rest < "$bucket_dir/select_rest"
   mapfile -t cred_top < "$bucket_dir/cred_top"
-  mapfile -t cred_mid < "$bucket_dir/cred_mid"
   mapfile -t cred_rest < "$bucket_dir/cred_rest"
 
-  local pid_libsql="" pid_select_heavy="" pid_select_rest="" pid_cred_top="" pid_cred_mid="" pid_cred_rest=""
+  local pid_libsql="" pid_select_heavy="" pid_select_rest="" pid_cred_top="" pid_cred_rest=""
   "$libsql_bin" tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture >"$out_libsql" 2>&1 &
   pid_libsql=$!
 
@@ -402,24 +393,23 @@ PY
     pid_select_heavy=$!
   fi
 
+  # Run store_credential in two balanced OS processes (instead of three) so we
+  # avoid a third OnceLock sqld + FixtureTemplate startup while still launching
+  # the alphabetically-last heavy tests at t=0 and work-stealing across the
+  # remaining nine tests without nice-2 starvation.
   if [ "${#cred_top[@]}" -gt 0 ]; then
-    "$cred_bin" --exact "${cred_top[@]}" --test-threads=4 >"$out_cred_top" 2>&1 &
+    "$cred_bin" --exact "${cred_top[@]}" --test-threads=5 >"$out_cred_top" 2>&1 &
     pid_cred_top=$!
   fi
 
-  if [ "${#cred_mid[@]}" -gt 0 ]; then
-    nice -n 1 "$cred_bin" --exact "${cred_mid[@]}" --test-threads=3 >"$out_cred_mid" 2>&1 &
-    pid_cred_mid=$!
-  fi
-
   if [ "${#select_rest[@]}" -gt 0 ]; then
-    nice -n 2 "$select_bin" --exact "${select_rest[@]}" --test-threads=3 >"$out_select_rest" 2>&1 &
+    nice -n 1 "$select_bin" --exact "${select_rest[@]}" --test-threads=3 >"$out_select_rest" 2>&1 &
     pid_select_rest=$!
   fi
 
-  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-4}
+  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-5}
   if [ "${#cred_rest[@]}" -gt 0 ]; then
-    nice -n 2 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
+    nice -n 1 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
     pid_cred_rest=$!
   fi
 
@@ -429,7 +419,6 @@ PY
     "$pid_select_heavy:$out_select_heavy" \
     "$pid_select_rest:$out_select_rest" \
     "$pid_cred_top:$out_cred_top" \
-    "$pid_cred_mid:$out_cred_mid" \
     "$pid_cred_rest:$out_cred_rest"; do
     p=${pair%%:*}
     f=${pair#*:}
