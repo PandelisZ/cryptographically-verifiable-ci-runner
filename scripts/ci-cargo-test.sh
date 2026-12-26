@@ -334,14 +334,17 @@ cred_expected = list_tests(cred_bin)
 
 # Run store_select in one OS process so its OnceLock attested repo template is
 # built once across all 8 tests (a_local_file_url... sorts first so it starts
-# at t=0). Split the 14 store_credential tests into 3 priority tests
-# (an_environment_token + the_token_command_supplies + 2s hang) and 11
-# uniform tests (a_plan + 10 fail_open, 2 exact waves of 5 at nice 0) so
-# overlapped actions/cache/save@v4 (nice 0) is never starved.
+# at t=0). Balance the 14 store_credential tests 5 vs 9: cred_top runs the 2
+# heavy tests + 2s hang + 2 fail_open (--test-threads=5, 4 CPU-active at
+# nice -2) while cred_rest runs a_plan + 8 fail_open (--test-threads=4, 2 exact
+# waves of 4 at nice 0) so all three shards finish together around ~10s without
+# starving overlapped actions/cache/save@v4 (nice 0).
 cred_top_set = {
     "a_token_command_that_hangs_is_stopped_and_fails_open",
     "the_token_command_supplies_the_token_and_nothing_else_sees_it",
     "an_environment_token_is_never_sent_to_a_url_from_vci_toml",
+    "a_token_command_that_fails_fails_open_pipeline",
+    "a_token_command_that_fails_fails_open_wrapper",
 }
 
 buckets = {
@@ -378,14 +381,11 @@ PY
   "$libsql_bin" tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture >"$out_libsql" 2>&1 &
   pid_libsql=$!
 
-  # Launch the 2 heaviest store_credential tests (+ 2s hang sleep) at t=0 with
-  # a mild -4 priority lead (only 2 CPU-active threads) so they never tail while
-  # leaving cores at nice 0 for cred_rest, store_select, and overlapped cache save.
+  # Launch the 2 heaviest store_credential tests (+ 2s hang sleep + 2 fail_open)
+  # at t=0 with parent nice -2 (only 4 CPU-active threads) so all 5 start at
+  # t=0 while cred_rest, store_select, and overlapped cache save share nice 0.
   if [ "${#cred_top[@]}" -gt 0 ]; then
-    (
-      sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true
-      exec "$cred_bin" --exact "${cred_top[@]}" --test-threads=3
-    ) >"$out_cred_top" 2>&1 &
+    "$cred_bin" --exact "${cred_top[@]}" --test-threads=5 >"$out_cred_top" 2>&1 &
     pid_cred_top=$!
   fi
 
@@ -396,7 +396,7 @@ PY
     pid_select=$!
   fi
 
-  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-5}
+  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-4}
   if [ "${#cred_rest[@]}" -gt 0 ]; then
     nice -n 2 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
     pid_cred_rest=$!
