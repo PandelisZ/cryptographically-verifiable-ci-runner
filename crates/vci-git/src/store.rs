@@ -189,6 +189,19 @@ impl GitMetaStore {
         drop(old);
     }
 
+    fn hydration_needs_reader_refresh(
+        out: &Result<Hydration, GitError>,
+        epoch_before: u64,
+    ) -> bool {
+        if crate::meta::store_mutation_epoch() != epoch_before {
+            return true;
+        }
+        match out {
+            Ok(h) => h.fetched > 0 || h.resolved > 0 || h.error.is_some(),
+            Err(_) => true,
+        }
+    }
+
     /// Return a cached `gix` ODB handle backed by a single shared
     /// `Arc<gix::odb::Store>`, opening it once per store lifecycle (and
     /// reopening after [`Self::refresh_readers`]).
@@ -1769,6 +1782,7 @@ impl AttestationStore for GitMetaStore {
     /// of object ids (`AttestStore::hydrate_*`); then the reader pool is
     /// emptied.
     fn prefetch(&self, what: Prefetch<'_>) -> Result<Hydration, StoreError> {
+        let epoch_before = crate::meta::store_mutation_epoch();
         let st = self.attest_store();
         let out = match what {
             Prefetch::Units {
@@ -1817,23 +1831,31 @@ impl AttestationStore for GitMetaStore {
             }
             _ => Ok(Hydration::default()),
         };
-        self.refresh_readers();
+        if Self::hydration_needs_reader_refresh(&out, epoch_before) {
+            self.refresh_readers();
+        }
         Ok(out?)
     }
 
     fn prefetch_ahead(&self) -> Result<Hydration, StoreError> {
-        let out = self.attest_store().prefetch_ahead()?;
-        self.refresh_readers();
-        Ok(out)
+        let epoch_before = crate::meta::store_mutation_epoch();
+        let out = self.attest_store().prefetch_ahead();
+        if Self::hydration_needs_reader_refresh(&out, epoch_before) {
+            self.refresh_readers();
+        }
+        Ok(out?)
     }
 
     fn prefetch_ahead_notifying(
         &self,
         started: &(dyn Fn() + Sync),
     ) -> Result<Hydration, StoreError> {
-        let out = self.attest_store().prefetch_ahead_notifying(started)?;
-        self.refresh_readers();
-        Ok(out)
+        let epoch_before = crate::meta::store_mutation_epoch();
+        let out = self.attest_store().prefetch_ahead_notifying(started);
+        if Self::hydration_needs_reader_refresh(&out, epoch_before) {
+            self.refresh_readers();
+        }
+        Ok(out?)
     }
 
     fn begin_prefetch_advertisement(&self) {
@@ -1847,7 +1869,11 @@ impl AttestationStore for GitMetaStore {
     }
 
     fn passing_on(&self, tree16: &str) -> BTreeMap<String, String> {
-        self.attest_store().passing_on(tree16)
+        if let Some(hit) = self.attest_store().passing_on_memo_file(tree16) {
+            return hit;
+        }
+        self.with_reader(|r| Ok(r.passing_on_db(tree16)))
+            .unwrap_or_default()
     }
 
     fn remember_passing(&self, tree16: &str, items: &[(String, String)]) {
