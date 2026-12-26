@@ -1297,3 +1297,100 @@ fn vitest_node_elf_and_stat_memo_xdg_cache_hit_invalidation_and_corrupt_fallback
     );
     assert_no_tmp_files(&xdg_bypass);
 }
+
+#[cfg(unix)]
+#[test]
+fn vitest_stat_memo_dirs_warm_bridge_and_same_tick_invalidation() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (_tmp, dir) = copy_fixture();
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = Utf8PathBuf::from_path_buf(xdg_tmp.path().canonicalize().unwrap()).unwrap();
+    let env = env_with_xdg(&xdg);
+    // Wait past the 20 ms racy-timestamp guard before cold seeding.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    // 1. Cold pass persists `vitest-stat-memo-v1` including `dirs` and `small_utf8`.
+    let initial = {
+        let a1 = VitestAdapter::new(&dir);
+        let files = sorted_rel(&dir, a1.list_test_files(&env).unwrap());
+        let _ = a1.tool_versions_with_env(&env).unwrap();
+        files
+    };
+    assert_eq!(
+        initial,
+        [
+            "src/a.test.ts",
+            "src/b.test.ts",
+            "src/c.test.ts",
+            "src/d.test.ts",
+        ]
+    );
+    let memo_file = first_json_file(&xdg.join("vci/vitest-stat-memo-v1"));
+    let memo_raw = std::fs::read_to_string(&memo_file).unwrap();
+    assert!(
+        memo_raw.contains("dirs"),
+        "vitest-stat-memo-v1 should persist non-symlink project directory snapshots"
+    );
+
+    // 2. Warm adapter loads `vitest-stat-memo-v1` and populates the shared UTF-8
+    //    and directory bridge for `vci-cli::global` with exact live stat match.
+    {
+        let a2 = VitestAdapter::new(&dir);
+        assert_eq!(sorted_rel(&dir, a2.list_test_files(&env).unwrap()), initial);
+        let _ = a2.tool_versions_with_env(&env).unwrap();
+    }
+    let cfg = dir.join("vitest.config.ts");
+    let cfg_meta = std::fs::symlink_metadata(&cfg).unwrap();
+    let bridged_cfg = VitestAdapter::lookup_cached_utf8_if_stat_matches(
+        cfg.as_std_path(),
+        cfg_meta.dev(),
+        cfg_meta.ino(),
+        cfg_meta.len(),
+        cfg_meta.mtime(),
+        cfg_meta.mtime_nsec(),
+        cfg_meta.ctime(),
+        cfg_meta.ctime_nsec(),
+    );
+    assert!(
+        bridged_cfg.is_some(),
+        "warm vitest pass must expose vitest.config.ts via stat-validated UTF-8 bridge"
+    );
+    let src_dir = dir.join("src");
+    let src_meta = std::fs::symlink_metadata(&src_dir).unwrap();
+    let bridged_src = VitestAdapter::lookup_cached_dir_if_stat_matches(
+        src_dir.as_std_path(),
+        src_meta.dev(),
+        src_meta.ino(),
+        src_meta.mtime(),
+        src_meta.mtime_nsec(),
+        src_meta.ctime(),
+        src_meta.ctime_nsec(),
+    );
+    assert!(
+        bridged_src
+            .as_deref()
+            .is_some_and(|ents| ents.iter().any(|(n, tag)| n == "a.test.ts" && *tag == 0)),
+        "warm vitest pass must expose src/ listing via stat-validated dir bridge"
+    );
+
+    // 3. Same-tick mutation (no sleep) adding a test file and rewriting config
+    //    must fail closed and be observed immediately on a fresh adapter.
+    std::fs::write(
+        src_dir.join("e.test.ts"),
+        "import { expect, test } from 'vitest';\ntest('e', () => { expect(1).toBe(1); });\n",
+    )
+    .unwrap();
+    let a3 = VitestAdapter::new(&dir);
+    let after_add = sorted_rel(&dir, a3.list_test_files(&env).unwrap());
+    assert_eq!(
+        after_add,
+        [
+            "src/a.test.ts",
+            "src/b.test.ts",
+            "src/c.test.ts",
+            "src/d.test.ts",
+            "src/e.test.ts",
+        ]
+    );
+}

@@ -313,6 +313,10 @@ impl<'a> Collector<'a> {
         {
             return exists;
         }
+        #[cfg(unix)]
+        {
+            self.obs_cacheable = false;
+        }
         abs.exists()
     }
 
@@ -327,6 +331,10 @@ impl<'a> Collector<'a> {
                 Some(dir_stat_cache::EntryKind::Directory) | None => return false,
                 Some(dir_stat_cache::EntryKind::Other) => {}
             }
+        }
+        #[cfg(unix)]
+        {
+            self.obs_cacheable = false;
         }
         #[cfg(not(unix))]
         let _ = load_parent;
@@ -344,6 +352,10 @@ impl<'a> Collector<'a> {
                 Some(dir_stat_cache::EntryKind::RegularFile) | None => return false,
                 Some(dir_stat_cache::EntryKind::Other) => {}
             }
+        }
+        #[cfg(unix)]
+        {
+            self.obs_cacheable = false;
         }
         abs.is_dir()
     }
@@ -395,10 +407,18 @@ impl<'a> Collector<'a> {
         Ok(())
     }
 
-    fn read_tsconfig_extends(&self, file: &Utf8Path) -> Result<Arc<[String]>> {
+    fn read_tsconfig_extends(&mut self, file: &Utf8Path) -> Result<Arc<[String]>> {
         #[cfg(unix)]
         {
-            dir_stat_cache::read_tsconfig_extends(file, self.dir_cache.now_sec())
+            let (exts, dep) =
+                dir_stat_cache::read_tsconfig_extends_with_dep(file, self.dir_cache.now_sec())?;
+            if let Some(fp) = dep {
+                self.direct_file_deps
+                    .push((file.as_std_path().to_path_buf(), fp));
+            } else {
+                self.obs_cacheable = false;
+            }
+            Ok(exts)
         }
         #[cfg(not(unix))]
         {
@@ -407,10 +427,20 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn read_config_relative_literals(&self, file: &Utf8Path) -> Option<Arc<[String]>> {
+    fn read_config_relative_literals(&mut self, file: &Utf8Path) -> Option<Arc<[String]>> {
         #[cfg(unix)]
         {
-            dir_stat_cache::read_relative_literals(file.as_std_path(), self.dir_cache.now_sec())
+            let (lits, dep) = dir_stat_cache::read_relative_literals_with_dep(
+                file.as_std_path(),
+                self.dir_cache.now_sec(),
+            )?;
+            if let Some(fp) = dep {
+                self.direct_file_deps
+                    .push((file.as_std_path().to_path_buf(), fp));
+            } else {
+                self.obs_cacheable = false;
+            }
+            Some(lits)
         }
         #[cfg(not(unix))]
         {
@@ -428,6 +458,12 @@ impl<'a> Collector<'a> {
         let dir = file.parent().context("tsconfig without parent")?;
         for e in exts.iter() {
             if !(e.starts_with("./") || e.starts_with("../") || e.starts_with('/')) {
+                #[cfg(unix)]
+                {
+                    // Package `extends` probes `node_modules/` symlinks outside
+                    // the cached dir set; fail closed for observation caching.
+                    self.obs_cacheable = false;
+                }
                 // A package. Installed packages are covered by the lockfile, but
                 // a workspace package (a node_modules symlink back into the
                 // repository) is repository content: follow it.
@@ -850,6 +886,7 @@ mod dir_stat_cache {
     pub(super) struct DirFingerprint {
         dev: u64,
         ino: u64,
+        nlink: u64,
         mtime_sec: i64,
         mtime_nsec: i64,
         ctime_sec: i64,
@@ -861,6 +898,7 @@ mod dir_stat_cache {
             Self {
                 dev: m.dev(),
                 ino: m.ino(),
+                nlink: m.nlink(),
                 mtime_sec: m.mtime(),
                 mtime_nsec: m.mtime_nsec(),
                 ctime_sec: m.ctime(),
@@ -1040,30 +1078,65 @@ mod dir_stat_cache {
         SF.get_or_init(Singleflight::new)
     }
 
-    fn read_file_to_string_with_meta(file: &Path) -> std::io::Result<(std::fs::Metadata, String)> {
+    pub(super) fn read_file_to_string_with_meta(
+        file: &Path,
+    ) -> std::io::Result<(std::fs::Metadata, String)> {
         let mut f = std::fs::File::open(file)?;
         let meta = f.metadata()?;
-        let mut text = String::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        f.read_to_string(&mut text)?;
+        let cap = usize::try_from(meta.len()).unwrap_or(0).saturating_add(1);
+        let mut buf = vec![0u8; cap.max(1)];
+        let mut filled = 0usize;
+        loop {
+            if filled == buf.len() {
+                let next = buf.len().saturating_mul(2).max(4096);
+                buf.resize(next, 0);
+            }
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        buf.truncate(filled);
+        let text = String::from_utf8(buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         Ok((meta, text))
     }
 
-    /// Return the parsed `relative_literals` of `file`, caching regular-file
-    /// results keyed on live `(dev, ino, len, mtime, ctime)` with racy-window
-    /// bypass and singleflight coalescing so parallel units skip redundant
-    /// opens/reads of shared configs (e.g. `vitest.config.ts`).
+    #[cfg(test)]
     pub(super) fn read_relative_literals(file: &Path, now_sec: i64) -> Option<Arc<[String]>> {
-        let meta = std::fs::metadata(file).ok()?;
+        read_relative_literals_with_dep(file, now_sec).map(|(lits, _)| lits)
+    }
+
+    /// Return the parsed `relative_literals` of `file` and (when `file` is a
+    /// non-symlink, non-racy regular file) its `FileFingerprint` for
+    /// observation-cache dependency tracking. Checks the `VitestAdapter`
+    /// stat-validated UTF-8 bridge before opening `file` so shared configs
+    /// (e.g. `vitest.config.ts`) are never re-opened within a run.
+    pub(super) fn read_relative_literals_with_dep(
+        file: &Path,
+        now_sec: i64,
+    ) -> Option<(Arc<[String]>, Option<FileFingerprint>)> {
+        let lmeta = std::fs::symlink_metadata(file).ok()?;
+        let is_symlink = lmeta.file_type().is_symlink();
+        let meta = if is_symlink {
+            std::fs::metadata(file).ok()?
+        } else {
+            lmeta
+        };
         if !meta.file_type().is_file() {
             if let Ok(mut g) = config_refs_cache().write() {
                 g.remove(file);
             }
-            return std::fs::read_to_string(file)
+            let lits = std::fs::read_to_string(file)
                 .ok()
-                .map(|t| Arc::from(super::relative_literals(&t)));
+                .map(|t| Arc::from(super::relative_literals(&t)))?;
+            return Some((lits, None));
         }
         let fp = FileFingerprint::from_meta(&meta);
         let racy = fp.is_racy(now_sec);
+        let dep = (!is_symlink && !racy).then_some(fp);
         let lookup = || {
             config_refs_cache().read().ok().and_then(|g| {
                 g.get(file)
@@ -1071,8 +1144,31 @@ mod dir_stat_cache {
                     .map(|(_, v)| Arc::clone(v))
             })
         };
-        if !racy && let Some(hit) = lookup() {
-            return Some(hit);
+        if !racy {
+            if let Some(hit) = lookup() {
+                return Some((hit, dep));
+            }
+            if !is_symlink
+                && let Some(text) = vci_adapter::VitestAdapter::lookup_cached_utf8_if_stat_matches(
+                    file,
+                    fp.dev,
+                    fp.ino,
+                    fp.len,
+                    fp.mtime_sec,
+                    fp.mtime_nsec,
+                    fp.ctime_sec,
+                    fp.ctime_nsec,
+                )
+            {
+                let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
+                if let Ok(mut g) = config_refs_cache().write() {
+                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(file) {
+                        g.clear();
+                    }
+                    g.insert(file.to_path_buf(), (fp, Arc::clone(&lits)));
+                }
+                return Some((lits, dep));
+            }
         }
 
         let load_and_store = || {
@@ -1092,81 +1188,123 @@ mod dir_stat_cache {
             Some(lits)
         };
 
-        if !racy {
+        let lits = if !racy {
             config_refs_sf().run_or_wait((file.to_path_buf(), fp), lookup, load_and_store)
         } else {
             load_and_store()
-        }
+        }?;
+        Some((lits, dep))
     }
 
-    /// Return the parsed `extends` list of a `tsconfig.json`, caching valid
-    /// regular-file results keyed on live `(dev, ino, len, mtime, ctime)` with
-    /// racy-window bypass and singleflight coalescing. Parse or I/O errors are
-    /// never cached.
+    #[cfg(test)]
     pub(super) fn read_tsconfig_extends(file: &Utf8Path, now_sec: i64) -> Result<Arc<[String]>> {
+        read_tsconfig_extends_with_dep(file, now_sec).map(|(exts, _)| exts)
+    }
+
+    /// Return the parsed `extends` list of a `tsconfig.json` and (when `file`
+    /// is a non-symlink, non-racy regular file) its `FileFingerprint` for
+    /// observation-cache dependency tracking. Parse or I/O errors are never
+    /// cached.
+    pub(super) fn read_tsconfig_extends_with_dep(
+        file: &Utf8Path,
+        now_sec: i64,
+    ) -> Result<(Arc<[String]>, Option<FileFingerprint>)> {
         let std_path = file.as_std_path();
-        if let Ok(meta) = std::fs::metadata(std_path) {
-            if meta.file_type().is_file() {
-                let fp = FileFingerprint::from_meta(&meta);
-                let racy = fp.is_racy(now_sec);
-                let lookup = || {
-                    tsconfig_cache().read().ok().and_then(|g| {
-                        g.get(std_path)
-                            .filter(|(cfp, _)| *cfp == fp)
-                            .map(|(_, v)| Arc::clone(v))
-                    })
-                };
-                if !racy && let Some(hit) = lookup() {
-                    return Ok(hit);
-                }
-                if !racy {
-                    let mut load_err: Option<anyhow::Error> = None;
-                    let res =
-                        tsconfig_sf().run_or_wait((std_path.to_path_buf(), fp), lookup, || {
-                            let loaded = (|| -> Result<Arc<[String]>> {
-                                let (open_meta, text) = read_file_to_string_with_meta(std_path)
-                                    .with_context(|| format!("reading {file}"))?;
-                                let exts: Arc<[String]> =
-                                    Arc::from(super::parse_tsconfig_extends(file, &text)?);
-                                let open_fp = FileFingerprint::from_meta(&open_meta);
-                                if let Ok(mut g) = tsconfig_cache().write() {
-                                    if open_meta.file_type().is_file()
-                                        && open_fp == fp
-                                        && !open_fp.is_racy(now_sec)
-                                    {
-                                        if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(std_path)
+        if let Ok(lmeta) = std::fs::symlink_metadata(std_path) {
+            let is_symlink = lmeta.file_type().is_symlink();
+            let meta_res = if is_symlink {
+                std::fs::metadata(std_path)
+            } else {
+                Ok(lmeta)
+            };
+            if let Ok(meta) = meta_res {
+                if meta.file_type().is_file() {
+                    let fp = FileFingerprint::from_meta(&meta);
+                    let racy = fp.is_racy(now_sec);
+                    let dep = (!is_symlink && !racy).then_some(fp);
+                    let lookup = || {
+                        tsconfig_cache().read().ok().and_then(|g| {
+                            g.get(std_path)
+                                .filter(|(cfp, _)| *cfp == fp)
+                                .map(|(_, v)| Arc::clone(v))
+                        })
+                    };
+                    if !racy {
+                        if let Some(hit) = lookup() {
+                            return Ok((hit, dep));
+                        }
+                        if !is_symlink
+                            && let Some(text) =
+                                vci_adapter::VitestAdapter::lookup_cached_utf8_if_stat_matches(
+                                    std_path,
+                                    fp.dev,
+                                    fp.ino,
+                                    fp.len,
+                                    fp.mtime_sec,
+                                    fp.mtime_nsec,
+                                    fp.ctime_sec,
+                                    fp.ctime_nsec,
+                                )
+                        {
+                            let exts: Arc<[String]> =
+                                Arc::from(super::parse_tsconfig_extends(file, &text)?);
+                            if let Ok(mut g) = tsconfig_cache().write() {
+                                if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(std_path) {
+                                    g.clear();
+                                }
+                                g.insert(std_path.to_path_buf(), (fp, Arc::clone(&exts)));
+                            }
+                            return Ok((exts, dep));
+                        }
+                        let mut load_err: Option<anyhow::Error> = None;
+                        let res =
+                            tsconfig_sf().run_or_wait((std_path.to_path_buf(), fp), lookup, || {
+                                let loaded = (|| -> Result<Arc<[String]>> {
+                                    let (open_meta, text) = read_file_to_string_with_meta(std_path)
+                                        .with_context(|| format!("reading {file}"))?;
+                                    let exts: Arc<[String]> =
+                                        Arc::from(super::parse_tsconfig_extends(file, &text)?);
+                                    let open_fp = FileFingerprint::from_meta(&open_meta);
+                                    if let Ok(mut g) = tsconfig_cache().write() {
+                                        if open_meta.file_type().is_file()
+                                            && open_fp == fp
+                                            && !open_fp.is_racy(now_sec)
                                         {
-                                            g.clear();
+                                            if g.len() >= MAX_CACHE_ENTRIES
+                                                && !g.contains_key(std_path)
+                                            {
+                                                g.clear();
+                                            }
+                                            g.insert(
+                                                std_path.to_path_buf(),
+                                                (open_fp, Arc::clone(&exts)),
+                                            );
+                                        } else {
+                                            g.remove(std_path);
                                         }
-                                        g.insert(
-                                            std_path.to_path_buf(),
-                                            (open_fp, Arc::clone(&exts)),
-                                        );
-                                    } else {
-                                        g.remove(std_path);
+                                    }
+                                    Ok(exts)
+                                })();
+                                match loaded {
+                                    Ok(exts) => Some(exts),
+                                    Err(e) => {
+                                        load_err = Some(e);
+                                        None
                                     }
                                 }
-                                Ok(exts)
-                            })();
-                            match loaded {
-                                Ok(exts) => Some(exts),
-                                Err(e) => {
-                                    load_err = Some(e);
-                                    None
-                                }
-                            }
-                        });
-                    if let Some(exts) = res {
-                        return Ok(exts);
-                    }
-                    if let Some(e) = load_err {
-                        return Err(e);
-                    }
-                    // Waiter observed a leader error; re-read directly to return exact error.
-                } else {
-                    if let Ok(mut g) = tsconfig_cache().write() {
+                            });
+                        if let Some(exts) = res {
+                            return Ok((exts, dep));
+                        }
+                        if let Some(e) = load_err {
+                            return Err(e);
+                        }
+                        // Waiter observed a leader error; re-read directly to return exact error.
+                    } else if let Ok(mut g) = tsconfig_cache().write() {
                         g.remove(std_path);
                     }
+                } else if let Ok(mut g) = tsconfig_cache().write() {
+                    g.remove(std_path);
                 }
             } else if let Ok(mut g) = tsconfig_cache().write() {
                 g.remove(std_path);
@@ -1175,7 +1313,7 @@ mod dir_stat_cache {
             g.remove(std_path);
         }
         let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
-        Ok(Arc::from(super::parse_tsconfig_extends(file, &text)?))
+        Ok((Arc::from(super::parse_tsconfig_extends(file, &text)?), None))
     }
 
     /// Return a live-stat-validated directory listing of `dir` when `dir` is a
@@ -1208,8 +1346,37 @@ mod dir_stat_cache {
                     .map(|(_, entries)| Arc::clone(entries))
             })
         };
-        if !racy && let Some(hit) = lookup() {
-            return Some((fp, false, hit));
+        if !racy {
+            if let Some(hit) = lookup() {
+                return Some((fp, false, hit));
+            }
+            if let Some(entries) = vci_adapter::VitestAdapter::lookup_cached_dir_if_stat_matches(
+                dir,
+                fp.dev,
+                fp.ino,
+                fp.mtime_sec,
+                fp.mtime_nsec,
+                fp.ctime_sec,
+                fp.ctime_nsec,
+            ) {
+                let mut map = HashMap::with_capacity(entries.len());
+                for (name, tag) in entries.iter() {
+                    let kind = match tag {
+                        0 => EntryKind::RegularFile,
+                        1 => EntryKind::Directory,
+                        _ => EntryKind::Other,
+                    };
+                    map.insert(OsString::from(name), kind);
+                }
+                let snap = Arc::new(map);
+                if let Ok(mut g) = cache().write() {
+                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(dir) {
+                        g.clear();
+                    }
+                    g.insert(dir.to_path_buf(), (fp, Arc::clone(&snap)));
+                }
+                return Some((fp, false, snap));
+            }
         }
         if racy && skip_racy_read_dir {
             if let Ok(mut g) = cache().write() {
@@ -1313,13 +1480,24 @@ mod dir_stat_cache {
             project_dir: Utf8PathBuf,
             pkg_dir: Utf8PathBuf,
         },
+        VitestBase {
+            repo_root: Utf8PathBuf,
+            project_dir: Utf8PathBuf,
+            test_dir: Utf8PathBuf,
+            config_candidates: Vec<Utf8PathBuf>,
+        },
     }
 
     #[derive(Clone)]
-    struct CachedObservations {
+    pub(super) struct CachedObservations {
         dirs: Vec<(PathBuf, DirFingerprint)>,
         files: Vec<(PathBuf, FileFingerprint)>,
-        obs: Arc<[(RepoPath, Observation)]>,
+        pub(super) obs: Arc<[(RepoPath, Observation)]>,
+        /// For `ObsCacheKey::VitestBase`: true when `test_dir` already had a
+        /// `__snapshots__` entry (or could not be proved absent) so per-test
+        /// snapshot candidates must be checked live rather than synthesized as
+        /// `Observation::Probe`.
+        pub(super) test_dir_has_snapshots_entry: bool,
     }
 
     fn observations_cache() -> &'static RwLock<HashMap<ObsCacheKey, CachedObservations>> {
@@ -1327,10 +1505,10 @@ mod dir_stat_cache {
         CACHE.get_or_init(|| RwLock::new(HashMap::new()))
     }
 
-    pub(super) fn lookup_observations(
+    pub(super) fn lookup_observations_entry(
         key: &ObsCacheKey,
         now_sec: i64,
-    ) -> Option<Vec<(RepoPath, Observation)>> {
+    ) -> Option<CachedObservations> {
         let entry = observations_cache()
             .read()
             .ok()
@@ -1377,28 +1555,29 @@ mod dir_stat_cache {
                 return None;
             }
         }
-        Some(entry.obs.to_vec())
+        Some(entry)
     }
 
-    pub(super) fn store_observations(
+    pub(super) fn store_observations_entry(
         key: ObsCacheKey,
         dirs: Vec<(PathBuf, DirFingerprint)>,
         files: Vec<(PathBuf, FileFingerprint)>,
         obs: &[(RepoPath, Observation)],
-    ) {
+        test_dir_has_snapshots_entry: bool,
+    ) -> CachedObservations {
+        let entry = CachedObservations {
+            dirs,
+            files,
+            obs: Arc::from(obs),
+            test_dir_has_snapshots_entry,
+        };
         if let Ok(mut g) = observations_cache().write() {
             if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(&key) {
                 g.clear();
             }
-            g.insert(
-                key,
-                CachedObservations {
-                    dirs,
-                    files,
-                    obs: Arc::from(obs),
-                },
-            );
+            g.insert(key, entry.clone());
         }
+        entry
     }
 
     type LocalDirEntry = (DirFingerprint, bool, DirSnapshot);
@@ -1665,18 +1844,19 @@ fn node_test_observations(
     Ok(())
 }
 
-/// Global observations for a Vitest test file: `package.json`, lockfiles,
-/// `pnpm-workspace.yaml` and `.npmrc` from the project dir up to the repo root;
-/// runner config candidates and their relative references; the `tsconfig.json`
-/// chain from the test's directory up to the repo root; and the test's
-/// snapshot file.
-fn vitest_observations(
+/// Global observations for a Vitest test file excluding per-test snapshots:
+/// `package.json`, lockfiles, `pnpm-workspace.yaml` and `.npmrc` from the
+/// project dir up to the repo root; runner config candidates and their relative
+/// references; and the `tsconfig.json` chain from `test_dir` up to the repo
+/// root. Returns `true` when `test_dir` has (or might have) a `__snapshots__`
+/// entry so snapshot candidates must be checked live.
+fn vitest_base_observations(
     c: &mut Collector,
     repo_root: &Utf8Path,
-    adapter: &dyn Adapter,
-    test_abs: &Utf8Path,
-) -> Result<()> {
-    let project_dir = adapter.project_dir();
+    project_dir: &Utf8Path,
+    config_candidates: &[Utf8PathBuf],
+    test_dir: Option<&Utf8Path>,
+) -> Result<bool> {
     // Package metadata and lockfiles from the project dir up to the repo root.
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
@@ -1688,15 +1868,14 @@ fn vitest_observations(
     }
 
     // Runner config candidates and what they reference.
-    for p in adapter.config_candidates() {
-        if c.observe_under_or_if_parent_cached(project_dir, &p, Some(|_| false))? {
-            c.config_refs(&p, 0)?;
+    for p in config_candidates {
+        if c.observe_under_or_if_parent_cached(project_dir, p, Some(|_| false))? {
+            c.config_refs(p, 0)?;
         }
     }
 
     // tsconfig.json from the test's directory up to the repo root, with
     // relative `extends` chains.
-    let test_dir = test_abs.parent();
     let mut dir = test_dir;
     while let Some(d) = dir {
         let ts = d.join("tsconfig.json");
@@ -1714,6 +1893,37 @@ fn vitest_observations(
         dir = d.parent();
     }
 
+    #[cfg(unix)]
+    if let Some(td) = test_dir {
+        return match c.dir_cache.entry_kind(td.as_std_path(), "__snapshots__") {
+            Some(None) => Ok(false),
+            Some(Some(_)) => Ok(true),
+            None => {
+                c.obs_cacheable = false;
+                Ok(true)
+            }
+        };
+    }
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn vitest_observations(
+    c: &mut Collector,
+    repo_root: &Utf8Path,
+    adapter: &dyn Adapter,
+    test_abs: &Utf8Path,
+) -> Result<()> {
+    let config_candidates = adapter.config_candidates();
+    let test_dir = test_abs.parent();
+    vitest_base_observations(
+        c,
+        repo_root,
+        adapter.project_dir(),
+        &config_candidates,
+        test_dir,
+    )?;
+
     let allow_snapshots_subdir: fn(&str) -> bool = |seg| seg == "__snapshots__";
     for s in adapter.snapshot_candidates(test_abs) {
         if let Some(td) = test_dir {
@@ -1723,6 +1933,68 @@ fn vitest_observations(
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn insert_sorted_obs(out: &mut Vec<(RepoPath, Observation)>, rp: RepoPath, obs: Observation) {
+    match out.binary_search_by(|(existing, _)| existing.cmp(&rp)) {
+        Ok(idx) => out[idx].1 = obs,
+        Err(idx) => out.insert(idx, (rp, obs)),
+    }
+}
+
+#[cfg(unix)]
+fn finalize_vitest_snapshots(
+    repo_root: &Utf8Path,
+    adapter: &dyn Adapter,
+    test_abs: &Utf8Path,
+    test_dir: Option<&Utf8Path>,
+    mut out: Vec<(RepoPath, Observation)>,
+    test_dir_has_snapshots_entry: bool,
+    now_sec: i64,
+) -> Result<Vec<(RepoPath, Observation)>> {
+    let candidates = adapter.snapshot_candidates(test_abs);
+    if candidates.is_empty() {
+        return Ok(out);
+    }
+    if !test_dir_has_snapshots_entry && let Some(td) = test_dir {
+        let mut fallback: Option<Collector<'_>> = None;
+        for s in candidates {
+            let under_snapshots = s
+                .strip_prefix(td)
+                .ok()
+                .and_then(|rel| rel.as_str().split('/').next())
+                == Some("__snapshots__");
+            if under_snapshots {
+                let rp = RepoPath::from_abs(repo_root, &s)
+                    .with_context(|| format!("global input {s} is outside the repository"))?;
+                insert_sorted_obs(&mut out, rp, Observation::Probe);
+            } else {
+                let c = fallback.get_or_insert_with(|| Collector::new_at(repo_root, now_sec));
+                c.observe(&s)?;
+            }
+        }
+        if let Some(c) = fallback {
+            for (rp, obs) in c.out {
+                insert_sorted_obs(&mut out, rp, obs);
+            }
+        }
+        return Ok(out);
+    }
+
+    let allow_snapshots_subdir: fn(&str) -> bool = |seg| seg == "__snapshots__";
+    let mut c = Collector::new_at(repo_root, now_sec);
+    for s in candidates {
+        if let Some(td) = test_dir {
+            c.observe_under_or_if_parent_cached(td, &s, Some(allow_snapshots_subdir))?;
+        } else {
+            c.observe(&s)?;
+        }
+    }
+    for (rp, obs) in c.out {
+        insert_sorted_obs(&mut out, rp, obs);
+    }
+    Ok(out)
 }
 
 /// Global observations for the test file at `test_abs`.
@@ -1780,12 +2052,24 @@ fn observations_at(
     now_sec: i64,
 ) -> Result<Vec<(RepoPath, Observation)>> {
     let project_dir = adapter.project_dir();
+    let test_dir = test_abs.parent();
     let rails_candidates = if adapter.name() == "rails" {
         Some(adapter.config_candidates_for(test_abs))
     } else {
         None
     };
+    let vitest_config_candidates = if adapter.name() == "vitest" {
+        Some(adapter.config_candidates())
+    } else {
+        None
+    };
     let cache_key = match adapter.name() {
+        "vitest" => test_dir.map(|td| dir_stat_cache::ObsCacheKey::VitestBase {
+            repo_root: repo_root.to_owned(),
+            project_dir: project_dir.to_owned(),
+            test_dir: td.to_owned(),
+            config_candidates: vitest_config_candidates.clone().unwrap_or_default(),
+        }),
         "rails" => rails_candidates
             .as_ref()
             .map(|cands| dir_stat_cache::ObsCacheKey::Rails {
@@ -1799,7 +2083,7 @@ fn observations_at(
         }),
         "pytest" => test_abs
             .starts_with(project_dir)
-            .then(|| test_abs.parent())
+            .then_some(test_dir)
             .flatten()
             .map(|td| dir_stat_cache::ObsCacheKey::Pytest {
                 repo_root: repo_root.to_owned(),
@@ -1818,45 +2102,75 @@ fn observations_at(
         _ => None,
     };
 
+    let finalize = |out: Vec<(RepoPath, Observation)>, has_snapshots: bool| {
+        if adapter.name() == "vitest" {
+            finalize_vitest_snapshots(
+                repo_root,
+                adapter,
+                test_abs,
+                test_dir,
+                out,
+                has_snapshots,
+                now_sec,
+            )
+        } else {
+            Ok(out)
+        }
+    };
+
     if let Some(ref key) = cache_key
-        && let Some(hit) = dir_stat_cache::lookup_observations(key, now_sec)
+        && let Some(hit) = dir_stat_cache::lookup_observations_entry(key, now_sec)
     {
-        return Ok(hit);
+        return finalize(hit.obs.to_vec(), hit.test_dir_has_snapshots_entry);
     }
 
-    let mut c = Collector::new_at(repo_root, now_sec);
-    // vci.toml is not a file input since 2.7.0: what of it a test runs
-    // under is recorded as the `vci:config` external (ctx::CONFIG_EXTERNAL).
-    match adapter.name() {
-        "vitest" => {
-            vitest_observations(&mut c, repo_root, adapter, test_abs)?;
+    let compute_uncached = || -> Result<(Collector<'_>, bool)> {
+        let mut c = Collector::new_at(repo_root, now_sec);
+        let mut test_dir_has_snapshots_entry = true;
+        // vci.toml is not a file input since 2.7.0: what of it a test runs
+        // under is recorded as the `vci:config` external (ctx::CONFIG_EXTERNAL).
+        match adapter.name() {
+            "vitest" => {
+                let cands = vitest_config_candidates.as_deref().unwrap_or(&[]);
+                test_dir_has_snapshots_entry =
+                    vitest_base_observations(&mut c, repo_root, project_dir, cands, test_dir)?;
+            }
+            "node-test" => {
+                node_test_observations(&mut c, repo_root, adapter, test_abs)?;
+            }
+            "pytest" => {
+                pytest_observations(&mut c, repo_root, project_dir, test_abs)?;
+            }
+            "go" => {
+                go_observations(&mut c, repo_root, project_dir)?;
+            }
+            "cargo" => {
+                cargo_observations(&mut c, repo_root, project_dir, test_abs)?;
+            }
+            "rails" => {
+                let cands = rails_candidates.as_deref().unwrap_or(&[]);
+                rails_observations(&mut c, repo_root, project_dir, cands)?;
+            }
+            other => bail!("no global input rules for adapter {other:?}"),
         }
-        "node-test" => {
-            node_test_observations(&mut c, repo_root, adapter, test_abs)?;
-        }
-        "pytest" => {
-            pytest_observations(&mut c, repo_root, project_dir, test_abs)?;
-        }
-        "go" => {
-            go_observations(&mut c, repo_root, project_dir)?;
-        }
-        "cargo" => {
-            cargo_observations(&mut c, repo_root, project_dir, test_abs)?;
-        }
-        "rails" => {
-            let cands = rails_candidates.as_deref().unwrap_or(&[]);
-            rails_observations(&mut c, repo_root, project_dir, cands)?;
-        }
-        other => bail!("no global input rules for adapter {other:?}"),
-    }
+        Ok((c, test_dir_has_snapshots_entry))
+    };
+
+    let (c, has_snapshots) = compute_uncached()?;
     let out: Vec<(RepoPath, Observation)> = c.out.into_iter().collect();
     if let Some(key) = cache_key
         && c.obs_cacheable
         && let Some(dirs) = c.dir_cache.all_non_racy_dir_fps()
     {
-        dir_stat_cache::store_observations(key, dirs, c.direct_file_deps, &out);
+        dir_stat_cache::store_observations_entry(
+            key,
+            dirs,
+            c.direct_file_deps,
+            &out,
+            has_snapshots,
+        );
     }
-    Ok(out)
+    finalize(out, has_snapshots)
 }
 
 #[cfg(test)]
@@ -2814,5 +3128,133 @@ mod tests {
             Some(&Observation::Read)
         );
         assert!(!dir_stat_cache::is_observations_cached(&rails_key));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vitest_observations_cache_singleflight_and_fail_closed() {
+        let (_t, root) = tmp_repo();
+        let app = root.join("vitest-app");
+        write(&root, "vitest-app/package.json", r#"{"name":"demo"}"#);
+        write(
+            &root,
+            "vitest-app/vitest.config.ts",
+            "import { defineConfig } from 'vitest/config';\nexport default defineConfig({});\n",
+        );
+        write(&root, "vitest-app/src/a.test.ts", "export {};\n");
+        write(&root, "vitest-app/src/b.test.ts", "export {};\n");
+        write(&root, "vitest-app/src/c.test.ts", "export {};\n");
+        write(&root, "vitest-app/src/d.test.ts", "export {};\n");
+
+        // Verify sized single-buffer `read_file_to_string_with_meta` across empty,
+        // small, and > 64 KiB inputs.
+        for (name, content) in [
+            ("empty.txt", String::new()),
+            ("small.txt", "hello vitest\n".to_owned()),
+            ("large.txt", "0123456789abcdef\n".repeat(6000)),
+        ] {
+            let p = root.join(name);
+            std::fs::write(&p, &content).unwrap();
+            let (meta, got) =
+                dir_stat_cache::read_file_to_string_with_meta(p.as_std_path()).unwrap();
+            assert_eq!(meta.len() as usize, content.len());
+            assert_eq!(got, content);
+        }
+
+        let adapter = vci_adapter::VitestAdapter::new(&app);
+        let test_a = app.join("src/a.test.ts");
+        let test_b = app.join("src/b.test.ts");
+        let test_c = app.join("src/c.test.ts");
+        let test_d = app.join("src/d.test.ts");
+        let future_now = dir_stat_cache::now_unix_secs().saturating_add(3600);
+
+        let key = dir_stat_cache::ObsCacheKey::VitestBase {
+            repo_root: root.clone(),
+            project_dir: adapter.project_dir().to_owned(),
+            test_dir: app.join("src"),
+            config_candidates: adapter.config_candidates(),
+        };
+
+        // Parallel cold calls across 4 units in the same directory stay
+        // race-free, populate `ObsCacheKey::VitestBase`, and produce exact
+        // per-unit snapshot probes.
+        let results: Vec<Vec<(RepoPath, Observation)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = [&test_a, &test_b, &test_c, &test_d]
+                .into_iter()
+                .map(|t| s.spawn(|| observations_at(&root, &adapter, t, future_now).unwrap()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(dir_stat_cache::is_observations_cached(&key));
+        for (idx, snap) in [
+            "vitest-app/src/__snapshots__/a.test.ts.snap",
+            "vitest-app/src/__snapshots__/b.test.ts.snap",
+            "vitest-app/src/__snapshots__/c.test.ts.snap",
+            "vitest-app/src/__snapshots__/d.test.ts.snap",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(find(&results[idx], snap), Some(&Observation::Probe));
+            assert_eq!(
+                find(&results[idx], "vitest-app/vitest.config.ts"),
+                Some(&Observation::Read)
+            );
+            // Output must stay strictly sorted by `RepoPath` (matching `BTreeMap` order).
+            assert!(results[idx].windows(2).all(|w| w[0].0 < w[1].0));
+        }
+
+        // Creating a snapshot file immediately invalidates `VitestBase` (both
+        // under live `observations()` and under `future_now` via `nlink`) and
+        // flips only that test's snapshot from `Probe` to `Read`.
+        write(
+            &root,
+            "vitest-app/src/__snapshots__/b.test.ts.snap",
+            "// s\n",
+        );
+        let b_after = observations_at(&root, &adapter, &test_b, future_now).unwrap();
+        let a_after = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(
+            find(&b_after, "vitest-app/src/__snapshots__/b.test.ts.snap"),
+            Some(&Observation::Read)
+        );
+        assert_eq!(
+            find(&a_after, "vitest-app/src/__snapshots__/a.test.ts.snap"),
+            Some(&Observation::Probe)
+        );
+
+        // Same-tick config mutation (live `observations()`) must fail closed and
+        // immediately observe newly referenced `./setup`.
+        write(&root, "vitest-app/setup.ts", "export {};\n");
+        write(
+            &root,
+            "vitest-app/vitest.config.ts",
+            "export default { test: { setupFiles: ['./setup'] } };\n",
+        );
+        let a_mut = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(
+            find(&a_mut, "vitest-app/setup.ts"),
+            Some(&Observation::Read)
+        );
+        assert!(!dir_stat_cache::is_observations_cached(&key));
+
+        // Replacing `vitest.config.ts` with a symlink must fail closed (never cache).
+        let target_cfg = root.join("external_vitest_cfg.ts");
+        std::fs::write(
+            &target_cfg,
+            "export default { test: { setupFiles: ['./setup'] } };\n",
+        )
+        .unwrap();
+        std::fs::remove_file(app.join("vitest.config.ts")).unwrap();
+        std::os::unix::fs::symlink(&target_cfg, app.join("vitest.config.ts")).unwrap();
+        let a_sym = observations_at(&root, &adapter, &test_a, future_now).unwrap();
+        assert_eq!(
+            find(&a_sym, "vitest-app/setup.ts"),
+            Some(&Observation::Read)
+        );
+        assert!(
+            !dir_stat_cache::is_observations_cached(&key),
+            "symlinked vitest.config.ts must not cache VitestBase observations"
+        );
     }
 }
