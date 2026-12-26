@@ -48,6 +48,7 @@ const RAILS_SQLITE3_DSO_CACHE_BUCKET: &str = "rails-sqlite3-dso-v1";
 const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v2";
 const RAILS_FAST_BUNDLE_CACHE_BUCKET: &str = "rails-fast-bundle-v2";
 const RAILS_INODE_SHA256_CACHE_BUCKET: &str = "rails-so-sha256-v1";
+pub(crate) const RAILS_PROBE_SCRIPT_CACHE_BUCKET: &str = "rails-probe-script-v1";
 /// Minimum regular-file byte size eligible for the XDG inode->SHA-256 cache.
 /// Small files (`.rb`, `.gemspec`) are faster to read and hash directly than
 /// to look up in a separate cache file; large native `.so` extensions
@@ -613,14 +614,63 @@ out = {
 $stdout.puts "VCI-DP-OK #{dp_json(out)}"
 "##;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeScriptMeta {
+    pub size: u64,
+    pub blake3: String,
+    pub collector_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProbeScriptCacheEntry {
+    written_at_sec: i64,
+    canonical_path: String,
+    stat: StatFingerprint,
+    blake3: String,
+    collector_version: Option<String>,
+}
+
+pub(crate) struct PendingProbeScriptCache {
+    cache_dirs: Vec<Utf8PathBuf>,
+    cache_key: String,
+    canonical_path: String,
+    stat: StatFingerprint,
+    blake3: String,
+    collector_version: Option<String>,
+}
+
+impl PendingProbeScriptCache {
+    pub(crate) fn write(self) {
+        self.write_at(current_unix_secs());
+    }
+
+    fn write_at(self, written_at_sec: i64) {
+        if self.cache_dirs.is_empty() {
+            return;
+        }
+        if self.stat.ino == 0 || is_stat_racy(&self.stat, written_at_sec) {
+            return;
+        }
+        let entry = ProbeScriptCacheEntry {
+            written_at_sec,
+            canonical_path: self.canonical_path,
+            stat: self.stat,
+            blake3: self.blake3,
+            collector_version: self.collector_version,
+        };
+        write_checked_cache(&self.cache_dirs, &self.cache_key, &entry);
+    }
+}
+
 pub(crate) struct PreparedDirectInputs {
     pub ruby_bin: NativeBinaryIdentity,
     pub gemfile_bytes: Vec<u8>,
     pub lockfile_bytes: Arc<Vec<u8>>,
     pub db_yml_bytes: Option<Vec<u8>>,
-    pub loaded_bytes: Arc<Vec<u8>>,
-    /// Pre-parsed collector version from `loaded_bytes` (populated by
-    /// `read_probe_file_cached_with_version` to avoid rescanning `vci_probe.rb`).
+    pub loaded_bytes: Option<Arc<Vec<u8>>>,
+    /// Pre-parsed collector version from `vci_probe.rb` (populated from
+    /// `read_probe_script_meta_cached` or `read_probe_file_cached_with_version`
+    /// to avoid reading or rescanning `vci_probe.rb` on native-ELF plans).
     pub collector_version: Option<String>,
     /// Preloaded optional `.ruby-version` (`None` = not preloaded, `Some(None)` = confirmed absent).
     pub ruby_version_bytes: Option<Option<Vec<u8>>>,
@@ -840,7 +890,10 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     let collector_version = match preloaded {
         Some(pre) => match pre.collector_version.as_ref() {
             Some(v) => v.clone(),
-            None => parse_probe_collector_version(std::str::from_utf8(&pre.loaded_bytes).ok()?)?,
+            None => match pre.loaded_bytes.as_ref() {
+                Some(bytes) => parse_probe_collector_version(std::str::from_utf8(bytes).ok()?)?,
+                None => read_probe_collector_version(input.loaded.as_std_path())?,
+            },
         },
         None => read_probe_collector_version(input.loaded.as_std_path())?,
     };
@@ -1446,6 +1499,255 @@ pub(crate) fn read_probe_file_cached_with_version(
         guard.done = true;
     }
     Some((arc, ver))
+}
+
+fn probe_script_cache_key(path: &Path) -> String {
+    let key_input = format!("vci-rails-probe-script-v1\0{}", path.to_string_lossy());
+    vci_core::blake3_hex(key_input.as_bytes())
+}
+
+/// Stat-validated XDG + in-process singleflight lookup for `vci_probe.rb`'s
+/// `(size, blake3, collector_version)`. Native-ELF plans only need those
+/// fields (never the raw ~30 KiB Ruby source), so a warm XDG cache hit skips
+/// opening and reading `vci_probe.rb` entirely while still invalidating
+/// fail-closed on any mtime/ctime/size/inode/mode change or racy write.
+///
+/// On a cold XDG miss, returns `Some(PendingProbeScriptCache)` to the singleflight
+/// owner so the caller can persist it in an existing background write thread
+/// with zero foreground write overhead.
+pub(crate) fn read_probe_script_meta_cached(
+    path: &Path,
+    existing_xdg_dirs: &[Utf8PathBuf],
+    write_xdg_dirs: &[Utf8PathBuf],
+) -> Option<(ProbeScriptMeta, Option<PendingProbeScriptCache>)> {
+    read_probe_script_meta_cached_at(path, existing_xdg_dirs, write_xdg_dirs, current_unix_secs())
+}
+
+fn read_probe_script_meta_cached_at(
+    path: &Path,
+    existing_xdg_dirs: &[Utf8PathBuf],
+    write_xdg_dirs: &[Utf8PathBuf],
+    now: i64,
+) -> Option<(ProbeScriptMeta, Option<PendingProbeScriptCache>)> {
+    enum MetaFlight {
+        InFlight,
+        Ready(StatFingerprint, ProbeScriptMeta, Vec<Utf8PathBuf>),
+        Failed,
+    }
+    type MetaSlot = Arc<(Mutex<MetaFlight>, Condvar)>;
+    type MetaCacheMap = Mutex<HashMap<PathBuf, MetaSlot>>;
+    static PROBE_SCRIPT_META_CACHE: OnceLock<MetaCacheMap> = OnceLock::new();
+
+    struct MetaFlightGuard {
+        slot: MetaSlot,
+        done: bool,
+    }
+    impl Drop for MetaFlightGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let (lock, cv) = &*self.slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, MetaFlight::InFlight) {
+                    *st = MetaFlight::Failed;
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+
+    let read_from_xdg =
+        |cur_stat: &StatFingerprint, now: i64| -> Option<(String, String, ProbeScriptMeta)> {
+            if existing_xdg_dirs.is_empty() || cur_stat.ino == 0 || is_stat_racy(cur_stat, now) {
+                return None;
+            }
+            let path_str = path.to_string_lossy().into_owned();
+            let cache_key = probe_script_cache_key(path);
+            let entry: ProbeScriptCacheEntry = read_checked_cache(existing_xdg_dirs, &cache_key)?;
+            if entry.canonical_path != path_str
+                || entry.stat != *cur_stat
+                || is_stat_racy(&entry.stat, entry.written_at_sec)
+            {
+                return None;
+            }
+            let meta = ProbeScriptMeta {
+                size: entry.stat.size,
+                blake3: entry.blake3,
+                collector_version: entry.collector_version,
+            };
+            Some((path_str, cache_key, meta))
+        };
+
+    let read_from_disk =
+        |now: i64| -> Option<(
+            StatFingerprint,
+            ProbeScriptMeta,
+            Option<PendingProbeScriptCache>,
+        )> {
+            let (st, bytes) = read_regular_file_with_stat(path)?;
+            let blake3 = vci_core::blake3_hex(&bytes);
+            let collector_version = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(parse_probe_collector_version);
+            let meta = ProbeScriptMeta {
+                size: bytes.len() as u64,
+                blake3: blake3.clone(),
+                collector_version: collector_version.clone(),
+            };
+            let pending = (!write_xdg_dirs.is_empty() && st.ino != 0 && !is_stat_racy(&st, now))
+                .then(|| PendingProbeScriptCache {
+                    cache_dirs: write_xdg_dirs.to_vec(),
+                    cache_key: probe_script_cache_key(path),
+                    canonical_path: path.to_string_lossy().into_owned(),
+                    stat: st.clone(),
+                    blake3,
+                    collector_version,
+                });
+            Some((st, meta, pending))
+        };
+
+    let (slot, is_owner, cached_ready) = {
+        let mut map = PROBE_SCRIPT_META_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 16 && !map.contains_key(path) {
+            map.clear();
+        }
+        match map.get(path) {
+            Some(existing) => {
+                let (lock, _) = &**existing;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                match &*st {
+                    MetaFlight::Ready(cst, meta, scheduled_dirs) => (
+                        Arc::clone(existing),
+                        false,
+                        Some((cst.clone(), meta.clone(), scheduled_dirs.clone())),
+                    ),
+                    MetaFlight::InFlight => (Arc::clone(existing), false, None),
+                    MetaFlight::Failed => {
+                        *st = MetaFlight::InFlight;
+                        (Arc::clone(existing), true, None)
+                    }
+                }
+            }
+            None => {
+                let fresh = Arc::new((Mutex::new(MetaFlight::InFlight), Condvar::new()));
+                map.insert(path.to_path_buf(), Arc::clone(&fresh));
+                (fresh, true, None)
+            }
+        }
+    };
+
+    if let Some((cached_st, meta, scheduled_dirs)) = cached_ready {
+        let cur_stat = stat_fingerprint(path)?;
+        if !is_stat_racy(&cached_st, now) && cur_stat == cached_st {
+            let missing_write_dirs: Vec<Utf8PathBuf> = write_xdg_dirs
+                .iter()
+                .filter(|d| !scheduled_dirs.contains(*d))
+                .cloned()
+                .collect();
+            let pending = (!missing_write_dirs.is_empty()
+                && cur_stat.ino != 0
+                && !is_stat_racy(&cur_stat, now)
+                && read_from_xdg(&cur_stat, now).is_none())
+            .then(|| {
+                let (lock, _) = &*slot;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let MetaFlight::Ready(ref st_cur, _, ref mut dirs) = *state
+                    && *st_cur == cur_stat
+                {
+                    for d in &missing_write_dirs {
+                        if !dirs.contains(d) {
+                            dirs.push(d.clone());
+                        }
+                    }
+                }
+                PendingProbeScriptCache {
+                    cache_dirs: missing_write_dirs,
+                    cache_key: probe_script_cache_key(path),
+                    canonical_path: path.to_string_lossy().into_owned(),
+                    stat: cur_stat,
+                    blake3: meta.blake3.clone(),
+                    collector_version: meta.collector_version.clone(),
+                }
+            });
+            return Some((meta, pending));
+        }
+        if let Some((_, _, xdg_meta)) = read_from_xdg(&cur_stat, now) {
+            let (lock, cv) = &*slot;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *state = MetaFlight::Ready(cur_stat, xdg_meta.clone(), existing_xdg_dirs.to_vec());
+            cv.notify_all();
+            return Some((xdg_meta, None));
+        }
+        let (st, fresh_meta, pending) = read_from_disk(now)?;
+        let (lock, cv) = &*slot;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_stat_racy(&st, now) {
+            let dirs = if pending.is_some() {
+                write_xdg_dirs.to_vec()
+            } else {
+                Vec::new()
+            };
+            *state = MetaFlight::Ready(st, fresh_meta.clone(), dirs);
+        } else {
+            *state = MetaFlight::Failed;
+        }
+        cv.notify_all();
+        return Some((fresh_meta, pending));
+    }
+
+    if !is_owner {
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*st, MetaFlight::InFlight) {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let MetaFlight::Ready(_, meta, _) = &*st {
+            return Some((meta.clone(), None));
+        }
+        drop(st);
+        let cur_stat = stat_fingerprint(path)?;
+        if let Some((_, _, xdg_meta)) = read_from_xdg(&cur_stat, now) {
+            return Some((xdg_meta, None));
+        }
+        let (_, meta, pending) = read_from_disk(now)?;
+        return Some((meta, pending));
+    }
+
+    let mut guard = MetaFlightGuard {
+        slot: Arc::clone(&slot),
+        done: false,
+    };
+    if !existing_xdg_dirs.is_empty() {
+        let cur_stat = stat_fingerprint(path)?;
+        if let Some((_, _, xdg_meta)) = read_from_xdg(&cur_stat, now) {
+            let (lock, cv) = &*slot;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *state = MetaFlight::Ready(cur_stat, xdg_meta.clone(), existing_xdg_dirs.to_vec());
+            cv.notify_all();
+            guard.done = true;
+            return Some((xdg_meta, None));
+        }
+    }
+    let (st, meta, pending) = read_from_disk(now)?;
+    {
+        let (lock, cv) = &*slot;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_stat_racy(&st, now) {
+            let dirs = if pending.is_some() {
+                write_xdg_dirs.to_vec()
+            } else {
+                Vec::new()
+            };
+            *state = MetaFlight::Ready(st, meta.clone(), dirs);
+        } else {
+            *state = MetaFlight::Failed;
+        }
+        cv.notify_all();
+        guard.done = true;
+    }
+    Some((meta, pending))
 }
 
 #[cfg(test)]
@@ -4514,13 +4816,17 @@ fn canonicalize_open_file(original: &Path, file: &std::fs::File) -> Option<PathB
 }
 
 #[cfg(target_os = "linux")]
+const ELF_FADV_RANDOM_MIN_BYTES: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
 fn advise_elf_random(file: &std::fs::File, file_len: usize) {
     use std::os::unix::io::AsRawFd as _;
     // Disables Linux sequential/context readahead on sparse ELF seeks so
     // non-contiguous `pread64` reads fault only the pages actually inspected.
-    // Tiny DSOs (`<= 16 KiB`, e.g. glibc 2.34+ `libdl`/`libpthread` stubs)
-    // already fit within 4 pages and never trigger multi-page readahead.
-    if file_len > 16_384 {
+    // Small DSOs (`<= 64 KiB`) skip the `fadvise64` syscall overhead while
+    // keeping `POSIX_FADV_RANDOM` active on `encdb.so` (~100 KiB), `transdb.so`
+    // (~91 KiB), `psych.so`, `ruby`, `libruby.so`, and `sqlite3_native.so`.
+    if file_len > ELF_FADV_RANDOM_MIN_BYTES {
         let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
     }
 }
@@ -7940,14 +8246,17 @@ mod native_ruby_elf {
     /// cold/evicted DSOs so zero extra 4 KiB pages are ever faulted:
     /// - `Full` (`sqlite3_native.so`): 8 KiB (ehdr + phdrs + `.gnu.hash`..`.dynstr` <= 7.6 KiB)
     /// - `Lookup` small (`<= 512 KiB`, e.g. `libyaml`): 12 KiB (covers `.gnu.hash`..`.dynstr` AND `yaml_get_version_string` at ~10.1 KiB in 1 `pread64`, avoiding sequential readahead and saving 4 evicted pages)
-    /// - `Lookup` large (`> 512 KiB`, e.g. `libruby.so`): 16 KiB (`.gnu.hash` ends ~14.3 KiB; pages 0..3 are already touched -> 1 `pread64` instead of 2)
+    /// - `Lookup` large (`> 512 KiB`, e.g. `libruby.so`): 64 KiB (covers ehdr + phdrs + `.gnu.hash` + all 4 version `.dynsym` entries in 1 contiguous `pread64`, avoiding 4 scattered synchronous page-fault round trips on evicted `libruby.so`)
     /// - `None` tiny (`<= 16 KiB`, e.g. `libdl.so.2`, `libpthread.so.0`): full file (1 `pread64`, 0 extra resident pages)
     /// - `None` small/medium (`<= 256 KiB`, e.g. `psych.so`, `libz.so.1.3`, `encdb`, `transdb`, `libcrypt`, `libgcc_s`): 8 KiB (covers `.dynstr` for `libz`/`psych` in 1 `pread64`, avoiding sequential readahead and saving 7-8 evicted pages each with 0 extra pages on `encdb`/`transdb`/`libcrypt`/`libgcc_s`)
     /// - `None` large (`> 256 KiB`, e.g. `libc`, `libm`, `libgmp`): 1 KiB (covers ehdr + up to 17 phdrs; `.dynstr`/`PT_DYNAMIC` are 32 KiB–2.1 MiB away)
     const ELF_HEAD_BUF_MAX: usize = 16_384;
+    const ELF_HEAD_LOOKUP_LARGE_CAP: usize = 64 * 1024;
     const SQLITE_WITNESS_MAX_SLICE: usize = SQLITE_TRACKED_WITNESS_MAX_SLICE;
     const SQLITE_WITNESS_VERIFY_BUF: usize = SQLITE_TRACKED_WITNESS_VERIFY_BUF;
     const SPARSE_DYNSYM_COALESCE_BUF: usize = 4_096;
+    const SPARSE_DYNSYM_COALESCE_MAX_GAP: usize = 24 * 1024;
+    const SPARSE_DYNSYM_COALESCE_MAX_SPAN: usize = 48 * 1024;
     const SPARSE_DYNSTR_COALESCE_BUF: usize = 8_192;
 
     pub(super) fn elf_head_cap(file_len: usize, mode: DynsymMode) -> usize {
@@ -7957,7 +8266,7 @@ mod native_ruby_elf {
                 if file_len <= 512 * 1024 {
                     12_288
                 } else {
-                    ELF_HEAD_BUF_MAX
+                    ELF_HEAD_LOOKUP_LARGE_CAP
                 }
             }
             DynsymMode::None => {
@@ -8140,7 +8449,7 @@ mod native_ruby_elf {
                     None,
                     prefetch_syms,
                 )
-            } else {
+            } else if head_len <= ELF_HEAD_BUF_MAX {
                 let mut head_buf = [0u8; ELF_HEAD_BUF_MAX];
                 read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
                 Self::from_open_file_inner(
@@ -8154,7 +8463,44 @@ mod native_ruby_elf {
                     None,
                     prefetch_syms,
                 )
+            } else {
+                Self::open_with_large_head(
+                    file,
+                    stat,
+                    file_len,
+                    head_len,
+                    mode,
+                    read_interp,
+                    prefetch_syms,
+                )
             }
+        }
+
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn open_with_large_head(
+            file: Arc<std::fs::File>,
+            stat: StatFingerprint,
+            file_len: usize,
+            head_len: usize,
+            mode: DynsymMode,
+            read_interp: bool,
+            prefetch_syms: Option<[&str; 4]>,
+        ) -> Option<(Self, Option<[Option<Elf64Sym>; 4]>)> {
+            let mut head_buf = [0u8; ELF_HEAD_LOOKUP_LARGE_CAP];
+            let slice = &mut head_buf[..head_len.min(ELF_HEAD_LOOKUP_LARGE_CAP)];
+            read_exact_at_buf(&file, 0, slice)?;
+            Self::from_open_file_inner(
+                file,
+                stat,
+                file_len,
+                slice,
+                None,
+                mode,
+                read_interp,
+                None,
+                prefetch_syms,
+            )
         }
 
         fn from_open_file(
@@ -8532,10 +8878,11 @@ mod native_ruby_elf {
                                             let ns = raw_cands[c_next].sym_file_off;
                                             let ne = ns.checked_add(24)?;
                                             let merged_end = group_end.max(ne);
+                                            let gap = ns.saturating_sub(group_end);
                                             if ns >= group_start
-                                                && ((merged_end - 1) >> 12) == (group_start >> 12)
+                                                && gap <= SPARSE_DYNSYM_COALESCE_MAX_GAP
                                                 && merged_end - group_start
-                                                    <= SPARSE_DYNSYM_COALESCE_BUF
+                                                    <= SPARSE_DYNSYM_COALESCE_MAX_SPAN
                                             {
                                                 group_end = merged_end;
                                                 c_next += 1;
@@ -8676,7 +9023,7 @@ mod native_ruby_elf {
                                                 .saturating_sub(batch_start >> 12);
                                             if ns >= batch_start
                                                 && merged_end > batch_start
-                                                && page_gap <= 1
+                                                && page_gap <= 2
                                                 && merged_end - batch_start
                                                     <= SPARSE_DYNSTR_COALESCE_BUF
                                             {
@@ -12003,24 +12350,43 @@ mod native_ruby_elf {
 
                 // Cross-inode concurrent singleflight keyed on full 256-bit
                 // BLAKE3 so concurrent distinct inodes with identical bytes
-                // parse ELF once.
+                // parse ELF once. Re-check `sqlite_elf_by_blake3_map` while
+                // holding the flight-map lock so a sibling that raced past the
+                // fast-path lookup right as the owner finished and removed the
+                // flight slot still reuses the cached metadata instead of
+                // reparsing the ELF.
                 let b3_flight_guard = {
-                    let (slot, is_owner) = {
+                    let (slot, is_owner, raced_meta) = {
                         let mut map = sqlite_blake3_flight_map()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         match map.get(&b3) {
-                            Some(existing) => (Arc::clone(existing), false),
+                            Some(existing) => (Some(Arc::clone(existing)), false, None),
                             None => {
-                                let fresh = Arc::new((
-                                    Mutex::new(SqliteContentFlightState::InFlight),
-                                    Condvar::new(),
-                                ));
-                                map.insert(b3.clone(), Arc::clone(&fresh));
-                                (fresh, true)
+                                if let Some(meta) = sqlite_elf_by_blake3_map()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&b3)
+                                    .cloned()
+                                {
+                                    (None, false, Some(meta))
+                                } else {
+                                    let fresh = Arc::new((
+                                        Mutex::new(SqliteContentFlightState::InFlight),
+                                        Condvar::new(),
+                                    ));
+                                    map.insert(b3.clone(), Arc::clone(&fresh));
+                                    (Some(fresh), true, None)
+                                }
                             }
                         }
                     };
+                    if let Some(meta) = raced_meta {
+                        #[cfg(test)]
+                        record_sqlite_so_blake3_reuse(so_canon);
+                        return Ok(meta_into_inspected(meta, stat, Some(b3), None, false));
+                    }
+                    let slot = slot.expect("flight slot present when not already cached");
                     if !is_owner {
                         #[cfg(test)]
                         record_sqlite_so_content_flight_wait(so_canon);
@@ -12547,7 +12913,7 @@ mod native_ruby_elf {
         canon_dirs: Vec<(PathBuf, PathBuf)>,
     }
 
-    struct SpeculativeWorkResult {
+    pub(super) struct SpeculativeWorkResult {
         hint_api_ver: String,
         hint_minor_ver: String,
         hint_arch: &'static str,
@@ -12740,7 +13106,7 @@ mod native_ruby_elf {
         })
     }
 
-    enum BaseRubyFlightState {
+    pub(super) enum BaseRubyFlightState {
         InFlight,
         Ready(Arc<BaseRubyResolved>),
         Failed,
@@ -12750,18 +13116,51 @@ mod native_ruby_elf {
     type BaseRubyFlightSlot = Arc<(Mutex<BaseRubyFlightState>, Condvar)>;
     type BaseRubyFlightMap = Mutex<HashMap<BaseRubyFlightKey, BaseRubyFlightSlot>>;
 
-    fn base_ruby_flight_map() -> &'static BaseRubyFlightMap {
+    pub(super) fn base_ruby_flight_map() -> &'static BaseRubyFlightMap {
         static MAP: OnceLock<BaseRubyFlightMap> = OnceLock::new();
         MAP.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    struct BaseRubyFlightGuard {
+    static BASE_RUBY_INFLIGHT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn any_base_ruby_flight_in_flight() -> bool {
+        BASE_RUBY_INFLIGHT_COUNT.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn base_ruby_flight_is_in_flight(
+        ruby_bin: &NativeBinaryIdentity,
+        ld_so_cache_stat: &StatFingerprint,
+    ) -> bool {
+        let flight_key = (
+            base_ruby_cache_key(ruby_bin),
+            stat_fingerprint_hash_key(ld_so_cache_stat),
+        );
+        let map = base_ruby_flight_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&flight_key).is_some_and(|slot| {
+            let (lock, _) = &**slot;
+            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(*st, BaseRubyFlightState::InFlight)
+        })
+    }
+
+    pub(super) struct BaseRubyFlightGuard {
         slot: BaseRubyFlightSlot,
         completed: bool,
     }
 
     impl BaseRubyFlightGuard {
-        fn complete(mut self, resolved: Option<Arc<BaseRubyResolved>>) {
+        pub(super) fn new(slot: BaseRubyFlightSlot) -> Self {
+            BASE_RUBY_INFLIGHT_COUNT.fetch_add(1, Ordering::Release);
+            Self {
+                slot,
+                completed: false,
+            }
+        }
+
+        pub(super) fn complete(mut self, resolved: Option<Arc<BaseRubyResolved>>) {
             let (lock, cv) = &*self.slot;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             *st = match resolved {
@@ -12770,6 +13169,7 @@ mod native_ruby_elf {
             };
             cv.notify_all();
             self.completed = true;
+            BASE_RUBY_INFLIGHT_COUNT.fetch_sub(1, Ordering::Release);
         }
     }
 
@@ -12782,8 +13182,76 @@ mod native_ruby_elf {
                     *st = BaseRubyFlightState::Failed;
                     cv.notify_all();
                 }
+                BASE_RUBY_INFLIGHT_COUNT.fetch_sub(1, Ordering::Release);
             }
         }
+    }
+
+    /// Run project-local speculative work (`sqlite3_native.so` resolution/ELF,
+    /// `Gemfile.lock` reachable specs, `vendor/bundle` verification, and
+    /// `tzinfo` resolution) BEFORE entering `try_probe` / blocking on the
+    /// shared base-Ruby singleflight condvar when another thread (`rails`) is
+    /// already probing the shared base Ruby.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_pre_singleflight_speculative_work(
+        input: &DirectProbeInput<'_>,
+        bundle_cfg: &BundleConfig,
+        sqlite_autoreq: bool,
+        sqlite_candidates: &str,
+        skip_db: bool,
+        ruby_version_hint: Option<(&str, &str)>,
+        spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
+        project_dir_canonical: bool,
+        light_cache_dirs: Option<&[Utf8PathBuf]>,
+        light_cache_parent_exists: Option<&[bool]>,
+        light_cache_roots: Option<&RailsExternalCacheRoots>,
+    ) -> Option<SpeculativeWorkResult> {
+        if !any_base_ruby_flight_in_flight()
+            || !input.rails_app
+            || !skip_db
+            || native_direct_probe_disabled(input.env)
+        {
+            return None;
+        }
+        if bundle_cfg.path.is_none() || (!sqlite_autoreq && spec_inputs.is_none()) {
+            return None;
+        }
+        let (hint_api_ver, hint_minor_ver) = ruby_version_hint?;
+        let sqlite_cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
+        let existing_sqlite_cache_dirs = if sqlite_autoreq && !sqlite_cache_disabled {
+            if let Some(roots) = light_cache_roots {
+                roots
+                    .xdg_first_dirs_with_existing(RAILS_SQLITE3_DSO_CACHE_BUCKET)
+                    .1
+            } else {
+                sibling_rails_cache_dirs_with_existing(
+                    light_cache_dirs,
+                    light_cache_parent_exists,
+                    input.project_dir,
+                    input.raw_project_dir,
+                    input.env,
+                    RAILS_SQLITE3_DSO_CACHE_BUCKET,
+                )
+                .1
+            }
+        } else {
+            Vec::new()
+        };
+        let args = SpeculativeWorkArgs {
+            project_dir: input.project_dir,
+            repo_root: input.repo_root,
+            project_dir_canonical,
+            rails_app: input.rails_app,
+            bundle_cfg,
+            sqlite_autoreq,
+            sqlite_candidates,
+            env: input.env,
+            hint_api_ver,
+            hint_minor_ver,
+            spec_inputs,
+            existing_sqlite_cache_dirs: &existing_sqlite_cache_dirs,
+        };
+        run_speculative_work(&args)
     }
 
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -12795,6 +13263,7 @@ mod native_ruby_elf {
         light_cache_parent_exists: Option<&[bool]>,
         light_cache_roots: Option<&RailsExternalCacheRoots>,
         spec_args: Option<&SpeculativeWorkArgs<'_>>,
+        pre_spec: Option<SpeculativeWorkResult>,
     ) -> Result<
         (
             Arc<BaseRubyResolved>,
@@ -12810,7 +13279,7 @@ mod native_ruby_elf {
                 return Err("ld_cache_parse");
             };
             let resolved = probe_base_ruby(ruby_bin, &ld_cache)?;
-            return Ok((Arc::new(resolved), None, "hit_elf", None));
+            return Ok((Arc::new(resolved), None, "hit_elf", pre_spec));
         }
 
         let cache_key = base_ruby_cache_key(ruby_bin);
@@ -12847,7 +13316,7 @@ mod native_ruby_elf {
 
         if let Some(ready) = already_ready {
             if verify_base_ruby_resolved_on_disk(&ready) {
-                return Ok((ready, None, "hit_inproc", None));
+                return Ok((ready, None, "hit_inproc", pre_spec));
             }
             // Underlying rbconfig.rb or base .so changed in-process: fail closed and re-probe.
             let Some(ld_cache) = LdSoCache::load_with_stat(ld_so_cache_stat) else {
@@ -12876,14 +13345,14 @@ mod native_ruby_elf {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             *st = BaseRubyFlightState::Ready(Arc::clone(&resolved));
             cv.notify_all();
-            return Ok((resolved, pending, "hit_elf", None));
+            return Ok((resolved, pending, "hit_elf", pre_spec));
         }
 
         if !is_owner {
             // Overlap our own sqlite3 ELF probe + vendored gemspec verification
             // with the owner thread's `probe_base_ruby` instead of blocking idle
-            // on the condvar.
-            let spec = spec_args.and_then(run_speculative_work);
+            // on the condvar (if not already completed pre-singleflight).
+            let spec = pre_spec.or_else(|| spec_args.and_then(run_speculative_work));
             let (lock, cv) = &*slot;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while matches!(*st, BaseRubyFlightState::InFlight) {
@@ -12895,10 +13364,7 @@ mod native_ruby_elf {
             return Err("base_ruby_flight_failed");
         }
 
-        let guard = BaseRubyFlightGuard {
-            slot,
-            completed: false,
-        };
+        let guard = BaseRubyFlightGuard::new(slot);
         let (cache_dirs, existing_cache_dirs) = if let Some(roots) = light_cache_roots {
             roots.xdg_first_dirs_with_existing(RAILS_BASE_RUBY_CACHE_BUCKET)
         } else {
@@ -12917,7 +13383,7 @@ mod native_ruby_elf {
         {
             let arc = Arc::new(hit);
             guard.complete(Some(Arc::clone(&arc)));
-            return Ok((arc, None, "hit_cache", None));
+            return Ok((arc, None, "hit_cache", pre_spec));
         }
 
         let Some(ld_cache) = LdSoCache::load_with_stat(ld_so_cache_stat) else {
@@ -12943,7 +13409,7 @@ mod native_ruby_elf {
             base_ext_stats: resolved.base_ext_stats.clone(),
             data: resolved.data.clone(),
         });
-        Ok((resolved, pending, "hit_elf", None))
+        Ok((resolved, pending, "hit_elf", pre_spec))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12960,6 +13426,7 @@ mod native_ruby_elf {
         light_cache_dirs: Option<&[Utf8PathBuf]>,
         light_cache_parent_exists: Option<&[bool]>,
         light_cache_roots: Option<&RailsExternalCacheRoots>,
+        pre_spec: Option<SpeculativeWorkResult>,
     ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
         let _s = vci_core::span!(
             info,
@@ -13051,6 +13518,7 @@ mod native_ruby_elf {
                 light_cache_parent_exists,
                 light_cache_roots,
                 spec_args.as_ref(),
+                pre_spec,
             ) {
                 Ok(ok) => ok,
                 Err(_reason) => fallback!(_reason),
@@ -13412,6 +13880,17 @@ mod native_ruby_elf {
     }
 }
 
+pub(crate) fn any_base_ruby_flight_in_flight() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        native_ruby_elf::any_base_ruby_flight_in_flight()
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_native_direct_ruby(
     input: &DirectProbeInput<'_>,
@@ -13429,6 +13908,19 @@ fn try_native_direct_ruby(
 ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
+        let pre_spec = native_ruby_elf::run_pre_singleflight_speculative_work(
+            input,
+            bundle_cfg,
+            sqlite_autoreq,
+            sqlite_candidates,
+            skip_db,
+            ruby_version_hint,
+            spec_inputs,
+            project_dir_canonical,
+            light_cache_dirs,
+            light_cache_parent_exists,
+            light_cache_roots,
+        );
         native_ruby_elf::try_probe(
             input,
             ruby_bin,
@@ -13442,6 +13934,7 @@ fn try_native_direct_ruby(
             light_cache_dirs,
             light_cache_parent_exists,
             light_cache_roots,
+            pre_spec,
         )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -16077,7 +16570,7 @@ test:
                 gemfile_bytes,
                 lockfile_bytes: Arc::new(lockfile_bytes),
                 db_yml_bytes: Some(db_yml_bytes),
-                loaded_bytes: Arc::new(loaded_bytes),
+                loaded_bytes: Some(Arc::new(loaded_bytes)),
                 collector_version: None,
                 ruby_version_bytes: None,
                 project_bundle_config_bytes: None,
@@ -19763,5 +20256,398 @@ end
             roots.still_valid(),
             "racy vci/ dir without entries snapshot remains valid while stat is unchanged"
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn libruby_coalesced_64k_head_dynstr_page_gap_2_and_fadvise_threshold_parity() {
+        use native_ruby_elf::{DynsymMode, Elf64, Elf64File, elf_head_cap};
+
+        // 1) Verify `POSIX_FADV_RANDOM` > 64 KiB threshold and `elf_head_cap` tiers.
+        assert_eq!(ELF_FADV_RANDOM_MIN_BYTES, 64 * 1024);
+        assert_eq!(
+            elf_head_cap(20 * 1024 * 1024, DynsymMode::Lookup),
+            64 * 1024
+        );
+        assert_eq!(elf_head_cap(126 * 1024, DynsymMode::Lookup), 12_288);
+        assert_eq!(elf_head_cap(91_000, DynsymMode::None), 4_096);
+        assert_eq!(elf_head_cap(14_408, DynsymMode::None), 3_072);
+
+        // 2) Synthetic > 512 KiB ELF64 mimicking `libruby.so.3.4.9`:
+        //    - `.gnu.hash` at 0x400
+        //    - 4 `.dynsym` entries spanning 0x57c8..0xf038 (all covered by 64 KiB head)
+        //    - `.dynstr` entries separated by page_gap == 2 (page 23 + page 25, span < 8 KiB)
+        //    - `PT_DYNAMIC` past 512 KiB (0x90000)
+        let sym_off: usize = 0x5000;
+        let sym_slots: [usize; 4] = [83, 577, 845, 1709]; // 0x57c8, 0x8618, 0x9f38, 0xf038
+        let str_off: usize = 0x17000;
+        let str_sz: usize = 0x3000;
+        let dyn_off: usize = 0x90000;
+        let sh_off: usize = 0x91000;
+        let img_len = sh_off + 3 * 64;
+        let mut img = vec![0u8; img_len];
+
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2;
+        img[5] = 1;
+        img[6] = 1;
+        img[16..18].copy_from_slice(&3u16.to_le_bytes());
+        img[18..20].copy_from_slice(&62u16.to_le_bytes());
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[32..40].copy_from_slice(&64u64.to_le_bytes());
+        img[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        img[52..54].copy_from_slice(&64u16.to_le_bytes());
+        img[54..56].copy_from_slice(&56u16.to_le_bytes());
+        img[56..58].copy_from_slice(&2u16.to_le_bytes());
+        img[58..60].copy_from_slice(&64u16.to_le_bytes());
+        img[60..62].copy_from_slice(&3u16.to_le_bytes());
+
+        let ph0 = 64usize;
+        img[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes());
+        img[ph0 + 4..ph0 + 8].copy_from_slice(&5u32.to_le_bytes());
+        img[ph0 + 32..ph0 + 40].copy_from_slice(&(img_len as u64).to_le_bytes());
+        img[ph0 + 40..ph0 + 48].copy_from_slice(&(img_len as u64).to_le_bytes());
+
+        // Place first symbol name on page 23 (`0x17f87`, rel `0xf87`) and the
+        // remaining 3 symbol names + DT_SONAME/DT_NEEDED on page 25 (`0x19016`,
+        // rel `0x2016`), so `page_gap == 2` and total span is `< 8 KiB`.
+        let targets = [
+            "ruby_engine",
+            "ruby_patchlevel",
+            "ruby_version",
+            "ruby_platform",
+        ];
+        let mut name_offs = [0u32; 4];
+        name_offs[0] = 0xf87;
+        img[str_off + 0xf87..str_off + 0xf87 + targets[0].len()]
+            .copy_from_slice(targets[0].as_bytes());
+        let mut str_cursor = 0x2016usize;
+        for i in 1..4 {
+            name_offs[i] = str_cursor as u32;
+            img[str_off + str_cursor..str_off + str_cursor + targets[i].len()]
+                .copy_from_slice(targets[i].as_bytes());
+            str_cursor += targets[i].len() + 1;
+        }
+        let soname_rel = str_cursor;
+        img[str_off + str_cursor..str_off + str_cursor + b"libruby.so.3.4\0".len()]
+            .copy_from_slice(b"libruby.so.3.4\0");
+        str_cursor += b"libruby.so.3.4\0".len();
+        let needed_rel = str_cursor;
+        img[str_off + str_cursor..str_off + str_cursor + b"libc.so.6\0".len()]
+            .copy_from_slice(b"libc.so.6\0");
+
+        let dyn_entries: [(i64, u64); 7] = [
+            (14, soname_rel as u64),
+            (1, needed_rel as u64),
+            (5, str_off as u64),
+            (6, sym_off as u64),
+            (10, str_sz as u64),
+            (0x6ffffef5, 0x400),
+            (0, 0),
+        ];
+        for (i, (tag, val)) in dyn_entries.iter().enumerate() {
+            let p = dyn_off + i * 16;
+            img[p..p + 8].copy_from_slice(&tag.to_le_bytes());
+            img[p + 8..p + 16].copy_from_slice(&val.to_le_bytes());
+        }
+        let ph1 = 64 + 56;
+        img[ph1..ph1 + 4].copy_from_slice(&2u32.to_le_bytes());
+        img[ph1 + 8..ph1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        img[ph1 + 16..ph1 + 24].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        img[ph1 + 32..ph1 + 40].copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+        img[ph1 + 40..ph1 + 48].copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+
+        let gh = 0x400usize;
+        let nbuckets: u32 = 16;
+        let symoffset: u32 = 1;
+        let bloom_size: u32 = 1;
+        let bloom_shift: u32 = 6;
+        img[gh..gh + 4].copy_from_slice(&nbuckets.to_le_bytes());
+        img[gh + 4..gh + 8].copy_from_slice(&symoffset.to_le_bytes());
+        img[gh + 8..gh + 12].copy_from_slice(&bloom_size.to_le_bytes());
+        img[gh + 12..gh + 16].copy_from_slice(&bloom_shift.to_le_bytes());
+        img[gh + 16..gh + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+        let buckets_off = gh + 24;
+        let chains_off = buckets_off + (nbuckets as usize) * 4;
+        let mut by_bucket: Vec<Vec<usize>> = vec![Vec::new(); nbuckets as usize];
+        for (i, t) in targets.iter().enumerate() {
+            let mut h: u32 = 5381;
+            for &b in t.as_bytes() {
+                h = h.wrapping_mul(33).wrapping_add(b as u32);
+            }
+            by_bucket[(h % nbuckets) as usize].push(i);
+        }
+        for (b, list) in by_bucket.iter().enumerate() {
+            if let Some(&first_i) = list.first() {
+                let first_idx = sym_slots[first_i] as u32;
+                img[buckets_off + b * 4..buckets_off + b * 4 + 4]
+                    .copy_from_slice(&first_idx.to_le_bytes());
+                for (pos, &ti) in list.iter().enumerate() {
+                    let idx = sym_slots[first_i] + pos;
+                    let mut h: u32 = 5381;
+                    for &byte in targets[ti].as_bytes() {
+                        h = h.wrapping_mul(33).wrapping_add(byte as u32);
+                    }
+                    let chain_word = (h & !1) | u32::from(pos + 1 == list.len());
+                    let c_off = chains_off + (idx - symoffset as usize) * 4;
+                    img[c_off..c_off + 4].copy_from_slice(&chain_word.to_le_bytes());
+                    let sp = sym_off + idx * 24;
+                    img[sp..sp + 4].copy_from_slice(&name_offs[ti].to_le_bytes());
+                    img[sp + 4] = (1 << 4) | 1; // STB_GLOBAL | STT_OBJECT
+                    img[sp + 6..sp + 8].copy_from_slice(&1u16.to_le_bytes());
+                    let vaddr = (0x50000 + ti * 0x40) as u64;
+                    img[sp + 8..sp + 16].copy_from_slice(&vaddr.to_le_bytes());
+                    img[sp + 16..sp + 24].copy_from_slice(&16u64.to_le_bytes());
+                }
+            }
+        }
+
+        let sh1 = sh_off + 64;
+        img[sh1 + 4..sh1 + 8].copy_from_slice(&11u32.to_le_bytes());
+        img[sh1 + 24..sh1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+        img[sh1 + 32..sh1 + 40].copy_from_slice(&(((sym_slots[3] + 8) * 24) as u64).to_le_bytes());
+        img[sh1 + 40..sh1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        img[sh1 + 56..sh1 + 64].copy_from_slice(&24u64.to_le_bytes());
+        let sh2 = sh_off + 128;
+        img[sh2 + 4..sh2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        img[sh2 + 24..sh2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
+        img[sh2 + 32..sh2 + 40].copy_from_slice(&(str_sz as u64).to_le_bytes());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let so_p = tmp.path().join("libruby.so.3.4.9");
+        std::fs::write(&so_p, &img).unwrap();
+
+        let (elf, syms) = Elf64File::open_lookup_with_4_syms(&so_p, false, targets)
+            .expect("64 KiB head + page_gap<=2 dynstr parse");
+        let full = Elf64::parse(&img).expect("full Elf64 parse");
+        assert_eq!(elf.soname.as_deref(), full.soname);
+        assert_eq!(
+            elf.needed.iter().map(String::as_str).collect::<Vec<_>>(),
+            full.needed
+        );
+        for (i, (&t, sym_opt)) in targets.iter().zip(syms.iter()).enumerate() {
+            let sym = sym_opt.expect("symbol must be found");
+            let full_sym = full.find_dynsym(t).expect("full symbol");
+            assert_eq!(sym.st_value, (0x50000 + i * 0x40) as u64);
+            assert_eq!(sym.st_value, full_sym.st_value);
+            assert_eq!(sym.st_size, full_sym.st_size);
+        }
+    }
+
+    #[test]
+    fn probe_script_meta_xdg_cache_hits_and_invalidates_on_mtime_size_and_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let xdg_bucket = base.join("xdg/vci").join(RAILS_PROBE_SCRIPT_CACHE_BUCKET);
+        let probe = base.join("vci_probe.rb");
+        let v1 =
+            b"# frozen_string_literal: true\nmodule VciCollector\n  VERSION = \"1.2.3\"\nend\n";
+        std::fs::write(&probe, v1).unwrap();
+
+        let st1 = stat_fingerprint(probe.as_std_path()).unwrap();
+        // 1) Racy write (`now == st1.ctime_sec`): returns valid metadata but
+        //    refuses to schedule an XDG cache write (fail-closed).
+        let (racy_meta, racy_pending) = read_probe_script_meta_cached_at(
+            probe.as_std_path(),
+            &[],
+            std::slice::from_ref(&xdg_bucket),
+            st1.ctime_sec,
+        )
+        .expect("racy read");
+        assert_eq!(racy_meta.size, v1.len() as u64);
+        assert_eq!(racy_meta.collector_version.as_deref(), Some("1.2.3"));
+        assert_eq!(racy_meta.blake3, vci_core::blake3_hex(v1));
+        assert!(
+            racy_pending.is_none(),
+            "racy file must not schedule an XDG cache write"
+        );
+
+        // 2) Non-racy (`now > st1.ctime_sec`): schedules PendingProbeScriptCache
+        //    and writes XDG entry.
+        let now_non_racy = st1.ctime_sec + 30;
+        let (cold_meta, pending) = read_probe_script_meta_cached_at(
+            probe.as_std_path(),
+            &[],
+            std::slice::from_ref(&xdg_bucket),
+            now_non_racy,
+        )
+        .expect("cold non-racy read");
+        assert_eq!(cold_meta, racy_meta);
+        pending
+            .expect("non-racy cold miss must return PendingProbeScriptCache")
+            .write_at(now_non_racy);
+
+        // 3) Verify XDG hit works across a distinct path key (so in-process
+        //    cache misses and XDG cache serves it without reading `vci_probe.rb`).
+        let probe2 = base.join("vci_probe_xdg_hit.rb");
+        std::fs::write(&probe2, v1).unwrap();
+        let st2 = stat_fingerprint(probe2.as_std_path()).unwrap();
+        let now2 = st2.ctime_sec + 30;
+        let sentinel_entry = ProbeScriptCacheEntry {
+            written_at_sec: now2,
+            canonical_path: probe2.as_str().to_owned(),
+            stat: st2.clone(),
+            blake3: "sentinel-xdg-hit-blake3".to_owned(),
+            collector_version: Some("9.9.9-from-xdg".to_owned()),
+        };
+        let key2 = probe_script_cache_key(probe2.as_std_path());
+        write_checked_cache(std::slice::from_ref(&xdg_bucket), &key2, &sentinel_entry);
+
+        let (xdg_hit, xdg_pending) = read_probe_script_meta_cached_at(
+            probe2.as_std_path(),
+            std::slice::from_ref(&xdg_bucket),
+            std::slice::from_ref(&xdg_bucket),
+            now2,
+        )
+        .expect("warm XDG hit");
+        assert_eq!(xdg_hit.blake3, "sentinel-xdg-hit-blake3");
+        assert_eq!(xdg_hit.collector_version.as_deref(), Some("9.9.9-from-xdg"));
+        assert!(xdg_pending.is_none(), "warm XDG hit must not re-write");
+
+        // 4) Mutate mtime only -> must invalidate both in-process and XDG caches
+        //    fail-closed and re-read true bytes from disk.
+        let past2 = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&probe2)
+            .unwrap()
+            .set_modified(past2)
+            .unwrap();
+        let st2_mtime = stat_fingerprint(probe2.as_std_path()).unwrap();
+        let now2_mtime = st2_mtime.ctime_sec + 30;
+        let (after_mtime, pending_mtime) = read_probe_script_meta_cached_at(
+            probe2.as_std_path(),
+            std::slice::from_ref(&xdg_bucket),
+            std::slice::from_ref(&xdg_bucket),
+            now2_mtime,
+        )
+        .expect("re-read after mtime change");
+        assert_eq!(after_mtime.blake3, vci_core::blake3_hex(v1));
+        assert_eq!(after_mtime.collector_version.as_deref(), Some("1.2.3"));
+        if let Some(p) = pending_mtime {
+            p.write_at(now2_mtime);
+        }
+
+        // 5) Mutate size + content (`VERSION = "2.0.0-new"`) -> must invalidate fail-closed.
+        let v2 =
+            b"# frozen_string_literal: true\nmodule VciCollector\n  VERSION = \"2.0.0-new\"\nend\n";
+        std::fs::write(&probe2, v2).unwrap();
+        let st2_edit = stat_fingerprint(probe2.as_std_path()).unwrap();
+        let (after_edit, _) = read_probe_script_meta_cached_at(
+            probe2.as_std_path(),
+            std::slice::from_ref(&xdg_bucket),
+            std::slice::from_ref(&xdg_bucket),
+            st2_edit.ctime_sec + 30,
+        )
+        .expect("re-read after content change");
+        assert_eq!(after_edit.size, v2.len() as u64);
+        assert_eq!(after_edit.blake3, vci_core::blake3_hex(v2));
+        assert_eq!(after_edit.collector_version.as_deref(), Some("2.0.0-new"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn base_ruby_singleflight_inflight_signal_enables_pre_wait_ordering_and_drop_cleanup() {
+        use std::sync::Barrier;
+
+        let ruby_bin = NativeBinaryIdentity {
+            canonical_path: "/tmp/synthetic-ruby-singleflight-test/bin/ruby".to_owned(),
+            stat: StatFingerprint {
+                dev: 42,
+                ino: 99_999_001,
+                size: 123_456,
+                mtime_sec: 1_700_000_000,
+                mtime_nsec: 0,
+                ctime_sec: 1_700_000_000,
+                ctime_nsec: 0,
+                mode: 0o100755,
+            },
+            edge_sha256: "deadbeef".to_owned(),
+        };
+        let ld_stat = StatFingerprint {
+            dev: 1,
+            ino: 88_888_001,
+            size: 32_768,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 0,
+            ctime_sec: 1_700_000_000,
+            ctime_nsec: 0,
+            mode: 0o100644,
+        };
+        let flight_key = (
+            base_ruby_cache_key(&ruby_bin),
+            stat_fingerprint_hash_key(&ld_stat),
+        );
+        let slot = Arc::new((
+            Mutex::new(native_ruby_elf::BaseRubyFlightState::InFlight),
+            Condvar::new(),
+        ));
+        {
+            let mut map = native_ruby_elf::base_ruby_flight_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(flight_key.clone(), Arc::clone(&slot));
+        }
+
+        let started = Arc::new(Barrier::new(2));
+        let pre_work_done = Arc::new(Barrier::new(2));
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        std::thread::scope(|s| {
+            let s_started = Arc::clone(&started);
+            let s_done = Arc::clone(&pre_work_done);
+            let s_order = Arc::clone(&order);
+            let s_slot = Arc::clone(&slot);
+            s.spawn(move || {
+                let guard = native_ruby_elf::BaseRubyFlightGuard::new(s_slot);
+                s_started.wait();
+                // Hold flight open until waiter completes independent pre-singleflight work.
+                s_done.wait();
+                s_order.lock().unwrap().push("owner_complete");
+                guard.complete(None);
+            });
+
+            started.wait();
+            assert!(any_base_ruby_flight_in_flight());
+            assert!(native_ruby_elf::base_ruby_flight_is_in_flight(
+                &ruby_bin, &ld_stat
+            ));
+            // Waiter runs independent preparation BEFORE blocking on the condvar.
+            order.lock().unwrap().push("waiter_pre_work");
+            pre_work_done.wait();
+
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap();
+            while matches!(*st, native_ruby_elf::BaseRubyFlightState::InFlight) {
+                st = cv.wait(st).unwrap();
+            }
+            order.lock().unwrap().push("waiter_woke");
+        });
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["waiter_pre_work", "owner_complete", "waiter_woke"]
+        );
+        assert!(!native_ruby_elf::base_ruby_flight_is_in_flight(
+            &ruby_bin, &ld_stat
+        ));
+
+        // Verify Drop cleans up `InFlight` and decrements counter on early exit.
+        {
+            let (lock, _) = &*slot;
+            *lock.lock().unwrap() = native_ruby_elf::BaseRubyFlightState::InFlight;
+            let _guard = native_ruby_elf::BaseRubyFlightGuard::new(Arc::clone(&slot));
+            assert!(any_base_ruby_flight_in_flight());
+            assert!(native_ruby_elf::base_ruby_flight_is_in_flight(
+                &ruby_bin, &ld_stat
+            ));
+        }
+        assert!(!native_ruby_elf::base_ruby_flight_is_in_flight(
+            &ruby_bin, &ld_stat
+        ));
+        native_ruby_elf::base_ruby_flight_map()
+            .lock()
+            .unwrap()
+            .remove(&flight_key);
     }
 }
