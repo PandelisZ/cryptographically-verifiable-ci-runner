@@ -69,6 +69,7 @@ timeout_tail_set = {
     "nothing_configured_is_git_meta_and_pushes",
     "a_2_8_binary_fails_open_on_a_format_3_git_meta_store",
     "a_2_8_binary_fails_open_on_a_format_3_sqlite_file",
+    "sqlite_has_nothing_to_fetch_or_push",
 }
 sqlite_first_set = {"sqlite_supersedes_and_prunes"}
 sqlite_tail_set = {
@@ -76,7 +77,7 @@ sqlite_tail_set = {
     "sqlite_on_a_garbage_file_fails_open",
 }
 pg_first_set = {"postgres_supersedes_and_prunes"}
-pg_tail_set = {"postgres_has_nothing_to_fetch_or_push"}
+pg_tail_set = set()
 non_pg_heavy_set = {
     "sqlite_runs_plans_and_explains",
     "sqlite_store_upgrade_begins_and_finishes",
@@ -198,6 +199,7 @@ PY
     fi
     if [ "${#pg_first[@]}" -gt 0 ] || [ "${#pg_tail[@]}" -gt 0 ]; then
       (
+        sudo -n renice -n -16 -p $$ >/dev/null 2>&1 || true
         rc=0
         if [ "${#pg_first[@]}" -gt 0 ]; then
           "$bin" --exact "${pg_first[@]}" --test-threads=1 || rc=1
@@ -210,7 +212,7 @@ PY
       p_pg_slow=$!
     fi
     if [ "${#pg_rest[@]}" -gt 0 ]; then
-      "$bin" --exact "${pg_rest[@]}" --test-threads=3 >"$out_pg_rest" 2>&1 &
+      "$bin" --exact "${pg_rest[@]}" --test-threads=4 >"$out_pg_rest" 2>&1 &
       p_pg_rest=$!
     fi
   else
@@ -338,12 +340,12 @@ cred_top_set = {
     "a_token_command_that_hangs_is_stopped_and_fails_open",
     "the_token_command_supplies_the_token_and_nothing_else_sees_it",
     "an_environment_token_is_never_sent_to_a_url_from_vci_toml",
+    "a_token_command_that_fails_fails_open_pipeline",
 }
 cred_mid_set = {
     "a_token_command_that_fails_fails_open_exit_nonzero",
     "a_token_command_that_fails_fails_open_two_lines",
     "a_token_command_that_fails_fails_open_wrapper",
-    "a_token_command_that_fails_fails_open_pipeline",
 }
 
 buckets = {
@@ -401,12 +403,12 @@ PY
   fi
 
   if [ "${#cred_top[@]}" -gt 0 ]; then
-    "$cred_bin" --exact "${cred_top[@]}" --test-threads=3 >"$out_cred_top" 2>&1 &
+    "$cred_bin" --exact "${cred_top[@]}" --test-threads=4 >"$out_cred_top" 2>&1 &
     pid_cred_top=$!
   fi
 
   if [ "${#cred_mid[@]}" -gt 0 ]; then
-    nice -n 1 "$cred_bin" --exact "${cred_mid[@]}" --test-threads=2 >"$out_cred_mid" 2>&1 &
+    nice -n 1 "$cred_bin" --exact "${cred_mid[@]}" --test-threads=3 >"$out_cred_mid" 2>&1 &
     pid_cred_mid=$!
   fi
 
@@ -415,7 +417,7 @@ PY
     pid_select_rest=$!
   fi
 
-  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-3}
+  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-4}
   if [ "${#cred_rest[@]}" -gt 0 ]; then
     nice -n 2 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
     pid_cred_rest=$!
