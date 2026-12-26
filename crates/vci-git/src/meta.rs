@@ -1796,14 +1796,17 @@ static GLOBAL_MISSING_DB: std::sync::Mutex<Vec<(Utf8PathBuf, crate::gix_read::Fi
     std::sync::Mutex::new(Vec::new());
 
 fn is_known_missing_db_settled(path: &Utf8Path) -> bool {
+    let cached_stamp = {
+        let cache = GLOBAL_MISSING_DB.lock().unwrap_or_else(|e| e.into_inner());
+        cache.iter().find(|(p, _)| p == path).map(|(_, s)| *s)
+    };
+    let Some(expected) = cached_stamp else {
+        return false;
+    };
     let Some(parent) = path.parent() else {
         return false;
     };
-    let Some(stamp) = crate::gix_read::settled_dir_stamp(parent.as_std_path()) else {
-        return false;
-    };
-    let cache = GLOBAL_MISSING_DB.lock().unwrap_or_else(|e| e.into_inner());
-    cache.iter().any(|(p, s)| p == path && *s == stamp)
+    crate::gix_read::settled_dir_stamp(parent.as_std_path()) == Some(expected)
 }
 
 fn record_missing_db_settled(path: &Utf8Path) {
@@ -13817,9 +13820,9 @@ impl<'a> AttestStore<'a> {
         ),
         GitError,
     > {
-        Self::reclaim_ro_scope_rw();
         let path = self.db_path()?;
-        let known_missing = ro_scope_known_missing(&path);
+        let known_missing = ro_scope_known_missing(&path) || is_known_missing_db_settled(&path);
+        Self::reclaim_ro_scope_rw();
         invalidate_hydrate_cache(Some(&path));
         if !known_missing
             && let Ok(meta) = std::fs::metadata(&path)
@@ -14301,6 +14304,7 @@ impl<'a> AttestStore<'a> {
         }
         let exists = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
         if !exists {
+            record_missing_db_settled(&path);
             RO_SCOPE.with(|s| {
                 let mut s = s.borrow_mut();
                 if let Some(st) = ro_scope_live(&mut s)
