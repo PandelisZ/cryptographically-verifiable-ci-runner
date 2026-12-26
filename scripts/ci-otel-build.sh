@@ -473,13 +473,12 @@ start() {
   # nohup: GitHub Actions ends the step's process group when the step exits.
   # Keep third-party dependencies and core hashing/store crates at release
   # opt-level=3 (preserving otel-deps-v1 reuse and near-release vci.plan OTel
-  # span timings) while lowering LLVM optimization, using codegen-units=32
-  # (8 CGUs/core on 4 vCPU without 256-way non-incremental monomorphization
-  # bloat) on the three large, frequently edited workspace crates (vci-cli,
-  # vci-adapter, vci-git), and stripping symbols from vci-cli so incremental
-  # builds finish faster and otel-bin-v3 stays slim. Boost scheduler priority
-  # slightly when sudo is available so otelcol + demo-setup cache extraction
-  # absorbs its slack instead of starving rustc on 4 vCPU. Pass --offline when
+  # span timings) while lowering LLVM optimization, using codegen-units=64 on
+  # the three large, frequently edited workspace crates (vci-cli, vci-adapter,
+  # vci-git), and stripping symbols from vci-cli so incremental builds finish
+  # faster and otel-bin-v8 stays slim. Boost scheduler priority slightly when
+  # sudo is available so otelcol + demo-setup cache extraction absorbs its
+  # slack instead of starving rustc on 4 vCPU. Pass --offline when
   # otel-deps-v1 hit to avoid crates.io index stalls, falling back online if
   # incomplete.
   nohup bash -c '
@@ -556,11 +555,15 @@ wait_done() {
 }
 
 pre_smoke() {
+  renice -n 19 -p $$ >/dev/null 2>&1 || true
+  ionice -c 3 -p $$ >/dev/null 2>&1 || true
   activate_demo
-  # Read-only pre-fetch of refs/meta/main while cargo build is still running
-  # (never pushes) so `vci fetch --remote origin` inside smoke is an instant
-  # up-to-date check.
-  git fetch --no-tags --quiet origin +refs/meta/main:refs/meta/main 2>/dev/null || true
+  : >"$dir/pre-smoke.done"
+  # Pre-populate demo/cargo-app's Cargo cache while cargo build --release is
+  # still compiling so smoke() skips the redundant offline fetch.
+  if (cd demo/cargo-app && cargo fetch --locked --offline 2>/dev/null); then
+    : >"$dir/cargo-fetched"
+  fi
 }
 
 activate_demo() {
@@ -578,7 +581,9 @@ activate_demo() {
   done
 
   local expected_py="$PWD/demo/pytest-app/.venv/bin/python"
-  if [ ! -x "$expected_py" ] || [ "$(head -n1 demo/pytest-app/.venv/bin/pytest 2>/dev/null || true)" != "#!${expected_py}" ]; then
+  # Long runner paths (>127 bytes) cause uv to emit a #!/bin/sh exec wrapper
+  # referencing expected_py on line 2, so inspect the first 3 lines.
+  if [ ! -x "$expected_py" ] || ! head -n3 demo/pytest-app/.venv/bin/pytest 2>/dev/null | grep -qF "$expected_py"; then
     (cd demo/pytest-app && uv sync --locked)
   fi
 }
@@ -592,21 +597,35 @@ smoke() {
   test -x target/release/vci
   sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
   ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
-  activate_demo
+  if [ -f "$dir/pre-smoke.done" ]; then
+    local tool_cache="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}"
+    export PATH="${tool_cache}/Ruby/3.4.9/x64/bin:${tool_cache}/uv/0.11.7/x86_64:${tool_cache}/go/1.26.2/x64/bin:$HOME/.local/bin:$HOME/go/bin:$PATH"
+    export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+  else
+    activate_demo
+  fi
 
-  # Populate demo/cargo-app's Cargo cache and the local git-meta store from
-  # origin's refs/meta/main (read-only: fetch never pushes) in parallel.
-  # Try --offline first so concurrent otel-ws-cache archival does not race
-  # with ~/.cargo/registry/index writes when rust-cache already has hex.
+  # Wait for the background read-only refs/meta/main pre-fetch (started right
+  # after checkout) before running vci fetch so they never race on git locks,
+  # and populate demo/cargo-app's Cargo cache only if pre-smoke did not already
+  # warm it offline.
+  local p_cargo=""
+  if [ ! -f "$dir/cargo-fetched" ]; then
+    (
+      cd demo/cargo-app
+      cargo fetch --locked --offline 2>/dev/null || cargo fetch --locked
+    ) &
+    p_cargo=$!
+  fi
   (
-    cd demo/cargo-app
-    cargo fetch --locked --offline 2>/dev/null || cargo fetch --locked
+    scripts/ci-bg.sh wait otel-meta-fetch 2>/dev/null || true
+    target/release/vci fetch --remote origin
   ) &
-  local p_cargo=$!
-  target/release/vci fetch --remote origin &
   local p_vci=$!
   local fail=0
-  wait "$p_cargo" || fail=1
+  if [ -n "$p_cargo" ]; then
+    wait "$p_cargo" || fail=1
+  fi
   wait "$p_vci" || fail=1
   if [ "$fail" -ne 0 ]; then
     exit "$fail"
