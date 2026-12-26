@@ -1047,3 +1047,140 @@ fn path_sensitive_and_unsafe_env_configs_fail_closed_across_clones() {
         "outside-repo config import must fail closed and write 0 cache entries"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn vitest_node_elf_and_stat_memo_xdg_cache_hit_invalidation_and_corrupt_fallback() {
+    let (_t, dir) = copy_fixture();
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = Utf8PathBuf::from_path_buf(xdg_tmp.path().canonicalize().unwrap()).unwrap();
+    let env = env_with_xdg(&xdg);
+
+    // Wait past the 20 ms racy-timestamp guard after `cp -R` so freshly copied
+    // lockfiles/configs are eligible for `vitest-stat-memo-v1` persistence.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    // 1. Cold run populates both `node-elf-v1` and `vitest-stat-memo-v1`.
+    let a1 = VitestAdapter::new(&dir);
+    let tv1 = a1.tool_versions_with_env(&env).unwrap();
+    let files1 = sorted_rel(&dir, a1.list_test_files(&env).unwrap());
+    assert_eq!(
+        files1,
+        [
+            "src/a.test.ts",
+            "src/b.test.ts",
+            "src/c.test.ts",
+            "src/d.test.ts",
+        ]
+    );
+
+    let node_elf_dir = xdg.join("vci/node-elf-v1");
+    let stat_memo_dir = xdg.join("vci/vitest-stat-memo-v1");
+    assert_eq!(
+        count_json_files(&node_elf_dir),
+        1,
+        "cold run must persist node-elf-v1 cache entry"
+    );
+    assert_eq!(
+        count_json_files(&stat_memo_dir),
+        1,
+        "cold run must persist vitest-stat-memo-v1 cache entry"
+    );
+    let node_elf_file = first_json_file(&node_elf_dir);
+    let stat_memo_file = first_json_file(&stat_memo_dir);
+    let node_elf_mtime = std::fs::metadata(&node_elf_file)
+        .unwrap()
+        .modified()
+        .unwrap();
+    let stat_memo_mtime = std::fs::metadata(&stat_memo_file)
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    // 2. Warm second adapter hits both caches without rewriting them.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let a2 = VitestAdapter::new(&dir);
+    let tv2 = a2.tool_versions_with_env(&env).unwrap();
+    let files2 = sorted_rel(&dir, a2.list_test_files(&env).unwrap());
+    assert_eq!(tv2, tv1);
+    assert_eq!(files2, files1);
+    assert_eq!(
+        std::fs::metadata(&node_elf_file)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        node_elf_mtime,
+        "warm hit must not rewrite node-elf-v1"
+    );
+    assert_eq!(
+        std::fs::metadata(&stat_memo_file)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        stat_memo_mtime,
+        "warm hit must not rewrite vitest-stat-memo-v1"
+    );
+
+    // 3. Corrupting both cache files falls back cleanly and repopulates valid entries.
+    std::fs::write(&node_elf_file, "{corrupt node-elf").unwrap();
+    std::fs::write(&stat_memo_file, "{corrupt stat-memo").unwrap();
+    let a3 = VitestAdapter::new(&dir);
+    let tv3 = a3.tool_versions_with_env(&env).unwrap();
+    let files3 = sorted_rel(&dir, a3.list_test_files(&env).unwrap());
+    assert_eq!(tv3, tv1);
+    assert_eq!(files3, files1);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(&node_elf_file).unwrap()
+        )
+        .is_ok(),
+        "corrupt node-elf-v1 must be overwritten with valid JSON"
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(&stat_memo_file).unwrap()
+        )
+        .is_ok(),
+        "corrupt vitest-stat-memo-v1 must be overwritten with valid JSON"
+    );
+
+    // 4. Lockfile + config mutation invalidates cached memos cleanly.
+    let lock_path = dir.join("package-lock.json");
+    let mut lock_txt = std::fs::read_to_string(&lock_path).unwrap();
+    lock_txt.push('\n');
+    std::fs::write(&lock_path, lock_txt).unwrap();
+    std::fs::write(
+        dir.join("vitest.config.ts"),
+        "import { defineConfig } from 'vitest/config';\n\
+         export default defineConfig({ test: { include: ['src/a.test.ts', 'src/b.test.ts'] } });\n",
+    )
+    .unwrap();
+    let a4 = VitestAdapter::new(&dir);
+    assert_eq!(a4.tool_versions_with_env(&env).unwrap(), tv1);
+    assert_eq!(
+        sorted_rel(&dir, a4.list_test_files(&env).unwrap()),
+        ["src/a.test.ts", "src/b.test.ts"]
+    );
+
+    // 5. `VCI_VITEST_PROBE_CACHE=0` bypasses and writes 0 entries to a fresh XDG.
+    let xdg_bypass_tmp = tempfile::tempdir().unwrap();
+    let xdg_bypass =
+        Utf8PathBuf::from_path_buf(xdg_bypass_tmp.path().canonicalize().unwrap()).unwrap();
+    let mut env_bypass = env_with_xdg(&xdg_bypass).unwrap();
+    env_bypass.push(("VCI_VITEST_PROBE_CACHE".into(), "0".into()));
+    let a5 = VitestAdapter::new(&dir);
+    assert_eq!(
+        a5.tool_versions_with_env(&Some(env_bypass.clone()))
+            .unwrap(),
+        tv1
+    );
+    assert_eq!(
+        sorted_rel(&dir, a5.list_test_files(&Some(env_bypass)).unwrap()),
+        ["src/a.test.ts", "src/b.test.ts"]
+    );
+    assert_eq!(count_json_files(&xdg_bypass.join("vci/node-elf-v1")), 0);
+    assert_eq!(
+        count_json_files(&xdg_bypass.join("vci/vitest-stat-memo-v1")),
+        0
+    );
+}
