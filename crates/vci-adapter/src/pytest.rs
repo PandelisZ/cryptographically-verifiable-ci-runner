@@ -624,16 +624,16 @@ impl CanonCache {
             if let Some(fast) = Self::try_canonicalize_from_seeded(&map, path) {
                 drop(map);
                 if let Ok(mut map) = self.entries.lock() {
-                    map.insert(path.to_path_buf(), fast.clone());
                     Self::insert_canonical_ancestors(&mut map, &fast);
+                    map.insert(path.to_path_buf(), fast.clone());
                 }
                 return Ok(fast);
             }
         }
         let canon = std::fs::canonicalize(path)?;
         if let Ok(mut map) = self.entries.lock() {
-            map.insert(path.to_path_buf(), canon.clone());
             Self::insert_canonical_ancestors(&mut map, &canon);
+            map.insert(path.to_path_buf(), canon.clone());
         }
         Ok(canon)
     }
@@ -959,6 +959,23 @@ fn advise_file_random(file: &std::fs::File, file_len: u64) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[inline]
+fn advise_file_willneed(file: &std::fs::File, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    if let (Ok(off), Ok(sz)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `file` owns an open file descriptor; `POSIX_FADV_WILLNEED`
+        // prefetches only the exact byte range `[offset, offset + len)` that is
+        // about to be read so evicted pages fault in parallel with 0 extra pages.
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), off, sz, libc::POSIX_FADV_WILLNEED);
+        }
+    }
+}
+
 fn native_binary_identity_file_and_edges_resolved(
     original: &Path,
     canonical: PathBuf,
@@ -973,9 +990,14 @@ fn native_binary_identity_file_and_edges_resolved(
     }
     let stat = stat_fingerprint_from_meta(&meta);
     let file_len = meta.len();
-    #[cfg(target_os = "linux")]
-    advise_file_random(&f, file_len);
     const EDGE: usize = 4096;
+    #[cfg(target_os = "linux")]
+    {
+        advise_file_random(&f, file_len);
+        if file_len >= 1024 * 1024 {
+            advise_file_willneed(&f, file_len - EDGE as u64, EDGE as u64);
+        }
+    }
     let mut head = vec![0u8; EDGE.min(file_len as usize)];
     #[cfg(unix)]
     {
@@ -1036,30 +1058,10 @@ fn native_binary_identity_file_and_edges(
 }
 
 /// Locate the enclosing git repository starting from a known-canonical
-/// directory without re-canonicalizing `dir` on the common non-worktree path.
+/// directory without re-canonicalizing `dir` on the common non-worktree path,
+/// sharing `cache_util`'s process-wide directory and `.git/commondir` caches.
 fn find_git_repo_from_canonical(canonical_start: &Utf8Path) -> Option<GitRepo> {
-    for dir in canonical_start.ancestors() {
-        let dot_git = dir.join(".git");
-        let Ok(lmeta) = std::fs::symlink_metadata(&dot_git) else {
-            continue;
-        };
-        if lmeta.file_type().is_dir() {
-            match std::fs::read_to_string(dot_git.join("commondir")) {
-                Ok(s) if !s.trim().is_empty() => return find_git_repo(canonical_start),
-                _ => {
-                    return Some(GitRepo {
-                        root: dir.to_owned(),
-                        raw_root: dir.to_owned(),
-                        common_dir: dot_git,
-                    });
-                }
-            }
-        }
-        if lmeta.file_type().is_file() || lmeta.file_type().is_symlink() {
-            return find_git_repo(canonical_start);
-        }
-    }
-    None
+    crate::cache_util::find_git_repo_from_canonical(canonical_start)
 }
 
 fn filter_existing_dirs(dirs: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
@@ -1456,7 +1458,10 @@ impl PytestAdapter {
                 let cached_bytes = Arc::clone(&cached.bytes);
                 drop(guard);
                 let live_stat = stat_non_symlink(lock_path.as_std_path());
-                if live_stat.as_ref() == Some(&cached_stat) {
+                if live_stat.as_ref() == Some(&cached_stat)
+                    && current_unix_time()
+                        .is_some_and(|now| stat_is_stable_for_cache(&cached_stat, now))
+                {
                     return Some(LoadedUvLock {
                         bytes: cached_bytes,
                         stat: Some(cached_stat),
@@ -1467,7 +1472,10 @@ impl PytestAdapter {
                     continue;
                 }
                 if let Some(ref refreshed) = guard.cached {
-                    if live_stat.as_ref() == Some(&refreshed.stat) {
+                    if live_stat.as_ref() == Some(&refreshed.stat)
+                        && current_unix_time()
+                            .is_some_and(|now| stat_is_stable_for_cache(&refreshed.stat, now))
+                    {
                         return Some(LoadedUvLock {
                             bytes: Arc::clone(&refreshed.bytes),
                             stat: Some(refreshed.stat.clone()),
@@ -5914,7 +5922,7 @@ impl PytestAdapter {
             None
         };
         let loaded_uv_lock = if preloaded.and_then(|p| p.uv_lock_bytes.as_deref()).is_none() {
-            self.load_project_uv_lock()
+            Some(self.load_project_uv_lock()?)
         } else {
             None
         };
@@ -5923,7 +5931,7 @@ impl PytestAdapter {
             py_ver,
             preloaded,
             loaded_pyproject.as_ref().map(|p| p.table.as_ref()),
-            loaded_uv_lock.as_ref().map(|l| l.bytes.as_slice()),
+            loaded_uv_lock.as_ref(),
         )?;
         let site_scan = read_exact_venv_site_packages_detailed(&canon_venv, py_ver)?;
         if site_scan.installed != expected_dists {
@@ -6898,7 +6906,8 @@ fn compute_probe_cache_keys_with_git(
         }
     }
 
-    let mut uv_lock: Option<(usize, Utf8PathBuf, Vec<u8>, Option<StatFingerprint>)> = None;
+    type FoundUvLock = (usize, Utf8PathBuf, Arc<Vec<u8>>, Option<StatFingerprint>);
+    let mut uv_lock: Option<FoundUvLock> = None;
     let mut preloaded_uv_lock = preloaded_uv_lock;
     for (depth, &(dir, dir_presence)) in ancestor_dirs.iter().enumerate() {
         let lock_p = dir.join("uv.lock");
@@ -6912,8 +6921,7 @@ fn compute_probe_cache_keys_with_git(
                     stats_ok = false;
                 }
             }
-            let bytes = Arc::try_unwrap(loaded.bytes).unwrap_or_else(|arc| (*arc).clone());
-            uv_lock = Some((depth, dir.to_owned(), bytes, loaded.stat));
+            uv_lock = Some((depth, dir.to_owned(), loaded.bytes, loaded.stat));
             break;
         }
         if let Some(pres) = dir_presence
@@ -6933,7 +6941,7 @@ fn compute_probe_cache_keys_with_git(
                         stats_ok = false;
                     }
                 }
-                uv_lock = Some((depth, dir.to_owned(), bytes, st_opt));
+                uv_lock = Some((depth, dir.to_owned(), Arc::new(bytes), st_opt));
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -6970,7 +6978,7 @@ fn compute_probe_cache_keys_with_git(
     h.update(b"\0");
     h.update(b"uv.lock\0F");
     h.update((uv_lock_bytes.len() as u64).to_le_bytes());
-    h.update(&uv_lock_bytes);
+    h.update(uv_lock_bytes.as_slice());
     h.update(b"\0");
 
     let hash_opt_and_record = |h: &mut Sha256,
@@ -8659,7 +8667,7 @@ fn verify_pyproject_lock_and_expected_dists(
     py_ver: (u32, u32, u32),
     preloaded: Option<&PreloadedProjectInputs>,
     cached_pyproject: Option<&toml::Table>,
-    cached_uv_lock_bytes: Option<&[u8]>,
+    loaded_uv_lock: Option<&LoadedUvLock>,
 ) -> Option<BTreeMap<String, Vec<String>>> {
     let owned_pyproject: toml::Table;
     let pyproject = match preloaded {
@@ -8728,15 +8736,18 @@ fn verify_pyproject_lock_and_expected_dists(
     }
     proj_dev.sort();
 
-    let owned_lock_text: String;
+    let owned_lock_bytes: Vec<u8>;
     let lock_text: &str = match preloaded
-        .and_then(|p| p.uv_lock_bytes.as_deref())
-        .or(cached_uv_lock_bytes)
+        .and_then(|p| p.uv_lock_bytes.as_deref().map(Vec::as_slice))
+        .or_else(|| loaded_uv_lock.map(|l| l.bytes.as_slice()))
     {
         Some(bytes) => std::str::from_utf8(bytes).ok()?,
         None => {
-            owned_lock_text = std::fs::read_to_string(project_dir.join("uv.lock")).ok()?;
-            &owned_lock_text
+            owned_lock_bytes =
+                read_file_and_non_symlink_stat(project_dir.join("uv.lock").as_std_path())
+                    .ok()?
+                    .0;
+            std::str::from_utf8(&owned_lock_bytes).ok()?
         }
     };
     let lock: UvLockFile =
@@ -10182,14 +10193,14 @@ fn verify_patchlevel_header_stat(
         let Some(rest) = t.strip_prefix("#define") else {
             continue;
         };
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() >= 2 {
-            match parts[0] {
-                "PY_VERSION" if parts[1] == want_ver => saw_ver = true,
-                "PY_RELEASE_LEVEL" if parts[1] == "PY_RELEASE_LEVEL_FINAL" || parts[1] == "0xF" => {
+        let mut parts = rest.split_whitespace();
+        if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+            match key {
+                "PY_VERSION" if val == want_ver => saw_ver = true,
+                "PY_RELEASE_LEVEL" if val == "PY_RELEASE_LEVEL_FINAL" || val == "0xF" => {
                     saw_final = true;
                 }
-                "PY_RELEASE_SERIAL" if parts[1] == "0" => saw_serial_zero = true,
+                "PY_RELEASE_SERIAL" if val == "0" => saw_serial_zero = true,
                 _ => {}
             }
         }
@@ -10262,10 +10273,12 @@ fn verify_linux_sysconfigdata_file_stat(
     const TAIL_WINDOW: usize = 8 * 1024;
     if (len as usize) > HEAD_WINDOW + TAIL_WINDOW {
         // SAFETY: `f` owns an open file descriptor; disabling sequential
-        // readahead keeps the offset-0 4 KiB read strictly to page 0.
+        // readahead keeps the offset-0 4 KiB read strictly to page 0, while
+        // prefetching the tail window overlaps pages `[len-8K..len)` with page 0.
         unsafe {
             let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
         }
+        advise_file_willneed(&f, len - TAIL_WINDOW as u64, TAIL_WINDOW as u64);
         let mut head = [0u8; HEAD_WINDOW];
         let mut tail = [0u8; TAIL_WINDOW];
         if f.read_exact_at(&mut head, 0).is_ok()
@@ -10562,7 +10575,7 @@ fn read_coalesced_file_spans(
     }
     pending.sort_unstable_by_key(|&(off, _, _)| off);
 
-    let mut stack_buf = [0u8; 4096];
+    let mut groups: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(pending.len());
     let mut i = 0usize;
     while i < pending.len() {
         let group_start = pending[i].0;
@@ -10583,12 +10596,26 @@ fn read_coalesced_file_spans(
             }
         }
         let span_len = usize::try_from(group_end.checked_sub(group_start)?).ok()?;
+        groups.push((group_start, span_len, i, j));
+        i = j;
+    }
+
+    if groups.len() >= 2 {
+        // `groups[0]` is read synchronously immediately below; prefetch only the
+        // remaining groups so their page faults overlap with `groups[0]`.
+        for &(group_start, span_len, _, _) in &groups[1..] {
+            advise_file_willneed(file, group_start, span_len as u64);
+        }
+    }
+
+    let mut stack_buf = [0u8; 4096];
+    for &(group_start, span_len, start_idx, end_idx) in &groups {
         if span_len <= stack_buf.len() {
             file.read_exact_at(&mut stack_buf[..span_len], group_start)
                 .ok()?;
             stats.pread_calls += 1;
             stats.pread_bytes += span_len as u64;
-            for &(off, len, orig_idx) in &pending[i..j] {
+            for &(off, len, orig_idx) in &pending[start_idx..end_idx] {
                 let local = usize::try_from(off - group_start).ok()?;
                 out[orig_idx] = stack_buf[local..local + len].to_vec();
             }
@@ -10597,12 +10624,11 @@ fn read_coalesced_file_spans(
             file.read_exact_at(&mut heap_buf, group_start).ok()?;
             stats.pread_calls += 1;
             stats.pread_bytes += span_len as u64;
-            for &(off, len, orig_idx) in &pending[i..j] {
+            for &(off, len, orig_idx) in &pending[start_idx..end_idx] {
                 let local = usize::try_from(off - group_start).ok()?;
                 out[orig_idx] = heap_buf[local..local + len].to_vec();
             }
         }
-        i = j;
     }
     Some(out)
 }
@@ -10650,23 +10676,300 @@ fn align_band_inside_page(
 }
 
 #[cfg(target_os = "linux")]
+const ELF_SMALL_SEC_READ: u64 = 4 * 1024;
+#[cfg(target_os = "linux")]
+const ELF_SMALL_GNUHASH_READ: u64 = 16 * 1024;
+#[cfg(target_os = "linux")]
+const ELF_DYNSYM_TAIL_MAX_BYTES: u64 = 8 * 1024;
+#[cfg(target_os = "linux")]
+const ELF_STR_INIT_STEP: u64 = 1536;
+#[cfg(target_os = "linux")]
+const ELF_SYM_INIT_STEP: u64 = (1536 / 24) * 24;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct Shdr64 {
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_entsize: u64,
+}
+
+#[cfg(target_os = "linux")]
+struct Elf64Preparsed {
+    e_machine: u16,
+    sections: Vec<Shdr64>,
+    sh_dynstr: Shdr64,
+    sh_dynsym: Shdr64,
+    sec_gnuhash: Option<Shdr64>,
+    sh_symtab: Shdr64,
+    sh_strtab: Shdr64,
+    rodata_secs: Vec<Shdr64>,
+    needed_offs: Vec<u64>,
+    needed_min_off: u64,
+    deferred_needed_req: Option<(u64, usize)>,
+    gnuhash_coalesced_span: Option<(u64, u64, u64)>,
+    str_band: (u64, u64),
+    sym_a: (u64, u64),
+    sym_b: (u64, u64),
+}
+
+#[cfg(target_os = "linux")]
+fn compute_elf64_preparsed(
+    e_machine: u16,
+    sections: Vec<Shdr64>,
+    shstrtab: &[u8],
+    dyn_bytes: &[u8],
+) -> Option<Elf64Preparsed> {
+    let mut sec_dynstr: Option<Shdr64> = None;
+    let mut sec_dynsym: Option<Shdr64> = None;
+    let mut sec_gnuhash: Option<Shdr64> = None;
+    let mut sec_symtab: Option<Shdr64> = None;
+    let mut sec_strtab: Option<Shdr64> = None;
+    let mut rodata_secs: Vec<Shdr64> = Vec::new();
+    for sh in &sections {
+        let Some(name) = read_cstr_at(shstrtab, sh.sh_name as usize) else {
+            continue;
+        };
+        match name {
+            ".dynstr" => sec_dynstr = Some(*sh),
+            ".dynsym" => sec_dynsym = Some(*sh),
+            ".gnu.hash" => sec_gnuhash = Some(*sh),
+            ".symtab" => sec_symtab = Some(*sh),
+            ".strtab" => sec_strtab = Some(*sh),
+            ".rodata" | ".bolt.org.rodata" => rodata_secs.push(*sh),
+            _ => {}
+        }
+    }
+    let (sh_dynstr, sh_dynsym, sh_symtab, sh_strtab) =
+        (sec_dynstr?, sec_dynsym?, sec_symtab?, sec_strtab?);
+    if rodata_secs.is_empty()
+        || sh_dynsym.sh_entsize != 24
+        || sh_symtab.sh_entsize != 24
+        || sh_dynstr.sh_size > 4 * 1024 * 1024
+        || sh_strtab.sh_size > 32 * 1024 * 1024
+        || sh_symtab.sh_size > 32 * 1024 * 1024
+        || !sh_symtab.sh_size.is_multiple_of(24)
+        || rodata_secs.iter().any(|r| r.sh_size > 32 * 1024 * 1024)
+    {
+        return None;
+    }
+
+    let mut needed_offs: Vec<u64> = Vec::with_capacity(12);
+    for chunk in dyn_bytes.as_chunks::<16>().0 {
+        let d_tag = i64::from_le_bytes(chunk[0..8].try_into().ok()?);
+        let d_val = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
+        if d_tag == 0 {
+            break;
+        }
+        if d_tag == 1 {
+            if d_val >= sh_dynstr.sh_size {
+                return None;
+            }
+            needed_offs.push(d_val);
+        }
+    }
+    if needed_offs.is_empty() {
+        return None;
+    }
+
+    let needed_min_off = *needed_offs.iter().min()?;
+    let needed_max_off = *needed_offs.iter().max()?;
+    let needed_span_end = needed_max_off.saturating_add(64).min(sh_dynstr.sh_size);
+    let deferred_needed_req: Option<(u64, usize)> = if sh_dynstr.sh_size > ELF_SMALL_SEC_READ
+        && needed_span_end.saturating_sub(needed_min_off) <= ELF_SMALL_SEC_READ
+    {
+        usize::try_from(needed_span_end - needed_min_off)
+            .ok()
+            .filter(|&len| len > 0)
+            .map(|len| (needed_min_off, len))
+    } else {
+        None
+    };
+
+    let gnuhash_coalesced_span = sec_gnuhash.and_then(|sh_gnuhash| {
+        if sh_gnuhash.sh_size < 16 || sh_gnuhash.sh_size > ELF_SMALL_GNUHASH_READ {
+            return None;
+        }
+        let (read_off, dynsym_tail_rel, dynsym_tail_len) =
+            if sh_dynsym.sh_offset.checked_add(sh_dynsym.sh_size) == Some(sh_gnuhash.sh_offset) {
+                let page_floor = (sh_gnuhash.sh_offset & !4095)
+                    .saturating_sub(4096)
+                    .max(sh_dynsym.sh_offset)
+                    .max(
+                        sh_gnuhash
+                            .sh_offset
+                            .saturating_sub(ELF_DYNSYM_TAIL_MAX_BYTES),
+                    );
+                let tail_len = sh_gnuhash.sh_offset - page_floor;
+                (page_floor, page_floor - sh_dynsym.sh_offset, tail_len)
+            } else {
+                (sh_gnuhash.sh_offset, 0, 0)
+            };
+        dynsym_tail_len.checked_add(sh_gnuhash.sh_size)?;
+        Some((read_off, dynsym_tail_rel, dynsym_tail_len))
+    });
+
+    let str_size = sh_strtab.sh_size;
+    let sym_size = sh_symtab.sh_size;
+    let str_band = if str_size <= ELF_STR_INIT_STEP {
+        (0u64, str_size)
+    } else {
+        let center = str_size.saturating_mul(3166) / 10_000;
+        align_band_inside_page(sh_strtab.sh_offset, str_size, center, ELF_STR_INIT_STEP, 1)
+    };
+    let (sym_a, sym_b) = if sym_size <= 2 * ELF_SYM_INIT_STEP {
+        ((0u64, sym_size), (0u64, 0u64))
+    } else {
+        let a_center = sym_size.saturating_mul(8466) / 10_000;
+        let (a_start, a_end) = align_band_inside_page(
+            sh_symtab.sh_offset,
+            sym_size,
+            a_center,
+            ELF_SYM_INIT_STEP,
+            24,
+        );
+        let b_center = sym_size.saturating_mul(7777) / 10_000;
+        let (b_cand_start, b_cand_end) = align_band_inside_page(
+            sh_symtab.sh_offset,
+            a_start,
+            b_center,
+            ELF_SYM_INIT_STEP,
+            24,
+        );
+        let b_band = if b_cand_end <= a_start {
+            (b_cand_start, b_cand_end)
+        } else {
+            let bs = ((b_center.saturating_sub(ELF_SYM_INIT_STEP / 2)) / 24 * 24)
+                .min(a_start.saturating_sub(ELF_SYM_INIT_STEP));
+            (bs, (bs + ELF_SYM_INIT_STEP).min(a_start))
+        };
+        ((a_start, a_end), b_band)
+    };
+
+    Some(Elf64Preparsed {
+        e_machine,
+        sections,
+        sh_dynstr,
+        sh_dynsym,
+        sec_gnuhash,
+        sh_symtab,
+        sh_strtab,
+        rodata_secs,
+        needed_offs,
+        needed_min_off,
+        deferred_needed_req,
+        gnuhash_coalesced_span,
+        str_band,
+        sym_a,
+        sym_b,
+    })
+}
+
+/// Pure in-memory ELF64 header/section/`.dynamic` pre-parse strictly from
+/// `edges` (0 syscalls), used to issue `POSIX_FADV_WILLNEED` for all Wave-1
+/// spans before stdlib directory walks and header checks run.
+#[cfg(target_os = "linux")]
+fn preparse_elf64_from_edges(edges: &ElfFileEdges) -> Option<Elf64Preparsed> {
+    let ehdr = edges.slice(0, 64)?;
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return None;
+    }
+    let e_machine = u16::from_le_bytes(ehdr[18..20].try_into().ok()?);
+    let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into().ok()?);
+    let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().ok()?);
+    let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().ok()?);
+    let e_shstrndx = u16::from_le_bytes(ehdr[62..64].try_into().ok()?);
+    if e_shoff == 0 || e_shentsize != 64 || e_shnum == 0 || e_shstrndx >= e_shnum {
+        return None;
+    }
+    let sh_table_bytes = edges.slice(e_shoff, u64::from(e_shnum) * 64)?;
+    let mut sections = Vec::with_capacity(usize::from(e_shnum));
+    for chunk in sh_table_bytes.as_chunks::<64>().0 {
+        sections.push(Shdr64 {
+            sh_name: u32::from_le_bytes(chunk[0..4].try_into().ok()?),
+            sh_type: u32::from_le_bytes(chunk[4..8].try_into().ok()?),
+            sh_flags: u64::from_le_bytes(chunk[8..16].try_into().ok()?),
+            sh_addr: u64::from_le_bytes(chunk[16..24].try_into().ok()?),
+            sh_offset: u64::from_le_bytes(chunk[24..32].try_into().ok()?),
+            sh_size: u64::from_le_bytes(chunk[32..40].try_into().ok()?),
+            sh_entsize: u64::from_le_bytes(chunk[56..64].try_into().ok()?),
+        });
+    }
+    let shstr_hdr = sections[usize::from(e_shstrndx)];
+    let shstrtab = edges.slice(shstr_hdr.sh_offset, shstr_hdr.sh_size)?;
+    let sh_dyn = sections
+        .iter()
+        .copied()
+        .find(|sh| read_cstr_at(shstrtab, sh.sh_name as usize) == Some(".dynamic"))?;
+    let dyn_bytes = edges.slice(sh_dyn.sh_offset, sh_dyn.sh_size)?;
+    compute_elf64_preparsed(e_machine, sections, shstrtab, dyn_bytes)
+}
+
+/// Issue page-tight `POSIX_FADV_WILLNEED` hints for the exact Wave-1 byte spans
+/// (`.dynsym` tail + `.gnu.hash`, `.dynstr` `DT_NEEDED`, `.strtab` band, and
+/// `.symtab` bands A/B) that `extract_elf64_static_builtin_libs` reads, never
+/// prefetching any page outside those exact spans.
+#[cfg(target_os = "linux")]
+fn prefetch_elf64_wave1(file: &std::fs::File, edges: Option<&ElfFileEdges>, pre: &Elf64Preparsed) {
+    let hint = |off: u64, len: u64| {
+        if len > 0 && edges.and_then(|e| e.slice(off, len)).is_none() {
+            advise_file_willneed(file, off, len);
+        }
+    };
+    if let Some(sh_gnuhash) = pre.sec_gnuhash {
+        if let Some((read_off, _, tail_len)) = pre.gnuhash_coalesced_span {
+            if let Some(total) = tail_len.checked_add(sh_gnuhash.sh_size) {
+                hint(read_off, total);
+            }
+        } else if sh_gnuhash.sh_size >= 16 && sh_gnuhash.sh_size <= 512 * 1024 {
+            hint(sh_gnuhash.sh_offset, 16);
+        }
+    }
+    if pre.sh_dynstr.sh_size <= ELF_SMALL_SEC_READ {
+        hint(pre.sh_dynstr.sh_offset, pre.sh_dynstr.sh_size);
+    } else if let Some((rel, len)) = pre.deferred_needed_req
+        && let Some(off) = pre.sh_dynstr.sh_offset.checked_add(rel)
+    {
+        hint(off, len as u64);
+    }
+    if let Some(off) = pre.sh_strtab.sh_offset.checked_add(pre.str_band.0) {
+        hint(off, pre.str_band.1.saturating_sub(pre.str_band.0));
+    }
+    if let Some(off) = pre.sh_symtab.sh_offset.checked_add(pre.sym_a.0) {
+        hint(off, pre.sym_a.1.saturating_sub(pre.sym_a.0));
+    }
+    if pre.sym_b.1 > pre.sym_b.0
+        && let Some(off) = pre.sh_symtab.sh_offset.checked_add(pre.sym_b.0)
+    {
+        hint(off, pre.sym_b.1.saturating_sub(pre.sym_b.0));
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 fn extract_elf64_static_builtin_libs_from_file(
     file: &std::fs::File,
     py_ver: (u32, u32, u32),
 ) -> Option<String> {
-    extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(file, None, py_ver)
+    extract_elf64_static_builtin_libs_from_file_with_edges_and_stats_inner(file, None, py_ver, None)
         .map(|(s, _)| s)
 }
 
 #[cfg(target_os = "linux")]
-fn extract_elf64_static_builtin_libs_from_file_with_edges(
+fn extract_elf64_static_builtin_libs_from_file_with_edges_and_preparsed(
     file: &std::fs::File,
     edges: Option<&ElfFileEdges>,
     py_ver: (u32, u32, u32),
+    preparsed: Option<Elf64Preparsed>,
 ) -> Option<String> {
-    extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(file, edges, py_ver)
-        .map(|(s, _)| s)
+    extract_elf64_static_builtin_libs_from_file_with_edges_and_stats_inner(
+        file, edges, py_ver, preparsed,
+    )
+    .map(|(s, _)| s)
 }
 
 #[cfg(target_os = "linux")]
@@ -10675,14 +10978,27 @@ fn extract_elf64_static_builtin_libs_from_file_with_stats(
     file: &std::fs::File,
     py_ver: (u32, u32, u32),
 ) -> Option<(String, ElfSymScanStats)> {
-    extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(file, None, py_ver)
+    extract_elf64_static_builtin_libs_from_file_with_edges_and_stats_inner(file, None, py_ver, None)
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(test)]
 fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
     file: &std::fs::File,
     edges: Option<&ElfFileEdges>,
     py_ver: (u32, u32, u32),
+) -> Option<(String, ElfSymScanStats)> {
+    extract_elf64_static_builtin_libs_from_file_with_edges_and_stats_inner(
+        file, edges, py_ver, None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats_inner(
+    file: &std::fs::File,
+    edges: Option<&ElfFileEdges>,
+    py_ver: (u32, u32, u32),
+    preparsed: Option<Elf64Preparsed>,
 ) -> Option<(String, ElfSymScanStats)> {
     use std::os::unix::fs::FileExt as _;
 
@@ -10702,17 +11018,6 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
     const SHF_ALLOC: u64 = 0x2;
     const SHF_EXECINSTR: u64 = 0x4;
     const MAX_GNU_HASH_CHAIN: usize = 1024;
-
-    #[derive(Clone, Copy)]
-    struct Shdr64 {
-        sh_name: u32,
-        sh_type: u32,
-        sh_flags: u64,
-        sh_addr: u64,
-        sh_offset: u64,
-        sh_size: u64,
-        sh_entsize: u64,
-    }
 
     fn gnu_hash(name: &[u8]) -> u32 {
         let mut h: u32 = 5381;
@@ -11538,117 +11843,90 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
         Some(std::borrow::Cow::Owned(bytes))
     };
 
-    let ehdr_cow = read_or_edge(0, 64, 64, &mut scan_stats)?;
-    let ehdr = ehdr_cow.as_ref();
-    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
-        return None;
-    }
-    let e_machine = u16::from_le_bytes(ehdr[18..20].try_into().ok()?);
-    let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into().ok()?);
-    let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().ok()?);
-    let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().ok()?);
-    let e_shstrndx = u16::from_le_bytes(ehdr[62..64].try_into().ok()?);
-    if e_shoff == 0 || e_shentsize != 64 || e_shnum == 0 || e_shstrndx >= e_shnum {
-        return None;
-    }
+    let parsed = match preparsed {
+        Some(p) => p,
+        None => {
+            let ehdr_cow = read_or_edge(0, 64, 64, &mut scan_stats)?;
+            let ehdr = ehdr_cow.as_ref();
+            if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+                return None;
+            }
+            let e_machine = u16::from_le_bytes(ehdr[18..20].try_into().ok()?);
+            let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into().ok()?);
+            let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().ok()?);
+            let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().ok()?);
+            let e_shstrndx = u16::from_le_bytes(ehdr[62..64].try_into().ok()?);
+            if e_shoff == 0 || e_shentsize != 64 || e_shnum == 0 || e_shstrndx >= e_shnum {
+                return None;
+            }
 
-    let sh_table_bytes = read_or_edge(
-        e_shoff,
-        u64::from(e_shnum) * 64,
-        4 * 1024 * 1024,
-        &mut scan_stats,
-    )?;
-    let mut sections = Vec::with_capacity(usize::from(e_shnum));
-    for chunk in sh_table_bytes.as_chunks::<64>().0 {
-        sections.push(Shdr64 {
-            sh_name: u32::from_le_bytes(chunk[0..4].try_into().ok()?),
-            sh_type: u32::from_le_bytes(chunk[4..8].try_into().ok()?),
-            sh_flags: u64::from_le_bytes(chunk[8..16].try_into().ok()?),
-            sh_addr: u64::from_le_bytes(chunk[16..24].try_into().ok()?),
-            sh_offset: u64::from_le_bytes(chunk[24..32].try_into().ok()?),
-            sh_size: u64::from_le_bytes(chunk[32..40].try_into().ok()?),
-            sh_entsize: u64::from_le_bytes(chunk[56..64].try_into().ok()?),
-        });
-    }
-    let shstr_hdr = sections[usize::from(e_shstrndx)];
-    let shstrtab = read_or_edge(
-        shstr_hdr.sh_offset,
-        shstr_hdr.sh_size,
-        4 * 1024 * 1024,
-        &mut scan_stats,
-    )?;
-
-    let mut sec_dynamic: Option<Shdr64> = None;
-    let mut sec_dynstr: Option<Shdr64> = None;
-    let mut sec_dynsym: Option<Shdr64> = None;
-    let mut sec_gnuhash: Option<Shdr64> = None;
-    let mut sec_symtab: Option<Shdr64> = None;
-    let mut sec_strtab: Option<Shdr64> = None;
-    let mut rodata_secs: Vec<Shdr64> = Vec::new();
-    for sh in &sections {
-        let Some(name) = read_cstr_at(&shstrtab, sh.sh_name as usize) else {
-            continue;
-        };
-        match name {
-            ".dynamic" => sec_dynamic = Some(*sh),
-            ".dynstr" => sec_dynstr = Some(*sh),
-            ".dynsym" => sec_dynsym = Some(*sh),
-            ".gnu.hash" => sec_gnuhash = Some(*sh),
-            ".symtab" => sec_symtab = Some(*sh),
-            ".strtab" => sec_strtab = Some(*sh),
-            ".rodata" | ".bolt.org.rodata" => rodata_secs.push(*sh),
-            _ => {}
+            let sh_table_bytes = read_or_edge(
+                e_shoff,
+                u64::from(e_shnum) * 64,
+                4 * 1024 * 1024,
+                &mut scan_stats,
+            )?;
+            let mut sections = Vec::with_capacity(usize::from(e_shnum));
+            for chunk in sh_table_bytes.as_chunks::<64>().0 {
+                sections.push(Shdr64 {
+                    sh_name: u32::from_le_bytes(chunk[0..4].try_into().ok()?),
+                    sh_type: u32::from_le_bytes(chunk[4..8].try_into().ok()?),
+                    sh_flags: u64::from_le_bytes(chunk[8..16].try_into().ok()?),
+                    sh_addr: u64::from_le_bytes(chunk[16..24].try_into().ok()?),
+                    sh_offset: u64::from_le_bytes(chunk[24..32].try_into().ok()?),
+                    sh_size: u64::from_le_bytes(chunk[32..40].try_into().ok()?),
+                    sh_entsize: u64::from_le_bytes(chunk[56..64].try_into().ok()?),
+                });
+            }
+            let shstr_hdr = sections[usize::from(e_shstrndx)];
+            let shstrtab = read_or_edge(
+                shstr_hdr.sh_offset,
+                shstr_hdr.sh_size,
+                4 * 1024 * 1024,
+                &mut scan_stats,
+            )?;
+            let sh_dyn = sections
+                .iter()
+                .copied()
+                .find(|sh| read_cstr_at(&shstrtab, sh.sh_name as usize) == Some(".dynamic"))?;
+            let dyn_bytes = read_or_edge(
+                sh_dyn.sh_offset,
+                sh_dyn.sh_size,
+                2 * 1024 * 1024,
+                &mut scan_stats,
+            )?;
+            let p = compute_elf64_preparsed(e_machine, sections, &shstrtab, &dyn_bytes)?;
+            prefetch_elf64_wave1(file, edges, &p);
+            p
         }
-    }
-    let (sh_dyn, sh_dynstr, sh_dynsym, sh_symtab, sh_strtab) = (
-        sec_dynamic?,
-        sec_dynstr?,
-        sec_dynsym?,
-        sec_symtab?,
-        sec_strtab?,
-    );
-    if rodata_secs.is_empty() || sh_dynsym.sh_entsize != 24 || sh_symtab.sh_entsize != 24 {
-        return None;
-    }
+    };
+    let Elf64Preparsed {
+        e_machine,
+        sections,
+        sh_dynstr,
+        sh_dynsym,
+        sec_gnuhash,
+        sh_symtab,
+        sh_strtab,
+        rodata_secs,
+        needed_offs,
+        needed_min_off,
+        deferred_needed_req,
+        gnuhash_coalesced_span,
+        str_band: (str_band_start, str_band_end),
+        sym_a: (sym_a_start, sym_a_end),
+        sym_b: (sym_b_start, sym_b_end),
+    } = parsed;
 
     // 1. Validate `.dynamic` + `.dynsym` with page-tight coalesced `.dynstr`
     //    and `.gnu.hash` reads. `.dynamic` is served directly from `edges.head`
     //    when present (0 syscalls); `DT_NEEDED` `.dynstr` reads are merged with
     //    `.dynsym` symbol-name verification via `read_coalesced_file_spans`.
-    const SMALL_SEC_READ: u64 = 4 * 1024;
-    const SMALL_GNUHASH_READ: u64 = 16 * 1024;
-    let dyn_bytes = read_or_edge(
-        sh_dyn.sh_offset,
-        sh_dyn.sh_size,
-        2 * 1024 * 1024,
-        &mut scan_stats,
-    )?;
-    if sh_dynstr.sh_size > 4 * 1024 * 1024 {
-        return None;
-    }
-    let mut needed_offs: Vec<u64> = Vec::with_capacity(12);
-    for chunk in dyn_bytes.as_chunks::<16>().0 {
-        let d_tag = i64::from_le_bytes(chunk[0..8].try_into().ok()?);
-        let d_val = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
-        if d_tag == 0 {
-            break;
-        }
-        if d_tag == 1 {
-            if d_val >= sh_dynstr.sh_size {
-                return None;
-            }
-            needed_offs.push(d_val);
-        }
-    }
-    if needed_offs.is_empty() {
-        return None;
-    }
-
-    let cached_dynstr: Option<Vec<u8>> = if sh_dynstr.sh_size <= SMALL_SEC_READ {
+    let cached_dynstr: Option<Vec<u8>> = if sh_dynstr.sh_size <= ELF_SMALL_SEC_READ {
         let bytes = read_or_edge(
             sh_dynstr.sh_offset,
             sh_dynstr.sh_size,
-            SMALL_SEC_READ,
+            ELF_SMALL_SEC_READ,
             &mut scan_stats,
         )?
         .into_owned();
@@ -11672,19 +11950,6 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
                 | "ld-linux-aarch64.so.1"
         )
     };
-    let needed_min_off = *needed_offs.iter().min()?;
-    let needed_max_off = *needed_offs.iter().max()?;
-    let needed_span_end = needed_max_off.saturating_add(64).min(sh_dynstr.sh_size);
-    let deferred_needed_req: Option<(u64, usize)> = if cached_dynstr.is_none()
-        && needed_span_end.saturating_sub(needed_min_off) <= SMALL_SEC_READ
-    {
-        usize::try_from(needed_span_end - needed_min_off)
-            .ok()
-            .filter(|&len| len > 0)
-            .map(|len| (needed_min_off, len))
-    } else {
-        None
-    };
 
     let mut has_init_sqlite3 = false;
     let mut has_init_ssl = false;
@@ -11694,30 +11959,12 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
         if sh_gnuhash.sh_size < 16 || sh_gnuhash.sh_size > 512 * 1024 {
             return None;
         }
-        if sh_gnuhash.sh_size <= SMALL_GNUHASH_READ {
-            // When `.dynsym` ends immediately at `.gnu.hash`, coalesce up to
-            // two 4 KiB pages of the `.dynsym` tail into the same `pread64` so
-            // high-bucket `.dynsym` entries (e.g. `Py_Version` and
-            // `PyInit__sqlite3` on CPython 3.14) are served from RAM with zero
-            // extra faulted pages.
-            const DYNSYM_TAIL_MAX_BYTES: u64 = 8 * 1024;
-            let (read_off, dynsym_tail_rel, dynsym_tail_len) =
-                if sh_dynsym.sh_offset.checked_add(sh_dynsym.sh_size) == Some(sh_gnuhash.sh_offset)
-                {
-                    let page_floor = (sh_gnuhash.sh_offset & !4095)
-                        .saturating_sub(4096)
-                        .max(sh_dynsym.sh_offset)
-                        .max(sh_gnuhash.sh_offset.saturating_sub(DYNSYM_TAIL_MAX_BYTES));
-                    let tail_len = sh_gnuhash.sh_offset - page_floor;
-                    (page_floor, page_floor - sh_dynsym.sh_offset, tail_len)
-                } else {
-                    (sh_gnuhash.sh_offset, 0, 0)
-                };
+        if let Some((read_off, dynsym_tail_rel, dynsym_tail_len)) = gnuhash_coalesced_span {
             let total_len = dynsym_tail_len.checked_add(sh_gnuhash.sh_size)?;
             let combined = read_or_edge(
                 read_off,
                 total_len,
-                SMALL_GNUHASH_READ + DYNSYM_TAIL_MAX_BYTES,
+                ELF_SMALL_GNUHASH_READ + ELF_DYNSYM_TAIL_MAX_BYTES,
                 &mut scan_stats,
             )?
             .into_owned();
@@ -11917,59 +12164,18 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
     let expected_py_ver =
         ((py_ver.0 & 0xff) << 24) | ((py_ver.1 & 0xff) << 16) | ((py_ver.2 & 0xff) << 8) | 0xf0;
 
-    if sh_strtab.sh_size > 32 * 1024 * 1024
-        || sh_symtab.sh_size > 32 * 1024 * 1024
-        || !sh_symtab.sh_size.is_multiple_of(24)
-        || rodata_secs.iter().any(|r| r.sh_size > 32 * 1024 * 1024)
-    {
-        return None;
-    }
-
-    // 1b. Compute localized 1.5 KiB bands where CPython/PBS builds place
-    //     `OpenSSL_version` and `sqlite3_version` (~31.66% of `.strtab`,
-    //     ~84.66% and ~77.77% of `.symtab` = <= 4.5 KiB total). `POSIX_FADV_RANDOM`
-    //     was already advised on the file descriptor so each page-staying band
-    //     faults at most 1 page without triggering sequential readahead;
-    //     `.rodata`/`.bolt.org.rodata` is skipped when direct `OpenSSL_version(0)`
-    //     decoding succeeds.
-    const STR_INIT_STEP: u64 = 1536;
+    // 1b. Localized 1.5 KiB bands (`str_band_start..str_band_end`,
+    //     `sym_a_start..sym_a_end`, `sym_b_start..sym_b_end`) were already
+    //     computed and prefetched via `POSIX_FADV_WILLNEED` in `compute_elf64_preparsed`.
+    const STR_INIT_STEP: u64 = ELF_STR_INIT_STEP;
     const STR_EXPAND_STEP: u64 = 32 * 1024;
-    const SYM_INIT_STEP: u64 = (1536 / 24) * 24;
+    const SYM_INIT_STEP: u64 = ELF_SYM_INIT_STEP;
     const SYM_EXPAND_HALF: u64 = (32 * 1024 / 24) * 24;
     const CHUNK: usize = 256 * 1024;
     const SYM_CHUNK: usize = (CHUNK / 24) * 24;
 
     let str_size = sh_strtab.sh_size;
     let sym_size = sh_symtab.sh_size;
-
-    let (str_band_start, str_band_end) = if str_size <= STR_INIT_STEP {
-        (0u64, str_size)
-    } else {
-        let center = str_size.saturating_mul(3166) / 10_000;
-        align_band_inside_page(sh_strtab.sh_offset, str_size, center, STR_INIT_STEP, 1)
-    };
-
-    // Compute up to two strictly disjoint, page-staying, 24-byte-aligned 1.5 KiB
-    // `.symtab` probe bands centered at ~84.66% (`sqlite3_version`) and ~77.77%
-    // (`OpenSSL_version`). Clamping guarantees `0 <= b_start <= b_end <= a_start < a_end <= sym_size`.
-    let (sym_a_start, sym_a_end, sym_b_start, sym_b_end) = if sym_size <= 2 * SYM_INIT_STEP {
-        (0u64, sym_size, 0u64, 0u64)
-    } else {
-        let a_center = sym_size.saturating_mul(8466) / 10_000;
-        let (a_start, a_end) =
-            align_band_inside_page(sh_symtab.sh_offset, sym_size, a_center, SYM_INIT_STEP, 24);
-        let b_center = sym_size.saturating_mul(7777) / 10_000;
-        let (b_cand_start, b_cand_end) =
-            align_band_inside_page(sh_symtab.sh_offset, a_start, b_center, SYM_INIT_STEP, 24);
-        let (b_start, b_end) = if b_cand_end <= a_start {
-            (b_cand_start, b_cand_end)
-        } else {
-            let bs = ((b_center.saturating_sub(SYM_INIT_STEP / 2)) / 24 * 24)
-                .min(a_start.saturating_sub(SYM_INIT_STEP));
-            (bs, (bs + SYM_INIT_STEP).min(a_start))
-        };
-        (a_start, a_end, b_start, b_end)
-    };
 
     // 2. Stepped 4 KiB -> 32 KiB -> full localized `.strtab` and `.symtab`
     //    probes backed by a single reusable buffer (starts at 4 KiB; grows
@@ -12612,6 +12818,20 @@ fn inspect_linux_elf_base_interp(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         _ => return None,
     }
+    // On a cold ELF miss (`cached_python_elf.is_none()`), pre-parse ELF64
+    // headers + `.dynamic` purely from `py_edges` (0 syscalls) and issue
+    // page-tight `POSIX_FADV_WILLNEED` for all Wave-1 spans BEFORE walking
+    // `lib/pythonX.Y` (199 entries), `lib-dynload`, `patchlevel.h`, and
+    // `_sysconfigdata`, overlapping disk reads with directory scans.
+    let preparsed_elf = if cached_python_elf.is_none()
+        && let (Some(f), Some(edges)) = (py_file, py_edges)
+        && let Some(pre) = preparse_elf64_from_edges(edges)
+    {
+        prefetch_elf64_wave1(f, Some(edges), &pre);
+        Some(pre)
+    } else {
+        None
+    };
     let lib_dynload = base_lib_dir.join("lib-dynload");
     let (base_lib_fp, sysconfigdata) = scan_clean_stdlib_dir(base_lib_dir, false, true)?;
     let sysconfigdata_path = sysconfigdata?;
@@ -12655,8 +12875,12 @@ fn inspect_linux_elf_base_interp(
                 (f_ref, Some(e_ref))
             }
         };
-        let libs =
-            extract_elf64_static_builtin_libs_from_file_with_edges(file_ref, edges_ref, py_ver)?;
+        let libs = extract_elf64_static_builtin_libs_from_file_with_edges_and_preparsed(
+            file_ref,
+            edges_ref,
+            py_ver,
+            preparsed_elf,
+        )?;
         let head_sha256 = if let Some(edges) = edges_ref {
             Some(sha256_bytes_hex(&edges.head))
         } else {
@@ -13253,7 +13477,7 @@ fn pyproject_table_has_uv_workspace_or_sources(doc: &toml::Table) -> bool {
 
 struct PreloadedProjectInputs {
     pyproject: Arc<toml::Table>,
-    uv_lock_bytes: Option<Vec<u8>>,
+    uv_lock_bytes: Option<Arc<Vec<u8>>>,
     python_version_bytes: Option<Vec<u8>>,
     direct_venv_config_clean: bool,
     pyproject_stat: Option<StatFingerprint>,
@@ -21189,16 +21413,37 @@ dependencies = [
         std::fs::write(&lock_path, b"version = 1\n# v1\n").unwrap();
 
         let adapter = PytestAdapter::new(&proj);
-        let first = adapter.load_project_uv_lock().expect("first load");
-        let second = adapter.load_project_uv_lock().expect("second load");
+        // Within the 20 ms racy-stat window, same-tick same-length overwrites
+        // must fail closed and re-read from disk rather than serving stale bytes.
+        let racy_a = adapter.load_project_uv_lock().expect("racy load a");
+        assert_eq!(racy_a.bytes.as_slice(), b"version = 1\n# v1\n");
+        std::fs::write(&lock_path, b"version = 1\n# v2\n").unwrap();
+        let racy_b = adapter.load_project_uv_lock().expect("racy load b");
+        assert_eq!(
+            racy_b.bytes.as_slice(),
+            b"version = 1\n# v2\n",
+            "same-tick same-length uv.lock overwrite must invalidate fail-closed"
+        );
+        assert!(!Arc::ptr_eq(&racy_a.bytes, &racy_b.bytes));
+
+        // Once mtime/ctime ages past the 20 ms racy window, sequential calls
+        // share the same Arc<Vec<u8>> without re-reading disk.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let first = adapter.load_project_uv_lock().expect("first stable load");
+        let reads_after_first = adapter.uv_lock_disk_reads.load(Ordering::Relaxed);
+        let second = adapter.load_project_uv_lock().expect("second stable load");
         assert!(
             Arc::ptr_eq(&first.bytes, &second.bytes),
-            "unchanged uv.lock must share Arc<Vec<u8>> without re-reading"
+            "unchanged stable uv.lock must share Arc<Vec<u8>> without re-reading"
+        );
+        assert_eq!(
+            adapter.uv_lock_disk_reads.load(Ordering::Relaxed),
+            reads_after_first
         );
         assert_eq!(first.stat, second.stat);
 
         // Edit with different length so stat fingerprint changes immediately.
-        std::fs::write(&lock_path, b"version = 1\n# v2-longer-content\n").unwrap();
+        std::fs::write(&lock_path, b"version = 1\n# v3-longer-content\n").unwrap();
         let third = adapter.load_project_uv_lock().expect("third load");
         assert!(
             !Arc::ptr_eq(&first.bytes, &third.bytes),
@@ -21206,7 +21451,7 @@ dependencies = [
         );
         assert_eq!(
             third.bytes.as_slice(),
-            b"version = 1\n# v2-longer-content\n"
+            b"version = 1\n# v3-longer-content\n"
         );
     }
 
@@ -21742,6 +21987,9 @@ dependencies = [
         let lock_path = proj.join("uv.lock");
         let v1 = b"version = 1\n# concurrent singleflight v1\n";
         std::fs::write(&lock_path, v1).unwrap();
+        // Age past the 20 ms racy-stat window so sequential followers after
+        // the singleflight leader finishes reuse the stat-validated memo.
+        std::thread::sleep(std::time::Duration::from_millis(30));
 
         let adapter = Arc::new(PytestAdapter::new(&proj));
         const N: usize = 8;
@@ -22174,5 +22422,44 @@ dependencies = [
             "coalesced dynsym-tail + gnuhash + edges must keep pread_calls <= 6 (got {})",
             stats.pread_calls
         );
+
+        // Verify `preparse_elf64_from_edges` + `prefetch_elf64_wave1` produces
+        // identical library versions and exact same `pread_calls`/`pread_bytes`.
+        let pre = preparse_elf64_from_edges(&edges).expect("edges must preparse");
+        prefetch_elf64_wave1(&f, Some(&edges), &pre);
+        let (libs_pre, stats_pre) =
+            extract_elf64_static_builtin_libs_from_file_with_edges_and_stats_inner(
+                &f,
+                Some(&edges),
+                (3, 14, 4),
+                Some(pre),
+            )
+            .expect("preparsed ELF must parse");
+        assert_eq!(libs_pre, libs);
+        assert_eq!(stats_pre.pread_calls, stats.pread_calls);
+        assert_eq!(stats_pre.pread_bytes, stats.pread_bytes);
+    }
+
+    #[test]
+    fn canon_cache_canonicalize_seeds_all_canonical_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let deep = base.join("a/b/c");
+        std::fs::create_dir_all(&deep).unwrap();
+
+        let cache = CanonCache::default();
+        let got = cache.canonicalize(&deep).unwrap();
+        assert_eq!(got, deep);
+
+        let entries = cache.entries.lock().unwrap();
+        assert!(
+            entries.contains_key(&base.join("a/b")),
+            "parent ancestor must be seeded when canonicalizing an already-canonical path"
+        );
+        assert!(
+            entries.contains_key(&base.join("a")),
+            "grandparent ancestor must be seeded"
+        );
+        assert!(entries.contains_key(&base));
     }
 }

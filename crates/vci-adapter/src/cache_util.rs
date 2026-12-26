@@ -145,6 +145,57 @@ mod fs_cache {
         (!fp.is_racy(now_sec)).then_some(fp)
     }
 
+    fn validate_non_symlink_file(path: &Path, expected: EntryStatFp, now_sec: i64) -> bool {
+        let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !lmeta.file_type().is_file() {
+            return false;
+        }
+        let fp = EntryStatFp::from_meta(&lmeta);
+        fp == expected && !fp.is_racy(now_sec)
+    }
+
+    fn non_racy_file_fp(path: &Path, now_sec: i64) -> Option<EntryStatFp> {
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        if !lmeta.file_type().is_file() {
+            return None;
+        }
+        let fp = EntryStatFp::from_meta(&lmeta);
+        (!fp.is_racy(now_sec)).then_some(fp)
+    }
+
+    fn validate_known_or_stat_dir(
+        dir: &Path,
+        known_lmeta: Option<&std::fs::Metadata>,
+        expected: EntryStatFp,
+        now_sec: i64,
+    ) -> bool {
+        if let Some(lmeta) = known_lmeta {
+            if !lmeta.file_type().is_dir() {
+                return false;
+            }
+            let fp = EntryStatFp::from_meta(lmeta);
+            return fp == expected && !fp.is_racy(now_sec);
+        }
+        validate_non_symlink_dir(dir, expected, now_sec)
+    }
+
+    fn non_racy_known_or_stat_dir_fp(
+        dir: &Path,
+        known_lmeta: Option<&std::fs::Metadata>,
+        now_sec: i64,
+    ) -> Option<EntryStatFp> {
+        if let Some(lmeta) = known_lmeta {
+            if !lmeta.file_type().is_dir() {
+                return None;
+            }
+            let fp = EntryStatFp::from_meta(lmeta);
+            return (!fp.is_racy(now_sec)).then_some(fp);
+        }
+        non_racy_dir_fp(dir, now_sec)
+    }
+
     type FlightSlot = Arc<(Mutex<bool>, Condvar)>;
 
     struct SingleFlight<K> {
@@ -226,6 +277,18 @@ mod fs_cache {
     }
 
     #[derive(Debug, Clone)]
+    enum CachedCommonDir {
+        Absent {
+            git_dir_fp: EntryStatFp,
+        },
+        Present {
+            git_dir_fp: EntryStatFp,
+            commondir_fp: EntryStatFp,
+            target: Option<Utf8PathBuf>,
+        },
+    }
+
+    #[derive(Debug, Clone)]
     pub(super) struct MissingContainment {
         pub(super) existing_dir: Utf8PathBuf,
         pub(super) existing_fp: EntryStatFp,
@@ -250,6 +313,144 @@ mod fs_cache {
     fn dir_git_sf() -> &'static SingleFlight<Utf8PathBuf> {
         static SF: OnceLock<SingleFlight<Utf8PathBuf>> = OnceLock::new();
         SF.get_or_init(SingleFlight::new)
+    }
+
+    fn commondir_cache() -> &'static RwLock<HashMap<Utf8PathBuf, CachedCommonDir>> {
+        static CACHE: OnceLock<RwLock<HashMap<Utf8PathBuf, CachedCommonDir>>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn commondir_sf() -> &'static SingleFlight<Utf8PathBuf> {
+        static SF: OnceLock<SingleFlight<Utf8PathBuf>> = OnceLock::new();
+        SF.get_or_init(SingleFlight::new)
+    }
+
+    fn lookup_cached_commondir(
+        git_dir: &Utf8Path,
+        known_git_dir_lmeta: Option<&std::fs::Metadata>,
+        now_sec: i64,
+    ) -> Option<Option<Utf8PathBuf>> {
+        let entry = commondir_cache()
+            .read()
+            .ok()
+            .and_then(|g| g.get(git_dir).cloned())?;
+        match entry {
+            CachedCommonDir::Absent { git_dir_fp } => {
+                if validate_known_or_stat_dir(
+                    git_dir.as_std_path(),
+                    known_git_dir_lmeta,
+                    git_dir_fp,
+                    now_sec,
+                ) {
+                    return Some(None);
+                }
+            }
+            CachedCommonDir::Present {
+                git_dir_fp,
+                commondir_fp,
+                target,
+            } => {
+                if validate_known_or_stat_dir(
+                    git_dir.as_std_path(),
+                    known_git_dir_lmeta,
+                    git_dir_fp,
+                    now_sec,
+                ) && validate_non_symlink_file(
+                    git_dir.join("commondir").as_std_path(),
+                    commondir_fp,
+                    now_sec,
+                ) {
+                    return Some(target);
+                }
+            }
+        }
+        if let Ok(mut g) = commondir_cache().write() {
+            g.remove(git_dir);
+        }
+        None
+    }
+
+    fn probe_commondir_live(
+        git_dir: &Utf8Path,
+        known_git_dir_lmeta: Option<&std::fs::Metadata>,
+        now_sec: i64,
+        can_cache: bool,
+    ) -> Option<Utf8PathBuf> {
+        let commondir_path = git_dir.join("commondir");
+        match std::fs::read_to_string(&commondir_path) {
+            Ok(s) => {
+                let target = if !s.trim().is_empty() {
+                    let c = Utf8Path::new(s.trim());
+                    let resolved = if c.is_absolute() {
+                        c.to_owned()
+                    } else {
+                        git_dir.join(c)
+                    };
+                    Some(resolved)
+                } else {
+                    None
+                };
+                if can_cache
+                    && let Some(git_dir_fp) = non_racy_known_or_stat_dir_fp(
+                        git_dir.as_std_path(),
+                        known_git_dir_lmeta,
+                        now_sec,
+                    )
+                    && let Some(commondir_fp) =
+                        non_racy_file_fp(commondir_path.as_std_path(), now_sec)
+                    && let Ok(mut g) = commondir_cache().write()
+                {
+                    if g.len() >= MAX_ENTRIES && !g.contains_key(git_dir) {
+                        g.clear();
+                    }
+                    g.insert(
+                        git_dir.to_owned(),
+                        CachedCommonDir::Present {
+                            git_dir_fp,
+                            commondir_fp,
+                            target: target.clone(),
+                        },
+                    );
+                }
+                target
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if can_cache
+                    && let Some(git_dir_fp) = non_racy_known_or_stat_dir_fp(
+                        git_dir.as_std_path(),
+                        known_git_dir_lmeta,
+                        now_sec,
+                    )
+                    && let Ok(mut g) = commondir_cache().write()
+                {
+                    if g.len() >= MAX_ENTRIES && !g.contains_key(git_dir) {
+                        g.clear();
+                    }
+                    g.insert(git_dir.to_owned(), CachedCommonDir::Absent { git_dir_fp });
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub(super) fn resolve_commondir_cached_at(
+        git_dir: &Utf8Path,
+        known_git_dir_lmeta: Option<&std::fs::Metadata>,
+        now_sec: i64,
+    ) -> Option<Utf8PathBuf> {
+        let can_cache = is_clean_abs_path(git_dir.as_std_path());
+        if !can_cache {
+            return probe_commondir_live(git_dir, known_git_dir_lmeta, now_sec, false);
+        }
+        if let Some(hit) = lookup_cached_commondir(git_dir, known_git_dir_lmeta, now_sec) {
+            return hit;
+        }
+        commondir_sf().run_or_wait(
+            git_dir.to_owned(),
+            || lookup_cached_commondir(git_dir, known_git_dir_lmeta, now_sec),
+            || probe_commondir_live(git_dir, known_git_dir_lmeta, now_sec, true),
+        )
     }
 
     #[derive(Debug, Clone)]
@@ -526,7 +727,12 @@ mod fs_cache {
         None
     }
 
-    fn probe_dir_git_live(dir: &Utf8Path, now_sec: i64, can_cache: bool) -> DirProbeOutcome {
+    fn probe_dir_git_live(
+        dir: &Utf8Path,
+        now_sec: i64,
+        can_cache: bool,
+        dir_is_canonical: bool,
+    ) -> DirProbeOutcome {
         let dot_git = dir.join(".git");
         let lmeta = match std::fs::symlink_metadata(&dot_git) {
             Ok(m) => m,
@@ -573,21 +779,28 @@ mod fs_cache {
         } else {
             return DirProbeOutcome::NoDotGit;
         };
-        let (common_dir, is_plain_dot_git) =
-            match std::fs::read_to_string(git_dir.join("commondir")) {
-                Ok(s) if !s.trim().is_empty() => {
-                    let c = Utf8Path::new(s.trim());
-                    let resolved = if c.is_absolute() {
-                        c.to_owned()
-                    } else {
-                        git_dir.join(c)
-                    };
-                    (resolved, false)
-                }
-                _ => (git_dir, dot_git_is_real_dir),
-            };
+        let (common_dir, is_plain_dot_git) = match resolve_commondir_cached_at(
+            &git_dir,
+            dot_git_is_real_dir.then_some(&lmeta),
+            now_sec,
+        ) {
+            Some(resolved) => (resolved, false),
+            None => (git_dir, dot_git_is_real_dir),
+        };
         let raw_root = dir.to_owned();
-        let root = canonicalize_utf8_at(dir, now_sec).unwrap_or_else(|_| raw_root.clone());
+        let root = if dir_is_canonical && can_cache {
+            if let Some(dir_fp) = non_racy_dir_fp(dir.as_std_path(), now_sec)
+                && let Ok(mut g) = canon_cache().write()
+            {
+                if g.len() >= MAX_ENTRIES && !g.contains_key(dir.as_std_path()) {
+                    g.clear();
+                }
+                g.insert(dir.as_std_path().to_path_buf(), dir_fp);
+            }
+            raw_root.clone()
+        } else {
+            canonicalize_utf8_at(dir, now_sec).unwrap_or_else(|_| raw_root.clone())
+        };
         let common_dir = if is_plain_dot_git {
             root.join(".git")
         } else {
@@ -624,9 +837,10 @@ mod fs_cache {
         DirProbeOutcome::FoundRepo(repo)
     }
 
-    pub(super) fn find_git_repo_with_raw_root_at(
+    fn find_git_repo_with_raw_root_impl(
         start: &Utf8Path,
         now_sec: i64,
+        start_is_canonical: bool,
     ) -> (Option<GitRepo>, Option<Utf8PathBuf>) {
         let start_clean = is_clean_abs_path(start.as_std_path());
         for dir in start.ancestors() {
@@ -638,11 +852,11 @@ mod fs_cache {
                     dir_git_sf().run_or_wait(
                         dir.to_owned(),
                         || lookup_cached_dir_git(dir, now_sec),
-                        || probe_dir_git_live(dir, now_sec, true),
+                        || probe_dir_git_live(dir, now_sec, true, start_is_canonical),
                     )
                 }
             } else {
-                probe_dir_git_live(dir, now_sec, false)
+                probe_dir_git_live(dir, now_sec, false, false)
             };
             match outcome {
                 DirProbeOutcome::NoDotGit => continue,
@@ -658,9 +872,30 @@ mod fs_cache {
         (None, None)
     }
 
+    pub(super) fn find_git_repo_with_raw_root_at(
+        start: &Utf8Path,
+        now_sec: i64,
+    ) -> (Option<GitRepo>, Option<Utf8PathBuf>) {
+        find_git_repo_with_raw_root_impl(start, now_sec, false)
+    }
+
+    pub(super) fn find_git_repo_from_canonical_at(
+        canonical_start: &Utf8Path,
+        now_sec: i64,
+    ) -> Option<GitRepo> {
+        find_git_repo_with_raw_root_impl(canonical_start, now_sec, true).0
+    }
+
     #[cfg(test)]
     pub(super) fn is_git_dir_cached(dir: &Utf8Path) -> bool {
         dir_git_cache().read().is_ok_and(|g| g.contains_key(dir))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_commondir_cached(git_dir: &Utf8Path) -> bool {
+        commondir_cache()
+            .read()
+            .is_ok_and(|g| g.contains_key(git_dir))
     }
 
     #[cfg(test)]
@@ -673,6 +908,39 @@ mod fs_cache {
         missing_containment_cache()
             .read()
             .is_ok_and(|g| g.contains_key(path))
+    }
+}
+
+#[cfg(not(unix))]
+fn read_git_commondir_uncached(git_dir: &Utf8Path) -> Option<Utf8PathBuf> {
+    match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(s) if !s.trim().is_empty() => {
+            let c = Utf8Path::new(s.trim());
+            Some(if c.is_absolute() {
+                c.to_owned()
+            } else {
+                git_dir.join(c)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Stat-validated, singleflight-deduplicated lookup for `<git_dir>/commondir`.
+/// Returns `Some(resolved_common_dir)` when `<git_dir>/commondir` exists and
+/// contains a non-empty path (resolved relative to `git_dir` if relative), or
+/// `None` when absent or empty. Automatically invalidates on parent dir
+/// (`mtime`/`ctime`) or `commondir` file stat mutations and skips caching
+/// within the 1-second racy window or on symlinks.
+#[allow(dead_code)]
+pub(crate) fn read_git_commondir_cached(git_dir: &Utf8Path) -> Option<Utf8PathBuf> {
+    #[cfg(unix)]
+    {
+        fs_cache::resolve_commondir_cached_at(git_dir, None, fs_cache::now_unix_secs())
+    }
+    #[cfg(not(unix))]
+    {
+        read_git_commondir_uncached(git_dir)
     }
 }
 
@@ -748,19 +1016,10 @@ pub(crate) fn find_git_repo_with_raw_root(
             } else {
                 continue;
             };
-            let (common_dir, is_plain_dot_git) =
-                match std::fs::read_to_string(git_dir.join("commondir")) {
-                    Ok(s) if !s.trim().is_empty() => {
-                        let c = Utf8Path::new(s.trim());
-                        let resolved = if c.is_absolute() {
-                            c.to_owned()
-                        } else {
-                            git_dir.join(c)
-                        };
-                        (resolved, false)
-                    }
-                    _ => (git_dir, dot_git_is_real_dir),
-                };
+            let (common_dir, is_plain_dot_git) = match read_git_commondir_uncached(&git_dir) {
+                Some(resolved) => (resolved, false),
+                None => (git_dir, dot_git_is_real_dir),
+            };
             let raw_root = dir.to_owned();
             let root = dir.canonicalize_utf8().unwrap_or_else(|_| raw_root.clone());
             let common_dir = if is_plain_dot_git {
@@ -789,6 +1048,22 @@ pub(crate) fn find_git_repo_with_raw_root(
 /// without spawning `git`.
 pub(crate) fn find_git_repo(start: &Utf8Path) -> Option<GitRepo> {
     find_git_repo_with_raw_root(start).0
+}
+
+/// Locate the enclosing git repository starting from an already-canonical
+/// directory, sharing the process-wide `dir_git_cache`, `SingleFlight`, and
+/// stat-validated `.git/commondir` cache with [`find_git_repo`] while skipping
+/// redundant root canonicalization when `canonical_start` is a clean absolute
+/// path.
+pub(crate) fn find_git_repo_from_canonical(canonical_start: &Utf8Path) -> Option<GitRepo> {
+    #[cfg(unix)]
+    {
+        fs_cache::find_git_repo_from_canonical_at(canonical_start, fs_cache::now_unix_secs())
+    }
+    #[cfg(not(unix))]
+    {
+        find_git_repo_with_raw_root(canonical_start).0
+    }
 }
 
 /// Lightweight working-tree root lookup (`d.join(".git").exists()`) that reuses
@@ -1886,5 +2161,110 @@ mod tests {
         std::os::unix::fs::symlink(&exe1, &link).unwrap();
         let lid2 = fs_cache::native_binary_identity_cached_at(&link, future_now).unwrap();
         assert_eq!(Path::new(&lid2.canonical_path), exe1.as_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commondir_cache_memoizes_and_invalidates_across_mutations_and_racy_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let git_dir = base.join("wt-git");
+        let common_a = base.join("common-a");
+        let common_b = base.join("common-b");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&common_a).unwrap();
+        std::fs::create_dir_all(&common_b).unwrap();
+
+        // Within the 1-second racy window, nothing is cached.
+        let racy_now = fs_cache::now_unix_secs();
+        assert_eq!(
+            fs_cache::resolve_commondir_cached_at(&git_dir, None, racy_now),
+            None
+        );
+        assert!(!fs_cache::is_commondir_cached(&git_dir));
+
+        // Outside the racy window, absent commondir is cached.
+        let future_now = racy_now + 120;
+        assert_eq!(
+            fs_cache::resolve_commondir_cached_at(&git_dir, None, future_now),
+            None
+        );
+        assert!(fs_cache::is_commondir_cached(&git_dir));
+
+        // Creating commondir changes parent dir mtime/ctime -> invalidates Absent cache.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(git_dir.join("commondir"), "../common-a\n").unwrap();
+        assert_eq!(
+            fs_cache::resolve_commondir_cached_at(&git_dir, None, future_now),
+            Some(git_dir.join("../common-a"))
+        );
+        assert!(fs_cache::is_commondir_cached(&git_dir));
+
+        // Same-length in-place overwrite changes commondir mtime/ctime -> invalidates Present cache.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(git_dir.join("commondir"), "../common-b\n").unwrap();
+        assert_eq!(
+            fs_cache::resolve_commondir_cached_at(&git_dir, None, future_now),
+            Some(git_dir.join("../common-b"))
+        );
+
+        // Replacing commondir with a symlink -> invalidates and refuses to cache symlink.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let real_target = base.join("commondir-target");
+        std::fs::write(&real_target, format!("{common_a}\n")).unwrap();
+        std::fs::remove_file(git_dir.join("commondir")).unwrap();
+        std::os::unix::fs::symlink(&real_target, git_dir.join("commondir")).unwrap();
+        assert_eq!(
+            fs_cache::resolve_commondir_cached_at(&git_dir, None, future_now),
+            Some(common_a.clone())
+        );
+        assert!(!fs_cache::is_commondir_cached(&git_dir));
+
+        // Removing commondir -> returns None and caches Absent again.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::remove_file(git_dir.join("commondir")).unwrap();
+        assert_eq!(
+            fs_cache::resolve_commondir_cached_at(&git_dir, None, future_now),
+            None
+        );
+        assert!(fs_cache::is_commondir_cached(&git_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_git_repo_from_canonical_shares_dir_git_and_commondir_caches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let sub = repo.join("a/b");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let future_now = fs_cache::now_unix_secs() + 120;
+        let found = fs_cache::find_git_repo_from_canonical_at(&sub, future_now).unwrap();
+        assert_eq!(found.root, repo);
+        assert_eq!(found.raw_root, repo);
+        assert_eq!(found.common_dir, repo.join(".git"));
+        assert!(fs_cache::is_git_dir_cached(&repo));
+        assert!(fs_cache::is_git_dir_cached(&sub));
+        assert!(fs_cache::is_commondir_cached(&repo.join(".git")));
+        assert!(fs_cache::is_canon_cached(repo.as_std_path()));
+
+        // Worktree `.git` file + `commondir` resolves identically to `find_git_repo`.
+        let wt_root = base.join("wt");
+        let wt_git = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_root.join(".git"), format!("gitdir: {wt_git}\n")).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+
+        let wt_found = fs_cache::find_git_repo_from_canonical_at(&wt_root, future_now).unwrap();
+        assert_eq!(wt_found.root, wt_root);
+        assert_eq!(wt_found.common_dir, repo.join(".git"));
+        assert!(fs_cache::is_commondir_cached(&wt_git));
+        assert_eq!(
+            find_git_repo_from_canonical(&wt_root),
+            find_git_repo(&wt_root)
+        );
     }
 }
