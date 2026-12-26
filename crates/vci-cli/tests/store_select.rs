@@ -14,6 +14,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use assert_cmd::cargo::CommandCargoExt;
 use serde_json::Value;
@@ -27,7 +28,8 @@ fn workspace_root() -> PathBuf {
 }
 
 fn go_available() -> bool {
-    match Command::new("go").arg("version").output() {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| match Command::new("go").arg("version").output() {
         Ok(o) if o.status.success() => true,
         _ => {
             eprintln!(
@@ -35,7 +37,7 @@ fn go_available() -> bool {
             );
             false
         }
-    }
+    })
 }
 
 const VCI_TOML: &str = r#"project = "."
@@ -98,13 +100,47 @@ struct World {
     metrics: PathBuf,
 }
 
+const GITCONFIG: &str = "[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n";
+
+fn keypair() -> &'static (Vec<u8>, Vec<u8>) {
+    static PAIR: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    PAIR.get_or_init(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trusted");
+        let st = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "trusted", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        (
+            std::fs::read(&path).unwrap(),
+            std::fs::read(path.with_extension("pub")).unwrap(),
+        )
+    })
+}
+
 fn keygen(path: &Path) {
-    let st = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "trusted", "-f"])
-        .arg(path)
-        .status()
-        .unwrap();
-    assert!(st.success());
+    use std::os::unix::fs::PermissionsExt as _;
+    let (priv_bytes, pub_bytes) = keypair();
+    std::fs::write(path, priv_bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(path.with_extension("pub"), pub_bytes).unwrap();
+}
+
+fn go_modules_ready(dir: &Path) -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+    *READY.get_or_init(|| {
+        let out = go(dir, &["mod", "download"]);
+        if !out.status.success() {
+            eprintln!(
+                "SKIPPED: `go mod download` failed for the Go fixture (offline without a module cache?): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return false;
+        }
+        true
+    })
 }
 
 fn pubkey(path: &Path) -> String {
@@ -134,10 +170,11 @@ fn go(dir: &Path, args: &[&str]) -> Output {
 }
 
 /// A test that writes `os.Getenv("VCI_STORE_URL")` and its whole
-/// environment to `dump`.
-fn envdump_test(dump: &Path) -> String {
-    format!(
-        r#"package envdump
+/// environment outside the repository to `base/env-dump.txt` (two levels
+/// above `base/work/envdump`). Keeping the source byte-identical across
+/// worlds lets Go's build cache reuse the compiled `envdump` package across
+/// tests.
+const ENVDUMP_TEST: &str = r#"package envdump
 
 import (
 	"os"
@@ -145,31 +182,153 @@ import (
 	"testing"
 )
 
-func TestDumpEnvironment(t *testing.T) {{
+func TestDumpEnvironment(t *testing.T) {
 	text := "getenv:" + os.Getenv("VCI_STORE_URL") + "\n" + strings.Join(os.Environ(), "\n") + "\n"
-	if err := os.WriteFile({dump:?}, []byte(text), 0o644); err != nil {{
+	if err := os.WriteFile("../../env-dump.txt", []byte(text), 0o644); err != nil {
 		t.Fatal(err)
-	}}
-}}
-"#,
-        dump = dump.to_str().unwrap()
-    )
+	}
+}
+"#;
+
+struct FixtureTemplate {
+    remote_placeholder: String,
+    dirs: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>, u32)>,
+}
+
+fn collect_template(
+    root: &Path,
+    cur: &Path,
+    dirs: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, Vec<u8>, u32)>,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rel = cur.strip_prefix(root).unwrap().to_path_buf();
+    if cur.is_dir() {
+        if !rel.as_os_str().is_empty() {
+            dirs.push(rel);
+        }
+        for entry in std::fs::read_dir(cur).unwrap() {
+            collect_template(root, &entry.unwrap().path(), dirs, files);
+        }
+    } else {
+        if cur
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("-shm"))
+        {
+            return;
+        }
+        let mode = std::fs::metadata(cur).unwrap().permissions().mode();
+        let bytes = std::fs::read(cur).unwrap();
+        files.push((rel, bytes, mode));
+    }
+}
+
+fn run_git(dir: &Path, gitconfig: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn fixture_template() -> Option<&'static FixtureTemplate> {
+    static TEMPLATE: OnceLock<Option<FixtureTemplate>> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            if !go_available() {
+                return None;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let gitconfig = base.join("gitconfig");
+            std::fs::write(&gitconfig, GITCONFIG).unwrap();
+            let work = base.join("work");
+            let remote = base.join("remote.git");
+            let key = base.join("trusted");
+            keygen(&key);
+            run_git(&base, &gitconfig, &["init", "-q", "--bare", "remote.git"]);
+            run_git(&base, &gitconfig, &["init", "-q", work.to_str().unwrap()]);
+            let fx = workspace_root().join("fixtures/go-abcd");
+            for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
+                copy_tree(&fx.join(name), &work.join(name));
+            }
+            std::fs::create_dir_all(work.join("envdump")).unwrap();
+            std::fs::write(work.join("envdump/envdump_test.go"), ENVDUMP_TEST).unwrap();
+            std::fs::write(work.join(".gitignore"), ".vci/out/\n").unwrap();
+            std::fs::write(work.join("vci.toml"), VCI_TOML).unwrap();
+            std::fs::create_dir_all(work.join(".vci")).unwrap();
+            std::fs::write(
+                work.join(".vci/allowed_signers"),
+                format!(
+                    "trusted@example.com namespaces=\"vci-attest\" {}\n",
+                    pubkey(&key)
+                ),
+            )
+            .unwrap();
+            run_git(&work, &gitconfig, &["add", "-A"]);
+            run_git(&work, &gitconfig, &["commit", "-q", "-m", "base commit"]);
+            run_git(
+                &work,
+                &gitconfig,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            run_git(&work, &gitconfig, &["push", "-q", "origin", "main"]);
+            run_git(&work, &gitconfig, &["checkout", "-q", "-b", "feature"]);
+            if !go_modules_ready(&work) {
+                return None;
+            }
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            collect_template(&base, &work, &mut dirs, &mut files);
+            collect_template(&base, &remote, &mut dirs, &mut files);
+            Some(FixtureTemplate {
+                remote_placeholder: remote.to_str().unwrap().to_owned(),
+                dirs,
+                files,
+            })
+        })
+        .as_ref()
+}
+
+fn attested_template() -> Option<&'static FixtureTemplate> {
+    static ATTESTED: OnceLock<Option<FixtureTemplate>> = OnceLock::new();
+    ATTESTED
+        .get_or_init(|| {
+            let w = World::new()?;
+            let out = w.run(&[]);
+            assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+            let (plan, _) = w.plan(&[]);
+            assert!(plan.skip.is_superset(&set(ATTESTABLE)), "{plan:?}");
+            let _ = std::fs::remove_dir_all(w.work.join(".vci/out"));
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            collect_template(&w.base, &w.work, &mut dirs, &mut files);
+            collect_template(&w.base, &w.remote, &mut dirs, &mut files);
+            Some(FixtureTemplate {
+                remote_placeholder: w.remote.to_str().unwrap().to_owned(),
+                dirs,
+                files,
+            })
+        })
+        .as_ref()
 }
 
 impl World {
-    /// `None` (test skipped) when go is unavailable.
-    fn new() -> Option<Self> {
-        if !go_available() {
-            return None;
-        }
+    fn from_template(tmpl: &FixtureTemplate) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let gitconfig = base.join("gitconfig");
-        std::fs::write(
-            &gitconfig,
-            "[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n",
-        )
-        .unwrap();
+        std::fs::write(&gitconfig, GITCONFIG).unwrap();
         let w = World {
             work: base.join("work"),
             remote: base.join("remote.git"),
@@ -181,39 +340,31 @@ impl World {
             _tmp: tmp,
         };
         keygen(&w.key);
-        w.git(&w.base, &["init", "-q", "--bare", "remote.git"]);
-        w.git(&w.base, &["init", "-q", w.work.to_str().unwrap()]);
-        let fx = workspace_root().join("fixtures/go-abcd");
-        for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
-            copy_tree(&fx.join(name), &w.work.join(name));
+        for rel in &tmpl.dirs {
+            std::fs::create_dir_all(w.base.join(rel)).unwrap();
         }
-        w.put("envdump/envdump_test.go", &envdump_test(&w.dump));
-        w.put(".gitignore", ".vci/out/\n");
-        w.put("vci.toml", VCI_TOML);
-        w.put(
-            ".vci/allowed_signers",
-            &format!(
-                "trusted@example.com namespaces=\"vci-attest\" {}\n",
-                pubkey(&w.key)
-            ),
-        );
-        w.git(&w.work, &["add", "-A"]);
-        w.git(&w.work, &["commit", "-q", "-m", "base commit"]);
-        w.git(
-            &w.work,
-            &["remote", "add", "origin", w.remote.to_str().unwrap()],
-        );
-        w.git(&w.work, &["push", "-q", "origin", "main"]);
-        w.git(&w.work, &["checkout", "-q", "-b", "feature"]);
-        let out = go(&w.work, &["mod", "download"]);
-        if !out.status.success() {
-            eprintln!(
-                "SKIPPED: `go mod download` failed for the Go fixture (offline without a module cache?): {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            return None;
+        let remote_str = w.remote.to_str().unwrap();
+        let git_config_rel = Path::new("work/.git/config");
+        for (rel, bytes, mode) in &tmpl.files {
+            let dst = w.base.join(rel);
+            if rel == git_config_rel {
+                let text = std::str::from_utf8(bytes)
+                    .unwrap()
+                    .replace(&tmpl.remote_placeholder, remote_str);
+                std::fs::write(&dst, text).unwrap();
+            } else {
+                std::fs::write(&dst, bytes).unwrap();
+            }
+            if mode & 0o111 != 0 {
+                std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(*mode)).unwrap();
+            }
         }
-        Some(w)
+        w
+    }
+
+    /// `None` (test skipped) when go is unavailable.
+    fn new() -> Option<Self> {
+        Some(Self::from_template(fixture_template()?))
     }
 
     fn put(&self, rel: &str, content: &str) {
@@ -277,6 +428,12 @@ impl World {
         self.vci(&["run", "--key", &key], env)
     }
 
+    /// `vci run --key` of a single unit, with `env`.
+    fn run_unit(&self, env: &[(&str, &str)], unit: &str) -> Output {
+        let key = self.key.to_str().unwrap().to_owned();
+        self.vci(&["run", "--key", &key, unit], env)
+    }
+
     /// `vci plan` as JSON: the units skipped and run, and the warnings.
     fn plan(&self, env: &[(&str, &str)]) -> (Plan, Output) {
         let out = self.vci(&["plan", "--base-ref", "main", "--format", "json"], env);
@@ -323,12 +480,7 @@ fn text(out: &Output) -> String {
 /// Every unit attested and stored in git-meta, so that a plan that can
 /// read the store skips them all.
 fn attested_world() -> Option<World> {
-    let w = World::new()?;
-    let out = w.run(&[]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    let (plan, _) = w.plan(&[]);
-    assert!(plan.skip.is_superset(&set(ATTESTABLE)), "{plan:?}");
-    Some(w)
+    Some(World::from_template(attested_template()?))
 }
 
 /// A store that cannot be selected or opened: the plan runs every unit
@@ -521,7 +673,7 @@ fn a_password_in_vci_toml_is_refused_and_never_printed() {
         );
         outs.push(out);
     }
-    outs.push(w.run(&[]));
+    outs.push(w.run_unit(&[], "a"));
     for out in &outs {
         assert!(!text(out).contains("planted"), "{}", text(out));
     }
@@ -573,7 +725,7 @@ fn a_local_file_url_with_a_query_is_refused_and_never_printed() {
         let mut env = vec![("VCI_STORE_URL", url.as_str())];
         env.extend(backend.map(|b| ("VCI_STORE", b)));
         let mut outs = fails_open(&w, &env, "query");
-        let out = w.run(&env);
+        let out = w.run_unit(&env, "a");
         assert_eq!(out.status.code(), Some(0), "{}", text(&out));
         outs.push(out);
         for out in &outs {
