@@ -2026,7 +2026,10 @@ fn config_bytes_need_full_gix(bytes: &[u8]) -> bool {
                 .take(24)
                 .map(|b| b.to_ascii_lowercase())
                 .collect();
-            if lower.starts_with(b"worktreeconfig") {
+            if lower.starts_with(b"worktreeconfig")
+                || lower.starts_with(b"objectformat")
+                || lower.starts_with(b"refstorage")
+            {
                 return true;
             }
         }
