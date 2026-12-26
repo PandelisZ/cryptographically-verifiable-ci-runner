@@ -188,19 +188,19 @@ PY
       local pg_pid
       pg_pid=$(head -n1 "$pg_pidfile" 2>/dev/null || true)
       if [ -n "$pg_pid" ] && kill -0 "$pg_pid" 2>/dev/null; then
-        sudo -n renice -n -8 -p "$pg_pid" >/dev/null 2>&1 || true
+        sudo -n renice -n -12 -p "$pg_pid" >/dev/null 2>&1 || true
         sudo -n ionice -c 2 -n 0 -p "$pg_pid" >/dev/null 2>&1 || true
         local child_pids
         child_pids=$(pgrep -P "$pg_pid" 2>/dev/null || true)
         if [ -n "$child_pids" ]; then
           # shellcheck disable=SC2086
-          sudo -n renice -n -8 -p $child_pids >/dev/null 2>&1 || true
+          sudo -n renice -n -12 -p $child_pids >/dev/null 2>&1 || true
         fi
       fi
     fi
     if [ "${#pg_first[@]}" -gt 0 ] || [ "${#pg_tail[@]}" -gt 0 ]; then
       (
-        sudo -n renice -n -8 -p $$ >/dev/null 2>&1 || true
+        sudo -n renice -n -12 -p $$ >/dev/null 2>&1 || true
         rc=0
         if [ "${#pg_first[@]}" -gt 0 ]; then
           "$bin" --exact "${pg_first[@]}" --test-threads=1 || rc=1
@@ -213,7 +213,7 @@ PY
       p_pg_slow=$!
     fi
     if [ "${#pg_rest[@]}" -gt 0 ]; then
-      nice -n 2 "$bin" --exact "${pg_rest[@]}" --test-threads=2 >"$out_pg_rest" 2>&1 &
+      nice -n 1 "$bin" --exact "${pg_rest[@]}" --test-threads=3 >"$out_pg_rest" 2>&1 &
       p_pg_rest=$!
     fi
   else
@@ -336,9 +336,10 @@ cred_expected = list_tests(cred_bin)
 select_heavy_set = {
     "a_local_file_url_with_a_query_is_refused_and_never_printed",
 }
-# Balance the 14 store_credential tests across two OS processes (~8.8 vs ~9.2
-# work units) while launching the two alphabetically-last heavy tests
-# (an_environment_token... and the_token_command_supplies...) at t=0.
+# Balance the 14 store_credential tests 7 vs 7 across two OS processes while
+# launching the two alphabetically-last heavy tests (an_environment_token...
+# and the_token_command_supplies...) at t=0 and running all 6 fail_open tests
+# in cred_rest in a single wave (eliminating wave-2 straggler skew).
 cred_top_set = {
     "a_token_command_that_hangs_is_stopped_and_fails_open",
     "the_token_command_supplies_the_token_and_nothing_else_sees_it",
@@ -346,6 +347,7 @@ cred_top_set = {
     "a_token_command_that_fails_fails_open_pipeline",
     "a_token_command_that_fails_fails_open_wrapper",
     "a_token_command_that_fails_fails_open_exit_nonzero",
+    "a_token_command_that_fails_fails_open_empty_output",
 }
 
 buckets = {
@@ -391,24 +393,24 @@ PY
   pid_libsql=$!
 
   # select_heavy is a single serial chain of 7 full Go `vci run`s + 37 CLI
-  # commands (~8 work units); give it a clear CFS lead (-12 vs -4/-3 peers) so
-  # 4-vCPU contention never stretches it into the critical-path tail while
-  # keeping parent tests at -4 so overlapped actions/cache/save@v4 (nice 0) is
-  # not starved.
+  # commands (~8 work units); give this 1 thread a strong CFS lead (-16 vs -4
+  # peers) so 4-vCPU contention never stretches it into the critical-path tail
+  # while keeping parent tests at -4 so overlapped actions/cache/save@v4 (nice 0)
+  # still gets CPU on the remaining 3 cores.
   if [ "${#select_heavy[@]}" -gt 0 ]; then
     (
-      sudo -n renice -n -12 -p $$ >/dev/null 2>&1 || true
+      sudo -n renice -n -16 -p $$ >/dev/null 2>&1 || true
       exec "$select_bin" --exact "${select_heavy[@]}" --test-threads=1
     ) >"$out_select_heavy" 2>&1 &
     pid_select_heavy=$!
   fi
 
-  # Two balanced store_credential OS processes (6 + 8 tests; 2 of cred_top's 6
-  # tests sleep 2s so --test-threads=6 starts both alphabetically-last heavy
-  # tests at t=0 with ~4 CPU-active workers, while cred_rest runs 2 clean waves
-  # of 4 without 4-vCPU oversubscription).
+  # Two balanced 7 + 7 store_credential OS processes: 2 of cred_top's 7 tests
+  # sleep 2s so --test-threads=7 starts both alphabetically-last heavy tests at
+  # t=0, while cred_rest (--test-threads=6, same priority) finishes a_plan in
+  # ~0.2s and runs all 6 fail_open tests in one wave with zero wave-2 tail.
   if [ "${#cred_top[@]}" -gt 0 ]; then
-    "$cred_bin" --exact "${cred_top[@]}" --test-threads=6 >"$out_cred_top" 2>&1 &
+    "$cred_bin" --exact "${cred_top[@]}" --test-threads=7 >"$out_cred_top" 2>&1 &
     pid_cred_top=$!
   fi
 
@@ -417,9 +419,9 @@ PY
     pid_select_rest=$!
   fi
 
-  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-4}
+  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-6}
   if [ "${#cred_rest[@]}" -gt 0 ]; then
-    nice -n 1 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
+    "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
     pid_cred_rest=$!
   fi
 

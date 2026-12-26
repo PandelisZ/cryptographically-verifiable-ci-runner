@@ -65,7 +65,7 @@ if [ -n "$shared_dir" ] && [ -s "$shared_dir/sqld.pid" ] && [ -s "$shared_dir/sq
     sqld_pids+=("$cand_pid")
     sqld_dirs+=("$shared_dir")
     sqld_urls+=("$cand_url")
-    boost_sqld "$cand_pid" -10
+    boost_sqld "$cand_pid" -14
     need_extra=3
   fi
 fi
@@ -91,7 +91,7 @@ PY
     sqld --db-path "$d/data.sqld" --http-listen-addr "127.0.0.1:${port}" --no-welcome >"$d/sqld.log" 2>&1 &
     p=$!
     if [ "${#sqld_pids[@]}" -eq 0 ]; then
-      boost_sqld "$p" -10
+      boost_sqld "$p" -14
     else
       boost_sqld "$p" -7
     fi
@@ -113,7 +113,7 @@ fi
 
 # Partition the 20 libSQL tests in one --list pass into 4 strictly disjoint
 # priority-differentiated LPT buckets (asserting 0 drops and 0 overlap):
-# - remote_super (1 test, --test-threads=1, renice -10, sqld_0):
+# - remote_super (1 test, --test-threads=1, renice -14, sqld_0):
 #   libsql_remote_supersedes_and_prunes alone on dedicated sqld_0 so the
 #   heaviest 5-run remote test never contends with local supersedes_and_prunes.
 # - replica_super (5 tests, --test-threads=3, renice -7, sqld_1):
@@ -218,7 +218,7 @@ mapfile -t pool_b < "$bucket_dir/pool_b"
 p_remote_super=""
 if [ "${#remote_super[@]}" -gt 0 ]; then
   (
-    sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+    sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
     export VCI_TEST_LIBSQL_URL="${sqld_urls[0]}"
     exec "$bin" --exact "${remote_super[@]}" --test-threads=1
   ) >"$out_remote_super" 2>&1 &
