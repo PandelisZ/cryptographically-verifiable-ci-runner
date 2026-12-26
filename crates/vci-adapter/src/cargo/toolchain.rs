@@ -172,8 +172,8 @@ pub(super) fn write_direct_versions_cache(dirs: &[Utf8PathBuf], entry: &DirectVe
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
-    use std::fs::File;
-    use std::os::unix::fs::{FileExt, MetadataExt as _};
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::fs::{FileExt, MetadataExt as _, OpenOptionsExt as _};
     use std::os::unix::io::AsRawFd as _;
     use std::path::Path;
     use std::sync::{Condvar, Mutex};
@@ -225,17 +225,65 @@ mod linux_x86_64 {
     const RODATA_CHUNK_BYTES: usize = 1024 * 1024;
 
     const SHT_DYNAMIC: u32 = 6;
+    #[cfg(test)]
     const SHT_DYNSYM: u32 = 11;
+    #[cfg(test)]
     const SHT_GNU_HASH: u32 = 0x6fff_fff6;
     const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
     const DT_NULL: i64 = 0;
     const DT_NEEDED: i64 = 1;
+    const DT_STRTAB: i64 = 5;
+    const DT_SYMTAB: i64 = 6;
+    const DT_STRSZ: i64 = 10;
+    const DT_SYMENT: i64 = 11;
     const DT_RPATH: i64 = 15;
     const DT_RUNPATH: i64 = 29;
+    const DT_GNU_HASH: i64 = 0x6fff_fef5;
     const EM_X86_64: u16 = 62;
     const ELF64_SHDR_SIZE: usize = 64;
     const ELF64_PHDR_SIZE: usize = 56;
     const ELF64_SYM_SIZE: usize = 24;
+    const ELF_PAGE_SIZE: u64 = 4096;
+    /// `bin/rustc` places `ehdr`, `phdrs`, and `.dynstr` (`3184..4432`) inside
+    /// pages `0..1`, so an 8 KiB head read faults zero extra pages while
+    /// avoiding separate `phdrs` and `.dynstr` `pread64`s.
+    const RUSTC_HEAD_BYTES: usize = 8192;
+    /// `libLLVM.so` keeps only page 0 hot at offset 0 (BOLT relocates `phdrs`
+    /// and `.dynstr`), so keep the head read strictly within page 0.
+    const LLVM_HEAD_BYTES: usize = 4096;
+    /// Maximum combined span for page-aligned `[floor_4k(shoff)..shoff+sh_len]`
+    /// reads that coalesce `shdrs` + adjacent `shstrtab` with zero extra pages.
+    const MAX_SHDR_COALESCE_BYTES: usize = 16 * 1024;
+    /// Upper bound for page-clamped `.gnu.hash` chain read-ahead (64 u32s).
+    const MAX_GNU_HASH_CHAIN_BATCH_BYTES: u64 = 256;
+
+    #[cfg(test)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct ElfPreadStats {
+        pub pread_calls: usize,
+        pub pread_bytes: usize,
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static ELF_PREAD_STATS: std::cell::Cell<ElfPreadStats> = const {
+            std::cell::Cell::new(ElfPreadStats {
+                pread_calls: 0,
+                pread_bytes: 0,
+            })
+        };
+    }
+
+    #[cfg(test)]
+    fn reset_elf_pread_stats() {
+        ELF_PREAD_STATS.with(|s| s.set(ElfPreadStats::default()));
+    }
+
+    #[cfg(test)]
+    fn take_elf_pread_stats() -> ElfPreadStats {
+        ELF_PREAD_STATS.with(|s| s.get())
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct PkgVersion<'a> {
@@ -291,6 +339,7 @@ mod linux_x86_64 {
         offset: u64,
         size: u64,
         link: u32,
+        #[cfg(test)]
         entsize: u64,
     }
 
@@ -306,11 +355,17 @@ mod linux_x86_64 {
         file: File,
         file_len: u64,
         stat: StatFingerprint,
+        #[cfg(test)]
         phoff: u64,
+        #[cfg(test)]
         phentsize: u16,
+        #[cfg(test)]
         phnum: u16,
         shdrs: Vec<Shdr>,
         shstrtab: Vec<u8>,
+        head: Vec<u8>,
+        load_phdrs: Vec<Phdr>,
+        dyn_phdr: Option<Phdr>,
     }
 
     fn stat_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
@@ -342,17 +397,16 @@ mod linux_x86_64 {
         Some(stat_from_meta(&lmeta))
     }
 
-    /// Open a regular non-symlink file and verify `(dev, ino)` between `lstat`
-    /// and `fstat` so a concurrent symlink swap cannot fool us.
+    /// Open a regular non-symlink file atomically with `O_NOFOLLOW | O_NONBLOCK`
+    /// so a symlink swap cannot bypass the check and a FIFO cannot stall open.
     fn open_regular_file_no_symlink(path: &Path) -> Option<(File, StatFingerprint)> {
-        let lmeta = std::fs::symlink_metadata(path).ok()?;
-        if !lmeta.file_type().is_file() {
-            return None;
-        }
-        let file = File::open(path).ok()?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
         let fmeta = file.metadata().ok()?;
-        if !fmeta.file_type().is_file() || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino()
-        {
+        if !fmeta.file_type().is_file() {
             return None;
         }
         Some((file, stat_from_meta(&fmeta)))
@@ -405,6 +459,13 @@ mod linux_x86_64 {
             if n == 0 {
                 return None;
             }
+            #[cfg(test)]
+            ELF_PREAD_STATS.with(|s| {
+                let mut cur = s.get();
+                cur.pread_calls += 1;
+                cur.pread_bytes += n;
+                s.set(cur);
+            });
             done += n;
         }
         Some(())
@@ -442,6 +503,34 @@ mod linux_x86_64 {
         std::str::from_utf8(&tail[..end]).ok()
     }
 
+    fn parse_ehdr(ehdr: &[u8]) -> Option<(u64, u64, u16, u16, u16, u16, u16)> {
+        if ehdr.len() < 64 {
+            return None;
+        }
+        // ELF64 little-endian x86_64.
+        if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+            return None;
+        }
+        if u16_le(ehdr, 18)? != EM_X86_64 {
+            return None;
+        }
+        Some((
+            u64_le(ehdr, 32)?,
+            u64_le(ehdr, 40)?,
+            u16_le(ehdr, 54)?,
+            u16_le(ehdr, 56)?,
+            u16_le(ehdr, 58)?,
+            u16_le(ehdr, 60)?,
+            u16_le(ehdr, 62)?,
+        ))
+    }
+
+    fn slice_in_window(win_off: u64, win: &[u8], off: u64, len: usize) -> Option<&[u8]> {
+        let rel = usize::try_from(off.checked_sub(win_off)?).ok()?;
+        let end = rel.checked_add(len)?;
+        win.get(rel..end)
+    }
+
     impl Elf64 {
         fn open(path: &Path) -> Option<Self> {
             let (file, stat) = open_regular_file_no_symlink(path)?;
@@ -451,20 +540,8 @@ mod linux_x86_64 {
             }
             let mut ehdr = [0u8; 64];
             pread_exact(&file, 0, &mut ehdr)?;
-            // ELF64 little-endian x86_64.
-            if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
-                return None;
-            }
-            if u16_le(&ehdr, 18)? != EM_X86_64 {
-                return None;
-            }
-            let phoff = u64_le(&ehdr, 32)?;
-            let shoff = u64_le(&ehdr, 40)?;
-            let phentsize = u16_le(&ehdr, 54)?;
-            let phnum = u16_le(&ehdr, 56)?;
-            let shentsize = u16_le(&ehdr, 58)?;
-            let shnum = u16_le(&ehdr, 60)?;
-            let shstrndx = u16_le(&ehdr, 62)?;
+            let (_phoff, shoff, _phentsize, _phnum, shentsize, shnum, shstrndx) =
+                parse_ehdr(&ehdr)?;
 
             if usize::from(shentsize) != ELF64_SHDR_SIZE
                 || shnum == 0
@@ -473,12 +550,27 @@ mod linux_x86_64 {
             {
                 return None;
             }
-            let sh_bytes = pread_vec(
-                &file,
-                file_len,
-                shoff,
-                usize::from(shnum).checked_mul(ELF64_SHDR_SIZE)?,
-            )?;
+            let sh_len = usize::from(shnum).checked_mul(ELF64_SHDR_SIZE)?;
+            let sh_end = shoff.checked_add(sh_len as u64)?;
+            if sh_end > file_len {
+                return None;
+            }
+
+            // Coalesce `shdrs` with an immediately preceding `shstrtab` on the
+            // same starting 4 KiB page (`floor_4k(shoff)`), faulting zero extra
+            // resident pages on cold/evicted ELF (hits `librustc_driver` on
+            // rustc 1.83/1.95/1.101 and compact ELFs).
+            let page_start = shoff & !(ELF_PAGE_SIZE - 1);
+            let coalesce_len = usize::try_from(sh_end - page_start).ok();
+            let (buf_base, buf) = if let Some(clen) = coalesce_len
+                && clen <= MAX_SHDR_COALESCE_BYTES
+            {
+                (page_start, pread_vec(&file, file_len, page_start, clen)?)
+            } else {
+                (shoff, pread_vec(&file, file_len, shoff, sh_len)?)
+            };
+            let sh_rel = usize::try_from(shoff - buf_base).ok()?;
+            let sh_bytes = buf.get(sh_rel..sh_rel + sh_len)?;
             let mut shdrs = Vec::with_capacity(usize::from(shnum));
             for chunk in sh_bytes.as_chunks::<ELF64_SHDR_SIZE>().0 {
                 shdrs.push(Shdr {
@@ -487,6 +579,7 @@ mod linux_x86_64 {
                     offset: u64_le(chunk, 24)?,
                     size: u64_le(chunk, 32)?,
                     link: u32_le(chunk, 40)?,
+                    #[cfg(test)]
                     entsize: u64_le(chunk, 56)?,
                 });
             }
@@ -495,17 +588,162 @@ mod linux_x86_64 {
             if shstr_len == 0 || shstr_len > MAX_SHSTRTAB_BYTES {
                 return None;
             }
-            let shstrtab = pread_vec(&file, file_len, shstr.offset, shstr_len)?;
+            let shstrtab =
+                if let Some(slice) = slice_in_window(buf_base, &buf, shstr.offset, shstr_len) {
+                    slice.to_vec()
+                } else {
+                    pread_vec(&file, file_len, shstr.offset, shstr_len)?
+                };
             Some(Self {
                 file,
                 file_len,
                 stat,
-                phoff,
-                phentsize,
-                phnum,
+                #[cfg(test)]
+                phoff: _phoff,
+                #[cfg(test)]
+                phentsize: _phentsize,
+                #[cfg(test)]
+                phnum: _phnum,
                 shdrs,
                 shstrtab,
+                head: Vec::new(),
+                load_phdrs: Vec::new(),
+                dyn_phdr: None,
             })
+        }
+
+        /// Open an ELF64 using only `ehdr` + program headers (`PT_LOAD` and
+        /// `PT_DYNAMIC`), skipping `shdrs` and `shstrtab` completely.
+        /// `head_bytes` caps the initial offset-0 read so callers control exact
+        /// page residency (e.g. `8192` for `bin/rustc` whose `.dynstr` lives on
+        /// pages `0..1`, `4096` for `libLLVM.so`).
+        fn open_phdrs(path: &Path, head_bytes: usize) -> Option<Self> {
+            let (file, stat) = open_regular_file_no_symlink(path)?;
+            let file_len = stat.size;
+            if file_len < 64 {
+                return None;
+            }
+            let head_len = head_bytes
+                .max(64)
+                .min(usize::try_from(file_len).unwrap_or(usize::MAX));
+            let head = pread_vec(&file, file_len, 0, head_len)?;
+            let (phoff, _shoff, phentsize, phnum, _shentsize, _shnum, _shstrndx) =
+                parse_ehdr(&head)?;
+
+            if usize::from(phentsize) != ELF64_PHDR_SIZE
+                || phnum == 0
+                || usize::from(phnum) > MAX_PHNUM
+            {
+                return None;
+            }
+            let ph_len = usize::from(phnum).checked_mul(ELF64_PHDR_SIZE)?;
+            let ph_owned: Vec<u8>;
+            let ph_bytes: &[u8] = if let Some(slice) = slice_in_window(0, &head, phoff, ph_len) {
+                slice
+            } else {
+                ph_owned = pread_vec(&file, file_len, phoff, ph_len)?;
+                &ph_owned
+            };
+
+            let mut load_phdrs = Vec::new();
+            let mut dyn_phdr: Option<Phdr> = None;
+            for chunk in ph_bytes.as_chunks::<ELF64_PHDR_SIZE>().0 {
+                let p_type = u32_le(chunk, 0)?;
+                if p_type == PT_LOAD || p_type == PT_DYNAMIC {
+                    let ph = Phdr {
+                        p_type,
+                        offset: u64_le(chunk, 8)?,
+                        vaddr: u64_le(chunk, 16)?,
+                        filesz: u64_le(chunk, 32)?,
+                    };
+                    if p_type == PT_LOAD {
+                        load_phdrs.push(ph);
+                    } else {
+                        if dyn_phdr.is_some() {
+                            return None;
+                        }
+                        dyn_phdr = Some(ph);
+                    }
+                }
+            }
+            Some(Self {
+                file,
+                file_len,
+                stat,
+                #[cfg(test)]
+                phoff,
+                #[cfg(test)]
+                phentsize,
+                #[cfg(test)]
+                phnum,
+                shdrs: Vec::new(),
+                shstrtab: Vec::new(),
+                head,
+                load_phdrs,
+                dyn_phdr,
+            })
+        }
+
+        fn read_bytes_cached(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+            if let Some(slice) = slice_in_window(0, &self.head, offset, len) {
+                return Some(slice.to_vec());
+            }
+            pread_vec(&self.file, self.file_len, offset, len)
+        }
+
+        fn read_slice_cached(&self, offset: u64, out: &mut [u8]) -> Option<()> {
+            if let Some(slice) = slice_in_window(0, &self.head, offset, out.len()) {
+                out.copy_from_slice(slice);
+                return Some(());
+            }
+            pread_exact(&self.file, offset, out)
+        }
+
+        fn read_cached_or_page_window(
+            &self,
+            windows: &mut Vec<(u64, Vec<u8>)>,
+            offset: u64,
+            min_len: usize,
+            max_end: u64,
+            max_window_len: u64,
+            out: &mut [u8],
+        ) -> Option<()> {
+            if out.len() != min_len {
+                return None;
+            }
+            if let Some(slice) = slice_in_window(0, &self.head, offset, min_len) {
+                out.copy_from_slice(slice);
+                return Some(());
+            }
+            for (win_off, win) in windows.iter() {
+                if let Some(slice) = slice_in_window(*win_off, win, offset, min_len) {
+                    out.copy_from_slice(slice);
+                    return Some(());
+                }
+            }
+            let min_end = offset.checked_add(min_len as u64)?;
+            let hard_end = max_end.min(self.file_len);
+            if min_end > hard_end {
+                return None;
+            }
+            // Clamp speculative read-ahead to the end of the 4 KiB page already
+            // touched by `offset` so evicted ELFs fault zero extra pages.
+            let page_end = ((offset / ELF_PAGE_SIZE) + 1).saturating_mul(ELF_PAGE_SIZE);
+            let target_end = hard_end
+                .min(page_end)
+                .min(offset.saturating_add(max_window_len))
+                .max(min_end);
+            let read_len = usize::try_from(target_end - offset).ok()?;
+            if read_len == min_len {
+                pread_exact(&self.file, offset, out)?;
+                return Some(());
+            }
+            let buf = pread_vec(&self.file, self.file_len, offset, read_len)?;
+            out.copy_from_slice(&buf[..min_len]);
+            if windows.len() < 4 {
+                windows.push((offset, buf));
+            }
+            Some(())
         }
 
         fn find_section_by_name(&self, name: &str) -> Option<Shdr> {
@@ -643,6 +881,281 @@ mod linux_x86_64 {
             Some((needed, runpath.or(rpath)))
         }
 
+        /// Read `DT_NEEDED` and `DT_RUNPATH`/`DT_RPATH` entries from `PT_DYNAMIC`
+        /// without reading section headers or `.shstrtab`.
+        fn read_dynamic_from_phdrs(&self) -> Option<(Vec<String>, Option<String>)> {
+            let dyn_ph = self.dyn_phdr?;
+            let dyn_len = usize::try_from(dyn_ph.filesz).ok()?;
+            if dyn_len == 0 || dyn_len > MAX_DYNAMIC_BYTES {
+                return None;
+            }
+            let dyn_bytes = self.read_bytes_cached(dyn_ph.offset, dyn_len)?;
+            let mut entries: Vec<(i64, u64)> = Vec::new();
+            let mut strtab_va: Option<u64> = None;
+            let mut strsz: Option<u64> = None;
+            for chunk in dyn_bytes.as_chunks::<16>().0 {
+                let tag = i64_le(chunk, 0)?;
+                let val = u64_le(chunk, 8)?;
+                match tag {
+                    DT_NULL => break,
+                    DT_NEEDED | DT_RUNPATH | DT_RPATH => entries.push((tag, val)),
+                    DT_STRTAB => strtab_va = Some(val),
+                    DT_STRSZ => strsz = Some(val),
+                    _ => {}
+                }
+            }
+            if entries.is_empty() {
+                return Some((Vec::new(), None));
+            }
+            let strtab_va = strtab_va?;
+            let strsz = strsz?;
+            let str_off = vaddr_to_offset(&self.load_phdrs, strtab_va, strsz)?;
+            let str_end = str_off.checked_add(strsz)?;
+            if str_end > self.file_len {
+                return None;
+            }
+
+            let str_sh = Shdr {
+                name_off: 0,
+                sh_type: 0,
+                offset: str_off,
+                size: strsz,
+                link: 0,
+                #[cfg(test)]
+                entsize: 0,
+            };
+
+            let head_covers_strtab = usize::try_from(strsz)
+                .ok()
+                .and_then(|len| slice_in_window(0, &self.head, str_off, len));
+            let small_str = if head_covers_strtab.is_none() && strsz <= SMALL_DYNSTR_BYTES {
+                Some(pread_vec(
+                    &self.file,
+                    self.file_len,
+                    str_off,
+                    usize::try_from(strsz).ok()?,
+                )?)
+            } else {
+                None
+            };
+
+            let batch_str: Option<(u64, Vec<u8>)> =
+                if head_covers_strtab.is_none() && small_str.is_none() {
+                    let mut min_off = u64::MAX;
+                    let mut max_off = 0u64;
+                    for &(_, val) in &entries {
+                        if val >= strsz {
+                            return None;
+                        }
+                        min_off = min_off.min(val);
+                        max_off = max_off.max(val);
+                    }
+                    let span_end = max_off
+                        .saturating_add(MAX_DYNSTR_ENTRY_BYTES as u64)
+                        .min(strsz);
+                    let span_len = span_end.saturating_sub(min_off);
+                    if span_len > 0 && span_len <= MAX_DYNSTR_BATCH_BYTES {
+                        let buf = self.read_bytes_cached(
+                            str_off.checked_add(min_off)?,
+                            usize::try_from(span_len).ok()?,
+                        )?;
+                        Some((min_off, buf))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            let read_str = |val: u64| -> Option<String> {
+                if let Some(buf) = head_covers_strtab {
+                    let off = usize::try_from(val).ok()?;
+                    Some(cstr_at(buf, off)?.to_owned())
+                } else if let Some(buf) = small_str.as_deref() {
+                    let off = usize::try_from(val).ok()?;
+                    Some(cstr_at(buf, off)?.to_owned())
+                } else if let Some((base, buf)) = &batch_str
+                    && let Some(rel) = val.checked_sub(*base)
+                    && let Ok(off) = usize::try_from(rel)
+                    && let Some(s) = cstr_at(buf, off)
+                {
+                    Some(s.to_owned())
+                } else {
+                    self.read_cstr_in_section(str_sh, val)
+                }
+            };
+
+            let mut needed = Vec::new();
+            let mut runpath: Option<String> = None;
+            let mut rpath: Option<String> = None;
+            for (tag, val) in entries {
+                match tag {
+                    DT_NEEDED => needed.push(read_str(val)?),
+                    DT_RUNPATH => runpath = Some(read_str(val)?),
+                    DT_RPATH => rpath = Some(read_str(val)?),
+                    _ => {}
+                }
+            }
+            Some((needed, runpath.or(rpath)))
+        }
+
+        /// Look up an exported dynamic symbol by name using `PT_DYNAMIC`
+        /// (`DT_GNU_HASH`, `DT_SYMTAB`, `DT_STRTAB`) without reading section
+        /// headers or `.shstrtab`, coalescing same-page spans with zero extra
+        /// resident pages on cold/evicted ELFs.
+        fn lookup_gnu_hash_symbol_via_phdrs(&self, name: &str) -> Option<(u64, u64)> {
+            let dyn_ph = self.dyn_phdr?;
+            let dyn_len = usize::try_from(dyn_ph.filesz).ok()?;
+            if dyn_len == 0 || dyn_len > MAX_DYNAMIC_BYTES {
+                return None;
+            }
+            let dyn_bytes = self.read_bytes_cached(dyn_ph.offset, dyn_len)?;
+            let mut gh_va: Option<u64> = None;
+            let mut symtab_va: Option<u64> = None;
+            let mut syment: Option<u64> = None;
+            let mut strtab_va: Option<u64> = None;
+            let mut strsz: Option<u64> = None;
+            for chunk in dyn_bytes.as_chunks::<16>().0 {
+                let tag = i64_le(chunk, 0)?;
+                let val = u64_le(chunk, 8)?;
+                match tag {
+                    DT_NULL => break,
+                    DT_GNU_HASH => gh_va = Some(val),
+                    DT_SYMTAB => symtab_va = Some(val),
+                    DT_SYMENT => syment = Some(val),
+                    DT_STRTAB => strtab_va = Some(val),
+                    DT_STRSZ => strsz = Some(val),
+                    _ => {}
+                }
+            }
+            if syment != Some(ELF64_SYM_SIZE as u64) {
+                return None;
+            }
+            let (gh_off, gh_seg_end) = vaddr_to_offset_and_seg_end(&self.load_phdrs, gh_va?)?;
+            let (sym_off_base, mut sym_seg_end) =
+                vaddr_to_offset_and_seg_end(&self.load_phdrs, symtab_va?)?;
+            let strsz = strsz?;
+            let dynstr_off = vaddr_to_offset(&self.load_phdrs, strtab_va?, strsz)?;
+            let dynstr_end = dynstr_off.checked_add(strsz)?;
+            if dynstr_end > self.file_len {
+                return None;
+            }
+            let gh_end = gh_seg_end.min(self.file_len);
+            sym_seg_end = sym_seg_end.min(self.file_len);
+            if dynstr_off > sym_off_base && dynstr_off < sym_seg_end {
+                sym_seg_end = dynstr_off;
+            }
+            let num_syms = sym_seg_end.checked_sub(sym_off_base)? / ELF64_SYM_SIZE as u64;
+
+            let mut windows: Vec<(u64, Vec<u8>)> = Vec::with_capacity(4);
+            let mut hdr = [0u8; 16];
+            self.read_cached_or_page_window(
+                &mut windows,
+                gh_off,
+                16,
+                gh_end,
+                ELF_PAGE_SIZE,
+                &mut hdr,
+            )?;
+            let nbuckets = u32_le(&hdr, 0)?;
+            let symoffset = u32_le(&hdr, 4)?;
+            let bloom_size = u32_le(&hdr, 8)?;
+            if nbuckets == 0 || bloom_size == 0 {
+                return None;
+            }
+
+            let h = gnu_hash(name.as_bytes());
+            let buckets_off = gh_off
+                .checked_add(16)?
+                .checked_add(u64::from(bloom_size).checked_mul(8)?)?;
+            let chains_off = buckets_off.checked_add(u64::from(nbuckets).checked_mul(4)?)?;
+            if chains_off > gh_end {
+                return None;
+            }
+
+            let bucket_off = buckets_off.checked_add(u64::from(h % nbuckets).checked_mul(4)?)?;
+            let mut bbuf = [0u8; 4];
+            self.read_cached_or_page_window(
+                &mut windows,
+                bucket_off,
+                4,
+                gh_end,
+                ELF_PAGE_SIZE,
+                &mut bbuf,
+            )?;
+            let mut idx = u32::from_le_bytes(bbuf);
+            if idx < symoffset {
+                return None;
+            }
+
+            let name_bytes = name.as_bytes();
+            let mut name_buf = vec![0u8; name_bytes.len().checked_add(1)?];
+            let mut sym_buf = [0u8; ELF64_SYM_SIZE];
+            let mut cbuf = [0u8; 4];
+
+            for _ in 0..4096 {
+                if u64::from(idx) >= num_syms {
+                    return None;
+                }
+                let chain_off = chains_off
+                    .checked_add(u64::from(idx.checked_sub(symoffset)?).checked_mul(4)?)?;
+                if chain_off.checked_add(4)? > gh_end {
+                    return None;
+                }
+                self.read_cached_or_page_window(
+                    &mut windows,
+                    chain_off,
+                    4,
+                    gh_end,
+                    MAX_GNU_HASH_CHAIN_BATCH_BYTES,
+                    &mut cbuf,
+                )?;
+                let chain = u32::from_le_bytes(cbuf);
+                if (chain | 1) == (h | 1) {
+                    let sym_off = sym_off_base
+                        .checked_add(u64::from(idx).checked_mul(ELF64_SYM_SIZE as u64)?)?;
+                    self.read_cached_or_page_window(
+                        &mut windows,
+                        sym_off,
+                        ELF64_SYM_SIZE,
+                        sym_seg_end,
+                        ELF64_SYM_SIZE as u64,
+                        &mut sym_buf,
+                    )?;
+                    let st_name = u32_le(&sym_buf, 0)?;
+                    let st_shndx = u16_le(&sym_buf, 6)?;
+                    if st_shndx != 0 {
+                        let s_off = dynstr_off.checked_add(u64::from(st_name))?;
+                        let s_end = s_off.checked_add(name_buf.len() as u64)?;
+                        if s_end <= dynstr_end
+                            && self
+                                .read_cached_or_page_window(
+                                    &mut windows,
+                                    s_off,
+                                    name_buf.len(),
+                                    dynstr_end,
+                                    name_buf.len() as u64,
+                                    &mut name_buf,
+                                )
+                                .is_some()
+                            && &name_buf[..name_bytes.len()] == name_bytes
+                            && name_buf[name_bytes.len()] == 0
+                        {
+                            let st_value = u64_le(&sym_buf, 8)?;
+                            let st_size = u64_le(&sym_buf, 16)?;
+                            return Some((st_value, st_size));
+                        }
+                    }
+                }
+                if (chain & 1) != 0 {
+                    return None;
+                }
+                idx = idx.checked_add(1)?;
+            }
+            None
+        }
+
+        #[cfg(test)]
         fn read_load_phdrs(&self) -> Option<Vec<Phdr>> {
             if usize::from(self.phentsize) != ELF64_PHDR_SIZE
                 || self.phnum == 0
@@ -673,6 +1186,7 @@ mod linux_x86_64 {
 
         /// Look up an exported dynamic symbol by name using `.gnu.hash` via
         /// targeted `pread` calls (only ~200 bytes read even on 200 MiB `.so`s).
+        #[cfg(test)]
         fn lookup_gnu_hash_symbol(&self, name: &str) -> Option<(u64, u64)> {
             let gh_sh = self.find_section_by_type(SHT_GNU_HASH)?;
             let dynsym_sh = self.find_section_by_type(SHT_DYNSYM)?;
@@ -773,6 +1287,21 @@ mod linux_x86_64 {
             let seg_end = p.vaddr.checked_add(p.filesz)?;
             if va >= p.vaddr && end <= seg_end {
                 return p.offset.checked_add(va - p.vaddr);
+            }
+        }
+        None
+    }
+
+    fn vaddr_to_offset_and_seg_end(phdrs: &[Phdr], va: u64) -> Option<(u64, u64)> {
+        for p in phdrs {
+            if p.p_type != PT_LOAD {
+                continue;
+            }
+            let seg_end_va = p.vaddr.checked_add(p.filesz)?;
+            if va >= p.vaddr && va < seg_end_va {
+                let off = p.offset.checked_add(va - p.vaddr)?;
+                let seg_end_off = p.offset.checked_add(p.filesz)?;
+                return Some((off, seg_end_off));
             }
         }
         None
@@ -1788,8 +2317,8 @@ mod linux_x86_64 {
 
             // Worker B: `<sysroot>/bin/rustc` -> `lib/librustc_driver-*.so` -> `lib/libLLVM.so.*`.
             let driver_handle = sc.spawn(|| -> Option<DriverInspectOut> {
-                let rustc_elf = Elf64::open(rustc_path.as_std_path())?;
-                let (rustc_needed, rustc_runpath) = rustc_elf.read_dynamic()?;
+                let rustc_elf = Elf64::open_phdrs(rustc_path.as_std_path(), RUSTC_HEAD_BYTES)?;
+                let (rustc_needed, rustc_runpath) = rustc_elf.read_dynamic_from_phdrs()?;
                 if rustc_runpath.as_deref() != Some("$ORIGIN/../lib") {
                     return None;
                 }
@@ -1843,15 +2372,16 @@ mod linux_x86_64 {
                     Some(&step1_buf),
                 )?;
 
-                let llvm_elf = Elf64::open(lib_dir.join(&llvm_name).as_std_path())?;
-                let (sym_va, sym_size) = llvm_elf.lookup_gnu_hash_symbol("LLVMGetVersion")?;
+                let llvm_elf =
+                    Elf64::open_phdrs(lib_dir.join(&llvm_name).as_std_path(), LLVM_HEAD_BYTES)?;
+                let (sym_va, sym_size) =
+                    llvm_elf.lookup_gnu_hash_symbol_via_phdrs("LLVMGetVersion")?;
                 if sym_size < 34 {
                     return None;
                 }
-                let phdrs = llvm_elf.read_load_phdrs()?;
-                let code_off = vaddr_to_offset(&phdrs, sym_va, 34)?;
+                let code_off = vaddr_to_offset(&llvm_elf.load_phdrs, sym_va, 34)?;
                 let mut code = [0u8; 34];
-                pread_exact(&llvm_elf.file, code_off, &mut code)?;
+                llvm_elf.read_slice_cached(code_off, &mut code)?;
                 let (llvm_maj, llvm_min, llvm_pat) = decode_llvm_get_version_x86_64(&code)?;
                 if llvm_maj != expected_llvm_maj || llvm_min != expected_llvm_min {
                     return None;
@@ -2346,6 +2876,9 @@ mod linux_x86_64 {
                     phnum: 0,
                     shdrs: Vec::new(),
                     shstrtab: Vec::new(),
+                    head: Vec::new(),
+                    load_phdrs: Vec::new(),
+                    dyn_phdr: None,
                 };
                 let rodata = Shdr {
                     name_off: 0,
@@ -2384,6 +2917,9 @@ mod linux_x86_64 {
                     phnum: 0,
                     shdrs: Vec::new(),
                     shstrtab: Vec::new(),
+                    head: Vec::new(),
+                    load_phdrs: Vec::new(),
+                    dyn_phdr: None,
                 };
                 let rodata = Shdr {
                     name_off: 0,
@@ -2558,6 +3094,9 @@ mod linux_x86_64 {
                     phnum: 0,
                     shdrs: Vec::new(),
                     shstrtab: Vec::new(),
+                    head: Vec::new(),
+                    load_phdrs: Vec::new(),
+                    dyn_phdr: None,
                 };
                 let rodata = Shdr {
                     name_off: 0,
@@ -3117,6 +3656,324 @@ mod linux_x86_64 {
                 checked += 1;
             }
             assert!(checked >= 1);
+        }
+
+        #[test]
+        fn coalesced_elf_phdrs_and_gnu_hash_parity_on_installed_toolchains() {
+            let rustup_home = std::env::var_os("RUSTUP_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".rustup"))
+                });
+            let Some(tc_root) = rustup_home.map(|h| h.join("toolchains")) else {
+                return;
+            };
+            let Ok(rd) = std::fs::read_dir(&tc_root) else {
+                return;
+            };
+            let host = "x86_64-unknown-linux-gnu";
+            let mut checked = 0usize;
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(&format!("-{host}")) {
+                    continue;
+                }
+                let prefix = name.strip_suffix(&format!("-{host}")).unwrap();
+                if prefix != "stable" && parse_three_part_semver(prefix).is_none() {
+                    continue;
+                }
+                let rustc_bin = ent.path().join("bin/rustc");
+                if !rustc_bin.is_file() {
+                    continue;
+                }
+
+                // 1. `bin/rustc`: `open_phdrs` + `read_dynamic_from_phdrs` == section path in <= 3 preads (2 on official toolchains).
+                reset_elf_pread_stats();
+                let rustc_fast = Elf64::open_phdrs(&rustc_bin, RUSTC_HEAD_BYTES).unwrap();
+                let fast_dyn = rustc_fast.read_dynamic_from_phdrs().unwrap();
+                let rustc_stats = take_elf_pread_stats();
+                assert!(
+                    rustc_stats.pread_calls <= 3,
+                    "expected <= 3 preads for bin/rustc on {name}, got {:?}",
+                    rustc_stats
+                );
+
+                let rustc_ref = Elf64::open(&rustc_bin).unwrap();
+                let ref_dyn = rustc_ref.read_dynamic().unwrap();
+                assert_eq!(
+                    fast_dyn, ref_dyn,
+                    "bin/rustc dynamic parity mismatch on {name}"
+                );
+
+                // 2. `librustc_driver`: `Elf64::open` coalesces `shdrs + shstrtab` into 2 preads.
+                let drv_name = fast_dyn
+                    .0
+                    .iter()
+                    .find(|n| n.starts_with("librustc_driver-") && n.ends_with(".so"))
+                    .unwrap();
+                let drv_path = ent.path().join("lib").join(drv_name);
+                reset_elf_pread_stats();
+                let drv_elf = Elf64::open(&drv_path).unwrap();
+                let drv_open_stats = take_elf_pread_stats();
+                assert!(
+                    drv_open_stats.pread_calls <= 2,
+                    "expected coalesced shdrs+shstrtab (<= 2 preads) in Elf64::open for {drv_name} on {name}, got {:?}",
+                    drv_open_stats
+                );
+                let (drv_needed, _) = drv_elf.read_dynamic().unwrap();
+                let llvm_name = drv_needed
+                    .iter()
+                    .find(|n| n.starts_with("libLLVM"))
+                    .unwrap();
+                let llvm_path = ent.path().join("lib").join(llvm_name);
+
+                // 3. `libLLVM.so`: `open_phdrs` + `lookup_gnu_hash_symbol_via_phdrs` == section path, <= 9 preads.
+                reset_elf_pread_stats();
+                let llvm_fast = Elf64::open_phdrs(&llvm_path, LLVM_HEAD_BYTES).unwrap();
+                let fast_sym = llvm_fast
+                    .lookup_gnu_hash_symbol_via_phdrs("LLVMGetVersion")
+                    .unwrap();
+                let fast_code_off = vaddr_to_offset(&llvm_fast.load_phdrs, fast_sym.0, 34).unwrap();
+                let mut fast_code = [0u8; 34];
+                llvm_fast
+                    .read_slice_cached(fast_code_off, &mut fast_code)
+                    .unwrap();
+                let fast_ver = decode_llvm_get_version_x86_64(&fast_code).unwrap();
+                let llvm_stats = take_elf_pread_stats();
+                assert!(
+                    llvm_stats.pread_calls <= 9,
+                    "expected <= 9 preads for BOLT libLLVM on {name}, got {:?}",
+                    llvm_stats
+                );
+
+                let llvm_ref = Elf64::open(&llvm_path).unwrap();
+                let ref_sym = llvm_ref.lookup_gnu_hash_symbol("LLVMGetVersion").unwrap();
+                let ref_phdrs = llvm_ref.read_load_phdrs().unwrap();
+                let ref_code_off = vaddr_to_offset(&ref_phdrs, ref_sym.0, 34).unwrap();
+                let mut ref_code = [0u8; 34];
+                pread_exact(&llvm_ref.file, ref_code_off, &mut ref_code).unwrap();
+                let ref_ver = decode_llvm_get_version_x86_64(&ref_code).unwrap();
+                assert_eq!(
+                    fast_sym, ref_sym,
+                    "LLVMGetVersion sym parity mismatch on {name}"
+                );
+                assert_eq!(
+                    fast_ver, ref_ver,
+                    "LLVMGetVersion version parity mismatch on {name}"
+                );
+
+                checked += 1;
+            }
+            assert!(checked >= 1);
+        }
+
+        #[test]
+        fn coalesced_elf_compact_synthetic_gnu_hash_pread_budget_and_fail_closed() {
+            // Build a compact synthetic ELF64 x86_64 shared object containing
+            // PT_LOAD + PT_DYNAMIC + .gnu.hash (with a chain collision before
+            // `LLVMGetVersion`) + .dynsym + .dynstr + LLVMGetVersion machine code
+            // plus section headers & .shstrtab for reference parity.
+            let mut img = vec![0u8; 8192];
+            let put_u16 =
+                |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            let put_u32 =
+                |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let put_u64 =
+                |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            let put_i64 =
+                |b: &mut [u8], o: usize, v: i64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+            // Offsets within page 0 (0..4096), code on page 1 (4096..4130), shstrtab+shdrs near 4300.
+            let phoff = 64usize;
+            let dyn_off = 256usize;
+            let dyn_size = 16 * 8usize;
+            let gh_off = 512usize;
+            let dynsym_off = 640usize;
+            let dynstr_off = 800usize;
+            let code_off = 4096usize;
+            let shstr_off = 4200usize;
+            let shoff = 4352usize;
+
+            // .dynstr: \0 + "other_sym\0" + "LLVMGetVersion\0"
+            let mut dynstr = Vec::new();
+            dynstr.push(0);
+            let other_name_off = dynstr.len() as u32;
+            dynstr.extend_from_slice(b"other_sym\0");
+            let llvm_name_off = dynstr.len() as u32;
+            dynstr.extend_from_slice(b"LLVMGetVersion\0");
+            img[dynstr_off..dynstr_off + dynstr.len()].copy_from_slice(&dynstr);
+
+            // .dynsym: 3 symbols (0: undef, 1: other_sym, 2: LLVMGetVersion)
+            // sym 1
+            let s1 = dynsym_off + ELF64_SYM_SIZE;
+            put_u32(&mut img, s1, other_name_off);
+            put_u16(&mut img, s1 + 6, 1);
+            put_u64(&mut img, s1 + 8, code_off as u64 + 64);
+            put_u64(&mut img, s1 + 16, 16);
+            // sym 2: LLVMGetVersion
+            let s2 = dynsym_off + 2 * ELF64_SYM_SIZE;
+            put_u32(&mut img, s2, llvm_name_off);
+            put_u16(&mut img, s2 + 6, 1);
+            put_u64(&mut img, s2 + 8, code_off as u64);
+            put_u64(&mut img, s2 + 16, 34);
+
+            // .gnu.hash: nbuckets=1, symoffset=1, bloom_size=1, bloom_shift=0, bucket[0]=1
+            // chain[0] (sym 1) has non-matching hash & low bit 0; chain[1] (sym 2) matches LLVMGetVersion | 1.
+            let h_llvm = gnu_hash(b"LLVMGetVersion");
+            put_u32(&mut img, gh_off, 1); // nbuckets
+            put_u32(&mut img, gh_off + 4, 1); // symoffset
+            put_u32(&mut img, gh_off + 8, 1); // bloom_size
+            put_u32(&mut img, gh_off + 12, 0); // bloom_shift
+            put_u64(&mut img, gh_off + 16, u64::MAX); // bloom[0]
+            put_u32(&mut img, gh_off + 24, 1); // bucket[0] = sym 1
+            put_u32(&mut img, gh_off + 28, (h_llvm ^ 0x10) & !1); // chain[0] (collision step)
+            put_u32(&mut img, gh_off + 32, h_llvm | 1); // chain[1] (end of chain)
+            let gh_size = 36u64;
+
+            // PT_DYNAMIC entries
+            let dyn_entries: [(i64, u64); 6] = [
+                (DT_GNU_HASH, gh_off as u64),
+                (DT_SYMTAB, dynsym_off as u64),
+                (DT_SYMENT, ELF64_SYM_SIZE as u64),
+                (DT_STRTAB, dynstr_off as u64),
+                (DT_STRSZ, dynstr.len() as u64),
+                (DT_NULL, 0),
+            ];
+            for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+                put_i64(&mut img, dyn_off + i * 16, tag);
+                put_u64(&mut img, dyn_off + i * 16 + 8, val);
+            }
+
+            // Program headers: PT_LOAD (covers 0..4200, va == off) and PT_DYNAMIC.
+            put_u32(&mut img, phoff, PT_LOAD);
+            put_u64(&mut img, phoff + 8, 0);
+            put_u64(&mut img, phoff + 16, 0);
+            put_u64(&mut img, phoff + 32, 4200);
+            let ph1 = phoff + ELF64_PHDR_SIZE;
+            put_u32(&mut img, ph1, PT_DYNAMIC);
+            put_u64(&mut img, ph1 + 8, dyn_off as u64);
+            put_u64(&mut img, ph1 + 16, dyn_off as u64);
+            put_u64(&mut img, ph1 + 32, dyn_size as u64);
+
+            // Code bytes for LLVMGetVersion (22.1.3)
+            let code_bytes: [u8; 34] = [
+                0x48, 0x85, 0xff, 0x74, 0x06, 0xc7, 0x07, 22, 0, 0, 0, 0x48, 0x85, 0xf6, 0x74,
+                0x06, 0xc7, 0x06, 1, 0, 0, 0, 0x48, 0x85, 0xd2, 0x74, 0x06, 0xc7, 0x02, 3, 0, 0, 0,
+                0xc3,
+            ];
+            img[code_off..code_off + 34].copy_from_slice(&code_bytes);
+
+            // .shstrtab + 5 section headers (0: null, 1: .gnu.hash, 2: .dynsym, 3: .dynstr, 4: .shstrtab)
+            let shstr = b"\0.gnu.hash\0.dynsym\0.dynstr\0.shstrtab\0";
+            img[shstr_off..shstr_off + shstr.len()].copy_from_slice(shstr);
+            let write_shdr = |b: &mut [u8],
+                              idx: usize,
+                              name: u32,
+                              ty: u32,
+                              off: u64,
+                              sz: u64,
+                              link: u32,
+                              ent: u64| {
+                let o = shoff + idx * ELF64_SHDR_SIZE;
+                put_u32(b, o, name);
+                put_u32(b, o + 4, ty);
+                put_u64(b, o + 24, off);
+                put_u64(b, o + 32, sz);
+                put_u32(b, o + 40, link);
+                put_u64(b, o + 56, ent);
+            };
+            write_shdr(&mut img, 1, 1, SHT_GNU_HASH, gh_off as u64, gh_size, 2, 0);
+            write_shdr(
+                &mut img,
+                2,
+                11,
+                SHT_DYNSYM,
+                dynsym_off as u64,
+                (3 * ELF64_SYM_SIZE) as u64,
+                3,
+                ELF64_SYM_SIZE as u64,
+            );
+            write_shdr(
+                &mut img,
+                3,
+                19,
+                3,
+                dynstr_off as u64,
+                dynstr.len() as u64,
+                0,
+                0,
+            );
+            write_shdr(
+                &mut img,
+                4,
+                27,
+                3,
+                shstr_off as u64,
+                shstr.len() as u64,
+                0,
+                0,
+            );
+
+            // ELF64 header
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2; // ELFCLASS64
+            img[5] = 1; // ELFDATA2LSB
+            put_u16(&mut img, 18, EM_X86_64);
+            put_u64(&mut img, 32, phoff as u64);
+            put_u64(&mut img, 40, shoff as u64);
+            put_u16(&mut img, 54, ELF64_PHDR_SIZE as u16);
+            put_u16(&mut img, 56, 2); // phnum
+            put_u16(&mut img, 58, ELF64_SHDR_SIZE as u16);
+            put_u16(&mut img, 60, 5); // shnum
+            put_u16(&mut img, 62, 4); // shstrndx
+
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("libLLVM.so.compact");
+            std::fs::write(&path, &img).unwrap();
+
+            // Coalesced PHDR path must match section path in <= 3 preads (2: head + code).
+            reset_elf_pread_stats();
+            let fast = Elf64::open_phdrs(&path, LLVM_HEAD_BYTES).unwrap();
+            let fast_sym = fast
+                .lookup_gnu_hash_symbol_via_phdrs("LLVMGetVersion")
+                .unwrap();
+            let off = vaddr_to_offset(&fast.load_phdrs, fast_sym.0, 34).unwrap();
+            let mut got_code = [0u8; 34];
+            fast.read_slice_cached(off, &mut got_code).unwrap();
+            let stats = take_elf_pread_stats();
+            assert!(
+                stats.pread_calls <= 3,
+                "compact ELF GNU hash + code lookup must use <= 3 preads, got {:?}",
+                stats
+            );
+            assert_eq!(decode_llvm_get_version_x86_64(&got_code), Some((22, 1, 3)));
+            assert!(
+                fast.lookup_gnu_hash_symbol_via_phdrs("NoSuchSymbol")
+                    .is_none()
+            );
+
+            let reference = Elf64::open(&path).unwrap();
+            assert_eq!(
+                fast_sym,
+                reference.lookup_gnu_hash_symbol("LLVMGetVersion").unwrap()
+            );
+
+            // Fail-closed: symlink rejected by O_NOFOLLOW.
+            let sym_path = tmp.path().join("libLLVM.so.symlink");
+            std::os::unix::fs::symlink(&path, &sym_path).unwrap();
+            assert!(Elf64::open_phdrs(&sym_path, LLVM_HEAD_BYTES).is_none());
+
+            // Fail-closed: wrong DT_SYMENT.
+            let mut bad_syment = img.clone();
+            put_u64(&mut bad_syment, dyn_off + 2 * 16 + 8, 16);
+            let bad_path = tmp.path().join("libLLVM.so.bad_syment");
+            std::fs::write(&bad_path, &bad_syment).unwrap();
+            let bad_elf = Elf64::open_phdrs(&bad_path, LLVM_HEAD_BYTES).unwrap();
+            assert!(
+                bad_elf
+                    .lookup_gnu_hash_symbol_via_phdrs("LLVMGetVersion")
+                    .is_none()
+            );
         }
 
         use camino::Utf8PathBuf;
