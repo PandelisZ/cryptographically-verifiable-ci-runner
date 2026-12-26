@@ -67,7 +67,12 @@ impl<'a> Collector<'a> {
     fn new(repo_root: &'a Utf8Path) -> Self {
         #[cfg(unix)]
         {
-            Self::new_at(repo_root, dir_stat_cache::now_unix_secs())
+            Self::new_at_mode(
+                repo_root,
+                dir_stat_cache::now_unix_secs(),
+                false,
+                dir_stat_cache::readonly_plan_snapshot_mode(),
+            )
         }
         #[cfg(not(unix))]
         {
@@ -80,12 +85,21 @@ impl<'a> Collector<'a> {
     }
 
     #[cfg(unix)]
-    fn new_at(repo_root: &'a Utf8Path, now_sec: i64) -> Self {
+    fn new_at_mode(
+        repo_root: &'a Utf8Path,
+        now_sec: i64,
+        check_vitest_bridge: bool,
+        snapshot_mode: bool,
+    ) -> Self {
         Self {
             repo_root,
             out: BTreeMap::new(),
             visited: BTreeSet::new(),
-            dir_cache: dir_stat_cache::LocalDirCache::new_at(now_sec),
+            dir_cache: dir_stat_cache::LocalDirCache::new_at_mode(
+                now_sec,
+                check_vitest_bridge,
+                snapshot_mode,
+            ),
             obs_cacheable: true,
             direct_file_deps: Vec::new(),
         }
@@ -177,8 +191,9 @@ impl<'a> Collector<'a> {
     ) -> Result<()> {
         #[cfg(unix)]
         {
+            let snap_mode = self.dir_cache.snapshot_mode();
             if let Some((fp, racy)) = self.dir_cache.dir_meta(dir.as_std_path())
-                && !racy
+                && (!racy || snap_mode)
                 && let Some(cached) =
                     dir_stat_cache::lookup_ancestor_set(self.repo_root, dir, set, fp)
             {
@@ -214,7 +229,7 @@ impl<'a> Collector<'a> {
             }
             if all_pure
                 && let Some((fp, racy)) = self.dir_cache.dir_meta(dir.as_std_path())
-                && !racy
+                && (!racy || snap_mode)
             {
                 dir_stat_cache::store_ancestor_set(
                     self.repo_root,
@@ -426,8 +441,11 @@ impl<'a> Collector<'a> {
     fn read_tsconfig_extends(&mut self, file: &Utf8Path) -> Result<Arc<[String]>> {
         #[cfg(unix)]
         {
-            let (exts, dep) =
-                dir_stat_cache::read_tsconfig_extends_with_dep(file, self.dir_cache.now_sec())?;
+            let (exts, dep) = dir_stat_cache::read_tsconfig_extends_with_dep_mode(
+                file,
+                self.dir_cache.now_sec(),
+                self.dir_cache.snapshot_mode(),
+            )?;
             if let Some(fp) = dep {
                 self.record_direct_file_dep(file.as_std_path().to_path_buf(), fp);
             } else {
@@ -445,9 +463,10 @@ impl<'a> Collector<'a> {
     fn read_config_relative_literals(&mut self, file: &Utf8Path) -> Option<Arc<[String]>> {
         #[cfg(unix)]
         {
-            let (lits, dep) = dir_stat_cache::read_relative_literals_with_dep(
+            let (lits, dep) = dir_stat_cache::read_relative_literals_with_dep_mode(
                 file.as_std_path(),
                 self.dir_cache.now_sec(),
+                self.dir_cache.snapshot_mode(),
             )?;
             if let Some(fp) = dep {
                 self.record_direct_file_dep(file.as_std_path().to_path_buf(), fp);
@@ -880,8 +899,14 @@ pub(crate) use dir_stat_cache::{DirSnapshot, EntryKind};
 /// bridge across `global` and `early`.
 #[cfg(unix)]
 pub(crate) fn cached_dir_snapshot(dir: &std::path::Path) -> Option<dir_stat_cache::DirSnapshot> {
-    dir_stat_cache::listing_meta_at_opts(dir, dir_stat_cache::now_unix_secs(), false)
-        .map(|(_, _, snap)| snap)
+    dir_stat_cache::listing_meta_at_opts_mode(
+        dir,
+        dir_stat_cache::now_unix_secs(),
+        false,
+        false,
+        dir_stat_cache::readonly_plan_snapshot_mode(),
+    )
+    .map(|(_, _, snap)| snap)
 }
 
 /// Look up `name` in `dir`'s already-loaded, stat-validated `dir_stat_cache`
@@ -893,7 +918,12 @@ pub(crate) fn cached_dir_entry_if_loaded(
     dir: &std::path::Path,
     name: &str,
 ) -> Option<Option<EntryKind>> {
-    dir_stat_cache::lookup_loaded_dir_entry(dir, name, dir_stat_cache::now_unix_secs())
+    dir_stat_cache::lookup_loaded_dir_entry_mode(
+        dir,
+        name,
+        dir_stat_cache::now_unix_secs(),
+        dir_stat_cache::readonly_plan_snapshot_mode(),
+    )
 }
 
 #[cfg(unix)]
@@ -922,15 +952,52 @@ mod dir_stat_cache {
     type CacheMap = HashMap<PathBuf, (DirFingerprint, DirSnapshot)>;
     type FileListCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<[String]>)>;
     type DirSingleflight = Singleflight<(PathBuf, DirFingerprint), DirSnapshot>;
+    type PlanDirSingleflight = Singleflight<PathBuf, (DirFingerprint, DirSnapshot)>;
     type FileListSingleflight = Singleflight<(PathBuf, FileFingerprint), Arc<[String]>>;
 
     const MAX_CACHE_ENTRIES: usize = 256;
+
+    /// True when running as the single-shot, read-only `vci plan` or `vci explain`
+    /// CLI command (and `VCI_PLAN_RECHECK` is not `"1"`). Those commands inspect
+    /// the checkout once without executing tests or mutating working-tree files,
+    /// matching `plan.rs`'s `CheckoutCache` / `Verifier::globals` snapshot
+    /// semantics. Always `false` in `#[cfg(test)]`, `vci run`, and `vci ci` so
+    /// every test and mutating command keeps live stat re-validation.
+    pub(super) fn readonly_plan_snapshot_mode() -> bool {
+        #[cfg(test)]
+        {
+            false
+        }
+        #[cfg(not(test))]
+        {
+            static MODE: OnceLock<bool> = OnceLock::new();
+            *MODE.get_or_init(|| {
+                if std::env::var_os("VCI_PLAN_RECHECK").as_deref() == Some(OsStr::new("1")) {
+                    return false;
+                }
+                matches!(
+                    std::env::args_os().nth(1).as_deref(),
+                    Some(cmd) if cmd == OsStr::new("plan") || cmd == OsStr::new("explain")
+                )
+            })
+        }
+    }
 
     pub(super) fn now_unix_secs() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
-            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .and_then(|d| {
+                // Guard against Linux coarse filesystem timestamps (`CLOCK_REALTIME_COARSE`,
+                // ~4 ms jiffy granularity) lagging behind `CLOCK_REALTIME` right after a
+                // second boundary, which would otherwise make a same-jiffy write look non-racy.
+                let secs = if d.subsec_nanos() < 50_000_000 {
+                    d.as_secs().saturating_sub(1)
+                } else {
+                    d.as_secs()
+                };
+                i64::try_from(secs).ok()
+            })
             .unwrap_or(0)
     }
 
@@ -941,6 +1008,11 @@ mod dir_stat_cache {
 
     fn dir_sf() -> &'static DirSingleflight {
         static SF: OnceLock<DirSingleflight> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn plan_dir_sf() -> &'static PlanDirSingleflight {
+        static SF: OnceLock<PlanDirSingleflight> = OnceLock::new();
         SF.get_or_init(Singleflight::new)
     }
 
@@ -975,16 +1047,33 @@ mod dir_stat_cache {
         read_relative_literals_with_dep(file, now_sec).map(|(lits, _)| lits)
     }
 
+    #[cfg(test)]
+    pub(super) fn read_relative_literals_with_dep(
+        file: &Path,
+        now_sec: i64,
+    ) -> Option<(Arc<[String]>, Option<FileFingerprint>)> {
+        read_relative_literals_with_dep_mode(file, now_sec, false)
+    }
+
     /// Return the parsed `relative_literals` of `file` and (when `file` is a
     /// non-symlink, non-racy regular file) its `FileFingerprint` for
     /// observation-cache dependency tracking. Checks the shared `vci-cli`
     /// stat-validated UTF-8 cache and `VitestAdapter` bridge before opening
     /// `file` so shared configs (e.g. `vitest.config.ts`) are never re-opened
     /// within a run.
-    pub(super) fn read_relative_literals_with_dep(
+    pub(super) fn read_relative_literals_with_dep_mode(
         file: &Path,
         now_sec: i64,
+        snapshot_mode: bool,
     ) -> Option<(Arc<[String]>, Option<FileFingerprint>)> {
+        if snapshot_mode
+            && let Some((fp, hit)) = config_refs_cache()
+                .read()
+                .ok()
+                .and_then(|g| g.get(file).map(|(fp, v)| (*fp, Arc::clone(v))))
+        {
+            return Some((hit, Some(fp)));
+        }
         let lmeta = std::fs::symlink_metadata(file).ok()?;
         let is_symlink = lmeta.file_type().is_symlink();
         let meta = if is_symlink {
@@ -1072,15 +1161,32 @@ mod dir_stat_cache {
         read_tsconfig_extends_with_dep(file, now_sec).map(|(exts, _)| exts)
     }
 
-    /// Return the parsed `extends` list of a `tsconfig.json` and (when `file`
-    /// is a non-symlink, non-racy regular file) its `FileFingerprint` for
-    /// observation-cache dependency tracking. Parse or I/O errors are never
-    /// cached.
+    #[cfg(test)]
     pub(super) fn read_tsconfig_extends_with_dep(
         file: &Utf8Path,
         now_sec: i64,
     ) -> Result<(Arc<[String]>, Option<FileFingerprint>)> {
+        read_tsconfig_extends_with_dep_mode(file, now_sec, false)
+    }
+
+    /// Return the parsed `extends` list of a `tsconfig.json` and (when `file`
+    /// is a non-symlink, non-racy regular file) its `FileFingerprint` for
+    /// observation-cache dependency tracking. Parse or I/O errors are never
+    /// cached.
+    pub(super) fn read_tsconfig_extends_with_dep_mode(
+        file: &Utf8Path,
+        now_sec: i64,
+        snapshot_mode: bool,
+    ) -> Result<(Arc<[String]>, Option<FileFingerprint>)> {
         let std_path = file.as_std_path();
+        if snapshot_mode
+            && let Some((fp, hit)) = tsconfig_cache()
+                .read()
+                .ok()
+                .and_then(|g| g.get(std_path).map(|(fp, v)| (*fp, Arc::clone(v))))
+        {
+            return Ok((hit, Some(fp)));
+        }
         if let Ok(lmeta) = std::fs::symlink_metadata(std_path) {
             let is_symlink = lmeta.file_type().is_symlink();
             let meta_res = if is_symlink {
@@ -1204,24 +1310,165 @@ mod dir_stat_cache {
         Ok((Arc::from(super::parse_tsconfig_extends(file, &text)?), None))
     }
 
+    /// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`
+    /// (`OpenOptions` adds `O_CLOEXEC`), `fstat` its descriptor for
+    /// `DirFingerprint`, and stream entries via `SYS_getdents64` into a 4 KiB
+    /// aligned uninitialized stack buffer (zero pre-`statx`, zero TOCTOU, zero
+    /// glibc `fdopendir` 32 KiB heap allocation, fail-closed on symlinks).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline(never)]
+    pub(super) fn read_dir_with_fp_direct(dir: &Path) -> Option<(DirFingerprint, DirSnapshot)> {
+        use std::ffi::c_long;
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // Linux `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`.
+        #[cfg(target_arch = "x86_64")]
+        const DIR_FLAGS: i32 = 0x0001_0000 | 0x0002_0000 | 0x0000_0800;
+        #[cfg(target_arch = "aarch64")]
+        const DIR_FLAGS: i32 = 0x0000_4000 | 0x0001_0000 | 0x0000_0800;
+
+        #[cfg(target_arch = "x86_64")]
+        const SYS_GETDENTS64: c_long = 217;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_GETDENTS64: c_long = 61;
+
+        const DT_UNKNOWN: u8 = 0;
+        const DT_DIR: u8 = 4;
+        const DT_REG: u8 = 8;
+        const DT_LNK: u8 = 10;
+
+        unsafe extern "C" {
+            fn syscall(number: c_long, ...) -> c_long;
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(DIR_FLAGS)
+            .open(dir)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        let fp = DirFingerprint::from_meta(&meta);
+
+        let mut map = HashMap::new();
+        let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
+        let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+        let buf_len = std::mem::size_of::<[u64; 512]>();
+
+        loop {
+            // SAFETY: `file.as_raw_fd()` is an open directory fd and
+            // `[buf_ptr, buf_ptr + buf_len)` is valid writable stack memory.
+            let nread = unsafe { syscall(SYS_GETDENTS64, file.as_raw_fd(), buf_ptr, buf_len) };
+            if nread < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if nread == 0 {
+                break;
+            }
+            let total = usize::try_from(nread).ok()?;
+            if total > buf_len {
+                return None;
+            }
+            // SAFETY: the kernel wrote `total` initialized bytes into `aligned_buf`.
+            let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
+            let mut pos = 0usize;
+            while pos < total {
+                if pos + 19 > total {
+                    return None;
+                }
+                let reclen = usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
+                if reclen < 19 || pos + reclen > total {
+                    return None;
+                }
+                let d_type = bytes[pos + 18];
+                let raw_name = &bytes[pos + 19..pos + reclen];
+                let name_end = raw_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(raw_name.len());
+                let name = &raw_name[..name_end];
+                pos += reclen;
+
+                if name.is_empty() || name == b"." || name == b".." {
+                    continue;
+                }
+                let os_name = OsStr::from_bytes(name);
+                let kind = match d_type {
+                    DT_REG => EntryKind::RegularFile,
+                    DT_DIR => EntryKind::Directory,
+                    DT_LNK => EntryKind::Other,
+                    DT_UNKNOWN => match std::fs::symlink_metadata(dir.join(os_name)) {
+                        Ok(m) if m.file_type().is_symlink() => EntryKind::Other,
+                        Ok(m) if m.file_type().is_dir() => EntryKind::Directory,
+                        Ok(m) if m.file_type().is_file() => EntryKind::RegularFile,
+                        _ => EntryKind::Other,
+                    },
+                    _ => EntryKind::Other,
+                };
+                map.insert(os_name.to_os_string(), kind);
+            }
+        }
+        Some((fp, Arc::new(map)))
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(super) fn read_dir_with_fp_direct(dir: &Path) -> Option<(DirFingerprint, DirSnapshot)> {
+        let lmeta = std::fs::symlink_metadata(dir).ok()?;
+        if !lmeta.file_type().is_dir() {
+            return None;
+        }
+        let fp = DirFingerprint::from_meta(&lmeta);
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut map = HashMap::new();
+        for ent in rd {
+            let ent = ent.ok()?;
+            let kind = match ent.file_type() {
+                Ok(ft) if ft.is_symlink() => EntryKind::Other,
+                Ok(ft) if ft.is_dir() => EntryKind::Directory,
+                Ok(ft) if ft.is_file() => EntryKind::RegularFile,
+                _ => EntryKind::Other,
+            };
+            map.insert(ent.file_name(), kind);
+        }
+        Some((fp, Arc::new(map)))
+    }
+
     /// Return a live-stat-validated directory listing of `dir` when `dir` is a
     /// non-symlink directory, skipping cross-call caching during the racy
     /// mtime/ctime window. When `skip_racy_read_dir` is true and the directory
     /// is racy, returns `None` so small nested dirs fall back to direct stat.
     #[cfg(test)]
     pub(super) fn listing_at(dir: &Path, now_sec: i64) -> Option<DirSnapshot> {
-        listing_meta_at_opts(dir, now_sec, false).map(|(_, _, s)| s)
+        listing_meta_at_opts_mode(dir, now_sec, false, true, false).map(|(_, _, s)| s)
     }
 
-    pub(super) fn lookup_loaded_dir_entry(
+    pub(super) fn lookup_loaded_dir_entry_mode(
         dir: &Path,
         name: &str,
         now_sec: i64,
+        snapshot_mode: bool,
     ) -> Option<Option<EntryKind>> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return None;
         }
         let (cached_fp, snap) = cache().read().ok()?.get(dir).cloned()?;
+        if snapshot_mode {
+            return Some(snap.get(OsStr::new(name)).copied());
+        }
         if cached_fp.is_racy(now_sec) {
             return None;
         }
@@ -1236,11 +1483,73 @@ mod dir_stat_cache {
         Some(snap.get(OsStr::new(name)).copied())
     }
 
-    pub(super) fn listing_meta_at_opts(
+    fn store_dir_cache(dir: &Path, fp: DirFingerprint, snap: &DirSnapshot) {
+        if let Ok(mut g) = cache().write() {
+            if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(dir) {
+                g.clear();
+            }
+            g.insert(dir.to_path_buf(), (fp, Arc::clone(snap)));
+        }
+    }
+
+    fn lookup_vitest_dir_bridge(dir: &Path, fp: DirFingerprint) -> Option<DirSnapshot> {
+        let entries = vci_adapter::VitestAdapter::lookup_cached_dir_if_stat_matches(
+            dir,
+            fp.dev,
+            fp.ino,
+            fp.mtime_sec,
+            fp.mtime_nsec,
+            fp.ctime_sec,
+            fp.ctime_nsec,
+        )?;
+        let mut map = HashMap::with_capacity(entries.len());
+        for (name, tag) in entries.iter() {
+            let kind = match tag {
+                0 => EntryKind::RegularFile,
+                1 => EntryKind::Directory,
+                _ => EntryKind::Other,
+            };
+            map.insert(OsString::from(name), kind);
+        }
+        Some(Arc::new(map))
+    }
+
+    pub(super) fn listing_meta_at_opts_mode(
         dir: &Path,
         now_sec: i64,
         skip_racy_read_dir: bool,
+        check_vitest_bridge: bool,
+        snapshot_mode: bool,
     ) -> Option<(DirFingerprint, bool, DirSnapshot)> {
+        if snapshot_mode {
+            let lookup_plan = || {
+                cache()
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(dir).map(|(fp, snap)| (*fp, Arc::clone(snap))))
+            };
+            if let Some((fp, snap)) = lookup_plan() {
+                return Some((fp, fp.is_racy(now_sec), snap));
+            }
+            let (fp, snap) = plan_dir_sf().run_or_wait(dir.to_path_buf(), lookup_plan, || {
+                if check_vitest_bridge {
+                    let lmeta = std::fs::symlink_metadata(dir).ok()?;
+                    if !lmeta.file_type().is_dir() {
+                        return None;
+                    }
+                    let fp = DirFingerprint::from_meta(&lmeta);
+                    if let Some(snap) = lookup_vitest_dir_bridge(dir, fp) {
+                        store_dir_cache(dir, fp, &snap);
+                        return Some((fp, snap));
+                    }
+                }
+                let (fp, snap) = read_dir_with_fp_direct(dir)?;
+                store_dir_cache(dir, fp, &snap);
+                Some((fp, snap))
+            })?;
+            return Some((fp, fp.is_racy(now_sec), snap));
+        }
+
         let lmeta = std::fs::symlink_metadata(dir).ok()?;
         if !lmeta.file_type().is_dir() {
             if let Ok(mut g) = cache().write() {
@@ -1261,31 +1570,8 @@ mod dir_stat_cache {
             if let Some(hit) = lookup() {
                 return Some((fp, false, hit));
             }
-            if let Some(entries) = vci_adapter::VitestAdapter::lookup_cached_dir_if_stat_matches(
-                dir,
-                fp.dev,
-                fp.ino,
-                fp.mtime_sec,
-                fp.mtime_nsec,
-                fp.ctime_sec,
-                fp.ctime_nsec,
-            ) {
-                let mut map = HashMap::with_capacity(entries.len());
-                for (name, tag) in entries.iter() {
-                    let kind = match tag {
-                        0 => EntryKind::RegularFile,
-                        1 => EntryKind::Directory,
-                        _ => EntryKind::Other,
-                    };
-                    map.insert(OsString::from(name), kind);
-                }
-                let snap = Arc::new(map);
-                if let Ok(mut g) = cache().write() {
-                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(dir) {
-                        g.clear();
-                    }
-                    g.insert(dir.to_path_buf(), (fp, Arc::clone(&snap)));
-                }
+            if check_vitest_bridge && let Some(snap) = lookup_vitest_dir_bridge(dir, fp) {
+                store_dir_cache(dir, fp, &snap);
                 return Some((fp, false, snap));
             }
         }
@@ -1297,28 +1583,12 @@ mod dir_stat_cache {
         }
 
         let load_and_store = || {
-            let rd = std::fs::read_dir(dir).ok()?;
-            let mut map = HashMap::new();
-            for ent in rd {
-                let ent = ent.ok()?;
-                let kind = match ent.file_type() {
-                    Ok(ft) if ft.is_symlink() => EntryKind::Other,
-                    Ok(ft) if ft.is_dir() => EntryKind::Directory,
-                    Ok(ft) if ft.is_file() => EntryKind::RegularFile,
-                    _ => EntryKind::Other,
-                };
-                map.insert(ent.file_name(), kind);
-            }
-            let snap = Arc::new(map);
-            if let Ok(mut g) = cache().write() {
-                if !racy {
-                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(dir) {
-                        g.clear();
-                    }
-                    g.insert(dir.to_path_buf(), (fp, Arc::clone(&snap)));
-                } else {
-                    g.remove(dir);
-                }
+            let (open_fp, snap) = read_dir_with_fp_direct(dir)?;
+            let cache_ok = !racy && open_fp == fp && !open_fp.is_racy(now_sec);
+            if cache_ok {
+                store_dir_cache(dir, open_fp, &snap);
+            } else if let Ok(mut g) = cache().write() {
+                g.remove(dir);
             }
             Some(snap)
         };
@@ -1402,6 +1672,10 @@ mod dir_stat_cache {
     pub(super) struct CachedObservations {
         dirs: Vec<(PathBuf, DirFingerprint)>,
         files: Vec<(PathBuf, FileFingerprint)>,
+        /// True when every dependency in `dirs` and `files` was non-symlink,
+        /// non-racy, and complete so live stat-validated callers (`!snapshot_mode`)
+        /// may safely reuse this entry after validating all fingerprints.
+        live_cacheable: bool,
         pub(super) obs: Arc<[(RepoPath, Observation)]>,
         /// For `ObsCacheKey::VitestBase`: true when `test_dir` already had a
         /// `__snapshots__` entry (or could not be proved absent) so per-test
@@ -1423,14 +1697,24 @@ mod dir_stat_cache {
         SF.get_or_init(Singleflight::new)
     }
 
-    pub(super) fn lookup_observations_entry(
+    pub(super) fn lookup_observations_entry_mode(
         key: &ObsCacheKey,
         now_sec: i64,
+        snapshot_mode: bool,
     ) -> Option<Arc<CachedObservations>> {
         let entry = observations_cache()
             .read()
             .ok()
             .and_then(|g| g.get(key).map(Arc::clone))?;
+        if snapshot_mode {
+            return Some(entry);
+        }
+        if !entry.live_cacheable {
+            if let Ok(mut g) = observations_cache().write() {
+                g.remove(key);
+            }
+            return None;
+        }
         for (dir, expected_fp) in &entry.dirs {
             let Ok(lmeta) = std::fs::symlink_metadata(dir) else {
                 if let Ok(mut g) = observations_cache().write() {
@@ -1480,12 +1764,14 @@ mod dir_stat_cache {
         key: ObsCacheKey,
         dirs: Vec<(PathBuf, DirFingerprint)>,
         files: Vec<(PathBuf, FileFingerprint)>,
+        live_cacheable: bool,
         obs: &[(RepoPath, Observation)],
         test_dir_has_snapshots_entry: bool,
     ) -> Arc<CachedObservations> {
         let entry = Arc::new(CachedObservations {
             dirs,
             files,
+            live_cacheable,
             obs: Arc::from(obs),
             test_dir_has_snapshots_entry,
         });
@@ -1502,19 +1788,31 @@ mod dir_stat_cache {
 
     pub(super) struct LocalDirCache {
         now_sec: i64,
+        check_vitest_bridge: bool,
+        snapshot_mode: bool,
         entries: Vec<(PathBuf, Option<LocalDirEntry>)>,
     }
 
     impl LocalDirCache {
-        pub(super) fn new_at(now_sec: i64) -> Self {
+        pub(super) fn new_at_mode(
+            now_sec: i64,
+            check_vitest_bridge: bool,
+            snapshot_mode: bool,
+        ) -> Self {
             Self {
                 now_sec,
+                check_vitest_bridge,
+                snapshot_mode,
                 entries: Vec::with_capacity(6),
             }
         }
 
         pub(super) fn now_sec(&self) -> i64 {
             self.now_sec
+        }
+
+        pub(super) fn snapshot_mode(&self) -> bool {
+            self.snapshot_mode
         }
 
         pub(super) fn has_dir(&self, dir: &Path) -> bool {
@@ -1529,7 +1827,13 @@ mod dir_stat_cache {
             if let Some(idx) = self.entries.iter().position(|(p, _)| p.as_path() == dir) {
                 return self.entries[idx].1.as_ref();
             }
-            let loaded = listing_meta_at_opts(dir, self.now_sec, skip_racy_read_dir);
+            let loaded = listing_meta_at_opts_mode(
+                dir,
+                self.now_sec,
+                skip_racy_read_dir,
+                self.check_vitest_bridge,
+                self.snapshot_mode,
+            );
             self.entries.push((dir.to_path_buf(), loaded));
             self.entries.last().and_then(|(_, s)| s.as_ref())
         }
@@ -1866,11 +2170,12 @@ fn finalize_vitest_snapshots(
     repo_root: &Utf8Path,
     adapter: &dyn Adapter,
     test_abs: &Utf8Path,
-    test_dir: Option<&Utf8Path>,
     mut out: Vec<(RepoPath, Observation)>,
     test_dir_has_snapshots_entry: bool,
     now_sec: i64,
+    snapshot_mode: bool,
 ) -> Result<Vec<(RepoPath, Observation)>> {
+    let test_dir = test_abs.parent();
     let candidates = adapter.snapshot_candidates(test_abs);
     if candidates.is_empty() {
         return Ok(out);
@@ -1888,7 +2193,9 @@ fn finalize_vitest_snapshots(
                     .with_context(|| format!("global input {s} is outside the repository"))?;
                 insert_sorted_obs(&mut out, rp, Observation::Probe);
             } else {
-                let c = fallback.get_or_insert_with(|| Collector::new_at(repo_root, now_sec));
+                let c = fallback.get_or_insert_with(|| {
+                    Collector::new_at_mode(repo_root, now_sec, false, snapshot_mode)
+                });
                 c.observe(&s)?;
             }
         }
@@ -1901,7 +2208,7 @@ fn finalize_vitest_snapshots(
     }
 
     let allow_snapshots_subdir: fn(&str) -> bool = |seg| seg == "__snapshots__";
-    let mut c = Collector::new_at(repo_root, now_sec);
+    let mut c = Collector::new_at_mode(repo_root, now_sec, true, snapshot_mode);
     for s in candidates {
         if let Some(td) = test_dir {
             c.observe_under_or_if_parent_cached(td, &s, Some(allow_snapshots_subdir))?;
@@ -1923,11 +2230,12 @@ pub fn observations(
 ) -> Result<Vec<(RepoPath, Observation)>> {
     #[cfg(unix)]
     {
-        observations_at(
+        observations_at_mode(
             repo_root,
             adapter,
             test_abs,
             dir_stat_cache::now_unix_secs(),
+            dir_stat_cache::readonly_plan_snapshot_mode(),
         )
     }
     #[cfg(not(unix))]
@@ -1962,15 +2270,27 @@ pub fn observations(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn observations_at(
     repo_root: &Utf8Path,
     adapter: &dyn Adapter,
     test_abs: &Utf8Path,
     now_sec: i64,
 ) -> Result<Vec<(RepoPath, Observation)>> {
+    observations_at_mode(repo_root, adapter, test_abs, now_sec, false)
+}
+
+#[cfg(unix)]
+fn observations_at_mode(
+    repo_root: &Utf8Path,
+    adapter: &dyn Adapter,
+    test_abs: &Utf8Path,
+    now_sec: i64,
+    snapshot_mode: bool,
+) -> Result<Vec<(RepoPath, Observation)>> {
     let project_dir = adapter.project_dir();
     let test_dir = test_abs.parent();
+    let is_vitest = adapter.name() == "vitest";
     let mut unkeyed_vitest_candidates: Option<Vec<Utf8PathBuf>> = None;
     let cache_key = match adapter.name() {
         "vitest" => {
@@ -2018,15 +2338,15 @@ fn observations_at(
     };
 
     let finalize = |out: Vec<(RepoPath, Observation)>, has_snapshots: bool| {
-        if adapter.name() == "vitest" {
+        if is_vitest {
             finalize_vitest_snapshots(
                 repo_root,
                 adapter,
                 test_abs,
-                test_dir,
                 out,
                 has_snapshots,
                 now_sec,
+                snapshot_mode,
             )
         } else {
             Ok(out)
@@ -2034,14 +2354,15 @@ fn observations_at(
     };
 
     if let Some(ref key) = cache_key
-        && let Some(hit) = dir_stat_cache::lookup_observations_entry(key, now_sec)
+        && let Some(hit) =
+            dir_stat_cache::lookup_observations_entry_mode(key, now_sec, snapshot_mode)
     {
         return finalize(hit.obs.to_vec(), hit.test_dir_has_snapshots_entry);
     }
 
     let compute_uncached =
         |key_ref: Option<&dir_stat_cache::ObsCacheKey>| -> Result<(Collector<'_>, bool)> {
-            let mut c = Collector::new_at(repo_root, now_sec);
+            let mut c = Collector::new_at_mode(repo_root, now_sec, is_vitest, snapshot_mode);
             let mut test_dir_has_snapshots_entry = true;
             // vci.toml is not a file input since 2.7.0: what of it a test runs
             // under is recorded as the `vci:config` external (ctx::CONFIG_EXTERNAL).
@@ -2085,18 +2406,32 @@ fn observations_at(
     if let Some(key) = cache_key {
         let mut leader_uncached: Option<(Vec<(RepoPath, Observation)>, bool)> = None;
         let mut leader_err: Option<anyhow::Error> = None;
-        let lookup = || dir_stat_cache::lookup_observations_entry(&key, now_sec);
-        let sf_res = dir_stat_cache::obs_sf().run_or_wait((key.clone(), now_sec), lookup, || {
+        let lookup =
+            || dir_stat_cache::lookup_observations_entry_mode(&key, now_sec, snapshot_mode);
+        let sf_epoch = if snapshot_mode { 0 } else { now_sec };
+        let sf_res = dir_stat_cache::obs_sf().run_or_wait((key.clone(), sf_epoch), lookup, || {
             match compute_uncached(Some(&key)) {
                 Ok((c, has_snapshots)) => {
                     let out: Vec<(RepoPath, Observation)> = c.out.into_iter().collect();
-                    if c.obs_cacheable
-                        && let Some(dirs) = c.dir_cache.all_non_racy_dir_fps()
-                    {
+                    let live_dirs = c
+                        .obs_cacheable
+                        .then(|| c.dir_cache.all_non_racy_dir_fps())
+                        .flatten();
+                    if let Some(dirs) = live_dirs {
                         Some(dir_stat_cache::store_observations_entry(
                             key.clone(),
                             dirs,
                             c.direct_file_deps,
+                            true,
+                            &out,
+                            has_snapshots,
+                        ))
+                    } else if snapshot_mode {
+                        Some(dir_stat_cache::store_observations_entry(
+                            key.clone(),
+                            Vec::new(),
+                            Vec::new(),
+                            false,
                             &out,
                             has_snapshots,
                         ))
@@ -3363,5 +3698,192 @@ mod tests {
             find(&after_dir_mv, "demo/rails-app/config/environments/test.rb"),
             Some(&Observation::Probe)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_with_fp_direct_matches_std_and_fails_closed_on_symlinks() {
+        let (_t, root) = tmp_repo();
+        let dir = root.join("many");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // >200 entries forces multiple `SYS_getdents64` 4 KiB buffer refills.
+        for i in 0..220 {
+            write(&dir, &format!("file_{i:03}_long_entry_name.txt"), "x");
+        }
+        std::os::unix::fs::symlink(
+            dir.join("file_000_long_entry_name.txt"),
+            dir.join("sym_file"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.join("sub"), dir.join("sym_dir")).unwrap();
+        std::os::unix::fs::symlink(dir.join("does_not_exist"), dir.join("sym_dangling")).unwrap();
+
+        let (fp, snap) = dir_stat_cache::read_dir_with_fp_direct(dir.as_std_path()).unwrap();
+        let expected_fp = dir_stat_cache::DirFingerprint::from_meta(
+            &std::fs::symlink_metadata(dir.as_std_path()).unwrap(),
+        );
+        assert_eq!(fp, expected_fp);
+        assert_eq!(snap.len(), 224);
+        assert_eq!(
+            snap.get(std::ffi::OsStr::new("sub")),
+            Some(&EntryKind::Directory)
+        );
+        assert_eq!(
+            snap.get(std::ffi::OsStr::new("file_219_long_entry_name.txt")),
+            Some(&EntryKind::RegularFile)
+        );
+        for sym in ["sym_file", "sym_dir", "sym_dangling"] {
+            assert_eq!(
+                snap.get(std::ffi::OsStr::new(sym)),
+                Some(&EntryKind::Other),
+                "symlink {sym} must map to EntryKind::Other without following"
+            );
+        }
+
+        // Fail closed on symlinked directory (`ELOOP`), regular file (`ENOTDIR`),
+        // and missing path (`ENOENT`).
+        let dir_link = root.join("many_link");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        assert!(dir_stat_cache::read_dir_with_fp_direct(dir_link.as_std_path()).is_none());
+        assert!(
+            dir_stat_cache::read_dir_with_fp_direct(
+                dir.join("file_000_long_entry_name.txt").as_std_path()
+            )
+            .is_none()
+        );
+        assert!(
+            dir_stat_cache::read_dir_with_fp_direct(root.join("missing").as_std_path()).is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_mode_coalesces_rails_and_cargo_and_live_mode_invalidates_on_inode_mtime_symlink() {
+        let (_t, root) = tmp_repo();
+        let rails_dir = root.join("demo/rails-app");
+        write(&rails_dir, "Gemfile", "source 'https://rubygems.org'\n");
+        write(&rails_dir, "Gemfile.lock", "GEM\n");
+        write(&rails_dir, "bin/rails", "#!/usr/bin/env ruby\n");
+        write(&rails_dir, "config/application.rb", "module App; end\n");
+        write(&rails_dir, "test/test_helper.rb", "# helper\n");
+        write(&rails_dir, "test/a_test.rb", "");
+        write(&rails_dir, "test/b_test.rb", "");
+        // Intentionally omit `config/environments/test.rb` to verify snapshot_mode
+        // still memoizes when a direct candidate is absent (`NotFound`) while
+        // live mode stays fail-closed (`!live_cacheable`).
+
+        let adapter = vci_adapter::RailsAdapter::new(&rails_dir);
+        let test_a = rails_dir.join("test/a_test.rb");
+        let test_b = rails_dir.join("test/b_test.rb");
+        let now = dir_stat_cache::now_unix_secs();
+        let future = now.saturating_add(3600);
+
+        // Concurrent cold calls in snapshot_mode coalesce even on fresh racy dirs
+        // and missing direct candidates.
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let root_ref = &root;
+        let adapter_ref = &adapter;
+        let results: Vec<Vec<(RepoPath, Observation)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..6)
+                .map(|i| {
+                    let b = Arc::clone(&barrier);
+                    let t = if i % 2 == 0 { &test_a } else { &test_b };
+                    s.spawn(move || {
+                        b.wait();
+                        observations_at_mode(root_ref, adapter_ref, t, now, true).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for res in &results[1..] {
+            assert_eq!(res, &results[0]);
+        }
+        assert_eq!(
+            find(&results[0], "demo/rails-app/config/environments/test.rb"),
+            Some(&Observation::Probe)
+        );
+        let rails_key = dir_stat_cache::ObsCacheKey::Rails {
+            repo_root: root.clone(),
+            project_dir: rails_dir.clone(),
+            candidates: adapter.config_candidates_for(&test_a),
+        };
+        let snap_hit1 =
+            dir_stat_cache::lookup_observations_entry_mode(&rails_key, now, true).unwrap();
+        let snap_hit2 =
+            dir_stat_cache::lookup_observations_entry_mode(&rails_key, now, true).unwrap();
+        assert!(
+            Arc::ptr_eq(&snap_hit1, &snap_hit2),
+            "snapshot_mode must return identical Arc without re-validation"
+        );
+        assert_eq!(
+            dir_stat_cache::lookup_loaded_dir_entry_mode(
+                rails_dir.as_std_path(),
+                "Gemfile",
+                now,
+                true
+            ),
+            Some(Some(EntryKind::RegularFile))
+        );
+
+        // Creating `config/environments/test.rb` MUST be seen immediately by live
+        // mode (`snapshot_mode = false`), rejecting the `!live_cacheable` entry.
+        write(&rails_dir, "config/environments/test.rb", "# env\n");
+        let live_after_create =
+            observations_at_mode(&root, &adapter, &test_a, future, false).unwrap();
+        assert_eq!(
+            find(
+                &live_after_create,
+                "demo/rails-app/config/environments/test.rb"
+            ),
+            Some(&Observation::Read)
+        );
+        // Now all direct files exist and `future` is non-racy -> live_cacheable == true.
+        assert!(
+            dir_stat_cache::lookup_observations_entry_mode(&rails_key, future, false).is_some()
+        );
+
+        // Atomic same-size inode replacement of `bin/rails` must invalidate live mode
+        // immediately via inode change in `FileFingerprint`.
+        let bin_rails = rails_dir.join("bin/rails");
+        let tmp_bin = rails_dir.join("bin/rails.new");
+        std::fs::write(&tmp_bin, "#!/usr/bin/env ruby\n").unwrap();
+        std::fs::rename(&tmp_bin, &bin_rails).unwrap();
+        assert!(
+            dir_stat_cache::lookup_observations_entry_mode(&rails_key, future, false).is_none(),
+            "inode replacement must invalidate cached observations in live mode"
+        );
+
+        // Re-populate live cache, then mutate file size of `test/test_helper.rb`.
+        let _ = observations_at_mode(&root, &adapter, &test_a, future, false).unwrap();
+        assert!(
+            dir_stat_cache::lookup_observations_entry_mode(&rails_key, future, false).is_some()
+        );
+        write(&rails_dir, "test/test_helper.rb", "# helper changed size\n");
+        assert!(
+            dir_stat_cache::lookup_observations_entry_mode(&rails_key, future, false).is_none(),
+            "size/mtime mutation must invalidate cached observations in live mode"
+        );
+
+        // Re-populate live cache, then replace `test/test_helper.rb` with a symlink.
+        let _ = observations_at_mode(&root, &adapter, &test_a, future, false).unwrap();
+        assert!(
+            dir_stat_cache::lookup_observations_entry_mode(&rails_key, future, false).is_some()
+        );
+        let ext_helper = root.join("ext_helper.rb");
+        std::fs::remove_file(rails_dir.join("test/test_helper.rb")).unwrap();
+        std::os::unix::fs::symlink(&ext_helper, rails_dir.join("test/test_helper.rb")).unwrap();
+        let after_sym = observations_at_mode(&root, &adapter, &test_a, future, false).unwrap();
+        assert_eq!(
+            find(&after_sym, "demo/rails-app/test/test_helper.rb"),
+            Some(&Observation::Probe)
+        );
+        assert!(
+            !dir_stat_cache::is_observations_cached(&rails_key),
+            "symlink direct dep must remain uncached in live mode"
+        );
+
+        // Snapshot mode must stay disabled by default in test builds.
+        assert!(!dir_stat_cache::readonly_plan_snapshot_mode());
     }
 }
