@@ -47,8 +47,9 @@ export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
 
 boost_sqld() {
   local pid=$1
+  local nice_val=${2:--7}
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    sudo -n renice -n -16 -p "$pid" >/dev/null 2>&1 || true
+    sudo -n renice -n "$nice_val" -p "$pid" >/dev/null 2>&1 || true
     sudo -n ionice -c 2 -n 0 -p "$pid" >/dev/null 2>&1 || true
   fi
 }
@@ -64,7 +65,7 @@ if [ -n "$shared_dir" ] && [ -s "$shared_dir/sqld.pid" ] && [ -s "$shared_dir/sq
     sqld_pids+=("$cand_pid")
     sqld_dirs+=("$shared_dir")
     sqld_urls+=("$cand_url")
-    boost_sqld "$cand_pid"
+    boost_sqld "$cand_pid" -10
     need_extra=3
   fi
 fi
@@ -89,7 +90,11 @@ PY
     d=$(mktemp -d)
     sqld --db-path "$d/data.sqld" --http-listen-addr "127.0.0.1:${port}" --no-welcome >"$d/sqld.log" 2>&1 &
     p=$!
-    boost_sqld "$p"
+    if [ "${#sqld_pids[@]}" -eq 0 ]; then
+      boost_sqld "$p" -10
+    else
+      boost_sqld "$p" -7
+    fi
     sqld_pids+=("$p")
     sqld_dirs+=("$d")
     sqld_urls+=("http://127.0.0.1:${port}")
@@ -108,13 +113,13 @@ fi
 
 # Partition the 20 libSQL tests in one --list pass into 4 strictly disjoint
 # priority-differentiated LPT buckets (asserting 0 drops and 0 overlap):
-# - remote_super (2 tests, --test-threads=2, renice -16, sqld_0):
-#   libsql_remote_supersedes_and_prunes (5 runs, dedicated sqld) +
-#   libsql_supersedes_and_prunes (local file, zero sqld contention) at t=0.
-# - replica_super (4 tests, --test-threads=2, renice -16, sqld_1):
+# - remote_super (1 test, --test-threads=1, renice -10, sqld_0):
+#   libsql_remote_supersedes_and_prunes alone on dedicated sqld_0 so the
+#   heaviest 5-run remote test never contends with local supersedes_and_prunes.
+# - replica_super (5 tests, --test-threads=3, renice -7, sqld_1):
 #   two 0.00s vci 2.8 skips + a_libsql_server_that_never_answers_fails_open_in_time
-#   (pure sleep timeout, no sqld) + libsql_replica_supersedes_and_prunes
-#   (5 runs + replica syncs on its own dedicated sqld_1) both starting at t=0.
+#   (pure sleep timeout, no sqld) + libsql_replica_supersedes_and_prunes (sqld_1)
+#   + libsql_supersedes_and_prunes (local file, zero sqld contention) all at t=0.
 # - pool_a (6 tests, --test-threads=3, nice +2, sqld_2):
 #   heavy wave-1 starts (blocks_writes [own admin sqld], remote_ci,
 #   remote_reads_newer_candidates) followed by remote_runs, local_runs,
@@ -141,13 +146,13 @@ for line in out.splitlines():
 
 remote_super = {
     "libsql_remote_supersedes_and_prunes",
-    "libsql_supersedes_and_prunes",
 }
 replica_super = {
     "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace",
     "a_2_8_binary_fails_open_on_a_format_3_libsql_replica",
     "a_libsql_server_that_never_answers_fails_open_in_time",
     "libsql_replica_supersedes_and_prunes",
+    "libsql_supersedes_and_prunes",
 }
 pool_a = {
     "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code",
@@ -213,9 +218,9 @@ mapfile -t pool_b < "$bucket_dir/pool_b"
 p_remote_super=""
 if [ "${#remote_super[@]}" -gt 0 ]; then
   (
-    sudo -n renice -n -16 -p $$ >/dev/null 2>&1 || true
+    sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
     export VCI_TEST_LIBSQL_URL="${sqld_urls[0]}"
-    exec "$bin" --exact "${remote_super[@]}" --test-threads=2
+    exec "$bin" --exact "${remote_super[@]}" --test-threads=1
   ) >"$out_remote_super" 2>&1 &
   p_remote_super=$!
 fi
@@ -223,9 +228,9 @@ fi
 p_replica_super=""
 if [ "${#replica_super[@]}" -gt 0 ]; then
   (
-    sudo -n renice -n -16 -p $$ >/dev/null 2>&1 || true
+    sudo -n renice -n -7 -p $$ >/dev/null 2>&1 || true
     export VCI_TEST_LIBSQL_URL="${sqld_urls[1]}"
-    exec "$bin" --exact "${replica_super[@]}" --test-threads=2
+    exec "$bin" --exact "${replica_super[@]}" --test-threads=3
   ) >"$out_replica_super" 2>&1 &
   p_replica_super=$!
 fi
