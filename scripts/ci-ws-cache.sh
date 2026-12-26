@@ -13,7 +13,6 @@
 #   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh bump-preserved
 #   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]
-#   scripts/ci-ws-cache.sh emit-save-paths
 set -euo pipefail
 
 cmd=${1:-}
@@ -1005,48 +1004,6 @@ print(
 PY
 }
 
-emit_save_paths() {
-  python3 - "$MANIFEST" <<'PY'
-import os, sys
-
-manifest = sys.argv[1]
-paths = []
-
-build_root = "target/debug/build"
-if os.path.isdir(build_root):
-    with os.scandir(build_root) as it:
-        for entry in sorted(it, key=lambda e: e.name):
-            if entry.name.startswith("vci-") and entry.name != "vci-cli" and not entry.name.startswith("vci-cli-"):
-                paths.append(os.path.join(build_root, entry.name))
-
-deps_root = "target/debug/deps"
-if os.path.isdir(deps_root):
-    with os.scandir(deps_root) as it:
-        for entry in sorted(it, key=lambda e: e.name):
-            if entry.name.startswith("libvci_") and entry.is_file(follow_symlinks=False):
-                paths.append(os.path.join(deps_root, entry.name))
-
-fp_root = "target/debug/.fingerprint"
-if os.path.isdir(fp_root):
-    with os.scandir(fp_root) as it:
-        for entry in sorted(it, key=lambda e: e.name):
-            if entry.name.startswith("vci-") and entry.name != "vci-cli" and not entry.name.startswith("vci-cli-"):
-                paths.append(os.path.join(fp_root, entry.name))
-
-if os.path.isfile(manifest):
-    paths.append(manifest)
-
-if not paths:
-    sys.exit("ci-ws-cache: emit-save-paths found no workspace artifacts")
-
-delim = "VCI_WS_SAVE_PATHS_EOF"
-print(f"ws_save_paths<<{delim}")
-for p in paths:
-    print(p)
-print(delim)
-PY
-}
-
 save_manifest() {
   local with_cred_crypto=0
   local mode="all"
@@ -1435,12 +1392,8 @@ case "$cmd" in
     shift
     save_manifest "$@"
     ;;
-  emit-save-paths)
-    shift
-    emit_save_paths "$@"
-    ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]|emit-save-paths" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
     exit 2
     ;;
 esac
