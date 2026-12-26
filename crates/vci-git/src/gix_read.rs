@@ -140,15 +140,25 @@ fn config_env_key() -> ConfigEnvKey {
     }
 }
 
+pub(crate) fn config_mentions_worktree_config(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"worktreeconfig";
+    bytes
+        .windows(NEEDLE.len())
+        .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+}
+
 fn extra_config_stamps(
     git_dir: &Path,
     common_dir: &Path,
+    include_worktree_config: bool,
 ) -> Vec<(std::path::PathBuf, Option<FileStamp>)> {
     let mut paths = Vec::with_capacity(5);
     if git_dir != common_dir {
         paths.push(git_dir.join("config"));
     }
-    paths.push(git_dir.join("config.worktree"));
+    if include_worktree_config {
+        paths.push(git_dir.join("config.worktree"));
+    }
     if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
         if let Some(sys) = std::env::var_os("GIT_CONFIG_SYSTEM") {
             if !sys.is_empty() {
@@ -204,7 +214,11 @@ fn build_cached_config_repo(repo: gix::Repository, env: ConfigEnvKey) -> CachedC
     let git_dir = repo.git_dir();
     let config_path = common_dir.join("config");
     let stamp = file_stamp(&config_path);
-    let extra_stamps = extra_config_stamps(git_dir, common_dir);
+    let include_worktree_config = repo
+        .config_snapshot()
+        .boolean("extensions.worktreeConfig")
+        .unwrap_or(false);
+    let extra_stamps = extra_config_stamps(git_dir, common_dir, include_worktree_config);
     let has_includes = config_has_includes(&repo);
     CachedConfigRepo {
         stamp,
