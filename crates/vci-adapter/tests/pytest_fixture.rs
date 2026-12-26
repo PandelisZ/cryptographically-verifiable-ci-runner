@@ -1038,3 +1038,102 @@ fn cold_xdg_single_and_multi_unit_preserve_toolchain_and_attestation_parity() {
     assert_eq!(multi.exit_code, Some(0));
     assert_eq!(multi.files.len(), 2);
 }
+
+#[test]
+#[cfg(unix)]
+fn python_elf_v1_xdg_cache_reused_across_fresh_project_copy() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_tmp_a, dir_a)) = copy_fixture() else {
+        return;
+    };
+    let Some((_tmp_b, dir_b)) = copy_fixture() else {
+        return;
+    };
+    // Pin `.python-version` to the exact installed CPython patch version so the
+    // pure-Rust direct-venv + Linux ELF probe path is guaranteed to engage.
+    let py_ver_out = Command::new(dir_a.join(".venv/bin/python"))
+        .args([
+            "-c",
+            "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')",
+        ])
+        .output()
+        .unwrap();
+    assert!(py_ver_out.status.success());
+    let exact_py_ver = String::from_utf8_lossy(&py_ver_out.stdout)
+        .trim()
+        .to_owned();
+    for d in [&dir_a, &dir_b] {
+        std::fs::write(d.join(".python-version"), format!("{exact_py_ver}\n")).unwrap();
+        let _ = std::fs::remove_dir_all(d.join(".venv"));
+        let sync = Command::new("uv")
+            .args(["sync", "--locked", "--link-mode=copy", "--quiet"])
+            .current_dir(d)
+            .env_remove("VIRTUAL_ENV")
+            .status()
+            .unwrap();
+        assert!(sync.success(), "uv sync --locked failed");
+    }
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = Utf8PathBuf::from_path_buf(std::fs::canonicalize(xdg_tmp.path()).unwrap()).unwrap();
+    let base_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k != "VIRTUAL_ENV"
+                && k != "XDG_CACHE_HOME"
+                && k != "PYTHONPYCACHEPREFIX"
+                && k != "VCI_PYTEST_PRECOMPILE"
+                && k != "VCI_PYTEST_PROBE_CACHE"
+                && k != "VCI_PROBE_CACHE"
+                && k != "LD_LIBRARY_PATH"
+        })
+        .collect();
+
+    let mut vars_cached = base_vars.clone();
+    vars_cached.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+    let env_cached = Some(vars_cached);
+
+    let mut vars_nocache = base_vars;
+    vars_nocache.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+    vars_nocache.push(("VCI_PYTEST_PROBE_CACHE".into(), "0".into()));
+    let env_nocache = Some(vars_nocache);
+
+    // 1. Cold run on project A populates XDG `python-elf-v1` (when direct venv
+    //    probe runs on Linux) and produces authoritative ToolVersions.
+    let tv_a = adapter(&dir_a).tool_versions_with_env(&env_cached).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let elf_dir = xdg.join("vci/python-elf-v1");
+        assert!(
+            elf_dir.as_std_path().is_dir()
+                && std::fs::read_dir(&elf_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json")),
+            "expected Linux pure-Rust probe to populate XDG python-elf-v1 cache"
+        );
+    }
+
+    // 2. Strip every other XDG bucket so project B starts like a brand-new
+    //    repo/worktree sharing only `vci/python-elf-v1` for the host CPython.
+    let vci_xdg = xdg.join("vci");
+    if let Ok(rd) = std::fs::read_dir(&vci_xdg) {
+        for ent in rd.flatten() {
+            if ent.file_name() != "python-elf-v1" {
+                let p = ent.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
+    let tv_b_cached = adapter(&dir_b).tool_versions_with_env(&env_cached).unwrap();
+    let tv_b_uncached = adapter(&dir_b)
+        .tool_versions_with_env(&env_nocache)
+        .unwrap();
+    assert_eq!(tv_b_cached, tv_a);
+    assert_eq!(tv_b_cached, tv_b_uncached);
+}

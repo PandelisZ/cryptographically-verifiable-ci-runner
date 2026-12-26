@@ -865,26 +865,50 @@ fn is_native_binary_magic_bytes(head: &[u8]) -> bool {
     head.len() >= 2 && &head[..2] == b"MZ"
 }
 
-fn native_binary_identity_file_and_edges(
-    original: &Path,
-    canon_cache: Option<&CanonCache>,
-) -> Option<(NativeBinaryIdentity, std::fs::File, ElfFileEdges)> {
-    use std::io::{Seek as _, SeekFrom};
+const FADVISE_RANDOM_MIN_BYTES: u64 = 64 * 1024;
 
-    let canonical = canonicalize_cached(canon_cache, original).ok()?;
+#[cfg(target_os = "linux")]
+#[inline]
+fn advise_file_random(file: &std::fs::File, file_len: u64) {
+    if file_len > FADVISE_RANDOM_MIN_BYTES {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `file` owns an open file descriptor; advising random access
+        // suppresses Linux's default sequential readahead on scattered reads.
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
+    }
+}
+
+fn native_binary_identity_file_and_edges_resolved(
+    original: &Path,
+    canonical: PathBuf,
+) -> Option<(NativeBinaryIdentity, std::fs::File, ElfFileEdges)> {
     if looks_like_shim_path(original, &canonical) {
         return None;
     }
-    let mut f = std::fs::File::open(&canonical).ok()?;
+    let f = std::fs::File::open(&canonical).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
     let stat = stat_fingerprint_from_meta(&meta);
     let file_len = meta.len();
+    #[cfg(target_os = "linux")]
+    advise_file_random(&f, file_len);
     const EDGE: usize = 4096;
     let mut head = vec![0u8; EDGE.min(file_len as usize)];
-    f.read_exact(&mut head).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        f.read_exact_at(&mut head, 0).ok()?;
+    }
+    #[cfg(not(unix))]
+    let mut f = {
+        let mut f = f;
+        f.read_exact(&mut head).ok()?;
+        f
+    };
     if !is_native_binary_magic_bytes(&head) {
         return None;
     }
@@ -892,10 +916,20 @@ fn native_binary_identity_file_and_edges(
     h.update(&head);
     let (tail_offset, tail) = if file_len > EDGE as u64 {
         let mut tail = vec![0u8; EDGE];
-        f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
-        f.read_exact(&mut tail).ok()?;
+        let off = file_len - EDGE as u64;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            f.read_exact_at(&mut tail, off).ok()?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek as _, SeekFrom};
+            f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
+            f.read_exact(&mut tail).ok()?;
+        }
         h.update(&tail);
-        (file_len - EDGE as u64, tail)
+        (off, tail)
     } else {
         (0, Vec::new())
     };
@@ -912,6 +946,14 @@ fn native_binary_identity_file_and_edges(
             tail,
         },
     ))
+}
+
+fn native_binary_identity_file_and_edges(
+    original: &Path,
+    canon_cache: Option<&CanonCache>,
+) -> Option<(NativeBinaryIdentity, std::fs::File, ElfFileEdges)> {
+    let canonical = canonicalize_cached(canon_cache, original).ok()?;
+    native_binary_identity_file_and_edges_resolved(original, canonical)
 }
 
 /// Locate the enclosing git repository starting from a known-canonical
@@ -1822,6 +1864,9 @@ impl PytestAdapter {
                     None
                 };
                 if let Some(def) = deferred_direct {
+                    if let Some(elf_write) = def.python_elf_write {
+                        write_python_elf_cache(&elf_write);
+                    }
                     if let Some(base_write) = def.base_interp_write
                         && let Some(ref probe_bg) = probe_for_bg
                     {
@@ -5532,8 +5577,21 @@ impl PytestAdapter {
             let p = b.join("pytest");
             (b, e, p)
         };
-        let (py_bin, py_file, py_edges) =
-            native_binary_identity_file_and_edges(py_exe.as_std_path(), Some(&self.canon_cache))?;
+        let existing_python_elf_dirs = external_roots
+            .map(|r| r.xdg_first_dirs_split(PYTEST_PYTHON_ELF_CACHE_BUCKET).1)
+            .unwrap_or_default();
+        let resolved_py = resolve_python_binary_with_elf_cache(
+            py_exe.as_std_path(),
+            env,
+            Some(&self.canon_cache),
+            &existing_python_elf_dirs,
+        )?;
+        let (py_bin, py_file, py_edges, cached_python_elf) = (
+            resolved_py.identity,
+            resolved_py.file,
+            resolved_py.edges,
+            resolved_py.cached_elf,
+        );
         self.canon_cache
             .seed_canonical(Path::new(&py_bin.canonical_path));
 
@@ -5604,6 +5662,7 @@ impl PytestAdapter {
             py_bin,
             py_file,
             py_edges,
+            cached_python_elf,
             pyvenv_cfg_bytes,
             pyvenv_cfg_stat,
             pyvenv_strict,
@@ -6053,22 +6112,34 @@ impl PytestAdapter {
         if !home_path.is_absolute() {
             fallback!("pyvenv_home_relative");
         }
-        let (py_bin, owned_py_file, owned_py_edges): (
+        let (python_elf_dirs, existing_python_elf_dirs) =
+            external_roots.xdg_first_dirs_split(PYTEST_PYTHON_ELF_CACHE_BUCKET);
+        let (py_bin, owned_py_file, owned_py_edges, owned_cached_python_elf): (
             NativeBinaryIdentity,
             Option<std::fs::File>,
             Option<ElfFileEdges>,
+            Option<PythonElfCacheEntry>,
         ) = match extras {
-            Some(e) => (e.py_bin.clone(), None, None),
-            None => match native_binary_identity_file_and_edges(
+            Some(e) => (e.py_bin.clone(), None, None, None),
+            None => match resolve_python_binary_with_elf_cache(
                 venv.py_exe.as_std_path(),
+                env,
                 Some(&self.canon_cache),
+                &existing_python_elf_dirs,
             ) {
-                Some((b, f, edges)) => (b, Some(f), Some(edges)),
+                Some(r) => (r.identity, r.file, r.edges, r.cached_elf),
                 None => fallback!("py_bin_identity"),
             },
         };
-        let py_file_ref = extras.map(|e| &e.py_file).or(owned_py_file.as_ref());
-        let py_edges_ref = extras.map(|e| &e.py_edges).or(owned_py_edges.as_ref());
+        let py_file_ref = extras
+            .and_then(|e| e.py_file.as_ref())
+            .or(owned_py_file.as_ref());
+        let py_edges_ref = extras
+            .and_then(|e| e.py_edges.as_ref())
+            .or(owned_py_edges.as_ref());
+        let cached_python_elf_ref = extras
+            .and_then(|e| e.cached_python_elf.as_ref())
+            .or(owned_cached_python_elf.as_ref());
         // CPython resolves `pyvenv.cfg` `home` via realpath for `sys.base_prefix`
         // and `sys.path` (which matters when `uv` creates version-alias symlinks
         // such as `cpython-3.14-linux-x86_64-gnu` -> `cpython-3.14.4-...`).
@@ -6186,7 +6257,7 @@ impl PytestAdapter {
         let bkey = base_interp_cache_key(&py_bin.canonical_path, &base_lib_dir);
         let mut precomputed_fps: BTreeMap<String, PrecomputedDirFingerprint> = BTreeMap::new();
         precomputed_fps.insert(venv.site_packages.as_str().to_owned(), site_dir_fp);
-        let (base_interp, from_cache) = if !existing_base_dirs.is_empty()
+        let (base_interp, from_cache, elf_live_info) = if !existing_base_dirs.is_empty()
             && let Some(hit) = read_base_interp_cache(
                 &existing_base_dirs,
                 &bkey,
@@ -6200,16 +6271,17 @@ impl PytestAdapter {
                 fallback!("base_lib_or_sitecustomize");
             }
             vci_core::record!(_s, "outcome", "hit_cache");
-            (hit, true)
+            (hit, true, None)
         } else {
             // `inspect_linux_elf_base_interp` runs `scan_clean_stdlib_dir` on
             // `base_lib_dir`, which verifies non-symlink dir + absence of
             // `sitecustomize`/`usercustomize` in a single `read_dir`.
-            let Some((elf_hit, elf_fps)) = inspect_linux_elf_base_interp(
+            let Some((elf_hit, elf_fps, live_info)) = inspect_linux_elf_base_interp(
                 env,
                 &py_bin,
                 py_file_ref,
                 py_edges_ref,
+                cached_python_elf_ref,
                 py_ver,
                 py_ver_str,
                 &base_prefix,
@@ -6219,7 +6291,7 @@ impl PytestAdapter {
             };
             precomputed_fps.extend(elf_fps);
             vci_core::record!(_s, "outcome", "hit_elf");
-            (elf_hit, false)
+            (elf_hit, false, live_info)
         };
 
         // Construct `EnvProbe` directly on the critical path (deferring
@@ -6277,14 +6349,66 @@ impl PytestAdapter {
                 py_bin: py_bin.clone(),
                 dir_fps: precomputed_fps.clone(),
             });
+        let python_elf_write = if cfg!(unix)
+            && !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE")
+            && !python_elf_dirs.is_empty()
+            && let Some(now_ts) = current_unix_time()
+            && stat_is_stable_for_cache(&py_bin.stat, now_ts)
+        {
+            if let Some(live) = elf_live_info {
+                let sc_stable = stat_is_stable_for_cache(&live.sysconfigdata_stat, now_ts);
+                let pl_stable = stat_is_stable_for_cache(&live.patchlevel_stat, now_ts);
+                Some(DeferredPythonElfCacheWrite {
+                    elf_dirs: python_elf_dirs,
+                    entry: PythonElfCacheEntry {
+                        canonical_path: py_bin.canonical_path.clone(),
+                        stat: py_bin.stat.clone(),
+                        head_sha256: live.head_sha256,
+                        edge_sha256: py_bin.edge_sha256.clone(),
+                        stable_at_write: true,
+                        py_ver: (sc_stable && pl_stable).then_some(live.py_ver),
+                        elf_libs: (sc_stable && pl_stable).then_some(live.elf_libs),
+                        sysconfigdata_path: (sc_stable && pl_stable)
+                            .then_some(live.sysconfigdata_path),
+                        sysconfigdata_stat: (sc_stable && pl_stable)
+                            .then_some(live.sysconfigdata_stat),
+                        patchlevel_path: (sc_stable && pl_stable).then_some(live.patchlevel_path),
+                        patchlevel_stat: (sc_stable && pl_stable).then_some(live.patchlevel_stat),
+                    },
+                })
+            } else if cached_python_elf_ref.is_none()
+                && let Some(edges) = py_edges_ref
+            {
+                Some(DeferredPythonElfCacheWrite {
+                    elf_dirs: python_elf_dirs,
+                    entry: PythonElfCacheEntry {
+                        canonical_path: py_bin.canonical_path.clone(),
+                        stat: py_bin.stat.clone(),
+                        head_sha256: sha256_bytes_hex(&edges.head),
+                        edge_sha256: py_bin.edge_sha256.clone(),
+                        stable_at_write: true,
+                        py_ver: None,
+                        elf_libs: None,
+                        sysconfigdata_path: None,
+                        sysconfigdata_stat: None,
+                        patchlevel_path: None,
+                        patchlevel_stat: None,
+                    },
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let deferred_direct_venv =
-            (base_interp_write.is_some() || taken_task.is_some()).then(|| {
-                DeferredDirectVenvCacheWrites {
+            (base_interp_write.is_some() || python_elf_write.is_some() || taken_task.is_some())
+                .then(|| DeferredDirectVenvCacheWrites {
                     venv: venv.clone(),
                     base_interp_write,
+                    python_elf_write,
                     direct_venv_task: taken_task,
-                }
-            });
+                });
         let cache_key_for_memo = extras
             .and_then(|e| e.cache_key.clone())
             .or_else(|| direct_venv_cache_key(&self.project_dir, &self.uv, env, false));
@@ -8570,6 +8694,56 @@ impl PrecomputedDirFingerprint {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PythonElfCacheEntry {
+    canonical_path: String,
+    stat: StatFingerprint,
+    head_sha256: String,
+    edge_sha256: String,
+    stable_at_write: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    py_ver: Option<(u32, u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elf_libs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sysconfigdata_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sysconfigdata_stat: Option<StatFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patchlevel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patchlevel_stat: Option<StatFingerprint>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+struct PythonElfLiveInfo {
+    py_ver: (u32, u32, u32),
+    elf_libs: String,
+    head_sha256: String,
+    sysconfigdata_path: String,
+    sysconfigdata_stat: StatFingerprint,
+    patchlevel_path: String,
+    patchlevel_stat: StatFingerprint,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone)]
+struct PythonElfLiveInfo {
+    py_ver: (u32, u32, u32),
+    elf_libs: String,
+    head_sha256: String,
+    sysconfigdata_path: String,
+    sysconfigdata_stat: StatFingerprint,
+    patchlevel_path: String,
+    patchlevel_stat: StatFingerprint,
+}
+
+struct DeferredPythonElfCacheWrite {
+    elf_dirs: Vec<Utf8PathBuf>,
+    entry: PythonElfCacheEntry,
+}
+
 struct DeferredBaseInterpCacheWrite {
     base_dirs: Vec<Utf8PathBuf>,
     bkey: String,
@@ -8581,6 +8755,7 @@ struct DeferredBaseInterpCacheWrite {
 struct DeferredDirectVenvCacheWrites {
     venv: VerifiedDirectVenv,
     base_interp_write: Option<DeferredBaseInterpCacheWrite>,
+    python_elf_write: Option<DeferredPythonElfCacheWrite>,
     direct_venv_task: Option<DirectVenvCacheWriteTask>,
 }
 
@@ -8604,8 +8779,9 @@ struct ScannedSitePackages {
 
 struct VerifiedDirectVenvExtras {
     py_bin: NativeBinaryIdentity,
-    py_file: std::fs::File,
-    py_edges: ElfFileEdges,
+    py_file: Option<std::fs::File>,
+    py_edges: Option<ElfFileEdges>,
+    cached_python_elf: Option<PythonElfCacheEntry>,
     pyvenv_cfg_bytes: Vec<u8>,
     pyvenv_cfg_stat: Option<StatFingerprint>,
     pyvenv_strict: Option<BTreeMap<String, String>>,
@@ -8932,13 +9108,15 @@ const PYTEST_PROBE_STAT_CACHE_BUCKET: &str = "pytest-probe-stat-v1";
 const PYTEST_UV_DIR_CACHE_BUCKET: &str = "pytest-uv-dir-v1";
 const PYTEST_DIRECT_VENV_CACHE_BUCKET: &str = "pytest-direct-venv-v1";
 const PYTEST_BASE_INTERP_CACHE_BUCKET: &str = "pytest-base-interp-v1";
+const PYTEST_PYTHON_ELF_CACHE_BUCKET: &str = "python-elf-v1";
 
-const PYTEST_CACHE_BUCKET_NAMES: [&str; 5] = [
+const PYTEST_CACHE_BUCKET_NAMES: [&str; 6] = [
     PYTEST_PROBE_CACHE_BUCKET,
     PYTEST_PROBE_STAT_CACHE_BUCKET,
     PYTEST_UV_DIR_CACHE_BUCKET,
     PYTEST_DIRECT_VENV_CACHE_BUCKET,
     PYTEST_BASE_INTERP_CACHE_BUCKET,
+    PYTEST_PYTHON_ELF_CACHE_BUCKET,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8956,7 +9134,7 @@ enum VciRootScanState {
     Absent,
     /// The parent `.../vci` directory is a real directory with `<= 128` entries
     /// whose known pytest bucket states were captured in a single `read_dir`.
-    Scanned([CacheBucketEntryState; 5]),
+    Scanned([CacheBucketEntryState; 6]),
     /// Symlinked `vci` root, unreadable, or `> 128` entries: fall back to
     /// direct per-bucket `symlink_metadata` + containment checks.
     Fallback,
@@ -8998,7 +9176,7 @@ impl PytestVciRoot {
             let Ok(rd) = std::fs::read_dir(self.vci_dir.as_std_path()) else {
                 return VciRootScanState::Fallback;
             };
-            let mut slots = [CacheBucketEntryState::Absent; 5];
+            let mut slots = [CacheBucketEntryState::Absent; 6];
             let mut count = 0usize;
             for entry in rd {
                 count += 1;
@@ -9204,6 +9382,144 @@ struct ResolvedBaseInterp {
     executable: String,
     base_sys_path: Vec<PytestSysPathDep>,
     ext_files: Vec<String>,
+}
+
+fn python_elf_cache_key(canonical_path: &Path) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-python-elf-v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    h.update(os_bytes(canonical_path.as_os_str()));
+    hex::encode(h.finalize())
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn read_python_elf_cache_by_stat(
+    dirs: &[Utf8PathBuf],
+    canonical: &Path,
+    stat: &StatFingerprint,
+    now: (i64, u32),
+) -> Option<PythonElfCacheEntry> {
+    if dirs.is_empty() || !stat_is_stable_for_cache(stat, now) {
+        return None;
+    }
+    let key = python_elf_cache_key(canonical);
+    let entry: PythonElfCacheEntry = read_checked_cache(dirs, &key)?;
+    let canon_str = canonical.to_string_lossy();
+    if entry.stable_at_write
+        && entry.canonical_path == canon_str.as_ref()
+        && entry.stat == *stat
+        && !entry.head_sha256.is_empty()
+        && !entry.edge_sha256.is_empty()
+    {
+        Some(entry)
+    } else {
+        None
+    }
+}
+
+struct ResolvedPythonBinary {
+    identity: NativeBinaryIdentity,
+    file: Option<std::fs::File>,
+    edges: Option<ElfFileEdges>,
+    cached_elf: Option<PythonElfCacheEntry>,
+}
+
+fn resolve_python_binary_with_elf_cache(
+    original: &Path,
+    env: &ChildEnv,
+    canon_cache: Option<&CanonCache>,
+    existing_elf_dirs: &[Utf8PathBuf],
+) -> Option<ResolvedPythonBinary> {
+    let canonical = canonicalize_cached(canon_cache, original).ok()?;
+    if looks_like_shim_path(original, &canonical) {
+        return None;
+    }
+    if cfg!(unix)
+        && !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE")
+        && !existing_elf_dirs.is_empty()
+        && let Some(now) = current_unix_time()
+        && let Ok(meta) = std::fs::metadata(&canonical)
+        && meta.is_file()
+    {
+        let st = stat_fingerprint_from_meta(&meta);
+        if let Some(entry) = read_python_elf_cache_by_stat(existing_elf_dirs, &canonical, &st, now)
+        {
+            let identity = NativeBinaryIdentity {
+                canonical_path: entry.canonical_path.clone(),
+                stat: st,
+                edge_sha256: entry.edge_sha256.clone(),
+            };
+            return Some(ResolvedPythonBinary {
+                identity,
+                file: None,
+                edges: None,
+                cached_elf: Some(entry),
+            });
+        }
+    }
+    let (identity, f, edges) = native_binary_identity_file_and_edges_resolved(original, canonical)?;
+    Some(ResolvedPythonBinary {
+        identity,
+        file: Some(f),
+        edges: Some(edges),
+        cached_elf: None,
+    })
+}
+
+fn write_python_elf_cache(task: &DeferredPythonElfCacheWrite) {
+    if !cfg!(unix) || task.elf_dirs.is_empty() || !task.entry.stable_at_write {
+        return;
+    }
+    let key = python_elf_cache_key(Path::new(&task.entry.canonical_path));
+    write_checked_cache(&task.elf_dirs, &key, &task.entry);
+}
+
+#[cfg(target_os = "linux")]
+fn python_elf_entry_matches_live<'a>(
+    entry: &'a PythonElfCacheEntry,
+    py_bin: &NativeBinaryIdentity,
+    py_edges: Option<&ElfFileEdges>,
+    py_ver: (u32, u32, u32),
+    patchlevel_path: &Path,
+    sysconfigdata_path: &Path,
+    now: (i64, u32),
+) -> Option<&'a str> {
+    if !entry.stable_at_write
+        || entry.canonical_path != py_bin.canonical_path
+        || entry.stat != py_bin.stat
+        || entry.edge_sha256 != py_bin.edge_sha256
+        || entry.py_ver != Some(py_ver)
+    {
+        return None;
+    }
+    if let Some(edges) = py_edges
+        && sha256_bytes_hex(&edges.head) != entry.head_sha256
+    {
+        return None;
+    }
+    let libs = entry.elf_libs.as_deref().filter(|s| !s.is_empty())?;
+    if entry.patchlevel_path.as_deref() != Some(patchlevel_path.to_str()?)
+        || entry.sysconfigdata_path.as_deref() != Some(sysconfigdata_path.to_str()?)
+    {
+        return None;
+    }
+    let want_pl = entry.patchlevel_stat.as_ref()?;
+    let cur_pl = stat_non_symlink(patchlevel_path)?;
+    if cur_pl != *want_pl || !stat_is_stable_for_cache(&cur_pl, now) {
+        return None;
+    }
+    let want_sc = entry.sysconfigdata_stat.as_ref()?;
+    let cur_sc = stat_non_symlink(sysconfigdata_path)?;
+    if cur_sc != *want_sc || !stat_is_stable_for_cache(&cur_sc, now) {
+        return None;
+    }
+    Some(libs)
 }
 
 fn base_interp_cache_key(canon_exe: &str, base_lib_dir: &Utf8Path) -> String {
@@ -9467,18 +9783,17 @@ fn scan_clean_stdlib_dir(
 }
 
 #[cfg(target_os = "linux")]
-fn verify_patchlevel_header(
+fn verify_patchlevel_header_stat(
     base_prefix: &Utf8Path,
     py_ver: (u32, u32, u32),
     py_ver_str: &str,
-) -> bool {
+) -> Option<(PathBuf, StatFingerprint)> {
     let hdr = base_prefix
         .join("include")
         .join(format!("python{}.{}", py_ver.0, py_ver.1))
         .join("patchlevel.h");
-    let Some(text) = read_non_symlink_to_string(hdr.as_std_path()) else {
-        return false;
-    };
+    let (bytes, stat) = read_non_symlink_file_and_stat(hdr.as_std_path()).ok()??;
+    let text = std::str::from_utf8(&bytes).ok()?;
     let want_ver = format!("\"{py_ver_str}\"");
     let mut saw_ver = false;
     let mut saw_final = false;
@@ -9500,11 +9815,15 @@ fn verify_patchlevel_header(
             }
         }
     }
-    saw_ver && saw_final && saw_serial_zero
+    (saw_ver && saw_final && saw_serial_zero).then(|| (hdr.into_std_path_buf(), stat))
 }
 
 #[cfg(target_os = "linux")]
-fn verify_linux_sysconfigdata_file(path: &Path, py_ver: (u32, u32, u32)) -> bool {
+fn verify_linux_sysconfigdata_file_stat(
+    path: &Path,
+    py_ver: (u32, u32, u32),
+) -> Option<StatFingerprint> {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 
     fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -9527,23 +9846,20 @@ fn verify_linux_sysconfigdata_file(path: &Path, py_ver: (u32, u32, u32)) -> bool
         false
     }
 
-    let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-    else {
-        return false;
-    };
-    let Ok(meta) = f.metadata() else {
-        return false;
-    };
+        .ok()?;
+    let meta = f.metadata().ok()?;
     if !meta.file_type().is_file() {
-        return false;
+        return None;
     }
     let len = meta.len();
     if len > 4 * 1024 * 1024 {
-        return false;
+        return None;
     }
+    let stat = stat_fingerprint_from_meta(&meta);
 
     let soabi_sq = format!("'SOABI': 'cpython-{}{}-", py_ver.0, py_ver.1);
     let soabi_dq = format!("\"SOABI\": \"cpython-{}{}-", py_ver.0, py_ver.1);
@@ -9559,12 +9875,18 @@ fn verify_linux_sysconfigdata_file(path: &Path, py_ver: (u32, u32, u32)) -> bool
 
     // CPython's generated `_sysconfigdata` (~50 KiB) places `ABIFLAGS` in the
     // first 4 KiB and `Py_DEBUG`, `Py_GIL_DISABLED`, and `SOABI` in the last
-    // 8 KiB. Read only head+tail first (12 KiB vs 50 KiB), failing closed to a
-    // full-file read whenever any of the 4 required tokens is absent from those
-    // windows.
+    // 8 KiB. Advise random access so the offset-0 4 KiB pread does not fault
+    // 16 KiB of sequential readahead, then read only head+tail first (12 KiB
+    // vs 50 KiB), failing closed to a full-file read whenever any of the 4
+    // required tokens is absent from those windows.
     const HEAD_WINDOW: usize = 4 * 1024;
     const TAIL_WINDOW: usize = 8 * 1024;
     if (len as usize) > HEAD_WINDOW + TAIL_WINDOW {
+        // SAFETY: `f` owns an open file descriptor; disabling sequential
+        // readahead keeps the offset-0 4 KiB read strictly to page 0.
+        unsafe {
+            let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
         let mut head = [0u8; HEAD_WINDOW];
         let mut tail = [0u8; TAIL_WINDOW];
         if f.read_exact_at(&mut head, 0).is_ok()
@@ -9573,20 +9895,21 @@ fn verify_linux_sysconfigdata_file(path: &Path, py_ver: (u32, u32, u32)) -> bool
             let h = check_tokens(&head);
             let t = check_tokens(&tail);
             if (h.0 || t.0) && (h.1 || t.1) && (h.2 || t.2) && (h.3 || t.3) {
-                return true;
+                return Some(stat);
             }
         }
     }
 
     let mut full = Vec::with_capacity(len as usize);
-    if f.read_to_end(&mut full).is_err() {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(&full) else {
-        return false;
-    };
+    f.read_to_end(&mut full).ok()?;
+    let text = std::str::from_utf8(&full).ok()?;
     let (a, b, c, d) = check_tokens(text.as_bytes());
-    a && b && c && d
+    (a && b && c && d).then_some(stat)
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn verify_linux_sysconfigdata_file(path: &Path, py_ver: (u32, u32, u32)) -> bool {
+    verify_linux_sysconfigdata_file_stat(path, py_ver).is_some()
 }
 
 #[cfg(target_os = "linux")]
@@ -9981,8 +10304,16 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
     edges: Option<&ElfFileEdges>,
     py_ver: (u32, u32, u32),
 ) -> Option<(String, ElfSymScanStats)> {
-    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::FileExt as _;
+
+    // When `edges` is absent (direct file caller), advise `POSIX_FADV_RANDOM`
+    // once for binaries > 64 KiB; callers via `native_binary_identity_file_and_edges`
+    // already advised the same descriptor on open.
+    if edges.is_none()
+        && let Ok(meta) = file.metadata()
+    {
+        advise_file_random(file, meta.len());
+    }
 
     const EM_X86_64: u16 = 62;
     const EM_AARCH64: u16 = 183;
@@ -11140,22 +11471,13 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
         return None;
     }
 
-    // 1b. Hint the kernel to readahead ONLY the initial localized 1.5 KiB bands
-    //     where CPython/PBS builds place `OpenSSL_version` and `sqlite3_version`
-    //     (~31.66% of `.strtab`, ~84.66% and ~77.77% of `.symtab` = <= 4.5 KiB
-    //     total); `.rodata`/`.bolt.org.rodata` is skipped when direct
-    //     `OpenSSL_version(0)` decoding succeeds.
-    let fd = file.as_raw_fd();
-    let advise_range = |off: u64, len: u64| {
-        if len > 0
-            && let (Ok(o), Ok(l)) = (libc::off_t::try_from(off), libc::off_t::try_from(len))
-        {
-            // SAFETY: `fd` is an open file descriptor owned by `file`.
-            unsafe {
-                let _ = libc::posix_fadvise(fd, o, l, libc::POSIX_FADV_WILLNEED);
-            }
-        }
-    };
+    // 1b. Compute localized 1.5 KiB bands where CPython/PBS builds place
+    //     `OpenSSL_version` and `sqlite3_version` (~31.66% of `.strtab`,
+    //     ~84.66% and ~77.77% of `.symtab` = <= 4.5 KiB total). `POSIX_FADV_RANDOM`
+    //     was already advised on the file descriptor so each page-staying band
+    //     faults at most 1 page without triggering sequential readahead;
+    //     `.rodata`/`.bolt.org.rodata` is skipped when direct `OpenSSL_version(0)`
+    //     decoding succeeds.
     const STR_INIT_STEP: u64 = 1536;
     const STR_EXPAND_STEP: u64 = 32 * 1024;
     const SYM_INIT_STEP: u64 = (1536 / 24) * 24;
@@ -11172,10 +11494,6 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
         let center = str_size.saturating_mul(3166) / 10_000;
         align_band_inside_page(sh_strtab.sh_offset, str_size, center, STR_INIT_STEP, 1)
     };
-    advise_range(
-        sh_strtab.sh_offset + str_band_start,
-        str_band_end - str_band_start,
-    );
 
     // Compute up to two strictly disjoint, page-staying, 24-byte-aligned 1.5 KiB
     // `.symtab` probe bands centered at ~84.66% (`sqlite3_version`) and ~77.77%
@@ -11198,10 +11516,6 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
         };
         (a_start, a_end, b_start, b_end)
     };
-    advise_range(sh_symtab.sh_offset + sym_a_start, sym_a_end - sym_a_start);
-    if sym_b_end > sym_b_start {
-        advise_range(sh_symtab.sh_offset + sym_b_start, sym_b_end - sym_b_start);
-    }
 
     // 2. Stepped 4 KiB -> 32 KiB -> full localized `.strtab` and `.symtab`
     //    probes backed by a single reusable buffer (starts at 4 KiB; grows
@@ -11381,7 +11695,6 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
             let ambiguous = sqlite_name_offs.len() > 1 || openssl_name_offs.len() > 1;
             if scanned_lo > 0 {
                 let l_end = (scanned_lo + OVERLAP as u64).min(str_size);
-                advise_range(sh_strtab.sh_offset, l_end);
                 scan_strtab_range(
                     0,
                     l_end,
@@ -11397,7 +11710,6 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
                 || !(sqlite_name_offs.len() == 1 && openssl_name_offs.len() == 1);
             if still_need_hi && scanned_hi < str_size {
                 let r_start = scanned_hi.saturating_sub(OVERLAP as u64);
-                advise_range(sh_strtab.sh_offset + r_start, str_size - r_start);
                 scan_strtab_range(
                     r_start,
                     str_size,
@@ -11525,32 +11837,50 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
             Some(())
         };
 
-        // Step 1: initial 32 KiB Band A (~85%, `sqlite3_version`; or entire small `.symtab`).
+        // Step 1: initial Band A (~85%, `sqlite3_version`; or entire small `.symtab`).
+        // Coalesce Band B (~78%, `OpenSSL_version`) into the same single `pread64`
+        // whenever the two bands sit within 4 KiB (compact binaries) without
+        // widening large BOLT binaries' page footprint.
         let mut a_lo = sym_a_start;
         let mut a_hi = sym_a_end;
         let mut b_lo = sym_b_start;
         let mut b_hi = sym_b_end;
-        scan_symtab_interval_rev(
-            a_lo,
-            a_hi,
-            SYM_INIT_STEP as usize,
-            &mut buf,
-            &mut sqlite_loc,
-            &mut openssl_fn_loc,
-            &mut openssl_fn_ambiguous,
-        )?;
-
-        // Step 2: initial 32 KiB Band B (~78%, `OpenSSL_version`) if disjoint and still needed.
-        if !symtab_done(&sqlite_loc, &openssl_fn_loc, openssl_fn_ambiguous) && b_hi > b_lo {
+        if b_hi > b_lo && a_lo.saturating_sub(b_hi) <= 4096 && a_hi.saturating_sub(b_lo) <= 8192 {
+            a_lo = b_lo;
+            b_lo = 0;
+            b_hi = 0;
             scan_symtab_interval_rev(
-                b_lo,
-                b_hi,
+                a_lo,
+                a_hi,
+                (a_hi - a_lo) as usize,
+                &mut buf,
+                &mut sqlite_loc,
+                &mut openssl_fn_loc,
+                &mut openssl_fn_ambiguous,
+            )?;
+        } else {
+            scan_symtab_interval_rev(
+                a_lo,
+                a_hi,
                 SYM_INIT_STEP as usize,
                 &mut buf,
                 &mut sqlite_loc,
                 &mut openssl_fn_loc,
                 &mut openssl_fn_ambiguous,
             )?;
+
+            // Step 2: initial Band B (~78%, `OpenSSL_version`) if disjoint and still needed.
+            if !symtab_done(&sqlite_loc, &openssl_fn_loc, openssl_fn_ambiguous) && b_hi > b_lo {
+                scan_symtab_interval_rev(
+                    b_lo,
+                    b_hi,
+                    SYM_INIT_STEP as usize,
+                    &mut buf,
+                    &mut sqlite_loc,
+                    &mut openssl_fn_loc,
+                    &mut openssl_fn_ambiguous,
+                )?;
+            }
         }
 
         // Step 2b: progressive expansion of Band A / Band B to a ~64 KiB
@@ -11643,7 +11973,6 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
                 if hi <= lo || symtab_done(&sqlite_loc, &openssl_fn_loc, openssl_fn_ambiguous) {
                     continue;
                 }
-                advise_range(sh_symtab.sh_offset + lo, hi - lo);
                 scan_symtab_interval_rev(
                     lo,
                     hi,
@@ -11729,9 +12058,6 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
     if buf.len() < CHUNK + 128 {
         buf.resize(CHUNK + 128, 0);
     }
-    for &rsh in &rodata_secs {
-        advise_range(rsh.sh_offset, rsh.sh_size);
-    }
     let mut openssl_ver: Option<String> = None;
     const NEEDLE_U64: u64 = u64::from_ne_bytes(*b"OpenSSL ");
     const RO_OVERLAP: usize = 96;
@@ -11812,6 +12138,7 @@ fn inspect_linux_elf_base_interp(
     py_bin: &NativeBinaryIdentity,
     py_file: Option<&std::fs::File>,
     py_edges: Option<&ElfFileEdges>,
+    cached_python_elf: Option<&PythonElfCacheEntry>,
     py_ver: (u32, u32, u32),
     py_ver_str: &str,
     base_prefix: &Utf8Path,
@@ -11819,6 +12146,7 @@ fn inspect_linux_elf_base_interp(
 ) -> Option<(
     ResolvedBaseInterp,
     BTreeMap<String, PrecomputedDirFingerprint>,
+    Option<PythonElfLiveInfo>,
 )> {
     if pure_rust_elf_disabled(env) {
         return None;
@@ -11834,20 +12162,74 @@ fn inspect_linux_elf_base_interp(
     let (base_lib_fp, sysconfigdata) = scan_clean_stdlib_dir(base_lib_dir, false, true)?;
     let sysconfigdata_path = sysconfigdata?;
     let (lib_dynload_fp, _) = scan_clean_stdlib_dir(&lib_dynload, true, false)?;
-    if !(verify_patchlevel_header(base_prefix, py_ver, py_ver_str)
-        && verify_linux_sysconfigdata_file(&sysconfigdata_path, py_ver))
-    {
-        return None;
-    }
-    let owned_file: std::fs::File;
-    let file_ref = match py_file {
-        Some(f) => f,
-        None => {
-            owned_file = std::fs::File::open(Path::new(&py_bin.canonical_path)).ok()?;
-            &owned_file
-        }
+
+    let patchlevel_path = base_prefix
+        .join("include")
+        .join(format!("python{}.{}", py_ver.0, py_ver.1))
+        .join("patchlevel.h");
+
+    // Fast path: stat-validated XDG `python-elf-v1` hit skips reading
+    // `patchlevel.h`, `_sysconfigdata`, and `python3.14` completely (0 ELF pages).
+    let (libs, live_info) = if let Some(entry) = cached_python_elf
+        && let Some(now) = current_unix_time()
+        && let Some(cached_libs) = python_elf_entry_matches_live(
+            entry,
+            py_bin,
+            py_edges,
+            py_ver,
+            patchlevel_path.as_std_path(),
+            &sysconfigdata_path,
+            now,
+        ) {
+        (cached_libs.to_owned(), None)
+    } else {
+        let (pl_path, pl_stat) = verify_patchlevel_header_stat(base_prefix, py_ver, py_ver_str)?;
+        let sc_stat = verify_linux_sysconfigdata_file_stat(&sysconfigdata_path, py_ver)?;
+        let owned_file_and_edges: Option<(std::fs::File, ElfFileEdges)>;
+        let (file_ref, edges_ref) = match (py_file, py_edges) {
+            (Some(f), e) => (f, e),
+            (None, _) => {
+                let (live_id, f, e) = native_binary_identity_file_and_edges_resolved(
+                    Path::new(&py_bin.canonical_path),
+                    PathBuf::from(&py_bin.canonical_path),
+                )?;
+                if live_id.edge_sha256 != py_bin.edge_sha256 || live_id.stat != py_bin.stat {
+                    return None;
+                }
+                owned_file_and_edges = Some((f, e));
+                let (f_ref, e_ref) = owned_file_and_edges.as_ref()?;
+                (f_ref, Some(e_ref))
+            }
+        };
+        let libs =
+            extract_elf64_static_builtin_libs_from_file_with_edges(file_ref, edges_ref, py_ver)?;
+        let head_sha256 = if let Some(edges) = edges_ref {
+            Some(sha256_bytes_hex(&edges.head))
+        } else {
+            use std::os::unix::fs::FileExt as _;
+            let flen = file_ref.metadata().ok().map(|m| m.len()).unwrap_or(0);
+            let take = 4096usize.min(usize::try_from(flen).unwrap_or(0));
+            let mut head = vec![0u8; take];
+            file_ref
+                .read_exact_at(&mut head, 0)
+                .ok()
+                .map(|()| sha256_bytes_hex(&head))
+        };
+        let live = head_sha256
+            .zip(sysconfigdata_path.to_str())
+            .zip(pl_path.to_str())
+            .map(|((head_sha256, sc_str), pl_str)| PythonElfLiveInfo {
+                py_ver,
+                elf_libs: libs.clone(),
+                head_sha256,
+                sysconfigdata_path: sc_str.to_owned(),
+                sysconfigdata_stat: sc_stat,
+                patchlevel_path: pl_str.to_owned(),
+                patchlevel_stat: pl_stat,
+            });
+        (libs, live)
     };
-    let libs = extract_elf64_static_builtin_libs_from_file_with_edges(file_ref, py_edges, py_ver)?;
+
     let mut precomputed_fps = BTreeMap::new();
     precomputed_fps.insert(base_lib_dir.as_str().to_owned(), base_lib_fp);
     precomputed_fps.insert(lib_dynload.as_str().to_owned(), lib_dynload_fp);
@@ -11876,15 +12258,18 @@ fn inspect_linux_elf_base_interp(
             ext_files: Vec::new(),
         },
         precomputed_fps,
+        live_info,
     ))
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn inspect_linux_elf_base_interp(
     _env: &ChildEnv,
     _py_bin: &NativeBinaryIdentity,
     _py_file: Option<&std::fs::File>,
     _py_edges: Option<&ElfFileEdges>,
+    _cached_python_elf: Option<&PythonElfCacheEntry>,
     _py_ver: (u32, u32, u32),
     _py_ver_str: &str,
     _base_prefix: &Utf8Path,
@@ -11892,6 +12277,7 @@ fn inspect_linux_elf_base_interp(
 ) -> Option<(
     ResolvedBaseInterp,
     BTreeMap<String, PrecomputedDirFingerprint>,
+    Option<PythonElfLiveInfo>,
 )> {
     None
 }
@@ -13380,12 +13766,6 @@ fn read_non_symlink_file_and_stat(path: &Path) -> Result<Option<(Vec<u8>, StatFi
             Err(_) => Err(()),
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn read_non_symlink_to_string(path: &Path) -> Option<String> {
-    let (bytes, _) = read_non_symlink_file_and_stat(path).ok()??;
-    String::from_utf8(bytes).ok()
 }
 
 /// Capture stat checks for a `sys.path` directory equivalent in invalidation
@@ -16342,7 +16722,13 @@ mod tests {
             std::fs::copy(demo.join(".python-version"), proj.join(".python-version")).unwrap();
         }
         let sync = Command::new("uv")
-            .args(["sync", "--locked", "--project", proj.as_str()])
+            .args([
+                "sync",
+                "--locked",
+                "--link-mode=copy",
+                "--project",
+                proj.as_str(),
+            ])
             .output()
             .unwrap();
         assert!(
@@ -16410,7 +16796,9 @@ mod tests {
 
         // Warm probe cache in xdg_a, copy bucket into xdg_b, and confirm xdg_b hits
         // directly from the portable cache without needing a fresh probe spawn.
-        let p_a = PytestAdapter::new(&proj).probe(&env_a).unwrap();
+        let probe_adapter = PytestAdapter::new(&proj);
+        let p_a = probe_adapter.probe(&env_a).unwrap().clone();
+        drop(probe_adapter);
         let src_bucket = xdg_a.join("vci").join(PYTEST_PROBE_CACHE_BUCKET);
         let dst_bucket = xdg_b.join("vci").join(PYTEST_PROBE_CACHE_BUCKET);
         std::fs::create_dir_all(&dst_bucket).unwrap();
@@ -20666,5 +21054,185 @@ dependencies = [
         // Deep 7-component tail under seeded root resolves via fast path.
         cache.seed_canonical(&root);
         assert_eq!(cache.canonicalize(&target_file).unwrap(), target_file);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn python_elf_cache_hit_invalidation_and_corrupt_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let py_path = root.join("python3.14");
+        let pl_path = root.join("patchlevel.h");
+        let sc_path = root.join("_sysconfigdata__linux_x86_64-linux-gnu.py");
+        let elf_dir = root.join("xdg/vci").join(PYTEST_PYTHON_ELF_CACHE_BUCKET);
+
+        let mut py_bytes = vec![0x7fu8; 70 * 1024];
+        py_bytes[0..4].copy_from_slice(b"\x7fELF");
+        std::fs::write(&py_path, &py_bytes).unwrap();
+        std::fs::write(&pl_path, "#define PY_VERSION \"3.14.4\"\n").unwrap();
+        std::fs::write(&sc_path, "build_time_vars = {'VERSION': '3.14'}\n").unwrap();
+
+        let (py_id, _f, edges) =
+            native_binary_identity_file_and_edges(py_path.as_std_path(), None).unwrap();
+        let pl_stat = stat_non_symlink(pl_path.as_std_path()).unwrap();
+        let sc_stat = stat_non_symlink(sc_path.as_std_path()).unwrap();
+
+        let entry = PythonElfCacheEntry {
+            canonical_path: py_id.canonical_path.clone(),
+            stat: py_id.stat.clone(),
+            head_sha256: sha256_bytes_hex(&edges.head),
+            edge_sha256: py_id.edge_sha256.clone(),
+            stable_at_write: true,
+            py_ver: Some((3, 14, 4)),
+            elf_libs: Some("sqlite=3.51.2;openssl=OpenSSL 3.5.6 7 Apr 2026".to_owned()),
+            sysconfigdata_path: Some(sc_path.as_str().to_owned()),
+            sysconfigdata_stat: Some(sc_stat),
+            patchlevel_path: Some(pl_path.as_str().to_owned()),
+            patchlevel_stat: Some(pl_stat),
+        };
+        write_python_elf_cache(&DeferredPythonElfCacheWrite {
+            elf_dirs: vec![elf_dir.clone()],
+            entry: entry.clone(),
+        });
+
+        let future_now = (py_id.stat.mtime_sec.saturating_add(10), 0);
+        let hit = read_python_elf_cache_by_stat(
+            std::slice::from_ref(&elf_dir),
+            py_path.as_std_path(),
+            &py_id.stat,
+            future_now,
+        )
+        .expect("stable stat must hit python-elf-v1");
+        assert_eq!(
+            python_elf_entry_matches_live(
+                &hit,
+                &py_id,
+                Some(&edges),
+                (3, 14, 4),
+                pl_path.as_std_path(),
+                sc_path.as_std_path(),
+                future_now,
+            ),
+            Some("sqlite=3.51.2;openssl=OpenSSL 3.5.6 7 Apr 2026")
+        );
+
+        // Head-hash mismatch must invalidate fail-closed even if stat matches.
+        let mut altered_edges = edges.clone();
+        altered_edges.head[0] ^= 0xff;
+        assert_eq!(
+            python_elf_entry_matches_live(
+                &hit,
+                &py_id,
+                Some(&altered_edges),
+                (3, 14, 4),
+                pl_path.as_std_path(),
+                sc_path.as_std_path(),
+                future_now,
+            ),
+            None
+        );
+
+        // `_sysconfigdata` mutation must invalidate fail-closed.
+        std::fs::write(
+            &sc_path,
+            "build_time_vars = {'VERSION': '3.14', 'X': '1'}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            python_elf_entry_matches_live(
+                &hit,
+                &py_id,
+                None,
+                (3, 14, 4),
+                pl_path.as_std_path(),
+                sc_path.as_std_path(),
+                future_now,
+            ),
+            None
+        );
+
+        // `patchlevel.h` mutation must invalidate fail-closed.
+        let sc_stat2 = stat_non_symlink(sc_path.as_std_path()).unwrap();
+        let mut entry2 = hit;
+        entry2.sysconfigdata_stat = Some(sc_stat2);
+        std::fs::write(&pl_path, "#define PY_VERSION \"3.14.50\"\n").unwrap();
+        assert_eq!(
+            python_elf_entry_matches_live(
+                &entry2,
+                &py_id,
+                None,
+                (3, 14, 4),
+                pl_path.as_std_path(),
+                sc_path.as_std_path(),
+                future_now,
+            ),
+            None
+        );
+
+        // `VCI_PYTEST_PROBE_CACHE=0` must bypass `python-elf-v1` and open live binary.
+        let disabled_env: ChildEnv = Some(vec![("VCI_PYTEST_PROBE_CACHE".into(), "0".into())]);
+        let bypassed = resolve_python_binary_with_elf_cache(
+            py_path.as_std_path(),
+            &disabled_env,
+            None,
+            std::slice::from_ref(&elf_dir),
+        )
+        .unwrap();
+        assert!(bypassed.cached_elf.is_none());
+        assert!(bypassed.file.is_some());
+        assert!(bypassed.edges.is_some());
+
+        // Overwriting the python binary changes its stat and must miss fail-closed.
+        py_bytes.push(0x42);
+        std::fs::write(&py_path, &py_bytes).unwrap();
+        let new_stat = stat_non_symlink(py_path.as_std_path()).unwrap();
+        assert!(
+            read_python_elf_cache_by_stat(
+                std::slice::from_ref(&elf_dir),
+                py_path.as_std_path(),
+                &new_stat,
+                future_now,
+            )
+            .is_none()
+        );
+
+        // Corrupt JSON envelope must miss cleanly without error.
+        let cache_file = elf_dir.join(format!(
+            "{}.json",
+            python_elf_cache_key(py_path.as_std_path())
+        ));
+        std::fs::write(&cache_file, b"{corrupt json").unwrap();
+        assert!(
+            read_python_elf_cache_by_stat(
+                std::slice::from_ref(&elf_dir),
+                py_path.as_std_path(),
+                &py_id.stat,
+                future_now,
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_linux_sysconfigdata_large_file_fadvise_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("_sysconfigdata_big.py");
+        let filler = "# pad\n".repeat(12_000); // > 64 KiB to exercise POSIX_FADV_RANDOM
+        let arch = std::env::consts::ARCH;
+        let expected_soabi = format!("cpython-314-{arch}-linux-gnu");
+        let content = format!(
+            "build_time_vars = {{\n 'ABIFLAGS': '',\n{filler} 'Py_DEBUG': 0,\n 'Py_GIL_DISABLED': 0,\n 'SOABI': '{expected_soabi}',\n}}\n"
+        );
+        assert!(content.len() > 64 * 1024);
+        std::fs::write(&big, &content).unwrap();
+
+        let got_stat = verify_linux_sysconfigdata_file_stat(&big, (3, 14, 4))
+            .expect("large valid _sysconfigdata must pass");
+        assert_eq!(got_stat, stat_non_symlink(&big).unwrap());
+        assert!(verify_linux_sysconfigdata_file(&big, (3, 14, 4)));
+
+        // Wrong version must fail closed even on large files.
+        assert!(verify_linux_sysconfigdata_file_stat(&big, (3, 13, 0)).is_none());
     }
 }
