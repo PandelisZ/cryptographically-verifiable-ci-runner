@@ -7841,13 +7841,59 @@ fn write_ld_so_cache_xdg(
     if !ld_cache_entries_valid(&merged) {
         return;
     }
+    // Deduplicate identical concurrent/repeated writes (e.g. `rails` + `rspec`
+    // flushing the exact same `/etc/ld.so.cache` soname map to the same XDG
+    // dir) while verifying the destination file still exists on disk so tests
+    // that wipe XDG directories always rewrite cleanly.
+    type WrittenLdKey = (Utf8PathBuf, String, u64, u64, i64, i64);
+    type WrittenLdMap = HashMap<WrittenLdKey, BTreeMap<String, Option<String>>>;
+    static WRITTEN_LD_CACHE: OnceLock<Mutex<WrittenLdMap>> = OnceLock::new();
+    let written_map = WRITTEN_LD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let target_dirs: Vec<Utf8PathBuf> = {
+        let guard = written_map.lock().unwrap_or_else(|e| e.into_inner());
+        dirs.iter()
+            .filter(|d| {
+                let k = (
+                    (*d).clone(),
+                    key.to_owned(),
+                    cur_stat.dev,
+                    cur_stat.ino,
+                    cur_stat.mtime_sec,
+                    cur_stat.ctime_sec,
+                );
+                let already_same = guard.get(&k).is_some_and(|prev| prev == &merged);
+                !(already_same && d.join(format!("{key}.json")).as_std_path().is_file())
+            })
+            .cloned()
+            .collect()
+    };
+    if target_dirs.is_empty() {
+        return;
+    }
     let entry = LdSoCacheXdgEntry {
         written_at_sec,
         ld_so_cache_path: path.to_string_lossy().into_owned(),
         ld_so_cache_stat: cur_stat.clone(),
-        entries: merged,
+        entries: merged.clone(),
     };
-    write_checked_cache(dirs, key, &entry);
+    write_checked_cache(&target_dirs, key, &entry);
+    let mut guard = written_map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 32 {
+        guard.clear();
+    }
+    for d in target_dirs {
+        guard.insert(
+            (
+                d,
+                key.to_owned(),
+                cur_stat.dev,
+                cur_stat.ino,
+                cur_stat.mtime_sec,
+                cur_stat.ctime_sec,
+            ),
+            merged.clone(),
+        );
+    }
 }
 
 #[cfg_attr(
@@ -8812,7 +8858,18 @@ mod native_ruby_elf {
             mode: DynsymMode,
             read_interp: bool,
         ) -> Option<Self> {
-            Self::open_with_interp_and_prefetch(path, mode, read_interp, None).map(|(elf, _)| elf)
+            Self::open_with_interp_and_prefetch(path, mode, read_interp, None, None)
+                .map(|(elf, _)| elf)
+        }
+
+        pub(super) fn open_with_interp_head_cap(
+            path: &Path,
+            mode: DynsymMode,
+            read_interp: bool,
+            head_cap: usize,
+        ) -> Option<Self> {
+            Self::open_with_interp_and_prefetch(path, mode, read_interp, None, Some(head_cap))
+                .map(|(elf, _)| elf)
         }
 
         /// Open a `DynsymMode::Lookup` DSO and resolve up to 4 dynamic symbols
@@ -8829,6 +8886,7 @@ mod native_ruby_elf {
                 DynsymMode::Lookup,
                 read_interp,
                 Some(targets),
+                None,
             )?;
             let syms = match prefetched {
                 Some(s) => s,
@@ -8842,6 +8900,7 @@ mod native_ruby_elf {
             mode: DynsymMode,
             read_interp: bool,
             prefetch_syms: Option<[&str; 4]>,
+            head_cap_override: Option<usize>,
         ) -> Option<(Self, Option<[Option<Elf64Sym>; 4]>)> {
             let file = std::fs::File::open(path).ok()?;
             let meta = file.metadata().ok()?;
@@ -8851,7 +8910,10 @@ mod native_ruby_elf {
                 return None;
             }
             advise_elf_random(&file, file_len);
-            let head_len = file_len.min(elf_head_cap(file_len, mode));
+            let cap = head_cap_override
+                .unwrap_or_else(|| elf_head_cap(file_len, mode))
+                .min(ELF_HEAD_BUF_MAX);
+            let head_len = file_len.min(cap);
             let file = Arc::new(file);
             // Size the stack buffer to the actual read tier so 1 KiB / 3 KiB /
             // 8 KiB DSO opens never zero-fill a 16 KiB stack array.
@@ -9292,11 +9354,11 @@ mod native_ruby_elf {
                                             let ns = raw_cands[c_next].sym_file_off;
                                             let ne = ns.checked_add(24)?;
                                             let merged_end = group_end.max(ne);
-                                            let page_gap = ((merged_end - 1) >> 12)
-                                                .saturating_sub(group_start >> 12);
+                                            let cur_end_page = (group_end - 1) >> 12;
+                                            let next_start_page = ns >> 12;
                                             if ns >= group_start
                                                 && merged_end > group_start
-                                                && page_gap <= 1
+                                                && next_start_page.saturating_sub(cur_end_page) <= 1
                                                 && merged_end - group_start
                                                     <= SPARSE_DYNSYM_COALESCE_BUF
                                             {
@@ -9459,22 +9521,30 @@ mod native_ruby_elf {
                                     let mut dt_populated = dt_win.is_none();
                                     let mut dynstr_stack = [0u8; SPARSE_DYNSTR_COALESCE_BUF];
 
+                                    // Coalesce `.dynstr` ranges across consecutive resident
+                                    // pages freely (0 extra pages) and allow at most 1 bridged
+                                    // intermediate page per batch within `SPARSE_DYNSTR_COALESCE_BUF`.
                                     let mut r_idx = 0usize;
                                     while r_idx < dynstr_ranges.len() {
                                         let batch_start = dynstr_ranges[r_idx].0;
                                         let mut batch_end = dynstr_ranges[r_idx].1;
+                                        let mut bridged_gap_pages = 0usize;
                                         let mut r_next = r_idx + 1;
                                         while r_next < dynstr_ranges.len() {
                                             let (ns, ne) = dynstr_ranges[r_next];
                                             let merged_end = batch_end.max(ne);
-                                            let page_gap = ((merged_end - 1) >> 12)
-                                                .saturating_sub(batch_start >> 12);
+                                            let cur_end_page = (batch_end - 1) >> 12;
+                                            let next_start_page = ns >> 12;
+                                            let gap_pages = next_start_page
+                                                .saturating_sub(cur_end_page)
+                                                .saturating_sub(1);
                                             if ns >= batch_start
                                                 && merged_end > batch_start
-                                                && page_gap <= 2
+                                                && bridged_gap_pages + gap_pages <= 1
                                                 && merged_end - batch_start
                                                     <= SPARSE_DYNSTR_COALESCE_BUF
                                             {
+                                                bridged_gap_pages += gap_pages;
                                                 batch_end = merged_end;
                                                 r_next += 1;
                                             } else {
@@ -11323,6 +11393,22 @@ mod native_ruby_elf {
         }
     }
 
+    fn ld_soname_cache_contains_all(
+        ld_path: &Path,
+        ld_stat: &StatFingerprint,
+        sonames: &[&str],
+    ) -> bool {
+        if ld_stat.ino == 0 || sonames.is_empty() {
+            return false;
+        }
+        let key = (ld_path.to_path_buf(), StatCacheKey::from(ld_stat));
+        let map = ld_soname_cache_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&key)
+            .is_some_and(|entries| sonames.iter().all(|s| entries.contains_key(*s)))
+    }
+
     pub(super) fn resolve_soname_with_resolver(
         soname: &str,
         origin_dir: &Path,
@@ -12365,6 +12451,92 @@ mod native_ruby_elf {
         Some((e.stat, m))
     }
 
+    struct PsychYamlProbed {
+        psych_canon: PathBuf,
+        psych_elf: Elf64File,
+        yaml_soname: String,
+        yaml_path: PathBuf,
+        yaml_elf: Elf64File,
+        yaml_ver: String,
+    }
+
+    fn probe_psych_and_libyaml(
+        rubyarchdir: &Path,
+        ld_resolver: &mut LdCacheResolver<'_>,
+        canon_cache: &mut CanonCache,
+    ) -> Result<PsychYamlProbed, &'static str> {
+        let psych_path = rubyarchdir.join("psych.so");
+        let Some(psych_canon) = canon_cache.canonicalize(&psych_path) else {
+            return Err("psych_canon");
+        };
+        // `psych.so` places `.dynstr` on page 1 (`~5.3 KiB`), so an 8 KiB head
+        // read covers both the ELF header (page 0) and `.dynstr` (page 1) in a
+        // single `pread64` (`3 -> 2` `pread64`s, `0` extra evicted pages).
+        let Some(psych_elf) =
+            Elf64File::open_with_interp_head_cap(&psych_canon, DynsymMode::None, false, 8_192)
+        else {
+            return Err("psych_elf_parse");
+        };
+        let psych_rpaths = psych_elf.rpaths_refs();
+        let psych_runpaths = psych_elf.runpaths_refs();
+        let Some(yaml_soname) = psych_elf
+            .needed
+            .iter()
+            .find(|s| s.starts_with("libyaml-") || s.starts_with("libyaml.so"))
+            .cloned()
+        else {
+            return Err("psych_no_libyaml");
+        };
+        let Some(yaml_path) = resolve_soname_with_resolver(
+            &yaml_soname,
+            psych_canon.parent().unwrap_or_else(|| Path::new("/")),
+            &psych_rpaths,
+            &psych_runpaths,
+            ld_resolver,
+            canon_cache,
+        ) else {
+            return Err(if ld_resolver.parse_failed {
+                "ld_cache_parse"
+            } else {
+                "libyaml_resolve"
+            });
+        };
+        let Some(yaml_elf) = Elf64File::open_with_interp(&yaml_path, DynsymMode::Lookup, false)
+        else {
+            return Err("libyaml_elf_parse");
+        };
+        let Some(yvs_sym) = yaml_elf
+            .find_dynsym("yaml_get_version_string")
+            .filter(|s| s.sym_type() == STT_FUNC)
+        else {
+            return Err("libyaml_sym");
+        };
+        let yv_sym = yaml_elf
+            .find_dynsym("yaml_get_version")
+            .filter(|s| s.sym_type() == STT_FUNC);
+        let Some((yaml_ver, yv_tuple)) =
+            yaml_elf.read_x86_64_yaml_versions(yvs_sym.st_value, yv_sym.map(|s| s.st_value))
+        else {
+            return Err("libyaml_decode");
+        };
+        if !is_dotted_version(&yaml_ver, 3, 3) {
+            return Err("libyaml_bad_ver");
+        }
+        if let Some((maj, min, pat)) = yv_tuple
+            && format!("{maj}.{min}.{pat}") != yaml_ver
+        {
+            return Err("libyaml_ver_mismatch");
+        }
+        Ok(PsychYamlProbed {
+            psych_canon,
+            psych_elf,
+            yaml_soname,
+            yaml_path,
+            yaml_elf,
+            yaml_ver,
+        })
+    }
+
     fn probe_base_ruby(
         ruby_bin: &NativeBinaryIdentity,
         ld_resolver: &mut LdCacheResolver<'_>,
@@ -12556,64 +12728,15 @@ mod native_ruby_elf {
             .into_owned();
 
         // Inspect psych.so -> libyaml for yamlVersion.
-        let psych_path = Path::new(&rubyarchdir).join("psych.so");
-        let Some(psych_canon) = canon_cache.canonicalize(&psych_path) else {
-            return Err("psych_canon");
-        };
-        let Some(psych_elf) = Elf64File::open_with_interp(&psych_canon, DynsymMode::None, false)
-        else {
-            return Err("psych_elf_parse");
-        };
-        let psych_rpaths = psych_elf.rpaths_refs();
-        let psych_runpaths = psych_elf.runpaths_refs();
-        let Some(yaml_soname) = psych_elf
-            .needed
-            .iter()
-            .find(|s| s.starts_with("libyaml-") || s.starts_with("libyaml.so"))
-            .cloned()
-        else {
-            return Err("psych_no_libyaml");
-        };
-        let Some(yaml_path) = resolve_soname_with_resolver(
-            &yaml_soname,
-            psych_canon.parent().unwrap_or_else(|| Path::new("/")),
-            &psych_rpaths,
-            &psych_runpaths,
-            ld_resolver,
-            &mut canon_cache,
-        ) else {
-            return Err(if ld_resolver.parse_failed {
-                "ld_cache_parse"
-            } else {
-                "libyaml_resolve"
-            });
-        };
-        let Some(yaml_elf) = Elf64File::open_with_interp(&yaml_path, DynsymMode::Lookup, false)
-        else {
-            return Err("libyaml_elf_parse");
-        };
-        let Some(yvs_sym) = yaml_elf
-            .find_dynsym("yaml_get_version_string")
-            .filter(|s| s.sym_type() == STT_FUNC)
-        else {
-            return Err("libyaml_sym");
-        };
-        let yv_sym = yaml_elf
-            .find_dynsym("yaml_get_version")
-            .filter(|s| s.sym_type() == STT_FUNC);
-        let Some((yaml_ver, yv_tuple)) =
-            yaml_elf.read_x86_64_yaml_versions(yvs_sym.st_value, yv_sym.map(|s| s.st_value))
-        else {
-            return Err("libyaml_decode");
-        };
-        if !is_dotted_version(&yaml_ver, 3, 3) {
-            return Err("libyaml_bad_ver");
-        }
-        if let Some((maj, min, pat)) = yv_tuple
-            && format!("{maj}.{min}.{pat}") != yaml_ver
-        {
-            return Err("libyaml_ver_mismatch");
-        }
+        let PsychYamlProbed {
+            psych_canon,
+            psych_elf,
+            yaml_soname,
+            yaml_path,
+            yaml_elf,
+            yaml_ver,
+        } = probe_psych_and_libyaml(Path::new(&rubyarchdir), ld_resolver, &mut canon_cache)?;
+        let now_sec = current_unix_secs();
 
         // Collect complete transitive DT_NEEDED + PT_INTERP + boot extensions for base Ruby.
         let mut ext_set: BTreeSet<PathBuf> = BTreeSet::new();
@@ -12648,7 +12771,6 @@ mod native_ruby_elf {
         // Reuse already-resolved libruby and libyaml instead of resolving them again,
         // and seed the process-wide system-DSO metadata cache so concurrent or
         // subsequent Ruby/Rails/RSpec probes reuse them without re-opening.
-        let now_sec = current_unix_secs();
         let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
         if let Some((lr_needed, lr_path, le)) = libruby_owned {
             loaded_sonames.insert(lr_needed);
@@ -13232,10 +13354,11 @@ mod native_ruby_elf {
                     let next_start = slices[j].0;
                     let next_end = next_start.saturating_add(slices[j].1.len() as u64);
                     let merged_end = batch_end.max(next_end);
-                    let page_gap = ((merged_end - 1) >> 12).saturating_sub(batch_start >> 12);
+                    let cur_end_page = (batch_end.saturating_sub(1)) >> 12;
+                    let next_start_page = next_start >> 12;
                     let page_tight = next_start >= batch_start
                         && merged_end > batch_start
-                        && page_gap <= 1
+                        && next_start_page.saturating_sub(cur_end_page) <= 1
                         && (merged_end - batch_start) <= verify_buf.len() as u64;
                     if page_tight {
                         batch_end = merged_end;
@@ -14925,29 +15048,53 @@ mod native_ruby_elf {
                     .filter(|s| !s.starts_with("linux-vdso.so") && !loaded_sonames.contains(*s))
                     .collect();
                 if !pending_needed.is_empty() {
-                    if sqlite_ld_resolver.is_none() {
-                        let (w, e) = sqlite_ld_dirs.get_or_insert_with(init_sqlite_ld_dirs);
-                        sqlite_ld_resolver = Some(LdCacheResolver::new(
-                            Path::new("/etc/ld.so.cache"),
-                            &ld_so_cache_stat,
-                            e.as_slice(),
-                            w.as_slice(),
-                            sqlite_cache_disabled,
-                        ));
-                    }
-                    let resolver = sqlite_ld_resolver.as_mut().unwrap();
-                    let Some(resolved_list) = resolve_sonames_batch_with_resolver(
-                        &pending_needed,
-                        origin,
-                        &rpaths_refs,
-                        &runpaths_refs,
-                        resolver,
-                        &mut canon_cache,
-                    ) else {
-                        if resolver.parse_failed {
-                            fallback!("ld_cache_parse");
+                    let ld_path = Path::new("/etc/ld.so.cache");
+                    let resolved_list = if sqlite_ld_resolver.is_none()
+                        && !sqlite_cache_disabled
+                        && ld_soname_cache_contains_all(ld_path, &ld_so_cache_stat, &pending_needed)
+                    {
+                        let mut fast_resolver =
+                            LdCacheResolver::new(ld_path, &ld_so_cache_stat, &[], &[], false);
+                        let Some(list) = resolve_sonames_batch_with_resolver(
+                            &pending_needed,
+                            origin,
+                            &rpaths_refs,
+                            &runpaths_refs,
+                            &mut fast_resolver,
+                            &mut canon_cache,
+                        ) else {
+                            if fast_resolver.parse_failed {
+                                fallback!("ld_cache_parse");
+                            }
+                            fallback!("dep_needed_resolve");
+                        };
+                        list
+                    } else {
+                        if sqlite_ld_resolver.is_none() {
+                            let (w, e) = sqlite_ld_dirs.get_or_insert_with(init_sqlite_ld_dirs);
+                            sqlite_ld_resolver = Some(LdCacheResolver::new(
+                                ld_path,
+                                &ld_so_cache_stat,
+                                e.as_slice(),
+                                w.as_slice(),
+                                sqlite_cache_disabled,
+                            ));
                         }
-                        fallback!("dep_needed_resolve");
+                        let resolver = sqlite_ld_resolver.as_mut().unwrap();
+                        let Some(list) = resolve_sonames_batch_with_resolver(
+                            &pending_needed,
+                            origin,
+                            &rpaths_refs,
+                            &runpaths_refs,
+                            resolver,
+                            &mut canon_cache,
+                        ) else {
+                            if resolver.parse_failed {
+                                fallback!("ld_cache_parse");
+                            }
+                            fallback!("dep_needed_resolve");
+                        };
+                        list
                     };
                     for (dep_soname, resolved) in pending_needed.into_iter().zip(resolved_list) {
                         loaded_sonames.insert(dep_soname.to_owned());
@@ -15782,17 +15929,14 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
     let (spec_dirs, ext_dirs) = collect_bundle_spec_and_ext_dirs(&bundle_cfg, input.env)?;
 
     let lockfile = input.project_dir.join("Gemfile.lock");
-    if !input.gemfile.is_file() || !lockfile.is_file() {
-        return None;
-    }
-    let gemfile_bytes = std::fs::read(input.gemfile).ok()?;
+    let (_, gemfile_bytes) = read_regular_file_with_stat(input.gemfile.as_std_path())?;
     let gemfile_text = std::str::from_utf8(&gemfile_bytes).ok()?;
     if gemfile_is_dynamic(gemfile_text) {
         return None;
     }
     let static_gemfile = parse_static_gemfile(gemfile_text, input.project_dir)?;
 
-    let lock_bytes = std::fs::read(&lockfile).ok()?;
+    let (_, lock_bytes) = read_regular_file_with_stat(lockfile.as_std_path())?;
     let lock_text = std::str::from_utf8(&lock_bytes).ok()?;
     let lock = parse_gemfile_lock(lock_text)?;
     if !gemfile_matches_lockfile(&static_gemfile, &lock) {
@@ -19621,159 +19765,161 @@ end
         }
     }
 
+    // Synthesize a minimal, self-contained ELF64 x86-64 shared object with:
+    // - `.gnu.hash` + `.dynsym` + `.dynstr` inside the first 8 KiB
+    // - `PT_DYNAMIC` placed past 8 KiB (at 0x3000)
+    // - `Init_sqlite3_native` + `sqlite3_libversion` + `"SQLITE_LOADED_VERSION\0"` +
+    //   version string placed past 8 KiB (at 0x4000..0x5100)
+    // so both the exact-byte witness path AND single-byte tamper cases run
+    // deterministically in every environment without requiring vendor/bundle.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn build_synth_sqlite_so(
+        version: &[u8; 6],
+        needed_lib: &str,
+    ) -> (Vec<u8>, usize, usize, usize) {
+        let total_len = 0x6000usize;
+        let mut img = vec![0u8; total_len];
+
+        // ELF64 header
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[6] = 1; // EV_CURRENT
+        img[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        let sh_off = 0x5800usize;
+        img[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes()); // e_shoff
+        img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        img[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+        img[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        img[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum (null, .dynsym, .dynstr)
+
+        // Phdr 0: PT_LOAD covering [0..total_len) at vaddr == file_off
+        let p0 = 64;
+        img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R|PF_X
+        img[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        img[p0 + 16..p0 + 24].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
+        img[p0 + 32..p0 + 40].copy_from_slice(&(total_len as u64).to_le_bytes()); // p_filesz
+        img[p0 + 40..p0 + 48].copy_from_slice(&(total_len as u64).to_le_bytes()); // p_memsz
+
+        // Phdr 1: PT_DYNAMIC at 0x3000 (len 0x100)
+        let dyn_off = 0x3000usize;
+        let p1 = 64 + 56;
+        img[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        img[p1 + 8..p1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        img[p1 + 16..p1 + 24].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        img[p1 + 32..p1 + 40].copy_from_slice(&0x100u64.to_le_bytes());
+
+        // Contiguous `.gnu.hash` (0x200) -> `.dynsym` (0x240) -> `.dynstr` (0x280)
+        let gh_off = 0x200usize;
+        let sym_off = 0x240usize;
+        let str_off = 0x280usize;
+
+        // Build `.dynstr`
+        let mut dynstr = vec![0u8];
+        let init_name_off = dynstr.len() as u32;
+        dynstr.extend_from_slice(b"Init_sqlite3_native\0");
+        let needed_name_off = dynstr.len() as u32;
+        dynstr.extend_from_slice(needed_lib.as_bytes());
+        dynstr.push(0);
+        img[str_off..str_off + dynstr.len()].copy_from_slice(&dynstr);
+
+        // Compute DT_GNU_HASH for "Init_sqlite3_native"
+        let mut h: u32 = 5381;
+        for &b in b"Init_sqlite3_native" {
+            h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+        }
+        // nbuckets=1, symoffset=1, bloom_size=1, bloom_shift=1
+        img[gh_off..gh_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        img[gh_off + 4..gh_off + 8].copy_from_slice(&1u32.to_le_bytes());
+        img[gh_off + 8..gh_off + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[gh_off + 12..gh_off + 16].copy_from_slice(&1u32.to_le_bytes());
+        img[gh_off + 16..gh_off + 24].copy_from_slice(&u64::MAX.to_le_bytes()); // bloom
+        img[gh_off + 24..gh_off + 28].copy_from_slice(&1u32.to_le_bytes()); // bucket[0] = sym 1
+        img[gh_off + 28..gh_off + 32].copy_from_slice(&(h | 1).to_le_bytes()); // chain[0] end
+
+        // `.dynsym`: entry 0 = null, entry 1 = Init_sqlite3_native (STT_FUNC, STB_GLOBAL)
+        let init_vaddr = 0x4000usize;
+        let init_size = 64usize;
+        let s1 = sym_off + 24;
+        img[s1..s1 + 4].copy_from_slice(&init_name_off.to_le_bytes());
+        img[s1 + 4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        img[s1 + 6..s1 + 8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx != 0
+        img[s1 + 8..s1 + 16].copy_from_slice(&(init_vaddr as u64).to_le_bytes());
+        img[s1 + 16..s1 + 24].copy_from_slice(&(init_size as u64).to_le_bytes());
+
+        // `PT_DYNAMIC` entries
+        let entries: [(u64, u64); 7] = [
+            (1, u64::from(needed_name_off)), // DT_NEEDED
+            (5, str_off as u64),             // DT_STRTAB
+            (10, dynstr.len() as u64),       // DT_STRSZ
+            (6, sym_off as u64),             // DT_SYMTAB
+            (11, 24),                        // DT_SYMENT
+            (0x6ffffef5, gh_off as u64),     // DT_GNU_HASH
+            (0, 0),                          // DT_NULL
+        ];
+        for (idx, (tag, val)) in entries.iter().enumerate() {
+            let o = dyn_off + idx * 16;
+            img[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+            img[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+        }
+
+        // `.rodata` strings
+        let const_str_vaddr = 0x5000usize;
+        img[const_str_vaddr..const_str_vaddr + 22].copy_from_slice(b"SQLITE_LOADED_VERSION\0");
+        let ver_str_vaddr = 0x5080usize;
+        img[ver_str_vaddr..ver_str_vaddr + 6].copy_from_slice(version);
+        img[ver_str_vaddr + 6] = 0;
+
+        // `sqlite3_libversion` stub at 0x4200: `lea rax, [rip + disp]; ret`
+        let libver_vaddr = 0x4200usize;
+        let lv_disp = (ver_str_vaddr as i64 - (libver_vaddr as i64 + 7)) as i32;
+        img[libver_vaddr..libver_vaddr + 3].copy_from_slice(b"\x48\x8d\x05");
+        img[libver_vaddr + 3..libver_vaddr + 7].copy_from_slice(&lv_disp.to_le_bytes());
+        img[libver_vaddr + 7] = 0xc3;
+
+        // `Init_sqlite3_native` at 0x4000:
+        //   pos=16: `lea rsi, [rip + disp]` preceded by:
+        //   0..5:   e8 <rel32 to libver_vaddr>  (call sqlite3_libversion)
+        //   5..8:   48 89 c7                    (mov rdi, rax)
+        //   8..13:  e8 00 00 00 00              (call rb_str_new2)
+        //   13..16: 48 89 c2                    (mov rdx, rax)
+        //   16..23: 48 8d 35 <disp32 to const_str_vaddr>
+        let call_rel = (libver_vaddr as i64 - (init_vaddr as i64 + 5)) as i32;
+        img[init_vaddr] = 0xe8;
+        img[init_vaddr + 1..init_vaddr + 5].copy_from_slice(&call_rel.to_le_bytes());
+        img[init_vaddr + 5..init_vaddr + 8].copy_from_slice(b"\x48\x89\xc7");
+        img[init_vaddr + 8] = 0xe8;
+        img[init_vaddr + 13..init_vaddr + 16].copy_from_slice(b"\x48\x89\xc2");
+        let str_disp = (const_str_vaddr as i64 - (init_vaddr as i64 + 23)) as i32;
+        img[init_vaddr + 16..init_vaddr + 19].copy_from_slice(b"\x48\x8d\x35");
+        img[init_vaddr + 19..init_vaddr + 23].copy_from_slice(&str_disp.to_le_bytes());
+
+        // Section headers at `sh_off`: [0]=null, [1]=SHT_DYNSYM (link=2), [2]=SHT_STRTAB
+        let sh1 = sh_off + 64;
+        img[sh1 + 4..sh1 + 8].copy_from_slice(&11u32.to_le_bytes()); // SHT_DYNSYM
+        img[sh1 + 24..sh1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes()); // sh_offset
+        img[sh1 + 32..sh1 + 40].copy_from_slice(&48u64.to_le_bytes()); // sh_size (2 syms)
+        img[sh1 + 40..sh1 + 44].copy_from_slice(&2u32.to_le_bytes()); // sh_link = .dynstr
+        img[sh1 + 56..sh1 + 64].copy_from_slice(&24u64.to_le_bytes()); // sh_entsize
+
+        let sh2 = sh_off + 128;
+        img[sh2 + 4..sh2 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        img[sh2 + 24..sh2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes()); // sh_offset
+        img[sh2 + 32..sh2 + 40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes()); // sh_size
+
+        (img, ver_str_vaddr, const_str_vaddr, dyn_off)
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn sqlite_so_cross_inode_exact_witness_and_blake3_reuse_fail_closed() {
         use native_ruby_elf::{
             inspect_sqlite_native_so_at, sqlite_so_blake3_reuse_count, sqlite_so_elf_parse_count,
             sqlite_so_witness_hit_count,
-        };
-
-        // Synthesize a minimal, self-contained ELF64 x86-64 shared object with:
-        // - `.gnu.hash` + `.dynsym` + `.dynstr` inside the first 8 KiB
-        // - `PT_DYNAMIC` placed past 8 KiB (at 0x3000)
-        // - `Init_sqlite3_native` + `sqlite3_libversion` + `"SQLITE_LOADED_VERSION\0"` +
-        //   `"3.99.1\0"` placed past 8 KiB (at 0x4000..0x5100)
-        // so both the exact-byte witness path AND single-byte tamper cases run
-        // deterministically in every environment without requiring vendor/bundle.
-        let build_synth_sqlite_so = |version: &[u8; 6],
-                                     needed_lib: &str|
-         -> (Vec<u8>, usize, usize, usize) {
-            let total_len = 0x6000usize;
-            let mut img = vec![0u8; total_len];
-
-            // ELF64 header
-            img[0..4].copy_from_slice(b"\x7fELF");
-            img[4] = 2; // ELFCLASS64
-            img[5] = 1; // ELFDATA2LSB
-            img[6] = 1; // EV_CURRENT
-            img[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-            img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-            img[20..24].copy_from_slice(&1u32.to_le_bytes());
-            img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-            let sh_off = 0x5800usize;
-            img[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes()); // e_shoff
-            img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-            img[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
-            img[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
-            img[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum (null, .dynsym, .dynstr)
-
-            // Phdr 0: PT_LOAD covering [0..total_len) at vaddr == file_off
-            let p0 = 64;
-            img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-            img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R|PF_X
-            img[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
-            img[p0 + 16..p0 + 24].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
-            img[p0 + 32..p0 + 40].copy_from_slice(&(total_len as u64).to_le_bytes()); // p_filesz
-            img[p0 + 40..p0 + 48].copy_from_slice(&(total_len as u64).to_le_bytes()); // p_memsz
-
-            // Phdr 1: PT_DYNAMIC at 0x3000 (len 0x100)
-            let dyn_off = 0x3000usize;
-            let p1 = 64 + 56;
-            img[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
-            img[p1 + 8..p1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
-            img[p1 + 16..p1 + 24].copy_from_slice(&(dyn_off as u64).to_le_bytes());
-            img[p1 + 32..p1 + 40].copy_from_slice(&0x100u64.to_le_bytes());
-
-            // Contiguous `.gnu.hash` (0x200) -> `.dynsym` (0x240) -> `.dynstr` (0x280)
-            let gh_off = 0x200usize;
-            let sym_off = 0x240usize;
-            let str_off = 0x280usize;
-
-            // Build `.dynstr`
-            let mut dynstr = vec![0u8];
-            let init_name_off = dynstr.len() as u32;
-            dynstr.extend_from_slice(b"Init_sqlite3_native\0");
-            let needed_name_off = dynstr.len() as u32;
-            dynstr.extend_from_slice(needed_lib.as_bytes());
-            dynstr.push(0);
-            img[str_off..str_off + dynstr.len()].copy_from_slice(&dynstr);
-
-            // Compute DT_GNU_HASH for "Init_sqlite3_native"
-            let mut h: u32 = 5381;
-            for &b in b"Init_sqlite3_native" {
-                h = h.wrapping_mul(33).wrapping_add(u32::from(b));
-            }
-            // nbuckets=1, symoffset=1, bloom_size=1, bloom_shift=1
-            img[gh_off..gh_off + 4].copy_from_slice(&1u32.to_le_bytes());
-            img[gh_off + 4..gh_off + 8].copy_from_slice(&1u32.to_le_bytes());
-            img[gh_off + 8..gh_off + 12].copy_from_slice(&1u32.to_le_bytes());
-            img[gh_off + 12..gh_off + 16].copy_from_slice(&1u32.to_le_bytes());
-            img[gh_off + 16..gh_off + 24].copy_from_slice(&u64::MAX.to_le_bytes()); // bloom
-            img[gh_off + 24..gh_off + 28].copy_from_slice(&1u32.to_le_bytes()); // bucket[0] = sym 1
-            img[gh_off + 28..gh_off + 32].copy_from_slice(&(h | 1).to_le_bytes()); // chain[0] end
-
-            // `.dynsym`: entry 0 = null, entry 1 = Init_sqlite3_native (STT_FUNC, STB_GLOBAL)
-            let init_vaddr = 0x4000usize;
-            let init_size = 64usize;
-            let s1 = sym_off + 24;
-            img[s1..s1 + 4].copy_from_slice(&init_name_off.to_le_bytes());
-            img[s1 + 4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
-            img[s1 + 6..s1 + 8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx != 0
-            img[s1 + 8..s1 + 16].copy_from_slice(&(init_vaddr as u64).to_le_bytes());
-            img[s1 + 16..s1 + 24].copy_from_slice(&(init_size as u64).to_le_bytes());
-
-            // `PT_DYNAMIC` entries
-            let entries: [(u64, u64); 7] = [
-                (1, u64::from(needed_name_off)), // DT_NEEDED
-                (5, str_off as u64),             // DT_STRTAB
-                (10, dynstr.len() as u64),       // DT_STRSZ
-                (6, sym_off as u64),             // DT_SYMTAB
-                (11, 24),                        // DT_SYMENT
-                (0x6ffffef5, gh_off as u64),     // DT_GNU_HASH
-                (0, 0),                          // DT_NULL
-            ];
-            for (idx, (tag, val)) in entries.iter().enumerate() {
-                let o = dyn_off + idx * 16;
-                img[o..o + 8].copy_from_slice(&tag.to_le_bytes());
-                img[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
-            }
-
-            // `.rodata` strings
-            let const_str_vaddr = 0x5000usize;
-            img[const_str_vaddr..const_str_vaddr + 22].copy_from_slice(b"SQLITE_LOADED_VERSION\0");
-            let ver_str_vaddr = 0x5080usize;
-            img[ver_str_vaddr..ver_str_vaddr + 6].copy_from_slice(version);
-            img[ver_str_vaddr + 6] = 0;
-
-            // `sqlite3_libversion` stub at 0x4200: `lea rax, [rip + disp]; ret`
-            let libver_vaddr = 0x4200usize;
-            let lv_disp = (ver_str_vaddr as i64 - (libver_vaddr as i64 + 7)) as i32;
-            img[libver_vaddr..libver_vaddr + 3].copy_from_slice(b"\x48\x8d\x05");
-            img[libver_vaddr + 3..libver_vaddr + 7].copy_from_slice(&lv_disp.to_le_bytes());
-            img[libver_vaddr + 7] = 0xc3;
-
-            // `Init_sqlite3_native` at 0x4000:
-            //   pos=16: `lea rsi, [rip + disp]` preceded by:
-            //   0..5:   e8 <rel32 to libver_vaddr>  (call sqlite3_libversion)
-            //   5..8:   48 89 c7                    (mov rdi, rax)
-            //   8..13:  e8 00 00 00 00              (call rb_str_new2)
-            //   13..16: 48 89 c2                    (mov rdx, rax)
-            //   16..23: 48 8d 35 <disp32 to const_str_vaddr>
-            let call_rel = (libver_vaddr as i64 - (init_vaddr as i64 + 5)) as i32;
-            img[init_vaddr] = 0xe8;
-            img[init_vaddr + 1..init_vaddr + 5].copy_from_slice(&call_rel.to_le_bytes());
-            img[init_vaddr + 5..init_vaddr + 8].copy_from_slice(b"\x48\x89\xc7");
-            img[init_vaddr + 8] = 0xe8;
-            img[init_vaddr + 13..init_vaddr + 16].copy_from_slice(b"\x48\x89\xc2");
-            let str_disp = (const_str_vaddr as i64 - (init_vaddr as i64 + 23)) as i32;
-            img[init_vaddr + 16..init_vaddr + 19].copy_from_slice(b"\x48\x8d\x35");
-            img[init_vaddr + 19..init_vaddr + 23].copy_from_slice(&str_disp.to_le_bytes());
-
-            // Section headers at `sh_off`: [0]=null, [1]=SHT_DYNSYM (link=2), [2]=SHT_STRTAB
-            let sh1 = sh_off + 64;
-            img[sh1 + 4..sh1 + 8].copy_from_slice(&11u32.to_le_bytes()); // SHT_DYNSYM
-            img[sh1 + 24..sh1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes()); // sh_offset
-            img[sh1 + 32..sh1 + 40].copy_from_slice(&48u64.to_le_bytes()); // sh_size (2 syms)
-            img[sh1 + 40..sh1 + 44].copy_from_slice(&2u32.to_le_bytes()); // sh_link = .dynstr
-            img[sh1 + 56..sh1 + 64].copy_from_slice(&24u64.to_le_bytes()); // sh_entsize
-
-            let sh2 = sh_off + 128;
-            img[sh2 + 4..sh2 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
-            img[sh2 + 24..sh2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes()); // sh_offset
-            img[sh2 + 32..sh2 + 40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes()); // sh_size
-
-            (img, ver_str_vaddr, const_str_vaddr, dyn_off)
         };
 
         let tmp = tempfile::tempdir().unwrap();
@@ -22164,5 +22310,118 @@ end
             sqlite_so_witness_hit_count(&copy_canon),
             copy_hits_before + 1
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn sqlite_content_dedup_identical_4k_and_8k_prefix_differs_later_fails_closed() {
+        use native_ruby_elf::{
+            inspect_sqlite_native_so_at, sqlite_so_elf_parse_count, sqlite_so_witness_hit_count,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Construct two distinct synthetic sqlite3_native.so binaries that share
+        // identical length AND identical first 8 KiB (>= 4 KiB prefix) while
+        // differing in a later byte (version string in `.rodata` and `PT_DYNAMIC`).
+        let (base_bytes, ver_off, _const_off, dyn_off) =
+            build_synth_sqlite_so(b"3.53.2", "libc.so.6");
+        assert!(ver_off >= 8192, "version string must lie after first 8 KiB");
+        assert!(dyn_off >= 8192, "PT_DYNAMIC must lie after first 8 KiB");
+
+        let mut diff_ver = base_bytes.clone();
+        diff_ver[ver_off..ver_off + 6].copy_from_slice(b"3.54.0");
+        assert_eq!(diff_ver.len(), base_bytes.len());
+        assert_eq!(&diff_ver[..4096], &base_bytes[..4096]);
+        assert_eq!(&diff_ver[..8192], &base_bytes[..8192]);
+
+        let mut diff_dyn = base_bytes.clone();
+        diff_dyn[dyn_off..dyn_off + 16].fill(0);
+        assert_eq!(diff_dyn.len(), base_bytes.len());
+        assert_eq!(&diff_dyn[..4096], &base_bytes[..4096]);
+        assert_eq!(&diff_dyn[..8192], &base_bytes[..8192]);
+
+        let p_base = tmp.path().join("base.so");
+        let p_clone = tmp.path().join("clone.so");
+        let p_diff_ver = tmp.path().join("diff_ver.so");
+        let p_diff_dyn = tmp.path().join("diff_dyn.so");
+        std::fs::write(&p_base, &base_bytes).unwrap();
+        std::fs::write(&p_clone, &base_bytes).unwrap();
+        std::fs::write(&p_diff_ver, &diff_ver).unwrap();
+        std::fs::write(&p_diff_dyn, &diff_dyn).unwrap();
+
+        let st_base = stat_fingerprint(&p_base).unwrap();
+        let st_clone = stat_fingerprint(&p_clone).unwrap();
+        let st_ver = stat_fingerprint(&p_diff_ver).unwrap();
+        let st_dyn = stat_fingerprint(&p_diff_dyn).unwrap();
+        let non_racy = st_base
+            .ctime_sec
+            .max(st_clone.ctime_sec)
+            .max(st_ver.ctime_sec)
+            .max(st_dyn.ctime_sec)
+            + 10;
+
+        // Prime exact witness from `base.so`.
+        let r_base = inspect_sqlite_native_so_at(&p_base, Some(&st_base), false, non_racy).unwrap();
+        assert_eq!(r_base.static_ver.as_deref(), Some("3.53.2"));
+        assert_eq!(r_base.needed, vec!["libc.so.6"]);
+
+        // Byte-identical distinct inode hits witness cleanly without ELF re-parse.
+        let r_clone =
+            inspect_sqlite_native_so_at(&p_clone, Some(&st_clone), false, non_racy).unwrap();
+        assert_eq!(r_clone.static_ver.as_deref(), Some("3.53.2"));
+        assert_eq!(r_clone.needed, vec!["libc.so.6"]);
+        assert_eq!(sqlite_so_witness_hit_count(&p_clone), 1);
+        assert_eq!(sqlite_so_elf_parse_count(&p_clone), 0);
+
+        // Concurrent race between `diff_ver.so` and `diff_dyn.so` (both sharing
+        // identical length + first 8 KiB with `base.so`!) MUST fail closed on
+        // witness verification and independently parse their true differing bytes.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (r_ver, r_dyn) = std::thread::scope(|s| {
+            let b1 = Arc::clone(&barrier);
+            let pv = &p_diff_ver;
+            let sv = &st_ver;
+            let h1 = s.spawn(move || {
+                b1.wait();
+                inspect_sqlite_native_so_at(pv, Some(sv), false, non_racy).unwrap()
+            });
+            let b2 = Arc::clone(&barrier);
+            let pd = &p_diff_dyn;
+            let sd = &st_dyn;
+            let h2 = s.spawn(move || {
+                b2.wait();
+                inspect_sqlite_native_so_at(pd, Some(sd), false, non_racy).unwrap()
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(r_ver.static_ver.as_deref(), Some("3.54.0"));
+        assert_eq!(r_ver.needed, vec!["libc.so.6"]);
+        assert_eq!(sqlite_so_witness_hit_count(&p_diff_ver), 0);
+        assert_eq!(sqlite_so_elf_parse_count(&p_diff_ver), 1);
+
+        assert_eq!(r_dyn.static_ver.as_deref(), Some("3.53.2"));
+        assert!(r_dyn.needed.is_empty());
+        assert_eq!(sqlite_so_witness_hit_count(&p_diff_dyn), 0);
+        assert_eq!(sqlite_so_elf_parse_count(&p_diff_dyn), 1);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn elf_open_with_interp_head_cap_8k_matches_default_on_page1_dynstr() {
+        use native_ruby_elf::{DynsymMode, Elf64File};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (bytes, _, _, _) = build_synth_sqlite_so(b"3.53.2", "libyaml-0.so.2");
+        let p = tmp.path().join("psych_like.so");
+        std::fs::write(&p, &bytes).unwrap();
+
+        let default_elf = Elf64File::open_with_interp(&p, DynsymMode::None, false).unwrap();
+        let cap8k_elf =
+            Elf64File::open_with_interp_head_cap(&p, DynsymMode::None, false, 8_192).unwrap();
+        assert_eq!(default_elf.needed, vec!["libyaml-0.so.2"]);
+        assert_eq!(cap8k_elf.needed, default_elf.needed);
+        assert_eq!(cap8k_elf.soname, default_elf.soname);
+        assert_eq!(cap8k_elf.rpaths, default_elf.rpaths);
+        assert_eq!(cap8k_elf.runpaths, default_elf.runpaths);
     }
 }
