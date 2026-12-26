@@ -648,15 +648,19 @@ elif mode == "unit-linux":
         manifest = os.path.join("crates", crate, "Cargo.toml")
         if os.path.isfile(manifest):
             lock_inputs.append(manifest)
-    # unit-linux ws-cache only preserves vci-core artifacts (vci_adapter-*
-    # is unlinked after staging into bins-cache and libvci_adapter is not
-    # built by `cargo test -p vci-adapter -p vci-core --lib`), so key ws-cache
-    # strictly on vci-core to skip redundant ws-cache saves on adapter-only PRs.
-    src_inputs = git_files([
+    # unit-linux-ws preserves vci-core artifacts plus vci-adapter's incremental
+    # query cache (target/debug/incremental/vci_adapter-*), so key ws-cache on
+    # both vci-core and vci-adapter (and node-test/list.js included by
+    # vci-adapter) so adapter merges refresh the incremental cache on main.
+    unit_paths = [
         "Cargo.toml",
         "Cargo.lock",
         "crates/vci-core",
-    ])
+        "crates/vci-adapter",
+    ]
+    if os.path.exists("js/vitest-plugin/src/node-test/list.js"):
+        unit_paths.append("js/vitest-plugin/src/node-test/list.js")
+    src_inputs = git_files(unit_paths)
 elif mode == "libsql":
     crates = ("vci-core", "vci-store", "vci-store-sqlite", "vci-telemetry", "vci-attest", "vci-store-libsql")
     for crate in crates:
@@ -676,11 +680,10 @@ else:
         manifest = os.path.join("crates", entry, "Cargo.toml")
         if os.path.isfile(manifest):
             lock_inputs.append(manifest)
-    # store-cli-ws only archives workspace library crates (libvci_*); vci-cli
-    # is [[bin]]-only and cached separately in bins-cache, so key ws-cache
-    # strictly on library inputs (plus Cargo manifests and fail-closed
-    # include_str!/include_bytes! targets) to skip ws-cache saves on
-    # vci-cli-only, examples-only, and test-only PRs.
+    # store-cli-ws archives workspace library crates (libvci_*) plus the
+    # incremental query caches for vci-git and vci-cli (vci_git-*, vci-*), so
+    # key ws-cache on library + vci-cli src/build.rs inputs (skipping
+    # examples-only and tests-only merges).
     src_paths = [
         "Cargo.toml",
         "Cargo.lock",
@@ -693,8 +696,6 @@ else:
         manifest_toml = os.path.join(base, "Cargo.toml")
         if os.path.isfile(manifest_toml):
             src_paths.append(manifest_toml)
-        if entry == "vci-cli":
-            continue
         for rel in ("build.rs", "src"):
             cand = os.path.join(base, rel)
             if os.path.exists(cand):
@@ -1040,7 +1041,13 @@ if mode == "all" and os.path.isfile(manifest):
             ns = int(ns_str)
             if kind == "SRC":
                 prev_src[rel] = (digest, ns)
-            elif kind == "ART" and rel.startswith("target/debug/deps/libvci_adapter"):
+            elif kind == "ART" and (
+                rel.startswith("target/debug/deps/libvci_adapter")
+                or (
+                    rel.startswith("target/debug/build/vci-adapter/")
+                    and "/out/libvci_adapter" in rel
+                )
+            ):
                 prev_adapter_art[rel] = ns
     if prev_adapter_art and all(
         os.path.isfile(rel) and os.stat(rel).st_mtime_ns == ns

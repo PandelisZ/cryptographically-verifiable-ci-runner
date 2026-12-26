@@ -80,7 +80,6 @@ const SCRUB: &[&str] = &[
     "GITHUB_ACTIONS",
     "VCI_SIGNING_KEY",
     "VCI_GO",
-    "VCI_JOBS",
     "VCI_GO_TESTLOG",
     "VCI_TIMING",
     "VCI_STORE_SYNC",
@@ -94,7 +93,6 @@ const SCRUB: &[&str] = &[
     "GOTOOLCHAIN",
     "NODE_OPTIONS",
     "CI",
-    "GOMAXPROCS",
 ];
 
 /// The fixture's packages; a run attests every one of them.
@@ -667,6 +665,7 @@ fn attested_template() -> &'static AttestedTemplate {
 }
 
 fn seed_store_from_template(s: &impl AttestationStore, tmpl: &AttestedTemplate) {
+    let batch = s.batch().unwrap();
     let new_objs: Vec<NewObject<'_>> = tmpl
         .objects
         .iter()
@@ -678,6 +677,7 @@ fn seed_store_from_template(s: &impl AttestationStore, tmpl: &AttestedTemplate) 
         s.put(&NewAttestation::copy_of(env, hint.as_ref()).with_columns(cols))
             .unwrap();
     }
+    batch.finish().unwrap();
 }
 
 /// Seed `w`'s store with the real signed format-3 attestations and objects
@@ -1802,68 +1802,79 @@ fn a_postgres_server_that_never_answers_fails_open_in_time() {
     let Some(w) = World::new(Backend::git_meta()) else {
         return;
     };
+    let Some(w_plan) = World::new(Backend::git_meta()) else {
+        return;
+    };
     let url = format!(
         "postgres://u:{SECRET}@127.0.0.1:{}/x?sslmode=disable",
         silent_port()
     );
-    let mut outs = Vec::new();
-    // The default connect timeout (5 s).
-    let env = [("VCI_STORE_URL", url.as_str())];
-    let t = Instant::now();
-    let (plan, out) = w.plan(&env);
-    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-    assert_eq!(plan.run, set(UNITS), "{plan:?}");
-    assert!(stderr(&out).contains("postgres"), "{}", text(&out));
-    outs.push(out);
-    // The rest with a 1 s timeout, to keep the test short.
-    let env = [
-        ("VCI_STORE_URL", url.as_str()),
-        ("VCI_STORE_CONNECT_TIMEOUT_SECS", "1"),
-    ];
-    let key = w.key.to_str().unwrap().to_owned();
-    let t = Instant::now();
-    let out = w.vci(&["run", "--key", &key], &env);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    for u in UNITS {
-        assert!(
-            stderr(&out).contains(&format!(
-                "vci: not attesting {u}: signing or storing failed: "
-            )),
-            "{u}: {}",
-            text(&out)
-        );
-    }
-    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
-    outs.push(out);
-    let fail_cmds: &[&[&str]] = &[
-        &["store", "info"],
-        &["store", "info", "--format", "json"],
-        &["fetch"],
-        &["push"],
-        &["prune"],
-    ];
-    let cmd_outs: Vec<Output> = std::thread::scope(|scope| {
-        let handles: Vec<_> = fail_cmds
-            .iter()
-            .map(|&args| {
-                let w = &w;
-                let env = &env;
-                scope.spawn(move || {
-                    let t = Instant::now();
-                    let out = w.vci(args, env);
-                    assert!(
-                        t.elapsed() < Duration::from_secs(5),
-                        "{args:?}: {:?}",
-                        t.elapsed()
-                    );
-                    assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-                    out
+    // Overlap the 5 s default-timeout plan on its own World with the 1 s run
+    // and fail_cmds so the wall time stays bounded by the 5 s timeout.
+    let outs = std::thread::scope(|scope| {
+        let url_ref = url.as_str();
+        let plan_h = scope.spawn(move || {
+            let env = [("VCI_STORE_URL", url_ref)];
+            let t = Instant::now();
+            let (plan, out) = w_plan.plan(&env);
+            assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+            assert_eq!(plan.run, set(UNITS), "{plan:?}");
+            assert!(stderr(&out).contains("postgres"), "{}", text(&out));
+            out
+        });
+        // The rest with a 1 s timeout, to keep the test short.
+        let env = [
+            ("VCI_STORE_URL", url.as_str()),
+            ("VCI_STORE_CONNECT_TIMEOUT_SECS", "1"),
+        ];
+        let key = w.key.to_str().unwrap().to_owned();
+        let t = Instant::now();
+        let run_out = w.vci(&["run", "--key", &key], &env);
+        assert_eq!(run_out.status.code(), Some(0), "{}", text(&run_out));
+        for u in UNITS {
+            assert!(
+                stderr(&run_out).contains(&format!(
+                    "vci: not attesting {u}: signing or storing failed: "
+                )),
+                "{u}: {}",
+                text(&run_out)
+            );
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+        let fail_cmds: &[&[&str]] = &[
+            &["store", "info"],
+            &["store", "info", "--format", "json"],
+            &["fetch"],
+            &["push"],
+            &["prune"],
+        ];
+        let cmd_outs: Vec<Output> = std::thread::scope(|inner| {
+            let handles: Vec<_> = fail_cmds
+                .iter()
+                .map(|&args| {
+                    let w = &w;
+                    let env = &env;
+                    inner.spawn(move || {
+                        let t = Instant::now();
+                        let out = w.vci(args, env);
+                        assert!(
+                            t.elapsed() < Duration::from_secs(5),
+                            "{args:?}: {:?}",
+                            t.elapsed()
+                        );
+                        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+                        out
+                    })
                 })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut outs = Vec::with_capacity(2 + cmd_outs.len());
+        outs.push(plan_h.join().unwrap());
+        outs.push(run_out);
+        outs.extend(cmd_outs);
+        outs
     });
-    outs.extend(cmd_outs);
     for out in &outs {
         assert!(!text(out).contains(SECRET), "{}", text(out));
     }
@@ -1908,60 +1919,31 @@ fn unreachable_libsql_fails_open_and_keeps_its_tokens() {
                         env.push(("VCI_STORE_SYNC", "replica"));
                     }
                     let mut outs = Vec::new();
-                    let t = Instant::now();
-                    let (plan, out) = w.plan(&env);
-                    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-                    assert_eq!(plan.run, all, "{plan:?}");
-                    assert!(stderr(&out).contains("libsql"), "{}", text(&out));
-                    outs.push(out);
-
                     let _ = std::fs::remove_file(&dump);
-                    let out = w.vci(&["run", "--key", &key], &env);
-                    assert_eq!(
-                        out.status.code(),
-                        Some(0),
-                        "the tests' exit code: {}",
-                        text(&out)
-                    );
-                    for u in UNITS {
-                        assert!(
-                            stderr(&out).contains(&format!(
-                                "vci: not attesting {u}: signing or storing failed: "
-                            )),
-                            "{u}: {}",
-                            text(&out)
-                        );
-                    }
-                    assert!(!stderr(&out).contains("vci: attested "), "{}", text(&out));
-                    outs.push(out);
-                    let dumped = std::fs::read_to_string(&dump).expect("the envdump test ran");
-                    assert!(dumped.starts_with("getenv:\n"), "{dumped}");
-                    for name in ["VCI_STORE_URL=", "VCI_STORE_TOKEN=", "VCI_STORE="] {
-                        assert!(!dumped.lines().any(|l| l.starts_with(name)), "{dumped}");
-                    }
-                    assert!(!dumped.contains("s3cret"), "{dumped}");
-
-                    let (out, audit) = w.ci(&[], &env, &format!("audit-libsql-{i}.json"));
-                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-                    assert_eq!(audit["exitCode"], 0);
-                    let audit_text = serde_json::to_string(&audit).unwrap();
-                    assert!(!audit_text.contains("s3cret"), "{audit_text}");
-                    outs.push(out);
-                    let tail_cmds: &[&[&str]] = &[
-                        &["env"],
-                        &["store", "info"],
-                        &["store", "info", "--format", "json"],
-                        &["fetch"],
-                        &["push"],
-                        &["prune"],
-                        &["prune", "--dry-run"],
-                    ];
-                    let tail_outs: Vec<Output> = std::thread::scope(|inner| {
-                        let handles: Vec<_> = tail_cmds
+                    let (run_out, plan_out, tail_outs) = std::thread::scope(|inner| {
+                        let w = &w;
+                        let env = &env;
+                        let all = &all;
+                        let plan_h = inner.spawn(move || {
+                            let t = Instant::now();
+                            let (plan, out) = w.plan(env);
+                            assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+                            assert_eq!(plan.run, *all, "{plan:?}");
+                            assert!(stderr(&out).contains("libsql"), "{}", text(&out));
+                            out
+                        });
+                        let tail_cmds: &[&[&str]] = &[
+                            &["env"],
+                            &["store", "info"],
+                            &["store", "info", "--format", "json"],
+                            &["fetch"],
+                            &["push"],
+                            &["prune"],
+                            &["prune", "--dry-run"],
+                        ];
+                        let tail_h: Vec<_> = tail_cmds
                             .iter()
                             .map(|&args| {
-                                let w = &w;
-                                let env = &env;
                                 inner.spawn(move || {
                                     let t = Instant::now();
                                     let out = w.vci(args, env);
@@ -1985,9 +1967,47 @@ fn unreachable_libsql_fails_open_and_keeps_its_tokens() {
                                 })
                             })
                             .collect();
-                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                        let run_out = w.vci(&["run", "--key", &key], env);
+                        assert_eq!(
+                            run_out.status.code(),
+                            Some(0),
+                            "the tests' exit code: {}",
+                            text(&run_out)
+                        );
+                        for u in UNITS {
+                            assert!(
+                                stderr(&run_out).contains(&format!(
+                                    "vci: not attesting {u}: signing or storing failed: "
+                                )),
+                                "{u}: {}",
+                                text(&run_out)
+                            );
+                        }
+                        assert!(
+                            !stderr(&run_out).contains("vci: attested "),
+                            "{}",
+                            text(&run_out)
+                        );
+                        let tail_outs: Vec<Output> =
+                            tail_h.into_iter().map(|h| h.join().unwrap()).collect();
+                        (run_out, plan_h.join().unwrap(), tail_outs)
                     });
+                    outs.push(plan_out);
+                    outs.push(run_out);
                     outs.extend(tail_outs);
+                    let dumped = std::fs::read_to_string(&dump).expect("the envdump test ran");
+                    assert!(dumped.starts_with("getenv:\n"), "{dumped}");
+                    for name in ["VCI_STORE_URL=", "VCI_STORE_TOKEN=", "VCI_STORE="] {
+                        assert!(!dumped.lines().any(|l| l.starts_with(name)), "{dumped}");
+                    }
+                    assert!(!dumped.contains("s3cret"), "{dumped}");
+
+                    let (out, audit) = w.ci(&[], &env, &format!("audit-libsql-{i}.json"));
+                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+                    assert_eq!(audit["exitCode"], 0);
+                    let audit_text = serde_json::to_string(&audit).unwrap();
+                    assert!(!audit_text.contains("s3cret"), "{audit_text}");
+                    outs.push(out);
                     for out in &outs {
                         assert!(!text(out).contains("s3cret"), "{}", text(out));
                     }
@@ -2025,75 +2045,87 @@ fn a_libsql_server_that_never_answers_fails_open_in_time() {
                     let Some(w) = World::new(Backend::git_meta()) else {
                         return;
                     };
+                    let Some(w_plan) = World::new(Backend::git_meta()) else {
+                        return;
+                    };
                     let url = format!("libsql://127.0.0.1:{}?tls=0", silent_port());
                     let key = w.key.to_str().unwrap().to_owned();
-                    let mut env = vec![
+                    let mut plan_env = vec![
                         ("VCI_STORE_URL", url.as_str()),
                         ("VCI_STORE_TOKEN", TOKEN),
                         ("VCI_STORE_NAMESPACE", "ns"),
                     ];
                     if replica {
-                        env.push(("VCI_STORE_SYNC", "replica"));
+                        plan_env.push(("VCI_STORE_SYNC", "replica"));
                     }
-                    let mut outs = Vec::new();
-                    // The default connect timeout (5 s).
-                    let t = Instant::now();
-                    let (plan, out) = w.plan(&env);
-                    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-                    assert_eq!(plan.run, set(UNITS), "{plan:?}");
-                    assert!(stderr(&out).contains("libsql"), "{}", text(&out));
-                    outs.push(out);
-                    // The rest with a 1 s timeout, to keep the test short.
-                    env.push(("VCI_STORE_CONNECT_TIMEOUT_SECS", "1"));
-                    let t = Instant::now();
-                    let out = w.vci(&["run", "--key", &key], &env);
-                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-                    for u in UNITS {
-                        assert!(
-                            stderr(&out).contains(&format!(
-                                "vci: not attesting {u}: signing or storing failed: "
-                            )),
-                            "{u}: {}",
-                            text(&out)
-                        );
-                    }
-                    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
-                    outs.push(out);
-                    let fail_cmds: &[&[&str]] = &[
-                        &["store", "info"],
-                        &["store", "info", "--format", "json"],
-                        &["fetch"],
-                        &["push"],
-                        &["prune"],
-                        &["prune", "--dry-run"],
-                    ];
-                    let cmd_outs: Vec<Output> = std::thread::scope(|inner| {
-                        let handles: Vec<_> = fail_cmds
-                            .iter()
-                            .map(|&args| {
-                                let w = &w;
-                                let env = &env;
-                                inner.spawn(move || {
-                                    let t = Instant::now();
-                                    let out = w.vci(args, env);
-                                    assert!(
-                                        t.elapsed() < Duration::from_secs(10),
-                                        "{args:?}: {:?}",
-                                        t.elapsed()
-                                    );
-                                    assert_eq!(
-                                        out.status.code(),
-                                        Some(2),
-                                        "{args:?}: {}",
-                                        text(&out)
-                                    );
-                                    out
+                    let mut fast_env = plan_env.clone();
+                    fast_env.push(("VCI_STORE_CONNECT_TIMEOUT_SECS", "1"));
+                    let outs = std::thread::scope(|inner| {
+                        // Overlap the 5 s default-timeout plan on its own World
+                        // with the 1 s run and fail_cmds so both remote and
+                        // replica finish within the 5 s timeout window.
+                        let plan_env_ref = &plan_env;
+                        let plan_h = inner.spawn(move || {
+                            let t = Instant::now();
+                            let (plan, out) = w_plan.plan(plan_env_ref);
+                            assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+                            assert_eq!(plan.run, set(UNITS), "{plan:?}");
+                            assert!(stderr(&out).contains("libsql"), "{}", text(&out));
+                            out
+                        });
+                        let t = Instant::now();
+                        let run_out = w.vci(&["run", "--key", &key], &fast_env);
+                        assert_eq!(run_out.status.code(), Some(0), "{}", text(&run_out));
+                        for u in UNITS {
+                            assert!(
+                                stderr(&run_out).contains(&format!(
+                                    "vci: not attesting {u}: signing or storing failed: "
+                                )),
+                                "{u}: {}",
+                                text(&run_out)
+                            );
+                        }
+                        assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+                        let fail_cmds: &[&[&str]] = &[
+                            &["store", "info"],
+                            &["store", "info", "--format", "json"],
+                            &["fetch"],
+                            &["push"],
+                            &["prune"],
+                            &["prune", "--dry-run"],
+                        ];
+                        let cmd_outs: Vec<Output> = std::thread::scope(|cmds| {
+                            let handles: Vec<_> = fail_cmds
+                                .iter()
+                                .map(|&args| {
+                                    let w = &w;
+                                    let env = &fast_env;
+                                    cmds.spawn(move || {
+                                        let t = Instant::now();
+                                        let out = w.vci(args, env);
+                                        assert!(
+                                            t.elapsed() < Duration::from_secs(10),
+                                            "{args:?}: {:?}",
+                                            t.elapsed()
+                                        );
+                                        assert_eq!(
+                                            out.status.code(),
+                                            Some(2),
+                                            "{args:?}: {}",
+                                            text(&out)
+                                        );
+                                        out
+                                    })
                                 })
-                            })
-                            .collect();
-                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                                .collect();
+                            handles.into_iter().map(|h| h.join().unwrap()).collect()
+                        });
+                        let mut outs = Vec::with_capacity(2 + cmd_outs.len());
+                        outs.push(plan_h.join().unwrap());
+                        outs.push(run_out);
+                        outs.extend(cmd_outs);
+                        outs
                     });
-                    outs.extend(cmd_outs);
                     for out in &outs {
                         assert!(!text(out).contains(TOKEN), "{}", text(out));
                     }
@@ -2174,26 +2206,42 @@ fn a_libsql_error_page_the_client_cannot_read_fails_open() {
                     if replica {
                         env.push(("VCI_STORE_SYNC", "replica"));
                     }
-                    let (plan, out) = w.plan(&env);
-                    assert_eq!(plan.run, set(UNITS), "{plan:?}");
-                    let mut outs = vec![out];
-                    let out = w.vci(&["run", "--key", &key], &env);
-                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-                    for u in UNITS {
-                        assert!(
-                            stderr(&out).contains(&format!(
-                                "vci: not attesting {u}: signing or storing failed: "
-                            )),
-                            "{u}: {}",
-                            text(&out)
-                        );
-                    }
-                    outs.push(out);
-                    for args in [&["store", "info"][..], &["prune"]] {
-                        let out = w.vci(args, &env);
-                        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-                        outs.push(out);
-                    }
+                    let outs = std::thread::scope(|inner| {
+                        let w = &w;
+                        let env = &env;
+                        let plan_h = inner.spawn(move || {
+                            let (plan, out) = w.plan(env);
+                            assert_eq!(plan.run, set(UNITS), "{plan:?}");
+                            out
+                        });
+                        let info_h = inner.spawn(move || {
+                            let out = w.vci(&["store", "info"], env);
+                            assert_eq!(out.status.code(), Some(2), "store info: {}", text(&out));
+                            out
+                        });
+                        let prune_h = inner.spawn(move || {
+                            let out = w.vci(&["prune"], env);
+                            assert_eq!(out.status.code(), Some(2), "prune: {}", text(&out));
+                            out
+                        });
+                        let run_out = w.vci(&["run", "--key", &key], env);
+                        assert_eq!(run_out.status.code(), Some(0), "{}", text(&run_out));
+                        for u in UNITS {
+                            assert!(
+                                stderr(&run_out).contains(&format!(
+                                    "vci: not attesting {u}: signing or storing failed: "
+                                )),
+                                "{u}: {}",
+                                text(&run_out)
+                            );
+                        }
+                        vec![
+                            plan_h.join().unwrap(),
+                            run_out,
+                            info_h.join().unwrap(),
+                            prune_h.join().unwrap(),
+                        ]
+                    });
                     for out in &outs {
                         assert!(!text(out).contains("panicked"), "{}", text(out));
                     }
@@ -2695,13 +2743,16 @@ fn a_shared_input_manifest_the_store_refuses_is_not_relied_on() {
     let attested = attested_keys(&out, "libsql");
     assert_eq!(attested.len(), UNITS.len(), "{all}");
     assert_eq!(out.status.code(), Some(0), "{all}");
-    let (plan, _) = w.plan(&[]);
+    let ((plan, _), ex) = std::thread::scope(|s| {
+        let ex = s.spawn(|| w.explain("a"));
+        let plan = w.plan(&[]);
+        (plan, ex.join().unwrap())
+    });
     assert_eq!(
         plan.skip,
         set(UNITS),
         "every unit attested verifies: {plan:?}"
     );
-    let ex = w.explain("a");
     assert!(ex.contains("a: SKIP"), "{ex}");
 }
 
