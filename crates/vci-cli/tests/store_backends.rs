@@ -682,17 +682,19 @@ fn seed_store_from_template(s: &impl AttestationStore, tmpl: &AttestedTemplate) 
 
 /// Seed `w`'s store with the real signed format-3 attestations and objects
 /// produced once by `target/debug/vci run` on the identical `fixture_template`
-/// commit (falling back to live `attest_all` when the backend amends
-/// `vci.toml`, such as PostgreSQL).
+/// commit (`vci.toml` is not a file input since 2.7.0, so `[store.postgres]`
+/// schema configuration in `vci.toml` verifies against the same signed
+/// records).
 fn seed_attested(w: &World) -> BTreeMap<String, String> {
-    if !w.backend.toml.is_empty() {
-        let out = attest_all(w);
-        return attested_keys(&out, w.backend.kind);
-    }
     let tmpl = attested_template();
     match (w.backend.kind, w.backend.mode, &w.backend.server) {
         ("sqlite", _, _) => {
             std::fs::write(w.work.join(".git/vci-store.sqlite"), &tmpl.sqlite_bytes).unwrap();
+            tmpl.keys.clone()
+        }
+        ("postgres", _, _) => {
+            let s = w.backend.db.as_ref().unwrap().open();
+            seed_store_from_template(&s, tmpl);
             tmpl.keys.clone()
         }
         ("libsql", "local", _) => {
@@ -802,7 +804,7 @@ impl World {
             w.put("vci.toml", &format!("{VCI_TOML}{}", w.backend.toml));
             w.git(
                 &w.work,
-                &["commit", "-q", "--amend", "--no-edit", "vci.toml"],
+                &["commit", "-q", "-m", "configure store", "vci.toml"],
             );
             w.git(&w.work, &["branch", "-q", "-f", "main", "HEAD"]);
             w.git(&w.work, &["push", "-q", "-f", "origin", "main"]);
