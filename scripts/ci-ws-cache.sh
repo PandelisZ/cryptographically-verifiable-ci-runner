@@ -296,6 +296,8 @@ def inputs_for_mode(m):
             "crates/vci-git/tests/store_gix_and_coalesce.rs",
             "crates/vci-git/tests/ro_scope_diverged_prune_opt.rs",
             "crates/vci-git/tests/store_opt2_regressions.rs",
+            "crates/vci-git/tests/live_row_prune_pool_and_push_opt.rs",
+            "crates/vci-git/tests/shm_pool_fetched_prune_and_direct_ops.rs",
         ]
         rewrite_tests = [
             "crates/vci-git/tests/store_rewrite_killed.rs",
@@ -306,6 +308,8 @@ def inputs_for_mode(m):
             "crates/vci-git/tests/store.rs",
             "crates/vci-git/tests/store_worktrees.rs",
             "crates/vci-git/tests/hydrate_null_lm_prune_opt.rs",
+            "crates/vci-git/tests/diverged_merge_opt.rs",
+            "crates/vci-git/tests/prune_batch_and_push_io.rs",
         ]
         lazy_tests = [
             "crates/vci-git/tests/store_lazy.rs",
@@ -420,12 +424,15 @@ clean_ws_mode() {
       target/debug/deps/store_* \
       target/debug/deps/repo-* \
       target/debug/deps/measure_run_state-* \
+      target/debug/deps/commondir_statx_push_batch-* \
       target/debug/deps/diverged_merge_opt-* \
       target/debug/deps/hydrate_null_lm_prune_opt-* \
       target/debug/deps/live_row_prune_pool_and_push_opt-* \
+      target/debug/deps/memo_probe_deferred_prune_opt-* \
       target/debug/deps/post_prune_serialize_precheck-* \
       target/debug/deps/prune_batch_and_push_io-* \
       target/debug/deps/ro_scope_diverged_prune_opt-* \
+      target/debug/deps/shm_pool_fetched_prune_and_direct_ops-* \
       target/debug/deps/single_tx_wal_skip-* \
       target/debug/.fingerprint/vci-core-* \
       target/debug/.fingerprint/vci-store-* \
