@@ -631,7 +631,8 @@ pub(crate) fn try_direct_go_env(
     if looks_like_go_shim(&resolved_bin) {
         return Err("go binary looks like a shim");
     }
-    let canon_bin = std::fs::canonicalize(&resolved_bin).map_err(|_| "canonicalize go failed")?;
+    let canon_bin = crate::cache_util::canonicalize_path_cached(&resolved_bin)
+        .map_err(|_| "canonicalize go failed")?;
     if looks_like_go_shim(&canon_bin) {
         return Err("canonical go binary looks like a shim");
     }
@@ -666,7 +667,10 @@ pub(crate) fn try_direct_go_env(
     if goroot_utf8.as_str() != "/usr/local/go"
         && let Ok(m) = std::fs::symlink_metadata("/usr/local/go")
         && m.file_type().is_symlink()
-        && std::fs::canonicalize("/usr/local/go").ok().as_deref() == Some(goroot_std)
+        && crate::cache_util::canonicalize_path_cached(Path::new("/usr/local/go"))
+            .ok()
+            .as_deref()
+            == Some(goroot_std)
     {
         return Err("/usr/local/go symlink aliases GOROOT");
     }
