@@ -298,6 +298,12 @@ def inputs_for_mode(m):
             "crates/vci-git/tests/store_opt2_regressions.rs",
             "crates/vci-git/tests/live_row_prune_pool_and_push_opt.rs",
             "crates/vci-git/tests/shm_pool_fetched_prune_and_direct_ops.rs",
+            "crates/vci-git/tests/single_tx_wal_skip.rs",
+            "crates/vci-git/tests/commondir_statx_push_batch.rs",
+            "crates/vci-git/tests/store_crash_safety.rs",
+            "crates/vci-git/tests/store_deletion_records.rs",
+            "crates/vci-git/tests/store_deletion_records_unpublished.rs",
+            "crates/vci-git/tests/measure_run_state.rs",
         ]
         rewrite_tests = [
             "crates/vci-git/tests/store_rewrite_killed.rs",

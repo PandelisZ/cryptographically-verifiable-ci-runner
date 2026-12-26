@@ -494,7 +494,7 @@ jobs:
           for f in crates/vci-git/tests/*.rs; do
             name=$(basename "$f" .rs)
             case "$name" in
-              conformance|store_trait|store_gix_and_coalesce|ro_scope_diverged_prune_opt|store_opt2_regressions|live_row_prune_pool_and_push_opt|shm_pool_fetched_prune_and_direct_ops|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness|store|store_worktrees|hydrate_null_lm_prune_opt|diverged_merge_opt|prune_batch_and_push_io|store_lazy|store_drop_cost|repo|store_objects|post_prune_serialize_precheck) continue ;;
+              conformance|store_trait|store_gix_and_coalesce|ro_scope_diverged_prune_opt|store_opt2_regressions|live_row_prune_pool_and_push_opt|shm_pool_fetched_prune_and_direct_ops|single_tx_wal_skip|commondir_statx_push_batch|store_crash_safety|store_deletion_records|store_deletion_records_unpublished|measure_run_state|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness|store|store_worktrees|hydrate_null_lm_prune_opt|diverged_merge_opt|prune_batch_and_push_io|store_lazy|store_drop_cost|repo|store_objects|post_prune_serialize_precheck) continue ;;
             esac
             test_args+=(--test "$name")
           done
@@ -854,7 +854,7 @@ jobs:
             --config profile.dev.package.vci-store.codegen-units=64 \
             --config profile.dev.package.vci-git.codegen-units=64 \
             --config 'profile.dev.package.vci-git.strip="symbols"' \
-            -p vci-git --test conformance --test store_trait --test store_gix_and_coalesce --test ro_scope_diverged_prune_opt --test store_opt2_regressions --test live_row_prune_pool_and_push_opt --test shm_pool_fetched_prune_and_direct_ops
+            -p vci-git --test conformance --test store_trait --test store_gix_and_coalesce --test ro_scope_diverged_prune_opt --test store_opt2_regressions --test live_row_prune_pool_and_push_opt --test shm_pool_fetched_prune_and_direct_ops --test single_tx_wal_skip --test commondir_statx_push_batch --test store_crash_safety --test store_deletion_records --test store_deletion_records_unpublished --test measure_run_state
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
         run: |
@@ -935,7 +935,7 @@ jobs:
             ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
             rm -f "$b" "${b}.d"
           done
-          for req in conformance store_trait store_gix_and_coalesce ro_scope_diverged_prune_opt store_opt2_regressions live_row_prune_pool_and_push_opt shm_pool_fetched_prune_and_direct_ops; do
+          for req in conformance store_trait store_gix_and_coalesce ro_scope_diverged_prune_opt store_opt2_regressions live_row_prune_pool_and_push_opt shm_pool_fetched_prune_and_direct_ops single_tx_wal_skip commondir_statx_push_batch store_crash_safety store_deletion_records store_deletion_records_unpublished measure_run_state; do
             test -x "$prebuilt_dir/${req}-prebuilt"
           done
           rm -f "$json"
@@ -1250,8 +1250,8 @@ jobs:
             export prebuilt_dir
             export -f run_item
             printf "%s\0" \
-              "diverged_merge_opt --test-threads=4" \
-              "prune_batch_and_push_io --test-threads=4" \
+              "prune_batch_and_push_io" \
+              "diverged_merge_opt" \
               "store" \
               "store_robustness" \
               "store_rewrite_killed --skip killed_after" \
