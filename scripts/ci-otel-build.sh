@@ -605,6 +605,32 @@ smoke() {
     activate_demo
   fi
 
+  local out="${RUNNER_TEMP:-/tmp}/otel"
+  mkdir -p "$out"
+  rm -f "$out/vci-plan.txt" "$out/vci-plan.status" "$out/vci-traces.jsonl"
+
+  local otelcol_bin="$otelcol_dir/otelcol-contrib"
+  local otelcol_pid=""
+  if [ -x "$otelcol_bin" ]; then
+    cat > "$out/config.yaml" <<YAML
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  file:
+    path: $out/vci-traces.jsonl
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [file]
+YAML
+    "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
+    otelcol_pid=$!
+  fi
+
   # Wait for the background read-only refs/meta/main pre-fetch (started right
   # after checkout) before running vci fetch so they never race on git locks,
   # and populate demo/cargo-app's Cargo cache only if pre-smoke did not already
@@ -628,19 +654,18 @@ smoke() {
   fi
   wait "$p_vci" || fail=1
   if [ "$fail" -ne 0 ]; then
+    if [ -n "$otelcol_pid" ]; then
+      kill -TERM "$otelcol_pid" 2>/dev/null || true
+      wait "$otelcol_pid" 2>/dev/null || true
+    fi
     exit "$fail"
   fi
 
-  local out="${RUNNER_TEMP:-/tmp}/otel"
-  mkdir -p "$out"
-  rm -f "$out/vci-plan.txt" "$out/vci-plan.status" "$out/vci-traces.jsonl"
-
-  local otelcol_bin="$otelcol_dir/otelcol-contrib"
-  if [ ! -x "$otelcol_bin" ]; then
+  if [ -z "$otelcol_pid" ] && [ ! -x "$otelcol_bin" ]; then
     scripts/ci-bg.sh wait otelcol-install || scripts/ci-install-otelcol.sh "$otelcol_dir" || true
   fi
 
-  if [ -x "$otelcol_bin" ]; then
+  if [ -z "$otelcol_pid" ] && [ -x "$otelcol_bin" ]; then
     cat > "$out/config.yaml" <<YAML
 receivers:
   otlp:
@@ -657,7 +682,10 @@ service:
       exporters: [file]
 YAML
     "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
-    local otelcol_pid=$!
+    otelcol_pid=$!
+  fi
+
+  if [ -n "$otelcol_pid" ]; then
     local i
     for i in $(seq 50); do
       if bash -c 'echo >/dev/tcp/127.0.0.1/4317' 2>/dev/null; then

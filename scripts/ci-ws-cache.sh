@@ -225,33 +225,39 @@ elif mode in ("vci-git-main", "vci-git-conformance", "vci-git-rewrite", "vci-git
     add_crate_sources(paths, ("vci-core", "vci-store", "vci-git"))
     if os.path.exists("crates/vci-git/tests/common"):
         paths.append("crates/vci-git/tests/common")
-    split_tests = {
+    conformance_tests = [
         "crates/vci-git/tests/conformance.rs",
-        "crates/vci-git/tests/store_lazy.rs",
-        "crates/vci-git/tests/store_drop_cost.rs",
+        "crates/vci-git/tests/store_trait.rs",
+        "crates/vci-git/tests/store_gix_and_coalesce.rs",
+        "crates/vci-git/tests/ro_scope_diverged_prune_opt.rs",
+        "crates/vci-git/tests/store_opt2_regressions.rs",
+    ]
+    rewrite_tests = [
         "crates/vci-git/tests/store_rewrite_killed.rs",
         "crates/vci-git/tests/store_rewrite_stale_cache.rs",
         "crates/vci-git/tests/store_ref_damage.rs",
         "crates/vci-git/tests/store_history_rewrite.rs",
         "crates/vci-git/tests/store_robustness.rs",
-    }
+        "crates/vci-git/tests/store.rs",
+        "crates/vci-git/tests/store_worktrees.rs",
+        "crates/vci-git/tests/hydrate_null_lm_prune_opt.rs",
+    ]
+    lazy_tests = [
+        "crates/vci-git/tests/store_lazy.rs",
+        "crates/vci-git/tests/store_drop_cost.rs",
+        "crates/vci-git/tests/repo.rs",
+        "crates/vci-git/tests/store_objects.rs",
+        "crates/vci-git/tests/post_prune_serialize_precheck.rs",
+    ]
+    split_tests = set(conformance_tests) | set(rewrite_tests) | set(lazy_tests)
     if mode == "vci-git-conformance":
-        paths.append("crates/vci-git/tests/conformance.rs")
+        paths.extend(conformance_tests)
         src_inputs = git_files(paths)
     elif mode == "vci-git-lazy":
-        paths.extend([
-            "crates/vci-git/tests/store_lazy.rs",
-            "crates/vci-git/tests/store_drop_cost.rs",
-        ])
+        paths.extend(lazy_tests)
         src_inputs = git_files(paths)
     elif mode == "vci-git-rewrite":
-        paths.extend([
-            "crates/vci-git/tests/store_rewrite_killed.rs",
-            "crates/vci-git/tests/store_rewrite_stale_cache.rs",
-            "crates/vci-git/tests/store_ref_damage.rs",
-            "crates/vci-git/tests/store_history_rewrite.rs",
-            "crates/vci-git/tests/store_robustness.rs",
-        ])
+        paths.extend(rewrite_tests)
         src_inputs = git_files(paths)
     else:
         paths.append("crates/vci-git/tests")
@@ -344,6 +350,13 @@ clean_ws_mode() {
       target/debug/deps/store_* \
       target/debug/deps/repo-* \
       target/debug/deps/measure_run_state-* \
+      target/debug/deps/diverged_merge_opt-* \
+      target/debug/deps/hydrate_null_lm_prune_opt-* \
+      target/debug/deps/live_row_prune_pool_and_push_opt-* \
+      target/debug/deps/post_prune_serialize_precheck-* \
+      target/debug/deps/prune_batch_and_push_io-* \
+      target/debug/deps/ro_scope_diverged_prune_opt-* \
+      target/debug/deps/single_tx_wal_skip-* \
       target/debug/.fingerprint/vci-core-* \
       target/debug/.fingerprint/vci-store-* \
       target/debug/.fingerprint/vci-git-* \
