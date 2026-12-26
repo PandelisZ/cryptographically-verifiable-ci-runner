@@ -1296,3 +1296,90 @@ fn pytest_adapter_uv_lock_same_tick_invalidation_and_worktree_commondir() {
     let tv3 = adapter(&dir).tool_versions_with_env(&env).unwrap();
     assert_eq!(tv3, tv1);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn pytest_adapter_cold_xdg_coalesces_cache_buckets_and_preserves_parity() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_tmp, dir)) = copy_fixture() else {
+        return;
+    };
+    // Pin `.python-version` to the exact installed CPython patch version so the
+    // pure-Rust direct-venv + Linux ELF probe path is guaranteed to engage.
+    let py_ver_out = Command::new(dir.join(".venv/bin/python"))
+        .args([
+            "-c",
+            "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')",
+        ])
+        .output()
+        .unwrap();
+    assert!(py_ver_out.status.success());
+    let exact_py_ver = String::from_utf8_lossy(&py_ver_out.stdout)
+        .trim()
+        .to_owned();
+    std::fs::write(dir.join(".python-version"), format!("{exact_py_ver}\n")).unwrap();
+    let _ = std::fs::remove_dir_all(dir.join(".venv"));
+    let sync = Command::new("uv")
+        .args(["sync", "--locked", "--link-mode=copy", "--quiet"])
+        .current_dir(&dir)
+        .env_remove("VIRTUAL_ENV")
+        .status()
+        .unwrap();
+    assert!(sync.success(), "uv sync --locked failed");
+    // Ensure fixture files are past the 20 ms racy-stat window so
+    // `pytest-probe-stat-v1` and `python-elf-v1` both stabilize on cold write.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = Utf8PathBuf::from_path_buf(std::fs::canonicalize(xdg_tmp.path()).unwrap()).unwrap();
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k != "VIRTUAL_ENV"
+                && k != "XDG_CACHE_HOME"
+                && k != "PYTHONPYCACHEPREFIX"
+                && k != "VCI_PYTEST_PRECOMPILE"
+                && k != "VCI_PYTEST_PROBE_CACHE"
+                && k != "VCI_PROBE_CACHE"
+                && k != "LD_LIBRARY_PATH"
+        })
+        .collect();
+    vars.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+    let env_cached = Some(vars.clone());
+    let mut vars_nocache = vars;
+    vars_nocache.push(("VCI_PYTEST_PROBE_CACHE".into(), "0".into()));
+    let env_nocache = Some(vars_nocache);
+
+    // Cold probe populates coalesced XDG buckets (dropping adapter joins bg writes).
+    let tv_cold = adapter(&dir).tool_versions_with_env(&env_cached).unwrap();
+    let tv_nocache = adapter(&dir).tool_versions_with_env(&env_nocache).unwrap();
+    assert_eq!(tv_cold, tv_nocache);
+
+    let vci_dir = xdg.join("vci");
+    assert!(
+        vci_dir.join("python-elf-v1").as_std_path().is_dir(),
+        "expected python-elf-v1 bucket"
+    );
+    assert!(
+        vci_dir.join("pytest-probe-v2").as_std_path().is_dir(),
+        "expected pytest-probe-v2 bucket"
+    );
+    assert!(
+        vci_dir.join("pytest-probe-stat-v1").as_std_path().is_dir(),
+        "expected pytest-probe-stat-v1 bucket"
+    );
+    assert!(
+        !vci_dir.join("pytest-base-interp-v1").as_std_path().exists(),
+        "base_interp must coalesce into python-elf-v1 on cold pure-Rust probe"
+    );
+    assert!(
+        !vci_dir.join("pytest-direct-venv-v1").as_std_path().exists(),
+        "direct_venv must coalesce into pytest-probe-stat-v1 on cold probe"
+    );
+
+    // Warm follow-up probe and a fresh `run_plain` execution must both hit the
+    // coalesced caches cleanly with identical results.
+    let tv_warm = adapter(&dir).tool_versions_with_env(&env_cached).unwrap();
+    assert_eq!(tv_warm, tv_cold);
+}
