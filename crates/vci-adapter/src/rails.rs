@@ -48,8 +48,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::cache_util::{
-    GitRepo, canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo_with_raw_root,
-    stat_fingerprint_from_meta,
+    GitRepo, canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo_from_canonical,
+    find_git_repo_with_raw_root, stat_fingerprint_from_meta,
 };
 use crate::pytest::{
     OneRun, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
@@ -69,7 +69,8 @@ use crate::rails_probe::{
     read_probe_script_meta_cached_with_roots, read_regular_file_with_stat,
     read_regular_file_with_stat_or_missing, read_shared_optional_file_cached,
     resolve_ruby_native_executable, ruby_native_executable_is_in_flight,
-    verify_paths_exist_batched, verify_relocatable_tracked_files_parallel,
+    stat_fingerprints_batch_inflight, verify_paths_exist_batched,
+    verify_relocatable_tracked_files_parallel,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -786,11 +787,68 @@ fn collector_ok(dir: &Utf8Path) -> bool {
 }
 
 /// Singleflight-cached canonicalization for explicit collector directories
+/// Canonicalize `path` quickly when `known_canonical` shares a non-root
+/// ancestor with `path` by verifying only the remaining suffix components via
+/// `symlink_metadata`, falling back to `canonicalize_utf8_cached` on any
+/// symlink, non-normal component, or missing component.
+fn canonicalize_utf8_with_known_canonical_ancestor(
+    path: &Utf8Path,
+    known_canonical: Option<&Utf8Path>,
+) -> std::io::Result<Utf8PathBuf> {
+    if let Some(kc) = known_canonical
+        && path.is_absolute()
+    {
+        let std_path = path.as_std_path();
+        let all_normal = std_path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::Normal(_)
+            )
+        });
+        if all_normal {
+            let kc_std = kc.as_std_path();
+            for anc in std_path.ancestors() {
+                if anc.parent().is_none() || anc.as_os_str().is_empty() {
+                    break;
+                }
+                if kc_std.starts_with(anc) {
+                    if let Ok(rel) = std_path.strip_prefix(anc) {
+                        let mut cur = anc.to_path_buf();
+                        let mut clean = true;
+                        for comp in rel.components() {
+                            let std::path::Component::Normal(seg) = comp else {
+                                clean = false;
+                                break;
+                            };
+                            cur.push(seg);
+                            match std::fs::symlink_metadata(&cur) {
+                                Ok(m) if !m.file_type().is_symlink() => {}
+                                _ => {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if clean {
+                            return Ok(path.to_owned());
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    canonicalize_utf8_cached(path)
+}
+
 /// (both `$VCI_RUBY_COLLECTOR` and `RailsAdapter::with_collector`) so
 /// concurrent co-located Rails/RSpec projects perform `statx` + `canonicalize`
 /// once while re-validating `vci_collector.rb` fail-closed on subsequent calls.
 fn resolve_explicit_collector_dir(
     raw: &str,
+    known_canonical: Option<&Utf8Path>,
     missing_err: impl FnOnce() -> String,
     canon_err: impl FnOnce(std::io::Error) -> String,
 ) -> Result<Utf8PathBuf, AdapterError> {
@@ -897,8 +955,8 @@ fn resolve_explicit_collector_dir(
             cv.notify_all();
             return Err(AdapterError::NotFound(missing_err()));
         }
-        let canon =
-            canonicalize_utf8_cached(&p).map_err(|e| AdapterError::NotFound(canon_err(e)))?;
+        let canon = canonicalize_utf8_with_known_canonical_ancestor(&p, known_canonical)
+            .map_err(|e| AdapterError::NotFound(canon_err(e)))?;
         let (lock, cv) = &*slot;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         *st = ExplicitCollectorFlight::Ready(canon.clone());
@@ -920,7 +978,8 @@ fn resolve_explicit_collector_dir(
         if !collector_ok(&p) {
             return Err(AdapterError::NotFound(missing_err()));
         }
-        return canonicalize_utf8_cached(&p).map_err(|e| AdapterError::NotFound(canon_err(e)));
+        return canonicalize_utf8_with_known_canonical_ancestor(&p, known_canonical)
+            .map_err(|e| AdapterError::NotFound(canon_err(e)));
     }
 
     let guard = ExplicitCollectorGuard { slot, done: false };
@@ -929,7 +988,8 @@ fn resolve_explicit_collector_dir(
         guard.complete(None);
         return Err(AdapterError::NotFound(missing_err()));
     }
-    let canon = canonicalize_utf8_cached(&p).map_err(|e| AdapterError::NotFound(canon_err(e)))?;
+    let canon = canonicalize_utf8_with_known_canonical_ancestor(&p, known_canonical)
+        .map_err(|e| AdapterError::NotFound(canon_err(e)))?;
     guard.complete(Some(canon.clone()));
     Ok(canon)
 }
@@ -972,6 +1032,7 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
     {
         return resolve_explicit_collector_dir(
             &v,
+            None,
             || {
                 format!(
                     "{RUBY_COLLECTOR_ENV}={v} does not contain {COLLECTOR_FILE}; it must name the ruby/vci-collector directory of vci"
@@ -1029,6 +1090,7 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
                 done: false,
             };
             let mut global_candidates: Vec<Utf8PathBuf> = Vec::new();
+            let mut exe_canon_dir: Option<Utf8PathBuf> = None;
             if let Ok(exe) = std::env::current_exe() {
                 // On Linux `/proc/self/exe` is already canonicalized by the
                 // kernel (`d_path`), avoiding 4-6 redundant `readlink`s across
@@ -1040,6 +1102,7 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
                 if let Some(exe) = exe_path
                     && let Ok(exe) = Utf8PathBuf::from_path_buf(exe)
                 {
+                    exe_canon_dir = exe.parent().map(Utf8Path::to_owned);
                     for d in exe.ancestors().skip(1) {
                         global_candidates.push(d.join("ruby/vci-collector"));
                         global_candidates.push(d.join("share/vci/ruby-collector"));
@@ -1055,7 +1118,10 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
             let mut found = None;
             for c in global_candidates {
                 if collector_ok(&c)
-                    && let Ok(canon) = canonicalize_utf8_cached(&c)
+                    && let Ok(canon) = canonicalize_utf8_with_known_canonical_ancestor(
+                        &c,
+                        exe_canon_dir.as_deref(),
+                    )
                 {
                     found = Some(canon);
                     break;
@@ -1483,6 +1549,8 @@ impl RailsAdapter {
                 let dir = match &self.collector {
                     Some(p) => resolve_explicit_collector_dir(
                         p.as_str(),
+                        self.project_dir_canonical
+                            .then_some(self.project_dir.as_path()),
                         || format!("{p} does not contain {COLLECTOR_FILE}"),
                         |e| format!("cannot canonicalize collector {p}: {e}"),
                     )
@@ -1518,7 +1586,16 @@ impl RailsAdapter {
             } else {
                 &self.project_dir
             };
-            let (git_repo, raw_root) = find_git_repo_with_raw_root_shared(start);
+            let (git_repo, raw_root) = if self.project_dir_canonical {
+                find_git_repo_from_canonical_shared(start)
+                    .map(|g| {
+                        let r = g.raw_root.clone();
+                        (Some(g), Some(r))
+                    })
+                    .unwrap_or_else(|| find_git_repo_with_raw_root_shared(start))
+            } else {
+                find_git_repo_with_raw_root_shared(start)
+            };
             let root = raw_root.unwrap_or_else(|| self.project_dir.clone());
             (root, git_repo)
         })
@@ -4343,6 +4420,8 @@ pub(crate) struct RailsLightDeps {
     #[serde(skip)]
     pub(crate) spec_file_stats: BTreeMap<String, StatFingerprint>,
     #[serde(skip)]
+    pub(crate) non_symlink_gem_and_spec_paths: HashSet<String>,
+    #[serde(skip)]
     pub(crate) precomputed_sha256s: BTreeMap<String, String>,
     #[serde(skip)]
     pub(crate) precomputed_blake3s: BTreeMap<String, String>,
@@ -4496,12 +4575,15 @@ fn read_rails_light_cache(
 
     let verify_dirs_specs_zones = || -> bool {
         let mut batched_exist: Vec<(PathBuf, bool)> = Vec::new();
+        let mut ext_stat_checks: Vec<(PathBuf, &StatFingerprint)> = Vec::new();
         for (rp, expected) in &entry.gem_paths {
             let p = rp.resolve(project_dir, repo_root);
             if let Some(exp) = expected.as_ref()
                 && (same_clone || !rp.is_in_repo())
             {
-                if stat_fingerprint(&p).as_ref() != Some(exp) {
+                if !rp.is_in_repo() {
+                    ext_stat_checks.push((p, exp));
+                } else if stat_fingerprint(&p).as_ref() != Some(exp) {
                     return false;
                 }
             } else {
@@ -4513,11 +4595,22 @@ fn read_rails_light_cache(
             if let Some(exp) = expected.as_ref()
                 && (same_clone || !rp.is_in_repo())
             {
-                if stat_fingerprint(&p).as_ref() != Some(exp) {
+                if !rp.is_in_repo() {
+                    ext_stat_checks.push((p, exp));
+                } else if stat_fingerprint(&p).as_ref() != Some(exp) {
                     return false;
                 }
             } else {
                 batched_exist.push((p, false));
+            }
+        }
+        if !ext_stat_checks.is_empty() {
+            let paths: Vec<PathBuf> = ext_stat_checks.iter().map(|(p, _)| p.clone()).collect();
+            let got = stat_fingerprints_batch_inflight(&paths);
+            for ((_, exp), st) in ext_stat_checks.into_iter().zip(got) {
+                if st.as_ref() != Some(exp) {
+                    return false;
+                }
             }
         }
         if !verify_paths_exist_batched(&batched_exist) {
@@ -4626,7 +4719,11 @@ fn write_rails_light_cache(
      -> Option<Vec<(RelocatablePath, Option<StatFingerprint>)>> {
         let mut out = Vec::with_capacity(paths.len());
         for p in paths {
-            let rp = RelocatablePath::from_path_with_roots(Path::new(p), &roots)?;
+            let rp = if deps.non_symlink_gem_and_spec_paths.contains(p) {
+                RelocatablePath::from_non_symlink_path_with_roots(Path::new(p), &roots)?
+            } else {
+                RelocatablePath::from_path_with_roots(Path::new(p), &roots)?
+            };
             // For direct-probe in-repo vendored gems, light_probe depends only
             // on each gem dir / gemspec existing (any gem whose content is read
             // — sqlite3.gemspec, sqlite3.rb, sqlite3_native.so, tzinfo-data —
@@ -5480,6 +5577,78 @@ fn minitest_walk_cache() -> &'static std::sync::Mutex<HashMap<Utf8PathBuf, Cache
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Coalesce concurrent `find_git_repo_from_canonical` calls for the same
+/// canonical parent directory (e.g. sibling `demo/rails-app` and
+/// `demo/rspec-app` both starting at `demo/`) without caching across
+/// non-concurrent calls so sequential `.git` mutations always observe fresh
+/// disk state, while avoiding root `readlink` canonicalization walks.
+fn find_git_repo_from_canonical_shared(canonical_start: &Utf8Path) -> Option<GitRepo> {
+    type FlightSlot = Arc<(
+        std::sync::Mutex<Option<Option<GitRepo>>>,
+        std::sync::Condvar,
+    )>;
+    static INFLIGHT: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, FlightSlot>>> = OnceLock::new();
+
+    struct Cleanup {
+        key: Utf8PathBuf,
+        slot: FlightSlot,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(map) = INFLIGHT.get() {
+                let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                    g.remove(&self.key);
+                }
+            }
+            let (lock, cv) = &*self.slot;
+            let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if res.is_none() {
+                *res = Some(None);
+            }
+            cv.notify_all();
+        }
+    }
+
+    let key = canonical_start.to_owned();
+    let (slot, is_owner) = {
+        let mut map = INFLIGHT
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            (Arc::clone(existing), false)
+        } else {
+            let fresh = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+            map.insert(key.clone(), Arc::clone(&fresh));
+            (fresh, true)
+        }
+    };
+
+    if !is_owner {
+        let (lock, cv) = &*slot;
+        let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while res.is_none() {
+            res = cv.wait(res).unwrap_or_else(|e| e.into_inner());
+        }
+        return res.clone().unwrap_or(None);
+    }
+
+    let cleanup = Cleanup {
+        key,
+        slot: Arc::clone(&slot),
+    };
+    let computed = find_git_repo_from_canonical(canonical_start);
+    {
+        let (lock, cv) = &*slot;
+        let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *res = Some(computed.clone());
+        cv.notify_all();
+    }
+    drop(cleanup);
+    computed
+}
+
 /// Coalesce concurrent `find_git_repo_with_raw_root` calls for the same parent
 /// directory (e.g. sibling `demo/rails-app` and `demo/rspec-app` both starting
 /// at `demo/`) without caching across non-concurrent calls so sequential
@@ -5571,26 +5740,21 @@ enum OpenedDir {
     Err(std::io::Error),
 }
 
-/// Single-open TOCTOU-free directory reader using `open(O_DIRECTORY | O_CLOEXEC | [O_NOFOLLOW])`,
-/// `fstat(fd)`, and `fdopendir(fd)`, avoiding the extra path-lookup `statx` before
-/// `read_dir` on every directory in `list_minitest`, `default_rspec_files`, and
-/// cold `project_dir_entries`.
+/// Single-open TOCTOU-free directory reader using `open(O_DIRECTORY | O_CLOEXEC | [O_NOFOLLOW])`
+/// and `fstat(fd)`, avoiding the extra path-lookup `statx` before `read_dir` on
+/// every directory in `list_minitest`, `default_rspec_files`, and cold
+/// `project_dir_entries`.
+///
+/// On Linux, entries are read directly with `SYS_getdents64` on the `O_CLOEXEC`
+/// fd into a stack-aligned buffer instead of `libc::fdopendir(fd)`, avoiding
+/// glibc's unconditional `fcntl(F_GETFL)` + `fcntl(F_SETFD, FD_CLOEXEC)` pair
+/// and 32 KiB heap allocation per directory. Non-Linux Unix keeps portable
+/// `libc::fdopendir` / `libc::readdir`.
 #[cfg(unix)]
 fn open_dir_and_read(path: &Path, nofollow: bool) -> OpenedDir {
-    use std::ffi::{CStr, CString};
+    use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::io::{FromRawFd as _, IntoRawFd as _};
-
-    struct DirGuard(*mut libc::DIR);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    libc::closedir(self.0);
-                }
-            }
-        }
-    }
+    use std::os::unix::io::FromRawFd as _;
 
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return OpenedDir::Err(std::io::Error::new(
@@ -5612,6 +5776,12 @@ fn open_dir_and_read(path: &Path, nofollow: bool) -> OpenedDir {
             return OpenedDir::Symlink;
         }
         if err.raw_os_error() == Some(libc::ENOTDIR) {
+            // POSIX permits `open(symlink, O_DIRECTORY | O_NOFOLLOW)` to fail
+            // with `ENOTDIR` instead of `ELOOP`; disambiguate only on error.
+            if nofollow && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return OpenedDir::Symlink;
+            }
             return OpenedDir::NotADirectory;
         }
         return OpenedDir::Err(err);
@@ -5622,36 +5792,137 @@ fn open_dir_and_read(path: &Path, nofollow: bool) -> OpenedDir {
         Err(e) => return OpenedDir::Err(e),
     };
     let stat = stat_fingerprint_from_meta(&meta);
-    let raw_fd = file.into_raw_fd();
-    let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
-    if dir_ptr.is_null() {
-        let err = std::io::Error::last_os_error();
-        unsafe {
-            libc::close(raw_fd);
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+
+        // 8 KiB uninitialized stack buffer, 8-byte aligned for `linux_dirent64`.
+        // Avoiding zero-initialization skips 144+ KiB of `memset` across
+        // recursive directory walks; the kernel writes `0..nread` bytes.
+        // Kernel ABI layout on all Linux architectures:
+        //   0..8   d_ino    (u64)
+        //   8..16  d_off    (i64)
+        //   16..18 d_reclen (u16, native endian)
+        //   18     d_type   (u8)
+        //   19..   d_name   (NUL-terminated byte string)
+        const DIRENT64_HEADER_LEN: usize = 19;
+        let mut buf = std::mem::MaybeUninit::<[u64; 1024]>::uninit();
+        let buf_len = std::mem::size_of_val(&buf);
+        let raw_fd = file.as_raw_fd();
+        let mut entries = Vec::new();
+        loop {
+            let n = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    raw_fd as libc::c_uint,
+                    buf.as_mut_ptr(),
+                    buf_len as libc::size_t,
+                )
+            };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return OpenedDir::Err(err);
+            }
+            let Ok(nread) = usize::try_from(n) else {
+                return OpenedDir::Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid getdents64 length",
+                ));
+            };
+            if nread > buf_len {
+                return OpenedDir::Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "getdents64 exceeded buffer length",
+                ));
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), nread) };
+            let mut offset = 0usize;
+            while offset + DIRENT64_HEADER_LEN <= nread {
+                let reclen =
+                    usize::from(u16::from_ne_bytes([bytes[offset + 16], bytes[offset + 17]]));
+                if reclen < DIRENT64_HEADER_LEN || offset + reclen > nread {
+                    return OpenedDir::Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "malformed linux_dirent64 record",
+                    ));
+                }
+                let d_type = bytes[offset + 18];
+                let name_field = &bytes[offset + DIRENT64_HEADER_LEN..offset + reclen];
+                let name_len = name_field
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_field.len());
+                let name_bytes = &name_field[..name_len];
+                if name_bytes != b"." && name_bytes != b".." {
+                    let kind = match d_type {
+                        libc::DT_DIR => DirentKind::Dir,
+                        libc::DT_REG => DirentKind::File,
+                        libc::DT_LNK => DirentKind::Symlink,
+                        libc::DT_UNKNOWN => DirentKind::Unknown,
+                        _ => DirentKind::Other,
+                    };
+                    entries.push((OsStr::from_bytes(name_bytes).to_os_string(), kind));
+                }
+                offset += reclen;
+            }
         }
-        return OpenedDir::Err(err);
+        OpenedDir::Ok { stat, entries }
     }
-    let _guard = DirGuard(dir_ptr);
-    let mut entries = Vec::new();
-    loop {
-        let ent = unsafe { libc::readdir(dir_ptr) };
-        if ent.is_null() {
-            break;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::io::IntoRawFd as _;
+
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        libc::closedir(self.0);
+                    }
+                }
+            }
         }
-        let name_bytes = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
-        if name_bytes == b"." || name_bytes == b".." {
-            continue;
+
+        let raw_fd = file.into_raw_fd();
+        let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
+        if dir_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(raw_fd);
+            }
+            return OpenedDir::Err(err);
         }
-        let kind = match unsafe { (*ent).d_type } {
-            libc::DT_DIR => DirentKind::Dir,
-            libc::DT_REG => DirentKind::File,
-            libc::DT_LNK => DirentKind::Symlink,
-            libc::DT_UNKNOWN => DirentKind::Unknown,
-            _ => DirentKind::Other,
-        };
-        entries.push((OsStr::from_bytes(name_bytes).to_os_string(), kind));
+        let _guard = DirGuard(dir_ptr);
+        let mut entries = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dir_ptr) };
+            if ent.is_null() {
+                break;
+            }
+            let name_bytes = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let kind = match unsafe { (*ent).d_type } {
+                libc::DT_DIR => DirentKind::Dir,
+                libc::DT_REG => DirentKind::File,
+                libc::DT_LNK => DirentKind::Symlink,
+                libc::DT_UNKNOWN => DirentKind::Unknown,
+                _ => DirentKind::Other,
+            };
+            entries.push((OsStr::from_bytes(name_bytes).to_os_string(), kind));
+        }
+        OpenedDir::Ok { stat, entries }
     }
-    OpenedDir::Ok { stat, entries }
 }
 
 fn verify_walk_dir_stats(dir_stats: &[(Utf8PathBuf, StatFingerprint)], now: i64) -> bool {
@@ -9096,5 +9367,106 @@ end
         let (after_repo, after_raw) = find_git_repo_with_raw_root_shared(&demo);
         assert!(after_repo.is_none());
         assert!(after_raw.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_dir_and_read_handles_edge_cases_and_large_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&t).unwrap();
+        let dir = root.join("d");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.rb"), b"").unwrap();
+        std::fs::write(dir.join(".hidden"), b"").unwrap();
+        symlink(dir.join("a.rb"), dir.join("link_file")).unwrap();
+        symlink(&dir, root.join("dir_link")).unwrap();
+
+        // 1) Normal directory skips `.` and `..`, preserves `.hidden`, classifies kinds.
+        let OpenedDir::Ok { stat, entries } = open_dir_and_read(dir.as_std_path(), true) else {
+            panic!("expected OpenedDir::Ok for real dir");
+        };
+        assert_ne!(stat.ino, 0);
+        let map: HashMap<String, DirentKind> = entries
+            .into_iter()
+            .map(|(n, k)| (n.to_string_lossy().into_owned(), k))
+            .collect();
+        assert!(!map.contains_key("."));
+        assert!(!map.contains_key(".."));
+        assert_eq!(map.get("sub").copied(), Some(DirentKind::Dir));
+        assert_eq!(map.get("a.rb").copied(), Some(DirentKind::File));
+        assert_eq!(map.get(".hidden").copied(), Some(DirentKind::File));
+        assert_eq!(map.get("link_file").copied(), Some(DirentKind::Symlink));
+
+        // 2) `nofollow = true` returns Symlink; `nofollow = false` follows symlinked dir.
+        assert!(matches!(
+            open_dir_and_read(root.join("dir_link").as_std_path(), true),
+            OpenedDir::Symlink
+        ));
+        let OpenedDir::Ok { entries, .. } =
+            open_dir_and_read(root.join("dir_link").as_std_path(), false)
+        else {
+            panic!("expected OpenedDir::Ok when following dir symlink");
+        };
+        assert_eq!(entries.len(), 4);
+
+        // 3) Missing path and non-directory file map to NotFound / NotADirectory.
+        assert!(matches!(
+            open_dir_and_read(root.join("missing").as_std_path(), true),
+            OpenedDir::NotFound
+        ));
+        assert!(matches!(
+            open_dir_and_read(dir.join("a.rb").as_std_path(), true),
+            OpenedDir::NotADirectory
+        ));
+
+        // 4) Large directory (> 500 entries, spanning multiple getdents64 buffers).
+        let big = root.join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        let mut expected = Vec::with_capacity(550);
+        for i in 0..550 {
+            let name = format!("entry_{i:04}_long_filename_padding_for_buffer_wrap.rb");
+            std::fs::write(big.join(&name), b"").unwrap();
+            expected.push(name);
+        }
+        expected.sort();
+        let OpenedDir::Ok { entries, .. } = open_dir_and_read(big.as_std_path(), true) else {
+            panic!("expected OpenedDir::Ok for large dir");
+        };
+        let mut got: Vec<String> = entries
+            .into_iter()
+            .map(|(n, _)| n.to_string_lossy().into_owned())
+            .collect();
+        got.sort();
+        assert_eq!(got, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_utf8_with_known_ancestor_resolves_clean_and_symlink_paths() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&t).unwrap();
+        let proj = root.join("demo/rails-app");
+        let collector = root.join("ruby/vci-collector");
+        let real_target = root.join("real-target");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&collector).unwrap();
+        std::fs::create_dir_all(&real_target).unwrap();
+        let link_dir = root.join("ruby/linked-collector");
+        symlink(&real_target, &link_dir).unwrap();
+
+        let got_clean =
+            canonicalize_utf8_with_known_canonical_ancestor(&collector, Some(proj.as_path()))
+                .unwrap();
+        assert_eq!(got_clean, collector);
+
+        // Symlink suffix must fall back and resolve the true canonical target.
+        let got_link =
+            canonicalize_utf8_with_known_canonical_ancestor(&link_dir, Some(proj.as_path()))
+                .unwrap();
+        assert_eq!(got_link, real_target);
     }
 }
