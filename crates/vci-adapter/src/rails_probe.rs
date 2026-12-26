@@ -41,6 +41,7 @@ const DIRECT_PROBE_ENV: &str = "VCI_RAILS_DIRECT_PROBE";
 const NATIVE_DIRECT_PROBE_ENV: &str = "VCI_RAILS_NATIVE_PROBE";
 const FAST_BUNDLE_ENV: &str = "VCI_RAILS_FAST_BUNDLE";
 const RAILS_BASE_RUBY_CACHE_BUCKET: &str = "rails-base-ruby-v1";
+const RAILS_SQLITE3_DSO_CACHE_BUCKET: &str = "rails-sqlite3-dso-v1";
 const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v2";
 const RAILS_FAST_BUNDLE_CACHE_BUCKET: &str = "rails-fast-bundle-v2";
 const RAILS_INODE_SHA256_CACHE_BUCKET: &str = "rails-so-sha256-v1";
@@ -703,6 +704,7 @@ pub(crate) struct DirectProbeOutput {
     pub data: DirectProbeData,
     pub deps: RailsLightDeps,
     pub pending_base_cache: Option<PendingBaseRubyCache>,
+    pub pending_sqlite_cache: Option<PendingSqliteDsoCache>,
 }
 
 #[derive(Debug, Clone)]
@@ -745,6 +747,8 @@ struct DirectRubyOutput {
     #[serde(skip)]
     precomputed_blake3s: BTreeMap<String, String>,
     #[serde(skip)]
+    precomputed_elf_witnesses: BTreeMap<String, SqliteTrackedWitness>,
+    #[serde(skip)]
     precomputed_stats: BTreeMap<String, StatFingerprint>,
     #[serde(skip)]
     ext_files_canonical: bool,
@@ -752,6 +756,8 @@ struct DirectRubyOutput {
     extra_canonical_dirs: Vec<PathBuf>,
     #[serde(skip)]
     speculative_bundle: Option<SpeculativeBundleWork>,
+    #[serde(skip)]
+    pending_sqlite_cache: Option<Box<PendingSqliteDsoCache>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1182,6 +1188,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         }
     }
 
+    let pending_sqlite_cache = ruby_out.pending_sqlite_cache.take().map(|b| *b);
     let deps = RailsLightDeps {
         has_path_gem: false,
         gem_paths: verified.gem_paths,
@@ -1193,6 +1200,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         spec_file_stats: verified.spec_file_stats,
         precomputed_sha256s: ruby_out.precomputed_sha256s,
         precomputed_blake3s: ruby_out.precomputed_blake3s,
+        precomputed_elf_witnesses: ruby_out.precomputed_elf_witnesses,
         precomputed_stats: ruby_out.precomputed_stats,
         ext_files_canonical: ruby_out.ext_files_canonical,
         project_dir_canonical,
@@ -1203,6 +1211,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         data,
         deps,
         pending_base_cache,
+        pending_sqlite_cache,
     })
 }
 
@@ -3427,6 +3436,156 @@ impl RelocatablePath {
     }
 }
 
+/// Maximum byte length of a single witness slice outside `[0..head_len)`.
+const SQLITE_TRACKED_WITNESS_MAX_SLICE: usize = 4_096;
+/// Maximum number of witness slices outside `[0..head_len)`.
+const SQLITE_TRACKED_WITNESS_MAX_SLICES: usize = 12;
+/// Stack buffer for page-tight coalesced witness verification (`<= 2` pages).
+const SQLITE_TRACKED_WITNESS_VERIFY_BUF: usize = 8_192;
+
+/// Serializable fail-closed exact ELF witness for `sqlite3_native.so`.
+///
+/// Covers EVERY byte inspected by `Elf64File` + FFI scanner + x86-64
+/// `read_static_sqlite_loaded_version`: the full `[0..head_len)` head via
+/// 256-bit BLAKE3 plus exact byte slices for `PT_DYNAMIC` and static version
+/// symbols/rodata outside `[0..head_len)`. Used both in `rails-sqlite3-dso-v1`
+/// and in `RelocatableTrackedFile` so cold cache writes and cross-clone
+/// verification never fault or read the unused ~1.2 MiB `.text`/`.rodata`
+/// body of `sqlite3_native.so`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SqliteTrackedWitness {
+    pub(crate) file_len: u64,
+    pub(crate) head_len: usize,
+    pub(crate) head_blake3: String,
+    /// Sorted, deduplicated `(offset, hex_bytes)` slices outside `[0..head_len)`.
+    pub(crate) extra_slices: Vec<(u64, String)>,
+}
+
+fn read_exact_at_file_buf(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> Option<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let off = offset.checked_add(done as u64)?;
+            let n = file.read_at(&mut buf[done..], off).ok()?;
+            if n == 0 {
+                return None;
+            }
+            done += n;
+        }
+        Some(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file.try_clone().ok()?;
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        f.read_exact(buf).ok()?;
+        Some(())
+    }
+}
+
+/// Verify a [`SqliteTrackedWitness`] fail-closed against `path` (re-checking
+/// `fstat` on the open fd against `expected_stat` to prevent TOCTOU).
+pub(crate) fn verify_sqlite_tracked_witness(
+    path: &Path,
+    expected_stat: &StatFingerprint,
+    w: &SqliteTrackedWitness,
+) -> bool {
+    if expected_stat.size != w.file_len
+        || w.head_len < 64
+        || w.head_len > SQLITE_TRACKED_WITNESS_VERIFY_BUF
+        || (w.head_len as u64) > w.file_len
+        || w.head_blake3.len() != 64
+        || w.extra_slices.len() > SQLITE_TRACKED_WITNESS_MAX_SLICES
+    {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if stat_fingerprint_from_meta(&meta) != *expected_stat {
+        return false;
+    }
+    let mut head_buf = [0u8; SQLITE_TRACKED_WITNESS_VERIFY_BUF];
+    if read_exact_at_file_buf(&file, 0, &mut head_buf[..w.head_len]).is_none() {
+        return false;
+    }
+    if vci_core::blake3_hex(&head_buf[..w.head_len]) != w.head_blake3 {
+        return false;
+    }
+    if w.extra_slices.is_empty() {
+        return true;
+    }
+    let mut decoded: Vec<(u64, Vec<u8>)> = Vec::with_capacity(w.extra_slices.len());
+    for (off, hex_bytes) in &w.extra_slices {
+        let Ok(bytes) = hex::decode(hex_bytes) else {
+            return false;
+        };
+        if bytes.is_empty() || bytes.len() > SQLITE_TRACKED_WITNESS_MAX_SLICE {
+            return false;
+        }
+        let Some(end) = off.checked_add(bytes.len() as u64) else {
+            return false;
+        };
+        if end > w.file_len {
+            return false;
+        }
+        decoded.push((*off, bytes));
+    }
+    decoded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())));
+
+    let mut verify_buf = [0u8; SQLITE_TRACKED_WITNESS_VERIFY_BUF];
+    let mut i = 0usize;
+    while i < decoded.len() {
+        let batch_start = decoded[i].0;
+        let mut batch_end = batch_start.saturating_add(decoded[i].1.len() as u64);
+        let mut j = i + 1;
+        while j < decoded.len() {
+            let next_start = decoded[j].0;
+            let next_end = next_start.saturating_add(decoded[j].1.len() as u64);
+            let merged_end = batch_end.max(next_end);
+            let page_gap = ((merged_end - 1) >> 12).saturating_sub(batch_start >> 12);
+            let page_tight = next_start >= batch_start
+                && merged_end > batch_start
+                && page_gap <= 1
+                && (merged_end - batch_start) <= verify_buf.len() as u64;
+            if page_tight {
+                batch_end = merged_end;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let Ok(batch_len) = usize::try_from(batch_end.saturating_sub(batch_start)) else {
+            return false;
+        };
+        if batch_len > verify_buf.len() {
+            return false;
+        }
+        if read_exact_at_file_buf(&file, batch_start, &mut verify_buf[..batch_len]).is_none() {
+            return false;
+        }
+        for (off, expected) in &decoded[i..j] {
+            let Ok(rel) = usize::try_from(off.saturating_sub(batch_start)) else {
+                return false;
+            };
+            let Some(end) = rel.checked_add(expected.len()) else {
+                return false;
+            };
+            if end > batch_len || &verify_buf[rel..end] != expected.as_slice() {
+                return false;
+            }
+        }
+        i = j;
+    }
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RelocatableTrackedFile {
     pub(crate) path: RelocatablePath,
@@ -3436,6 +3595,8 @@ pub(crate) struct RelocatableTrackedFile {
     pub(crate) sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) elf_witness: Option<Box<SqliteTrackedWitness>>,
 }
 
 pub(crate) fn collect_relocatable_tracked_file_with_sha_at(
@@ -3476,6 +3637,7 @@ pub(crate) fn collect_relocatable_tracked_file_with_sha_at(
         stat,
         sha256,
         blake3: None,
+        elf_witness: None,
     })
 }
 
@@ -3726,12 +3888,14 @@ pub(crate) fn verify_relocatable_tracked_files_parallel(
 ) -> Option<bool> {
     #[derive(Clone, Copy)]
     enum ExpectedDigest<'a> {
+        ElfWitness(&'a SqliteTrackedWitness),
         Blake3(&'a str),
         Sha256(&'a str),
     }
 
     let check_one = |resolved: &Path, st: &StatFingerprint, expected: ExpectedDigest<'_>| -> bool {
         match expected {
+            ExpectedDigest::ElfWitness(w) => verify_sqlite_tracked_witness(resolved, st, w),
             ExpectedDigest::Blake3(exp) => {
                 blake3_file_hex_cached(resolved, st).is_some_and(|got| got == exp)
             }
@@ -3770,7 +3934,9 @@ pub(crate) fn verify_relocatable_tracked_files_parallel(
         if st.size != entry.stat.size {
             return None;
         }
-        let expected = if let Some(b3) = entry.blake3.as_deref() {
+        let expected = if let Some(w) = entry.elf_witness.as_deref() {
+            ExpectedDigest::ElfWitness(w)
+        } else if let Some(b3) = entry.blake3.as_deref() {
             ExpectedDigest::Blake3(b3)
         } else {
             ExpectedDigest::Sha256(entry.sha256.as_deref()?)
@@ -3883,6 +4049,27 @@ pub(crate) fn collect_relocatable_tracked_files_blake3_with_roots_hint(
         written_at_sec,
         &[],
         precomputed_stats,
+        None,
+        paths_canonical,
+        true,
+    )
+}
+
+pub(crate) fn collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses(
+    items: &[(&Path, bool, Option<&str>)],
+    roots: &RelocatableRoots<'_>,
+    written_at_sec: i64,
+    precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
+    precomputed_witnesses: Option<&BTreeMap<String, SqliteTrackedWitness>>,
+    paths_canonical: bool,
+) -> Option<Vec<RelocatableTrackedFile>> {
+    collect_relocatable_tracked_files_impl(
+        items,
+        roots,
+        written_at_sec,
+        &[],
+        precomputed_stats,
+        precomputed_witnesses,
         paths_canonical,
         true,
     )
@@ -3902,17 +4089,20 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
         written_at_sec,
         digest_dirs,
         precomputed_stats,
+        None,
         paths_canonical,
         false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_relocatable_tracked_files_impl(
     items: &[(&Path, bool, Option<&str>)],
     roots: &RelocatableRoots<'_>,
     written_at_sec: i64,
     digest_dirs: &[Utf8PathBuf],
     precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
+    precomputed_witnesses: Option<&BTreeMap<String, SqliteTrackedWitness>>,
     paths_canonical: bool,
     use_blake3: bool,
 ) -> Option<Vec<RelocatableTrackedFile>> {
@@ -3946,26 +4136,33 @@ fn collect_relocatable_tracked_files_impl(
         if !path.is_file() {
             return None;
         }
-        let (sha256, blake3) = if rpath.is_in_repo() || is_stat_racy(&stat, written_at_sec) {
-            if let Some(pre) = precomputed {
-                if use_blake3 {
-                    (None, Some(pre.to_owned()))
+        let (sha256, blake3, elf_witness) =
+            if rpath.is_in_repo() || is_stat_racy(&stat, written_at_sec) {
+                if let Some(pre) = precomputed {
+                    if use_blake3 {
+                        (None, Some(pre.to_owned()), None)
+                    } else {
+                        (Some(pre.to_owned()), None, None)
+                    }
+                } else if use_blake3
+                    && let Some(w) = precomputed_witnesses.and_then(|m| m.get(&origin_path))
+                    && w.file_len == stat.size
+                {
+                    (None, None, Some(Box::new(w.clone())))
                 } else {
-                    (Some(pre.to_owned()), None)
+                    need_hash.push((out.len(), path));
+                    (None, None, None)
                 }
             } else {
-                need_hash.push((out.len(), path));
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
+                (None, None, None)
+            };
         out.push(RelocatableTrackedFile {
             path: rpath,
             origin_path,
             stat,
             sha256,
             blake3,
+            elf_witness,
         });
     }
 
@@ -6679,6 +6876,137 @@ impl PendingBaseRubyCache {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+struct InspectedSqliteMeta {
+    interp: Option<String>,
+    soname: Option<String>,
+    needed: Vec<String>,
+    rpaths: Vec<String>,
+    runpaths: Vec<String>,
+    static_ver: Option<String>,
+    libsqlite_soname: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+struct SqliteDsoCacheEntry {
+    written_at_sec: i64,
+    canonical_path: String,
+    stat: StatFingerprint,
+    meta: InspectedSqliteMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    witness: Option<SqliteTrackedWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blake3: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub(crate) struct PendingSqliteDsoCache {
+    cache_dirs: Vec<Utf8PathBuf>,
+    canonical_path: String,
+    stat: StatFingerprint,
+    meta: InspectedSqliteMeta,
+    witness: Option<SqliteTrackedWitness>,
+    blake3: Option<String>,
+}
+
+impl PendingSqliteDsoCache {
+    pub(crate) fn write(self) {
+        write_sqlite3_dso_cache(
+            &self.cache_dirs,
+            &self.canonical_path,
+            &self.stat,
+            &self.meta,
+            self.witness.as_ref(),
+            self.blake3.as_deref(),
+        );
+    }
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+fn sqlite3_dso_cache_key(canonical_path: &str, st: &StatFingerprint) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-rails-sqlite3-dso-v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    h.update(canonical_path.as_bytes());
+    h.update(b"\0");
+    h.update(st.dev.to_le_bytes());
+    h.update(st.ino.to_le_bytes());
+    hex::encode(&h.finalize()[..16])
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+fn read_sqlite3_dso_cache(
+    dirs: &[Utf8PathBuf],
+    canonical_path: &Path,
+    cur_stat: &StatFingerprint,
+    need_blake3: bool,
+    now_sec: i64,
+) -> Option<SqliteDsoCacheEntry> {
+    if dirs.is_empty() || cur_stat.ino == 0 || is_stat_racy(cur_stat, now_sec) {
+        return None;
+    }
+    let canon_s = canonical_path.to_string_lossy();
+    let key = sqlite3_dso_cache_key(&canon_s, cur_stat);
+    let entry = read_checked_cache::<SqliteDsoCacheEntry>(dirs, &key)?;
+    if entry.canonical_path != canon_s.as_ref()
+        || entry.stat != *cur_stat
+        || is_stat_racy(cur_stat, entry.written_at_sec)
+        || (need_blake3 && entry.blake3.is_none())
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+fn write_sqlite3_dso_cache(
+    dirs: &[Utf8PathBuf],
+    canonical_path: &str,
+    stat: &StatFingerprint,
+    meta: &InspectedSqliteMeta,
+    witness: Option<&SqliteTrackedWitness>,
+    blake3: Option<&str>,
+) {
+    let written_at_sec = current_unix_secs();
+    if dirs.is_empty() || stat.ino == 0 || is_stat_racy(stat, written_at_sec) {
+        return;
+    }
+    let key = sqlite3_dso_cache_key(canonical_path, stat);
+    let entry = SqliteDsoCacheEntry {
+        written_at_sec,
+        canonical_path: canonical_path.to_owned(),
+        stat: stat.clone(),
+        meta: meta.clone(),
+        witness: witness.cloned(),
+        blake3: blake3.map(str::to_owned),
+    };
+    write_checked_cache(dirs, &key, &entry);
+}
+
 #[cfg_attr(
     not(all(target_os = "linux", target_arch = "x86_64")),
     allow(dead_code)
@@ -7574,11 +7902,12 @@ mod native_ruby_elf {
     /// - `None` small/medium (`<= 256 KiB`, e.g. `psych.so`, `libz.so.1.3`, `encdb`, `transdb`, `libcrypt`, `libgcc_s`): 8 KiB (covers `.dynstr` for `libz`/`psych` in 1 `pread64`, avoiding sequential readahead and saving 7-8 evicted pages each with 0 extra pages on `encdb`/`transdb`/`libcrypt`/`libgcc_s`)
     /// - `None` large (`> 256 KiB`, e.g. `libc`, `libm`, `libgmp`): 1 KiB (covers ehdr + up to 17 phdrs; `.dynstr`/`PT_DYNAMIC` are 32 KiB–2.1 MiB away)
     const ELF_HEAD_BUF_MAX: usize = 16_384;
-    const SQLITE_WITNESS_MAX_SLICE: usize = 4_096;
-    const SQLITE_WITNESS_VERIFY_BUF: usize = 8_192;
-    const SPARSE_COALESCE_SPAN_MAX: usize = 96 * 1024;
+    const SQLITE_WITNESS_MAX_SLICE: usize = SQLITE_TRACKED_WITNESS_MAX_SLICE;
+    const SQLITE_WITNESS_VERIFY_BUF: usize = SQLITE_TRACKED_WITNESS_VERIFY_BUF;
+    const SPARSE_DYNSYM_COALESCE_SPAN_MAX: usize = 48 * 1024;
+    const SPARSE_DYNSTR_COALESCE_BUF: usize = 8_192;
 
-    fn elf_head_cap(file_len: usize, mode: DynsymMode) -> usize {
+    pub(super) fn elf_head_cap(file_len: usize, mode: DynsymMode) -> usize {
         match mode {
             DynsymMode::Full => 8_192,
             DynsymMode::Lookup => {
@@ -7590,7 +7919,12 @@ mod native_ruby_elf {
             }
             DynsymMode::None => {
                 if file_len <= 16_384 {
-                    file_len
+                    // glibc 2.34+ stub DSOs (`libdl.so.2`, `libpthread.so.0` at
+                    // ~14.07 KiB) place ehdr + phdrs + `.dynstr` within page 0
+                    // (<= 2.3 KiB) and `PT_DYNAMIC` (~544 B) in page 2. A 3 KiB
+                    // head + 544 B `PT_DYNAMIC` reads ~3.53 KiB (<= 4 KiB)
+                    // instead of the whole 14.07 KiB file with 0 extra pages.
+                    file_len.min(3_072)
                 } else if file_len <= 256 * 1024 {
                     8_192
                 } else {
@@ -7678,9 +8012,9 @@ mod native_ruby_elf {
         }
 
         /// Open a `DynsymMode::Lookup` DSO and resolve up to 4 dynamic symbols
-        /// during initialization, coalescing `.dynsym` candidates, `.dynstr`
-        /// symbol names, and `DT_*` strings into a single bounded `pread64`
-        /// (e.g. `libruby.so.3.4.9`: 10 -> 4 `pread64`s, 0 extra evicted pages).
+        /// during initialization, using split tight `.dynsym` + page-tight
+        /// `.dynstr` coalescing (e.g. `libruby.so.3.4.9`: `98.21 -> 58.28 KiB`
+        /// `pread64`, `28 -> 20` evicted `mincore` pages).
         pub(super) fn open_lookup_with_4_syms(
             path: &Path,
             read_interp: bool,
@@ -7714,10 +8048,24 @@ mod native_ruby_elf {
             }
             let head_len = file_len.min(elf_head_cap(file_len, mode));
             let file = Arc::new(file);
-            // Size the stack buffer to the actual read tier so 1 KiB / 8 KiB
-            // DSO opens never zero-fill a 16 KiB stack array.
+            // Size the stack buffer to the actual read tier so 1 KiB / 3 KiB /
+            // 8 KiB DSO opens never zero-fill a 16 KiB stack array.
             if head_len <= 1_024 {
                 let mut head_buf = [0u8; 1_024];
+                read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
+                Self::from_open_file_inner(
+                    file,
+                    stat,
+                    file_len,
+                    &head_buf[..head_len],
+                    None,
+                    mode,
+                    read_interp,
+                    None,
+                    prefetch_syms,
+                )
+            } else if head_len <= 4_096 {
+                let mut head_buf = [0u8; 4_096];
                 read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
                 Self::from_open_file_inner(
                     file,
@@ -8097,32 +8445,46 @@ mod native_ruby_elf {
                                     ent_sz,
                                     targets,
                                 );
-                                // Coalesce `.dynsym` candidates + `.dynstr` symbol
-                                // names + `DT_*` strings into ONE non-contiguous
-                                // `pread64` when bounded (`<= 96 KiB` and strictly
-                                // past `head_len` so Linux never ramps sequential
-                                // readahead). On `libruby.so.3.4.9` this collapses
-                                // 7 tiny `pread64`s into 1 with 0 extra evicted pages.
-                                if let Some(first_cand) = raw_cands.first()
+                                // Split tight `.dynsym` + page-tight `.dynstr` coalescing:
+                                // 1) Read ONLY `[first_cand..last_cand+ent_sz)` in ONE
+                                //    non-contiguous `pread64` (`<= 48 KiB`, strictly past
+                                //    `head_len` so Linux never triggers context readahead).
+                                // 2) Coalesce the exact needed `.dynstr` symbol names and
+                                //    tight `DT_*` string window within same/adjacent 4 KiB
+                                //    pages (`page_gap <= 1`, stack buffer `<= 8 KiB`).
+                                // On `libruby.so.3.4.9`, this cuts `pread64` from 98.21 KiB
+                                // to 58.28 KiB (-39.93 KiB / -40.7%) and drops evicted
+                                // `mincore` resident pages from 28 to 20 (-8 pages).
+                                if let (Some(first_cand), Some(last_cand)) =
+                                    (raw_cands.first(), raw_cands.last())
                                     && first_cand.sym_file_off > head_len
-                                    && span_end > first_cand.sym_file_off
-                                    && span_end - first_cand.sym_file_off
-                                        <= SPARSE_COALESCE_SPAN_MAX
+                                    && let Some(dynsym_end) =
+                                        last_cand.sym_file_off.checked_add(ent_sz)
+                                    && dynsym_end <= str_off
+                                    && dynsym_end > first_cand.sym_file_off
+                                    && dynsym_end - first_cand.sym_file_off
+                                        <= SPARSE_DYNSYM_COALESCE_SPAN_MAX
                                 {
-                                    let win_start = first_cand.sym_file_off;
-                                    let win_len = span_end - win_start;
-                                    let win = read_exact_at(&elf.file, win_start as u64, win_len)?;
-                                    if any_str {
-                                        let str_rel = str_off.checked_sub(win_start)?;
-                                        populate_dyn_strings(&mut elf, &win[str_rel..], 0)?;
+                                    let dynsym_start = first_cand.sym_file_off;
+                                    let dynsym_len = dynsym_end - dynsym_start;
+                                    let dynsym_win =
+                                        read_exact_at(&elf.file, dynsym_start as u64, dynsym_len)?;
+
+                                    struct ParsedSymCand {
+                                        slot: usize,
+                                        order: usize,
+                                        st_name: usize,
+                                        need_len: usize,
+                                        sym: Elf64Sym,
                                     }
-                                    let mut out: [Option<Elf64Sym>; 4] = [None, None, None, None];
-                                    let mut best_order = [usize::MAX; 4];
-                                    let str_base = str_off.checked_sub(win_start)?;
-                                    let str_slice = &win[str_base..str_base + str_sz];
+
+                                    let mut parsed_cands: Vec<ParsedSymCand> =
+                                        Vec::with_capacity(raw_cands.len());
+                                    let mut dynstr_ranges: Vec<(usize, usize)> =
+                                        Vec::with_capacity(raw_cands.len() + 1);
                                     for rc in &raw_cands {
-                                        let rel = rc.sym_file_off - win_start;
-                                        let Some(sym_buf) = win.get(rel..rel + 24) else {
+                                        let rel = rc.sym_file_off - dynsym_start;
+                                        let Some(sym_buf) = dynsym_win.get(rel..rel + 24) else {
                                             continue;
                                         };
                                         if let (
@@ -8139,25 +8501,164 @@ mod native_ruby_elf {
                                         ) {
                                             let st_info = sym_buf[4];
                                             let bind = st_info >> 4;
-                                            let target = targets[rc.slot];
                                             if st_shndx != 0
                                                 && (bind == STB_GLOBAL || bind == STB_WEAK)
-                                                && st_name
-                                                    .checked_add(rc.need_len)
-                                                    .is_some_and(|e| e <= str_slice.len())
-                                                && &str_slice[st_name..st_name + target.len()]
-                                                    == target.as_bytes()
-                                                && str_slice[st_name + target.len()] == 0
-                                                && rc.order < best_order[rc.slot]
+                                                && let Some(name_end_rel) =
+                                                    st_name.checked_add(rc.need_len)
+                                                && name_end_rel <= str_sz
+                                                && let (Some(f_start), Some(f_end)) = (
+                                                    str_off.checked_add(st_name),
+                                                    str_off.checked_add(name_end_rel),
+                                                )
                                             {
-                                                best_order[rc.slot] = rc.order;
-                                                out[rc.slot] = Some(Elf64Sym {
-                                                    st_value,
-                                                    st_size,
-                                                    st_info,
+                                                parsed_cands.push(ParsedSymCand {
+                                                    slot: rc.slot,
+                                                    order: rc.order,
+                                                    st_name,
+                                                    need_len: rc.need_len,
+                                                    sym: Elf64Sym {
+                                                        st_value,
+                                                        st_size,
+                                                        st_info,
+                                                    },
                                                 });
+                                                dynstr_ranges.push((f_start, f_end));
                                             }
                                         }
+                                    }
+
+                                    let dt_win = if any_str {
+                                        let min_off = soname_off
+                                            .into_iter()
+                                            .chain(needed_offs.iter().copied())
+                                            .chain(rpath_offs.iter().copied())
+                                            .chain(runpath_offs.iter().copied())
+                                            .min()
+                                            .unwrap_or(0);
+                                        let max_off = soname_off
+                                            .into_iter()
+                                            .chain(needed_offs.iter().copied())
+                                            .chain(rpath_offs.iter().copied())
+                                            .chain(runpath_offs.iter().copied())
+                                            .max()
+                                            .unwrap_or(0);
+                                        let tail_pad =
+                                            if rpath_offs.is_empty() && runpath_offs.is_empty() {
+                                                512
+                                            } else {
+                                                4096
+                                            };
+                                        let max_bound = if str_sz > max_off {
+                                            str_sz
+                                        } else {
+                                            max_off.checked_add(tail_pad)?
+                                        };
+                                        let win_end_rel =
+                                            max_off.checked_add(tail_pad)?.min(max_bound);
+                                        let f_start = str_off.checked_add(min_off)?;
+                                        let f_len = win_end_rel
+                                            .checked_sub(min_off)?
+                                            .min(file_len.saturating_sub(f_start));
+                                        if f_len > 4 * 1024 * 1024 {
+                                            return None;
+                                        }
+                                        let f_end = f_start.checked_add(f_len)?;
+                                        if f_len > 0 {
+                                            dynstr_ranges.push((f_start, f_end));
+                                        }
+                                        Some((min_off, f_start, f_end))
+                                    } else {
+                                        None
+                                    };
+
+                                    dynstr_ranges.sort_unstable();
+                                    let mut out: [Option<Elf64Sym>; 4] = [None, None, None, None];
+                                    let mut best_order = [usize::MAX; 4];
+                                    let mut dt_populated = dt_win.is_none();
+                                    let mut dynstr_stack = [0u8; SPARSE_DYNSTR_COALESCE_BUF];
+
+                                    let mut r_idx = 0usize;
+                                    while r_idx < dynstr_ranges.len() {
+                                        let batch_start = dynstr_ranges[r_idx].0;
+                                        let mut batch_end = dynstr_ranges[r_idx].1;
+                                        let mut r_next = r_idx + 1;
+                                        while r_next < dynstr_ranges.len() {
+                                            let (ns, ne) = dynstr_ranges[r_next];
+                                            let merged_end = batch_end.max(ne);
+                                            let page_gap = ((merged_end - 1) >> 12)
+                                                .saturating_sub(batch_start >> 12);
+                                            if ns >= batch_start
+                                                && merged_end > batch_start
+                                                && page_gap <= 1
+                                                && merged_end - batch_start
+                                                    <= SPARSE_DYNSTR_COALESCE_BUF
+                                            {
+                                                batch_end = merged_end;
+                                                r_next += 1;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        let batch_len = batch_end - batch_start;
+                                        let batch_owned;
+                                        let batch_slice: &[u8] = if batch_end <= head_len {
+                                            &head[batch_start..batch_end]
+                                        } else if batch_start >= head_len
+                                            && batch_len <= dynstr_stack.len()
+                                        {
+                                            read_exact_at_buf(
+                                                &elf.file,
+                                                batch_start as u64,
+                                                &mut dynstr_stack[..batch_len],
+                                            )?;
+                                            &dynstr_stack[..batch_len]
+                                        } else {
+                                            batch_owned = read_range_from_head_or_file(
+                                                &elf.file,
+                                                head,
+                                                batch_start,
+                                                batch_len,
+                                            )?;
+                                            &batch_owned
+                                        };
+
+                                        if !dt_populated
+                                            && let Some((dt_min_off, dt_f_start, dt_f_end)) = dt_win
+                                            && dt_f_start >= batch_start
+                                            && dt_f_end <= batch_end
+                                        {
+                                            let rel_s = dt_f_start - batch_start;
+                                            let rel_e = dt_f_end - batch_start;
+                                            populate_dyn_strings(
+                                                &mut elf,
+                                                &batch_slice[rel_s..rel_e],
+                                                dt_min_off,
+                                            )?;
+                                            dt_populated = true;
+                                        }
+
+                                        for pc in &parsed_cands {
+                                            let f_start = str_off + pc.st_name;
+                                            let f_end = f_start + pc.need_len;
+                                            if f_start >= batch_start && f_end <= batch_end {
+                                                let rel = f_start - batch_start;
+                                                let target = targets[pc.slot];
+                                                if &batch_slice[rel..rel + target.len()]
+                                                    == target.as_bytes()
+                                                    && batch_slice[rel + target.len()] == 0
+                                                    && pc.order < best_order[pc.slot]
+                                                {
+                                                    best_order[pc.slot] = pc.order;
+                                                    out[pc.slot] = Some(pc.sym);
+                                                }
+                                            }
+                                        }
+
+                                        r_idx = r_next;
+                                    }
+
+                                    if !dt_populated {
+                                        read_tight_dyn_strings(&mut elf, str_off)?;
                                     }
                                     prefetched_syms = Some(out);
                                     coalesced_done = true;
@@ -10857,6 +11358,8 @@ mod native_ruby_elf {
     pub(super) struct InspectedSqliteSo {
         pub(super) stat: StatFingerprint,
         pub(super) blake3: Option<String>,
+        pub(super) witness: Option<SqliteTrackedWitness>,
+        pub(super) from_xdg_cache: bool,
         pub(super) interp: Option<String>,
         pub(super) soname: Option<String>,
         pub(super) needed: Vec<String>,
@@ -10864,6 +11367,20 @@ mod native_ruby_elf {
         pub(super) runpaths: Vec<String>,
         pub(super) static_ver: Option<String>,
         pub(super) libsqlite_soname: Option<String>,
+    }
+
+    impl InspectedSqliteSo {
+        fn to_meta(&self) -> InspectedSqliteMeta {
+            InspectedSqliteMeta {
+                interp: self.interp.clone(),
+                soname: self.soname.clone(),
+                needed: self.needed.clone(),
+                rpaths: self.rpaths.clone(),
+                runpaths: self.runpaths.clone(),
+                static_ver: self.static_ver.clone(),
+                libsqlite_soname: self.libsqlite_soname.clone(),
+            }
+        }
     }
 
     #[cfg(test)]
@@ -10941,34 +11458,25 @@ mod native_ruby_elf {
         }
     }
 
-    #[derive(Clone)]
-    struct InspectedSqliteMeta {
-        interp: Option<String>,
-        soname: Option<String>,
-        needed: Vec<String>,
-        rpaths: Vec<String>,
-        runpaths: Vec<String>,
-        static_ver: Option<String>,
-        libsqlite_soname: Option<String>,
-    }
-
-    impl InspectedSqliteMeta {
-        fn into_inspected(
-            self,
-            stat: StatFingerprint,
-            blake3: Option<String>,
-        ) -> InspectedSqliteSo {
-            InspectedSqliteSo {
-                stat,
-                blake3,
-                interp: self.interp,
-                soname: self.soname,
-                needed: self.needed,
-                rpaths: self.rpaths,
-                runpaths: self.runpaths,
-                static_ver: self.static_ver,
-                libsqlite_soname: self.libsqlite_soname,
-            }
+    fn meta_into_inspected(
+        meta: InspectedSqliteMeta,
+        stat: StatFingerprint,
+        blake3: Option<String>,
+        witness: Option<SqliteTrackedWitness>,
+        from_xdg_cache: bool,
+    ) -> InspectedSqliteSo {
+        InspectedSqliteSo {
+            stat,
+            blake3,
+            witness,
+            from_xdg_cache,
+            interp: meta.interp,
+            soname: meta.soname,
+            needed: meta.needed,
+            rpaths: meta.rpaths,
+            runpaths: meta.runpaths,
+            static_ver: meta.static_ver,
+            libsqlite_soname: meta.libsqlite_soname,
         }
     }
 
@@ -10982,8 +11490,10 @@ mod native_ruby_elf {
 
     struct SqliteExactWitness {
         file_len: usize,
-        head_bytes: Vec<u8>,
+        head_len: usize,
+        head_blake3: String,
         extra_slices: Vec<(u64, Vec<u8>)>,
+        tracked: SqliteTrackedWitness,
         meta: InspectedSqliteMeta,
     }
 
@@ -11188,11 +11698,37 @@ mod native_ruby_elf {
             .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
+    #[cfg(test)]
+    pub(super) fn sqlite_so_xdg_hit_count(path: &Path) -> usize {
+        sqlite_so_xdg_hit_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn sqlite_so_xdg_hit_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    fn record_sqlite_so_xdg_hit(path: &Path) {
+        *sqlite_so_xdg_hit_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(path.to_path_buf())
+            .or_insert(0) += 1;
+    }
+
     fn verify_sqlite_exact_witness(
         file: &std::fs::File,
         file_len: usize,
-        head: &[u8],
-    ) -> Option<InspectedSqliteMeta> {
+        head_len: usize,
+        head_blake3: &str,
+    ) -> Option<(InspectedSqliteMeta, SqliteTrackedWitness)> {
         if !SQLITE_WITNESS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
@@ -11201,7 +11737,9 @@ mod native_ruby_elf {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             list.iter()
-                .filter(|w| w.file_len == file_len && w.head_bytes.as_slice() == head)
+                .filter(|w| {
+                    w.file_len == file_len && w.head_len == head_len && w.head_blake3 == head_blake3
+                })
                 .cloned()
                 .collect()
         };
@@ -11252,39 +11790,86 @@ mod native_ruby_elf {
                 }
                 i = j;
             }
-            return Some(w.meta.clone());
+            return Some((w.meta.clone(), w.tracked.clone()));
         }
         None
     }
 
     fn store_sqlite_exact_witness(
         file_len: usize,
-        head: &[u8],
+        head_len: usize,
+        head_blake3: String,
         mut extra_slices: Vec<(u64, Vec<u8>)>,
         meta: InspectedSqliteMeta,
-    ) {
+    ) -> SqliteTrackedWitness {
         extra_slices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())));
         extra_slices.dedup();
+        let tracked = SqliteTrackedWitness {
+            file_len: file_len as u64,
+            head_len,
+            head_blake3: head_blake3.clone(),
+            extra_slices: extra_slices
+                .iter()
+                .map(|(off, bytes)| (*off, hex::encode(bytes)))
+                .collect(),
+        };
         let mut list = sqlite_exact_witness_list()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if list.iter().any(|w| {
             w.file_len == file_len
-                && w.head_bytes.as_slice() == head
+                && w.head_len == head_len
+                && w.head_blake3 == head_blake3
                 && w.extra_slices == extra_slices
         }) {
-            return;
+            return tracked;
         }
         if list.len() >= 8 {
             list.remove(0);
         }
         list.push(Arc::new(SqliteExactWitness {
             file_len,
-            head_bytes: head.to_vec(),
+            head_len,
+            head_blake3,
             extra_slices,
+            tracked: tracked.clone(),
             meta,
         }));
         SQLITE_WITNESS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+        tracked
+    }
+
+    fn store_sqlite_exact_witness_from_tracked(
+        tracked: &SqliteTrackedWitness,
+        meta: &InspectedSqliteMeta,
+    ) {
+        let Ok(file_len) = usize::try_from(tracked.file_len) else {
+            return;
+        };
+        if tracked.head_len < 64
+            || tracked.head_len > SQLITE_WITNESS_VERIFY_BUF
+            || tracked.head_blake3.len() != 64
+            || tracked.extra_slices.len() > SQLITE_TRACKED_WITNESS_MAX_SLICES
+        {
+            return;
+        }
+        let mut extra_slices: Vec<(u64, Vec<u8>)> = Vec::with_capacity(tracked.extra_slices.len());
+        for (off, hex_str) in &tracked.extra_slices {
+            let Ok(bytes) = hex::decode(hex_str) else {
+                return;
+            };
+            if bytes.is_empty() || bytes.len() > SQLITE_WITNESS_MAX_SLICE {
+                return;
+            }
+            extra_slices.push((*off, bytes));
+        }
+        let _ = store_sqlite_exact_witness(
+            file_len,
+            tracked.head_len,
+            tracked.head_blake3.clone(),
+            extra_slices,
+            meta.clone(),
+        );
     }
 
     fn inspect_sqlite_native_so_uncached(
@@ -11326,7 +11911,7 @@ mod native_ruby_elf {
                 {
                     #[cfg(test)]
                     record_sqlite_so_blake3_reuse(so_canon);
-                    return Ok(meta.into_inspected(stat, Some(b3)));
+                    return Ok(meta_into_inspected(meta, stat, Some(b3), None, false));
                 }
 
                 // Cross-inode concurrent singleflight keyed on full 256-bit
@@ -11366,7 +11951,7 @@ mod native_ruby_elf {
                         {
                             #[cfg(test)]
                             record_sqlite_so_blake3_reuse(so_canon);
-                            return Ok(meta.into_inspected(stat, Some(b3)));
+                            return Ok(meta_into_inspected(meta, stat, Some(b3), None, false));
                         }
                         None
                     } else {
@@ -11421,7 +12006,7 @@ mod native_ruby_elf {
                 if let Some(g) = b3_flight_guard {
                     g.finish();
                 }
-                return Ok(meta.into_inspected(stat, Some(b3)));
+                return Ok(meta_into_inspected(meta, stat, Some(b3), None, false));
             }
             // Fall through to targeted `Elf64File` only when the file exceeded
             // `SQLITE_INMEM_MAX_BYTES`; otherwise fail closed immediately.
@@ -11469,23 +12054,32 @@ mod native_ruby_elf {
             let b3 = digest.clone();
             #[cfg(test)]
             record_sqlite_so_blake3_reuse(so_canon);
-            return Ok(meta.into_inspected(stat, Some(b3)));
+            return Ok(meta_into_inspected(meta, stat, Some(b3), None, false));
         }
 
         let mut head_buf = [0u8; 8_192];
         let head_len = file_len.min(head_buf.len());
         read_exact_at_buf(&file, 0, &mut head_buf[..head_len]).ok_or("sqlite_so_elf_parse")?;
         let head = &head_buf[..head_len];
+        let head_blake3 = vci_core::blake3_hex(head);
 
         // Cryptographically fail-closed cross-inode witness path: verifies
-        // byte-for-byte EVERY slice (`[0..head_len)` plus `PT_DYNAMIC` and
-        // static version slices) that the deterministic ELF parser + FFI
-        // scanner + x86-64 disassembler inspected. Any single-bit mismatch
-        // falls through seamlessly to full parsing on the already-open file.
-        if let Some(meta) = verify_sqlite_exact_witness(&file, file_len, head) {
+        // byte-for-byte EVERY slice (`[0..head_len)` via 256-bit BLAKE3 plus
+        // `PT_DYNAMIC` and static version slices) that the deterministic ELF
+        // parser + FFI scanner + x86-64 disassembler inspected. Any single-bit
+        // mismatch falls through seamlessly to full parsing on the already-open file.
+        if let Some((meta, tracked_witness)) =
+            verify_sqlite_exact_witness(&file, file_len, head_len, &head_blake3)
+        {
             #[cfg(test)]
             record_sqlite_so_witness_hit(so_canon);
-            return Ok(meta.into_inspected(stat, None));
+            return Ok(meta_into_inspected(
+                meta,
+                stat,
+                None,
+                Some(tracked_witness),
+                false,
+            ));
         }
 
         // Concurrent cross-inode singleflight keyed on `(file_len, BLAKE3(head))`:
@@ -11495,7 +12089,7 @@ mod native_ruby_elf {
         // fail-closed verify EVERY recorded witness slice against their OWN
         // open fd. Differing same-size binaries with an identical 8 KiB head
         // miss witness verification and fall through to independent ELF parse.
-        let head_key: SqliteContentFlightKey = (file_len, vci_core::blake3_hex(head));
+        let head_key: SqliteContentFlightKey = (file_len, head_blake3.clone());
         let content_flight_guard = {
             let (slot, is_owner) = {
                 let mut map = sqlite_content_flight_map()
@@ -11522,10 +12116,18 @@ mod native_ruby_elf {
                     st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
                 drop(st);
-                if let Some(meta) = verify_sqlite_exact_witness(&file, file_len, head) {
+                if let Some((meta, tracked_witness)) =
+                    verify_sqlite_exact_witness(&file, file_len, head_len, &head_blake3)
+                {
                     #[cfg(test)]
                     record_sqlite_so_witness_hit(so_canon);
-                    return Ok(meta.into_inspected(stat, None));
+                    return Ok(meta_into_inspected(
+                        meta,
+                        stat,
+                        None,
+                        Some(tracked_witness),
+                        false,
+                    ));
                 }
                 None
             } else {
@@ -11585,13 +12187,27 @@ mod native_ruby_elf {
             static_ver,
             libsqlite_soname,
         };
-        if witness.eligible {
-            store_sqlite_exact_witness(file_len, head, witness.slices, meta.clone());
-        }
+        let tracked_witness = if witness.eligible {
+            Some(store_sqlite_exact_witness(
+                file_len,
+                head_len,
+                head_blake3,
+                witness.slices,
+                meta.clone(),
+            ))
+        } else {
+            None
+        };
         if let Some(g) = content_flight_guard {
             g.finish();
         }
-        Ok(meta.into_inspected(so_elf.stat, None))
+        Ok(meta_into_inspected(
+            meta,
+            so_elf.stat,
+            None,
+            tracked_witness,
+            false,
+        ))
     }
 
     /// Inspect `sqlite3_native.so` via a fail-closed in-process singleflight
@@ -11610,11 +12226,12 @@ mod native_ruby_elf {
         inspect_sqlite_native_so_at(so_canon, known_stat, need_blake3, current_unix_secs())
     }
 
-    pub(super) fn inspect_sqlite_native_so_open(
+    pub(super) fn inspect_sqlite_native_so_open_cached(
         so_canon: &Path,
         known_stat: Option<&StatFingerprint>,
         preopened: Option<(std::fs::File, StatFingerprint)>,
         need_blake3: bool,
+        existing_xdg_dirs: &[Utf8PathBuf],
     ) -> Result<InspectedSqliteSo, &'static str> {
         inspect_sqlite_native_so_at_inner(
             so_canon,
@@ -11622,6 +12239,7 @@ mod native_ruby_elf {
             preopened,
             need_blake3,
             current_unix_secs(),
+            existing_xdg_dirs,
         )
     }
 
@@ -11632,7 +12250,25 @@ mod native_ruby_elf {
         need_blake3: bool,
         now_sec: i64,
     ) -> Result<InspectedSqliteSo, &'static str> {
-        inspect_sqlite_native_so_at_inner(so_canon, known_stat, None, need_blake3, now_sec)
+        inspect_sqlite_native_so_at_inner(so_canon, known_stat, None, need_blake3, now_sec, &[])
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspect_sqlite_native_so_at_with_xdg(
+        so_canon: &Path,
+        known_stat: Option<&StatFingerprint>,
+        need_blake3: bool,
+        now_sec: i64,
+        existing_xdg_dirs: &[Utf8PathBuf],
+    ) -> Result<InspectedSqliteSo, &'static str> {
+        inspect_sqlite_native_so_at_inner(
+            so_canon,
+            known_stat,
+            None,
+            need_blake3,
+            now_sec,
+            existing_xdg_dirs,
+        )
     }
 
     fn inspect_sqlite_native_so_at_inner(
@@ -11641,6 +12277,7 @@ mod native_ruby_elf {
         preopened: Option<(std::fs::File, StatFingerprint)>,
         need_blake3: bool,
         now_sec: i64,
+        existing_xdg_dirs: &[Utf8PathBuf],
     ) -> Result<InspectedSqliteSo, &'static str> {
         let cur_stat = preopened
             .as_ref()
@@ -11735,6 +12372,31 @@ mod native_ruby_elf {
         }
 
         let guard = SqliteElfGuard { slot, done: false };
+        if !existing_xdg_dirs.is_empty()
+            && let Some(cached) =
+                read_sqlite3_dso_cache(existing_xdg_dirs, so_canon, &key_stat, need_blake3, now_sec)
+        {
+            if let Some(ref tracked_w) = cached.witness {
+                store_sqlite_exact_witness_from_tracked(tracked_w, &cached.meta);
+            }
+            if let Some(ref b3) = cached.blake3 {
+                insert_inproc_inode_blake3(&key_stat, b3);
+                let mut m = sqlite_elf_by_blake3_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if m.len() >= 64 && !m.contains_key(b3) {
+                    m.clear();
+                }
+                m.insert(b3.clone(), cached.meta.clone());
+                SQLITE_BLAKE3_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+            }
+            #[cfg(test)]
+            record_sqlite_so_xdg_hit(so_canon);
+            let res =
+                meta_into_inspected(cached.meta, key_stat, cached.blake3, cached.witness, true);
+            guard.complete_ok(res.clone());
+            return Ok(res);
+        }
         match inspect_sqlite_native_so_uncached(so_canon, need_blake3, preopened) {
             Ok(res) => {
                 if res.stat == key_stat && !is_stat_racy(&res.stat, now_sec) {
@@ -11775,6 +12437,7 @@ mod native_ruby_elf {
         hint_api_ver: &'a str,
         hint_minor_ver: &'a str,
         spec_inputs: Option<(&'a StaticGemfile, &'a ParsedLockfile)>,
+        existing_sqlite_cache_dirs: &'a [Utf8PathBuf],
     }
 
     struct SpeculativeSqliteResult {
@@ -11806,6 +12469,7 @@ mod native_ruby_elf {
         env: &ChildEnv,
         hint_api_ver: &str,
         hint_minor_ver: &str,
+        existing_sqlite_cache_dirs: &[Utf8PathBuf],
     ) -> Option<SpecSqliteOutcome> {
         const HINT_ARCH: &str = "x86_64-linux";
         let located =
@@ -11834,8 +12498,14 @@ mod native_ruby_elf {
             &mut canon_cache,
         )?;
         let known_stat = canon_cache.cached_stat(&so_canon);
-        let so_elf =
-            inspect_sqlite_native_so_open(&so_canon, known_stat.as_ref(), preopened, false).ok()?;
+        let so_elf = inspect_sqlite_native_so_open_cached(
+            &so_canon,
+            known_stat.as_ref(),
+            preopened,
+            false,
+            existing_sqlite_cache_dirs,
+        )
+        .ok()?;
         let canon_dirs = canon_cache.export_dir_mappings();
         Some((
             SpeculativeSqliteResult {
@@ -11932,6 +12602,7 @@ mod native_ruby_elf {
                 args.env,
                 args.hint_api_ver,
                 args.hint_minor_ver,
+                args.existing_sqlite_cache_dirs,
             )
             .map(|(res, stats)| {
                 precomputed_stats.extend(stats);
@@ -12225,6 +12896,21 @@ mod native_ruby_elf {
             fallback!("ld_cache_stat");
         };
 
+        let sqlite_cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
+        let (sqlite_cache_dirs, existing_sqlite_cache_dirs) =
+            if sqlite_autoreq && !sqlite_cache_disabled {
+                sibling_rails_cache_dirs_with_existing(
+                    light_cache_dirs,
+                    light_cache_parent_exists,
+                    input.project_dir,
+                    input.raw_project_dir,
+                    input.env,
+                    RAILS_SQLITE3_DSO_CACHE_BUCKET,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
         let spec_args = if (sqlite_autoreq || spec_inputs.is_some())
             && bundle_cfg.path.is_some()
             && let Some((hint_api_ver, hint_minor_ver)) = ruby_version_hint
@@ -12241,6 +12927,7 @@ mod native_ruby_elf {
                 hint_api_ver,
                 hint_minor_ver,
                 spec_inputs,
+                existing_sqlite_cache_dirs: &existing_sqlite_cache_dirs,
             })
         } else {
             None
@@ -12263,7 +12950,9 @@ mod native_ruby_elf {
 
         let mut precomputed_sha256s = base_resolved.base_ext_sha256s.clone();
         let mut precomputed_blake3s: BTreeMap<String, String> = BTreeMap::new();
+        let mut precomputed_elf_witnesses: BTreeMap<String, SqliteTrackedWitness> = BTreeMap::new();
         let mut precomputed_stats = base_resolved.base_ext_stats.clone();
+        let mut pending_sqlite_cache: Option<Box<PendingSqliteDsoCache>> = None;
 
         // Fail-closed check: only consume speculative work when actual base
         // Ruby api_version, minor_ver, and arch match the hint verbatim.
@@ -12333,11 +13022,12 @@ mod native_ruby_elf {
                     fallback!("sqlite_so_missing");
                 };
                 let known_stat = canon_cache.cached_stat(&so_canon);
-                let so_elf = match inspect_sqlite_native_so_open(
+                let so_elf = match inspect_sqlite_native_so_open_cached(
                     &so_canon,
                     known_stat.as_ref(),
                     preopened,
                     false,
+                    &existing_sqlite_cache_dirs,
                 ) {
                     Ok(e) => e,
                     Err(_reason) => fallback!(_reason),
@@ -12402,8 +13092,8 @@ mod native_ruby_elf {
                     fallback!("libsqlite3_ver_decode");
                 };
                 v
-            } else if let Some(v) = so_elf.static_ver {
-                v
+            } else if let Some(ref v) = so_elf.static_ver {
+                v.clone()
             } else {
                 fallback!("sqlite_static_ver_decode");
             };
@@ -12412,8 +13102,26 @@ mod native_ruby_elf {
             }
 
             let canon_s = so_canon.to_string_lossy().into_owned();
+            let now_sec_sqlite = current_unix_secs();
+            if !so_elf.from_xdg_cache
+                && !sqlite_cache_dirs.is_empty()
+                && so_elf.stat.ino != 0
+                && !is_stat_racy(&so_elf.stat, now_sec_sqlite)
+            {
+                pending_sqlite_cache = Some(Box::new(PendingSqliteDsoCache {
+                    cache_dirs: sqlite_cache_dirs,
+                    canonical_path: canon_s.clone(),
+                    stat: so_elf.stat.clone(),
+                    meta: so_elf.to_meta(),
+                    witness: so_elf.witness.clone(),
+                    blake3: so_elf.blake3.clone(),
+                }));
+            }
             if let Some(ref b3) = so_elf.blake3 {
                 precomputed_blake3s.insert(canon_s.clone(), b3.clone());
+            }
+            if let Some(ref w) = so_elf.witness {
+                precomputed_elf_witnesses.insert(canon_s.clone(), w.clone());
             }
             precomputed_stats.insert(canon_s, so_elf.stat.clone());
             extra_ext_paths.push(so_canon.clone());
@@ -12422,6 +13130,9 @@ mod native_ruby_elf {
                 let raw_s = so_raw.to_string_lossy().into_owned();
                 if let Some(b3) = so_elf.blake3 {
                     precomputed_blake3s.insert(raw_s.clone(), b3);
+                }
+                if let Some(w) = so_elf.witness {
+                    precomputed_elf_witnesses.insert(raw_s.clone(), w);
                 }
                 precomputed_stats.insert(raw_s, so_elf.stat);
                 extra_ext_paths.push(so_raw);
@@ -12551,10 +13262,12 @@ mod native_ruby_elf {
                 ext_files,
                 precomputed_sha256s,
                 precomputed_blake3s,
+                precomputed_elf_witnesses,
                 precomputed_stats,
                 ext_files_canonical,
                 extra_canonical_dirs,
                 speculative_bundle: matched_bundle_work,
+                pending_sqlite_cache,
             },
             pending_base_cache,
         ))
@@ -13855,10 +14568,12 @@ BUNDLED WITH
             ext_files: vec![ext_sys.to_string(), so_a.to_string()],
             precomputed_sha256s: BTreeMap::new(),
             precomputed_blake3s: BTreeMap::new(),
+            precomputed_elf_witnesses: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
             ext_files_canonical: false,
             extra_canonical_dirs: Vec::new(),
             speculative_bundle: None,
+            pending_sqlite_cache: None,
         };
 
         let gemfile_a = clone_a.join("Gemfile");
@@ -14085,10 +14800,12 @@ BUNDLED WITH
             ext_files: vec![ext_sys.to_string(), so_a.to_string()],
             precomputed_sha256s: BTreeMap::new(),
             precomputed_blake3s: BTreeMap::new(),
+            precomputed_elf_witnesses: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
             ext_files_canonical: false,
             extra_canonical_dirs: Vec::new(),
             speculative_bundle: None,
+            pending_sqlite_cache: None,
         };
 
         let gemfile_a = clone_a.join("Gemfile");
@@ -18159,6 +18876,486 @@ end
                 .unwrap()
                 .expect("file created via symlinked intermediate dir must never be missed");
             assert_eq!(got_sym.as_slice(), b"---\nBUNDLE_FROZEN: \"true\"\n");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn sqlite3_dso_xdg_cache_and_relocatable_elf_witness_fail_closed() {
+        use native_ruby_elf::{
+            inspect_sqlite_native_so_at_with_xdg, sqlite_so_elf_parse_count,
+            sqlite_so_witness_hit_count, sqlite_so_xdg_hit_count,
+        };
+
+        // Synthetic sqlite3_native.so with unique length (0x6400) so no prior
+        // test witness shares `(file_len, head_blake3)`.
+        let build_so = |ver_bytes: &[u8], needed_lib: &str| -> (Vec<u8>, usize, usize) {
+            let total_len = 0x6400usize;
+            let mut img = vec![0u8; total_len];
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2;
+            img[5] = 1;
+            img[6] = 1;
+            img[16..18].copy_from_slice(&3u16.to_le_bytes());
+            img[18..20].copy_from_slice(&62u16.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[32..40].copy_from_slice(&64u64.to_le_bytes());
+            img[54..56].copy_from_slice(&56u16.to_le_bytes());
+            img[56..58].copy_from_slice(&2u16.to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+
+            let p0 = 64;
+            img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+            img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes());
+            img[p0 + 32..p0 + 40].copy_from_slice(&(total_len as u64).to_le_bytes());
+            img[p0 + 40..p0 + 48].copy_from_slice(&(total_len as u64).to_le_bytes());
+
+            let dyn_off = 0x3000usize;
+            let p1 = 64 + 56;
+            img[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+            img[p1 + 8..p1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+            img[p1 + 16..p1 + 24].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+            img[p1 + 32..p1 + 40].copy_from_slice(&0x100u64.to_le_bytes());
+
+            let gh_off = 0x200usize;
+            let sym_off = 0x240usize;
+            let str_off = 0x280usize;
+
+            let mut dynstr = vec![0u8];
+            let init_name_off = dynstr.len() as u32;
+            dynstr.extend_from_slice(b"Init_sqlite3_native\0");
+            let needed_name_off = dynstr.len() as u32;
+            dynstr.extend_from_slice(needed_lib.as_bytes());
+            dynstr.push(0);
+            img[str_off..str_off + dynstr.len()].copy_from_slice(&dynstr);
+
+            let mut h: u32 = 5381;
+            for &b in b"Init_sqlite3_native" {
+                h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+            }
+            img[gh_off..gh_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 4..gh_off + 8].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 8..gh_off + 12].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 12..gh_off + 16].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 16..gh_off + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+            img[gh_off + 24..gh_off + 28].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 28..gh_off + 32].copy_from_slice(&(h | 1).to_le_bytes());
+
+            let init_vaddr = 0x4000usize;
+            let s1 = sym_off + 24;
+            img[s1..s1 + 4].copy_from_slice(&init_name_off.to_le_bytes());
+            img[s1 + 4] = (1 << 4) | 2;
+            img[s1 + 6..s1 + 8].copy_from_slice(&1u16.to_le_bytes());
+            img[s1 + 8..s1 + 16].copy_from_slice(&(init_vaddr as u64).to_le_bytes());
+            img[s1 + 16..s1 + 24].copy_from_slice(&64u64.to_le_bytes());
+
+            let entries: [(u64, u64); 7] = [
+                (1, u64::from(needed_name_off)),
+                (5, str_off as u64),
+                (10, dynstr.len() as u64),
+                (6, sym_off as u64),
+                (11, 24),
+                (0x6ffffef5, gh_off as u64),
+                (0, 0),
+            ];
+            for (idx, (tag, val)) in entries.iter().enumerate() {
+                let o = dyn_off + idx * 16;
+                img[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+                img[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+            }
+
+            let const_vaddr = 0x5000usize;
+            let ver_vaddr = 0x5040usize;
+            let libver_vaddr = 0x4800usize;
+            let const_bytes = b"SQLITE_LOADED_VERSION\0";
+            img[const_vaddr..const_vaddr + const_bytes.len()].copy_from_slice(const_bytes);
+            img[ver_vaddr..ver_vaddr + ver_bytes.len()].copy_from_slice(ver_bytes);
+            img[ver_vaddr + ver_bytes.len()] = 0;
+
+            // `sqlite3_libversion` at `libver_vaddr`: `lea rax, [rip + disp]; ret`
+            let ver_disp = (ver_vaddr as i64 - (libver_vaddr as i64 + 7)) as i32;
+            img[libver_vaddr..libver_vaddr + 3].copy_from_slice(&[0x48, 0x8d, 0x05]);
+            img[libver_vaddr + 3..libver_vaddr + 7].copy_from_slice(&ver_disp.to_le_bytes());
+            img[libver_vaddr + 7] = 0xc3;
+
+            let call_rel = (libver_vaddr as i64 - (init_vaddr as i64 + 5)) as i32;
+            img[init_vaddr] = 0xe8;
+            img[init_vaddr + 1..init_vaddr + 5].copy_from_slice(&call_rel.to_le_bytes());
+            img[init_vaddr + 5..init_vaddr + 8].copy_from_slice(b"\x48\x89\xc7");
+            img[init_vaddr + 8] = 0xe8;
+            img[init_vaddr + 13..init_vaddr + 16].copy_from_slice(b"\x48\x89\xc2");
+            let disp_const = (const_vaddr as i64 - (init_vaddr as i64 + 23)) as i32;
+            img[init_vaddr + 16..init_vaddr + 19].copy_from_slice(&[0x48, 0x8d, 0x35]);
+            img[init_vaddr + 19..init_vaddr + 23].copy_from_slice(&disp_const.to_le_bytes());
+
+            (img, ver_vaddr, dyn_off)
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let clone_a = root.join("clone_a");
+        let clone_b = root.join("clone_b");
+        let xdg_dir = root.join("xdg_sqlite_dso");
+        std::fs::create_dir_all(&clone_a).unwrap();
+        std::fs::create_dir_all(&clone_b).unwrap();
+        std::fs::create_dir_all(&xdg_dir).unwrap();
+
+        let (bytes, ver_off, dyn_off) = build_so(b"3.53.2", "libc.so.6");
+        let so_a = clone_a.join("sqlite3_native.so");
+        let so_b = clone_b.join("sqlite3_native.so");
+        std::fs::write(&so_a, &bytes).unwrap();
+        std::fs::write(&so_b, &bytes).unwrap();
+        let st_a = stat_fingerprint(so_a.as_std_path()).unwrap();
+        let st_b = stat_fingerprint(so_b.as_std_path()).unwrap();
+        assert_ne!(st_a.ino, st_b.ino);
+
+        // 1) Parse inode A on cold XDG -> produces `SqliteTrackedWitness` and `!from_xdg_cache`.
+        let non_racy = st_a.ctime_sec.max(st_b.ctime_sec) + 10;
+        let parsed = inspect_sqlite_native_so_at_with_xdg(
+            so_a.as_std_path(),
+            Some(&st_a),
+            false,
+            non_racy,
+            &[],
+        )
+        .expect("parse sqlite3_native.so");
+        assert!(!parsed.from_xdg_cache);
+        assert_eq!(parsed.static_ver.as_deref(), Some("3.53.2"));
+        let witness = parsed.witness.clone().expect("witness eligible");
+        assert_eq!(witness.file_len, bytes.len() as u64);
+        assert!(!witness.extra_slices.is_empty());
+
+        // 2) `RelocatableTrackedFile` stores `elf_witness` with `blake3 == None` (0 full-file read)
+        //    and verifies cross-clone on clone_b fail-closed!
+        let mut witnesses = BTreeMap::new();
+        witnesses.insert(so_a.to_string(), witness.clone());
+        let mut pre_stats = BTreeMap::new();
+        pre_stats.insert(so_a.to_string(), st_a.clone());
+        let roots_a = RelocatableRoots::new(&clone_a, &clone_a);
+        let items = [(so_a.as_std_path(), false, None)];
+        let tracked = collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses(
+            &items,
+            &roots_a,
+            non_racy,
+            Some(&pre_stats),
+            Some(&witnesses),
+            true,
+        )
+        .expect("collect witnessed tracked file");
+        assert_eq!(tracked.len(), 1);
+        assert!(
+            tracked[0].blake3.is_none(),
+            "must skip full-file BLAKE3 read"
+        );
+        assert!(tracked[0].sha256.is_none());
+        assert!(tracked[0].elf_witness.is_some());
+
+        let refs: Vec<(&RelocatableTrackedFile, bool)> = vec![(&tracked[0], false)];
+        assert_eq!(
+            verify_relocatable_tracked_files_parallel(&refs, &clone_b, &clone_b, non_racy, &[]),
+            Some(true),
+            "byte-identical cross-clone copy must verify via exact ELF witness"
+        );
+
+        // Single-byte tamper in head[0..8192) -> fail closed!
+        let mut bad_head = bytes.clone();
+        bad_head[0x100] ^= 0xff;
+        std::fs::write(&so_b, &bad_head).unwrap();
+        assert_eq!(
+            verify_relocatable_tracked_files_parallel(&refs, &clone_b, &clone_b, non_racy, &[]),
+            None,
+            "1-byte head tamper must fail closed"
+        );
+
+        // Single-byte tamper in extra_slices (version string) -> fail closed!
+        let mut bad_ver = bytes.clone();
+        bad_ver[ver_off + 5] = b'9';
+        std::fs::write(&so_b, &bad_ver).unwrap();
+        assert_eq!(
+            verify_relocatable_tracked_files_parallel(&refs, &clone_b, &clone_b, non_racy, &[]),
+            None,
+            "1-byte static version tamper must fail closed"
+        );
+
+        // Single-byte tamper in PT_DYNAMIC -> fail closed!
+        let mut bad_dyn = bytes.clone();
+        bad_dyn[dyn_off] = 0;
+        std::fs::write(&so_b, &bad_dyn).unwrap();
+        assert_eq!(
+            verify_relocatable_tracked_files_parallel(&refs, &clone_b, &clone_b, non_racy, &[]),
+            None,
+            "1-byte PT_DYNAMIC tamper must fail closed"
+        );
+
+        // Size change -> fail closed!
+        let mut bad_sz = bytes.clone();
+        bad_sz.push(0);
+        std::fs::write(&so_b, &bad_sz).unwrap();
+        assert_eq!(
+            verify_relocatable_tracked_files_parallel(&refs, &clone_b, &clone_b, non_racy, &[]),
+            None,
+            "size change must fail closed"
+        );
+
+        // 3) Stat-validated XDG `rails-sqlite3-dso-v1` cache roundtrip + fail-closed invalidation
+        //    + cross-inode witness seeding on a fresh binary size (0x6600) never parsed in-process.
+        let mut bytes_c = bytes.clone();
+        bytes_c.resize(0x6600, 0);
+        // Update PT_LOAD p_filesz/p_memsz to 0x6600 so it's a valid distinct ELF size.
+        bytes_c[64 + 32..64 + 40].copy_from_slice(&(0x6600u64).to_le_bytes());
+        bytes_c[64 + 40..64 + 48].copy_from_slice(&(0x6600u64).to_le_bytes());
+        let so_c = root.join("sqlite3_xdg_c.so");
+        let so_d = root.join("sqlite3_xdg_d.so");
+        std::fs::write(&so_c, &bytes_c).unwrap();
+        std::fs::write(&so_d, &bytes_c).unwrap();
+        let st_c = stat_fingerprint(so_c.as_std_path()).unwrap();
+        let st_d = stat_fingerprint(so_d.as_std_path()).unwrap();
+        assert_ne!(st_c.ino, st_d.ino);
+
+        let mut witness_c = witness;
+        witness_c.file_len = 0x6600;
+        witness_c.head_blake3 = vci_core::blake3_hex(&bytes_c[..witness_c.head_len]);
+        let meta_c = InspectedSqliteMeta {
+            interp: parsed.interp.clone(),
+            soname: parsed.soname.clone(),
+            needed: parsed.needed.clone(),
+            rpaths: parsed.rpaths.clone(),
+            runpaths: parsed.runpaths.clone(),
+            static_ver: parsed.static_ver.clone(),
+            libsqlite_soname: parsed.libsqlite_soname.clone(),
+        };
+        let dirs = vec![xdg_dir.clone()];
+        let cache_key = sqlite3_dso_cache_key(so_c.as_str(), &st_c);
+        let entry = SqliteDsoCacheEntry {
+            written_at_sec: st_c.ctime_sec + 5,
+            canonical_path: so_c.to_string(),
+            stat: st_c.clone(),
+            meta: meta_c,
+            witness: Some(witness_c),
+            blake3: None,
+        };
+        write_checked_cache(&dirs, &cache_key, &entry);
+
+        let nr_c = st_c.ctime_sec.max(st_d.ctime_sec) + 20;
+        // Direct stat-invalidation checks:
+        assert!(read_sqlite3_dso_cache(&dirs, so_c.as_std_path(), &st_c, false, nr_c).is_some());
+        assert!(
+            read_sqlite3_dso_cache(&dirs, so_c.as_std_path(), &st_c, true, nr_c).is_none(),
+            "need_blake3=true must miss when cached entry has blake3=None"
+        );
+        assert!(
+            read_sqlite3_dso_cache(&dirs, so_c.as_std_path(), &st_c, false, st_c.ctime_sec)
+                .is_none(),
+            "racy now_sec must fail closed"
+        );
+        let mut mutated = st_c.clone();
+        mutated.mtime_nsec = mutated.mtime_nsec.wrapping_add(1);
+        assert!(
+            read_sqlite3_dso_cache(&dirs, so_c.as_std_path(), &mutated, false, nr_c).is_none(),
+            "mtime_nsec change must fail closed"
+        );
+        let mut mutated_sz = st_c.clone();
+        mutated_sz.size += 1;
+        assert!(
+            read_sqlite3_dso_cache(&dirs, so_c.as_std_path(), &mutated_sz, false, nr_c).is_none(),
+            "size change must fail closed"
+        );
+
+        // XDG hit on inode C parses ZERO ELFs and seeds cross-inode witness for inode D!
+        let got_c = inspect_sqlite_native_so_at_with_xdg(
+            so_c.as_std_path(),
+            Some(&st_c),
+            false,
+            nr_c,
+            &dirs,
+        )
+        .expect("XDG hit inode C");
+        assert!(got_c.from_xdg_cache);
+        assert_eq!(got_c.static_ver.as_deref(), Some("3.53.2"));
+        assert_eq!(sqlite_so_xdg_hit_count(so_c.as_std_path()), 1);
+        assert_eq!(sqlite_so_elf_parse_count(so_c.as_std_path()), 0);
+
+        let got_d =
+            inspect_sqlite_native_so_at_with_xdg(so_d.as_std_path(), Some(&st_d), false, nr_c, &[])
+                .expect("cross-inode witness hit inode D seeded by XDG");
+        assert!(!got_d.from_xdg_cache);
+        assert_eq!(got_d.static_ver.as_deref(), Some("3.53.2"));
+        assert_eq!(sqlite_so_witness_hit_count(so_d.as_std_path()), 1);
+        assert_eq!(sqlite_so_elf_parse_count(so_d.as_std_path()), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn libruby_split_dynsym_dynstr_window_and_glibc_stub_dso_head_cap_parity() {
+        use native_ruby_elf::{DynsymMode, Elf64, Elf64File, elf_head_cap};
+
+        // 1) Verify glibc 2.34+ stub DSO head cap (`<= 4 KiB`) preserves larger tiers.
+        assert_eq!(elf_head_cap(14_408, DynsymMode::None), 3_072);
+        assert_eq!(elf_head_cap(2_048, DynsymMode::None), 2_048);
+        assert_eq!(elf_head_cap(91_000, DynsymMode::None), 8_192);
+        assert_eq!(elf_head_cap(1_000_000, DynsymMode::None), 1_024);
+
+        // 2) Verify real host glibc stub DSOs (if present) parse identically to full `Elf64::parse`.
+        for stub in [
+            "/usr/lib/x86_64-linux-gnu/libdl.so.2",
+            "/usr/lib/x86_64-linux-gnu/libpthread.so.0",
+        ] {
+            let p = Path::new(stub);
+            if p.is_file() {
+                let raw = std::fs::read(p).unwrap();
+                let full = Elf64::parse(&raw).expect("full Elf64 parse stub");
+                let streamed =
+                    Elf64File::open_with_interp(p, DynsymMode::None, false).expect("streamed stub");
+                assert_eq!(streamed.soname.as_deref(), full.soname);
+                let full_needed: Vec<&str> = full.needed;
+                let stream_needed: Vec<&str> = streamed.needed.iter().map(String::as_str).collect();
+                assert_eq!(stream_needed, full_needed);
+            }
+        }
+
+        // 3) Synthetic sparse DT_GNU_HASH ELF64 (> 128 KiB) mimicking libruby.so.3.4.9:
+        //    `.gnu.hash` in head (0x400..0x3800), `.dynsym` candidates across 0x5800..0xf000
+        //    (<= 48 KiB span), `.dynstr` split across non-adjacent pages 0x18000 (pg 24) and
+        //    0x1b000 (pg 27) with an unreferenced gap at pg 25..26 + DT_SONAME/DT_NEEDED.
+        let total_len = 0x24000usize;
+        let sh_off = 0x23000usize;
+        let mut img = vec![0u8; total_len];
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2;
+        img[5] = 1;
+        img[6] = 1;
+        img[16..18].copy_from_slice(&3u16.to_le_bytes());
+        img[18..20].copy_from_slice(&62u16.to_le_bytes());
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[32..40].copy_from_slice(&64u64.to_le_bytes());
+        img[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        img[54..56].copy_from_slice(&56u16.to_le_bytes());
+        img[56..58].copy_from_slice(&2u16.to_le_bytes());
+        img[58..60].copy_from_slice(&64u16.to_le_bytes());
+        img[60..62].copy_from_slice(&3u16.to_le_bytes());
+
+        let p0 = 64;
+        img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+        img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes());
+        img[p0 + 32..p0 + 40].copy_from_slice(&(total_len as u64).to_le_bytes());
+        img[p0 + 40..p0 + 48].copy_from_slice(&(total_len as u64).to_le_bytes());
+
+        let dyn_off = 0x22000usize;
+        let p1 = 64 + 56;
+        img[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+        img[p1 + 8..p1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        img[p1 + 16..p1 + 24].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        img[p1 + 32..p1 + 40].copy_from_slice(&0x100u64.to_le_bytes());
+
+        let gh_off = 0x400usize;
+        let sym_off = 0x4000usize;
+        let str_off = 0x11000usize;
+        let str_sz = 0xd000usize; // 0x11000..0x1e000
+
+        // Place 4 target symbols across non-adjacent `.dynstr` pages (pg 24 and pg 27):
+        let targets = [
+            "ruby_version",
+            "ruby_platform",
+            "ruby_patchlevel",
+            "ruby_engine",
+        ];
+        let sym_indices = [260usize, 700usize, 1050usize, 1800usize]; // offsets 0x5860..0xe8c0 (~36 KiB)
+        let str_rel_offs = [0x7010usize, 0xa010usize, 0xa040usize, 0x7040usize]; // pg 24 & pg 27
+        let soname_rel = 0xa080usize;
+        let needed_rel = 0xa0b0usize;
+
+        for (&rel, &name) in str_rel_offs.iter().zip(targets.iter()) {
+            img[str_off + rel..str_off + rel + name.len()].copy_from_slice(name.as_bytes());
+            img[str_off + rel + name.len()] = 0;
+        }
+        img[str_off + soname_rel..str_off + soname_rel + 12].copy_from_slice(b"libruby.so.3");
+        img[str_off + needed_rel..str_off + needed_rel + 9].copy_from_slice(b"libc.so.6");
+
+        let gnu_hash = |name: &str| -> u32 {
+            let mut h: u32 = 5381;
+            for &b in name.as_bytes() {
+                h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+            }
+            h
+        };
+        let nbuckets = 64usize;
+        let symoffset = 1usize;
+        let bloom_sz = 1usize;
+        img[gh_off..gh_off + 4].copy_from_slice(&(nbuckets as u32).to_le_bytes());
+        img[gh_off + 4..gh_off + 8].copy_from_slice(&(symoffset as u32).to_le_bytes());
+        img[gh_off + 8..gh_off + 12].copy_from_slice(&(bloom_sz as u32).to_le_bytes());
+        img[gh_off + 12..gh_off + 16].copy_from_slice(&1u32.to_le_bytes());
+        img[gh_off + 16..gh_off + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+        let buckets_off = gh_off + 24;
+        let chains_off = buckets_off + nbuckets * 4;
+
+        for (i, (&sym_idx, (&str_rel, &name))) in sym_indices
+            .iter()
+            .zip(str_rel_offs.iter().zip(targets.iter()))
+            .enumerate()
+        {
+            let h = gnu_hash(name);
+            let b = (h as usize) % nbuckets;
+            img[buckets_off + b * 4..buckets_off + (b + 1) * 4]
+                .copy_from_slice(&(sym_idx as u32).to_le_bytes());
+            let c_off = chains_off + (sym_idx - symoffset) * 4;
+            img[c_off..c_off + 4].copy_from_slice(&(h | 1).to_le_bytes());
+
+            let s = sym_off + sym_idx * 24;
+            img[s..s + 4].copy_from_slice(&(str_rel as u32).to_le_bytes());
+            img[s + 4] = (1 << 4) | 1; // STB_GLOBAL | STT_OBJECT
+            img[s + 6..s + 8].copy_from_slice(&1u16.to_le_bytes());
+            img[s + 8..s + 16].copy_from_slice(&((0x1f000 + i * 0x100) as u64).to_le_bytes());
+            img[s + 16..s + 24].copy_from_slice(&16u64.to_le_bytes());
+        }
+
+        let dyn_entries: [(u64, u64); 8] = [
+            (14, soname_rel as u64), // DT_SONAME
+            (1, needed_rel as u64),  // DT_NEEDED
+            (5, str_off as u64),     // DT_STRTAB
+            (10, str_sz as u64),     // DT_STRSZ
+            (6, sym_off as u64),     // DT_SYMTAB
+            (11, 24),                // DT_SYMENT
+            (0x6ffffef5, gh_off as u64),
+            (0, 0),
+        ];
+        for (idx, (tag, val)) in dyn_entries.iter().enumerate() {
+            let o = dyn_off + idx * 16;
+            img[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+            img[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+        }
+
+        // Section headers at `sh_off`: [0]=null, [1]=SHT_DYNSYM (link=2), [2]=SHT_STRTAB
+        let sh1 = sh_off + 64;
+        img[sh1 + 4..sh1 + 8].copy_from_slice(&11u32.to_le_bytes());
+        img[sh1 + 24..sh1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+        img[sh1 + 32..sh1 + 40].copy_from_slice(&((str_off - sym_off) as u64).to_le_bytes());
+        img[sh1 + 40..sh1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        img[sh1 + 56..sh1 + 64].copy_from_slice(&24u64.to_le_bytes());
+        let sh2 = sh_off + 128;
+        img[sh2 + 4..sh2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        img[sh2 + 24..sh2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
+        img[sh2 + 32..sh2 + 40].copy_from_slice(&(str_sz as u64).to_le_bytes());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let so_p = tmp.path().join("libruby_synth.so");
+        std::fs::write(&so_p, &img).unwrap();
+
+        let (elf, syms) = Elf64File::open_lookup_with_4_syms(&so_p, false, targets)
+            .expect("sparse split dynsym+dynstr prefetch parse");
+        assert_eq!(elf.soname.as_deref(), Some("libruby.so.3"));
+        assert_eq!(elf.needed, vec!["libc.so.6"]);
+        // Cross-check every symbol and DT_* field against full `Elf64::parse`.
+        let full = Elf64::parse(&img).expect("full Elf64 parse");
+        assert_eq!(full.soname, Some("libruby.so.3"));
+        assert_eq!(full.needed, vec!["libc.so.6"]);
+        for (i, (&t, sym_opt)) in targets.iter().zip(syms.iter()).enumerate() {
+            let sym = sym_opt.expect("symbol must be found");
+            assert_eq!(sym.st_value, (0x1f000 + i * 0x100) as u64);
+            assert_eq!(sym.st_size, 16);
+            let full_sym = full.find_dynsym(t).expect("full Elf64 symbol");
+            assert_eq!(sym.st_value, full_sym.st_value);
+            assert_eq!(sym.st_size, full_sym.st_size);
         }
     }
 }
