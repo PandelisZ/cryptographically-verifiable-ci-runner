@@ -20,7 +20,7 @@ use crate::config::Libraries;
 
 /// The files that may declare the Ruby version in each directory from the
 /// project dir up to the repository root besides mise's config files
-/// ([`version_files_in`]): rbenv, chruby, asdf and mise read them.
+/// ([`version_files_with_kind_in`]): rbenv, chruby, asdf and mise read them.
 const RUBY_VERSION_FILES: &[&str] = &[".ruby-version", ".tool-versions"];
 
 /// The directories of a directory whose `*.toml` files (at any depth) mise
@@ -134,15 +134,19 @@ pub fn declare_with(
     var: &dyn Fn(&str) -> Option<String>,
 ) -> Declared {
     let redirected = mise_redirected(var);
+    let (ruby, mise_env) = match &redirected {
+        Err(e) => (Err(e.clone()), Err(e.clone())),
+        Ok(()) => {
+            let found = declared_ruby_and_mise_env(root, project_dir);
+            (
+                found.ruby.and_then(|r| ruby_from_env(r, var)),
+                found.mise_env,
+            )
+        }
+    };
     Declared {
-        ruby: match &redirected {
-            Err(e) => Err(e.clone()),
-            Ok(()) => declared_ruby(root, project_dir).and_then(|r| ruby_from_env(r, var)),
-        },
-        mise_env: match &redirected {
-            Err(e) => Err(e.clone()),
-            Ok(()) => mise_env(root, project_dir),
-        },
+        ruby,
+        mise_env,
         lock: match bundle_gemfile.filter(|g| !g.is_empty()) {
             Some(g) => Err(format!(
                 "BUNDLE_GEMFILE is set ({g}): the early plan reads only the project's own lockfile"
@@ -215,34 +219,8 @@ fn exact_ruby(v: &str) -> Result<String, String> {
     }
 }
 
-/// The Ruby version one file declares: `Ok(None)` when it declares none.
-fn ruby_in(name: &str, text: &str) -> Result<Option<String>, String> {
-    let base = name.rsplit('/').next().unwrap_or(name);
-    if base == ".ruby-version" {
-        let line = text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#'));
-        return match line {
-            None => Err("empty".into()),
-            Some(l) => exact_ruby(l).map(Some),
-        };
-    }
-    if base == ".tool-versions" {
-        for l in text.lines() {
-            let l = l.split('#').next().unwrap_or("").trim();
-            let mut words = l.split_whitespace();
-            if words.next() == Some("ruby") {
-                return match words.next() {
-                    None => Err("`ruby` without a version".into()),
-                    Some(v) => exact_ruby(v).map(Some),
-                };
-            }
-        }
-        return Ok(None);
-    }
-    // mise TOML: [tools] ruby = "3.4.9" | ["3.4.9"] | { version = "3.4.9" }.
-    let v: toml::Table = text.parse().map_err(|e| format!("not TOML: {e}"))?;
+/// The Ruby version one mise TOML table declares: `Ok(None)` when it declares none.
+fn ruby_in_table(v: &toml::Table) -> Result<Option<String>, String> {
     let Some(tools) = v.get("tools") else {
         return Ok(None);
     };
@@ -279,13 +257,8 @@ fn ruby_in(name: &str, text: &str) -> Result<Option<String>, String> {
     Ok(found)
 }
 
-/// The `[env]` keys of a mise TOML file (`Ok(empty)` for any other file).
-fn mise_env_in(name: &str, text: &str) -> Result<Vec<String>, String> {
-    let base = name.rsplit('/').next().unwrap_or(name);
-    if base == ".ruby-version" || base == ".tool-versions" {
-        return Ok(Vec::new());
-    }
-    let v: toml::Table = text.parse().map_err(|e| format!("not TOML: {e}"))?;
+/// The `[env]` keys of a parsed mise TOML table.
+fn mise_env_in_table(v: &toml::Table) -> Result<Vec<String>, String> {
     let Some(env) = v.get("env") else {
         return Ok(Vec::new());
     };
@@ -305,18 +278,62 @@ fn mise_env_in(name: &str, text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The Ruby version one file declares: `Ok(None)` when it declares none.
+fn ruby_in(name: &str, text: &str) -> Result<Option<String>, String> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if base == ".ruby-version" {
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'));
+        return match line {
+            None => Err("empty".into()),
+            Some(l) => exact_ruby(l).map(Some),
+        };
+    }
+    if base == ".tool-versions" {
+        for l in text.lines() {
+            let l = l.split('#').next().unwrap_or("").trim();
+            let mut words = l.split_whitespace();
+            if words.next() == Some("ruby") {
+                return match words.next() {
+                    None => Err("`ruby` without a version".into()),
+                    Some(v) => exact_ruby(v).map(Some),
+                };
+            }
+        }
+        return Ok(None);
+    }
+    // mise TOML: [tools] ruby = "3.4.9" | ["3.4.9"] | { version = "3.4.9" }.
+    let v: toml::Table = text.parse().map_err(|e| format!("not TOML: {e}"))?;
+    ruby_in_table(&v)
+}
+
+/// The `[env]` keys of a mise TOML file (`Ok(empty)` for any other file).
+#[cfg(test)]
+fn mise_env_in(name: &str, text: &str) -> Result<Vec<String>, String> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if base == ".ruby-version" || base == ".tool-versions" {
+        return Ok(Vec::new());
+    }
+    let v: toml::Table = text.parse().map_err(|e| format!("not TOML: {e}"))?;
+    mise_env_in_table(&v)
+}
+
 /// The `[env]` keys of every mise file from the project dir up to the
-/// repository root ([`version_files_in`]), as `(file, key)`.
+/// repository root ([`version_files_with_kind_in`]), as `(file, key)`.
+#[cfg(test)]
 pub fn mise_env(root: &Utf8Path, project_dir: &Utf8Path) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
-        for f in version_files_in(d)? {
-            if !f.is_file() {
+        for (f, known_file) in version_files_with_kind_in(d)? {
+            if !known_file && !f.is_file() {
                 continue;
             }
             let r = rel(root, &f);
-            let text = std::fs::read_to_string(&f).map_err(|e| format!("{r}: {e}"))?;
+            let text = crate::externals::file_cache::read_utf8_cached(f.as_std_path())
+                .map_err(|e| format!("{r}: {e}"))?;
             let keys = mise_env_in(f.as_str(), &text).map_err(|e| format!("{r}: {e}"))?;
             out.extend(keys.into_iter().map(|k| (r.clone(), k)));
         }
@@ -326,6 +343,120 @@ pub fn mise_env(root: &Utf8Path, project_dir: &Utf8Path) -> Result<Vec<(String, 
         dir = d.parent();
     }
     Ok(out)
+}
+
+struct RubyAndMiseEnv {
+    ruby: Result<DeclaredRuby, String>,
+    mise_env: Result<Vec<(String, String)>, String>,
+}
+
+/// Walk `project_dir..=root` once and compute both the declared Ruby version
+/// and mise `[env]` keys from the same stat-validated directory listings, UTF-8
+/// file reads, and parsed mise TOML tables. Preserves independent error
+/// semantics for each result.
+fn declared_ruby_and_mise_env(root: &Utf8Path, project_dir: &Utf8Path) -> RubyAndMiseEnv {
+    let mut ruby_found: Result<Vec<(String, String)>, String> = Ok(Vec::new());
+    let mut mise_out: Result<Vec<(String, String)>, String> = Ok(Vec::new());
+    let mut dir = Some(project_dir);
+    while let Some(d) = dir {
+        let files = match version_files_with_kind_in(d) {
+            Ok(fs) => fs,
+            Err(e) => {
+                if ruby_found.is_ok() {
+                    ruby_found = Err(e.clone());
+                }
+                if mise_out.is_ok() {
+                    mise_out = Err(e);
+                }
+                break;
+            }
+        };
+        for (f, known_file) in files {
+            if ruby_found.is_err() && mise_out.is_err() {
+                break;
+            }
+            if !known_file && !f.is_file() {
+                continue;
+            }
+            let r = rel(root, &f);
+            let text = match crate::externals::file_cache::read_utf8_cached(f.as_std_path()) {
+                Ok(t) => t,
+                Err(e) => {
+                    let msg = format!("{r}: {e}");
+                    if ruby_found.is_ok() {
+                        ruby_found = Err(msg.clone());
+                    }
+                    if mise_out.is_ok() {
+                        mise_out = Err(msg);
+                    }
+                    break;
+                }
+            };
+            let base = f.as_str().rsplit('/').next().unwrap_or(f.as_str());
+            if base == ".ruby-version" || base == ".tool-versions" {
+                if let Ok(ref mut found) = ruby_found {
+                    match ruby_in(f.as_str(), &text) {
+                        Ok(Some(v)) => found.push((r, v)),
+                        Ok(None) => {}
+                        Err(e) => ruby_found = Err(format!("{r}: {e}")),
+                    }
+                }
+            } else {
+                match text.parse::<toml::Table>() {
+                    Ok(table) => {
+                        if let Ok(ref mut found) = ruby_found {
+                            match ruby_in_table(&table) {
+                                Ok(Some(v)) => found.push((r.clone(), v)),
+                                Ok(None) => {}
+                                Err(e) => ruby_found = Err(format!("{r}: {e}")),
+                            }
+                        }
+                        if let Ok(ref mut out) = mise_out {
+                            match mise_env_in_table(&table) {
+                                Ok(keys) => out.extend(keys.into_iter().map(|k| (r.clone(), k))),
+                                Err(e) => mise_out = Err(format!("{r}: {e}")),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{r}: not TOML: {e}");
+                        if ruby_found.is_ok() {
+                            ruby_found = Err(msg.clone());
+                        }
+                        if mise_out.is_ok() {
+                            mise_out = Err(msg);
+                        }
+                    }
+                }
+            }
+        }
+        if (ruby_found.is_err() && mise_out.is_err()) || d == root || !d.starts_with(root) {
+            break;
+        }
+        dir = d.parent();
+    }
+    let ruby = ruby_found.and_then(|found| {
+        let Some((_, first)) = found.first() else {
+            return Err(
+                "no file declares the Ruby version (.ruby-version, .tool-versions or mise.toml, from the project up to the repository root)"
+                    .into(),
+            );
+        };
+        if let Some((f, v)) = found.iter().find(|(_, v)| v != first) {
+            return Err(format!(
+                "the files that declare Ruby disagree: {} says {first}, {f} says {v}",
+                found[0].0
+            ));
+        }
+        Ok(DeclaredRuby {
+            version: first.clone(),
+            files: found.into_iter().map(|(f, _)| f).collect(),
+        })
+    });
+    RubyAndMiseEnv {
+        ruby,
+        mise_env: mise_out,
+    }
 }
 
 /// Whether mise reads a file of this name as config in a project directory
@@ -339,28 +470,108 @@ fn mise_file_name(n: &str) -> bool {
 /// The files of `dir` that may declare Ruby or export variables:
 /// [`RUBY_VERSION_FILES`], mise's config files beside them and in
 /// `.config/` ([`mise_file_name`]), and every `*.toml` in
-/// [`MISE_CONFIG_DIRS`] (at any depth). An error when a directory cannot be
-/// listed or holds too many entries.
-fn version_files_in(dir: &Utf8Path) -> Result<Vec<Utf8PathBuf>, String> {
-    let mut out: Vec<Utf8PathBuf> = RUBY_VERSION_FILES.iter().map(|n| dir.join(n)).collect();
-    for d in [dir.to_owned(), dir.join(".config")] {
-        let rd = match d.read_dir_utf8() {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => continue,
-            Err(e) => return Err(format!("listing {d}: {e}")),
-        };
-        let mut names: Vec<Utf8PathBuf> = Vec::new();
-        for e in rd {
-            let e = e.map_err(|e| format!("listing {d}: {e}"))?;
-            if mise_file_name(e.file_name()) {
-                names.push(d.join(e.file_name()));
+/// [`MISE_CONFIG_DIRS`] (at any depth). Returns `(path, known_regular_file)`
+/// pairs so callers can skip redundant `stat` calls when `global::dir_stat_cache`
+/// already proved the entry is a regular file. An error when a directory
+/// cannot be listed or holds too many entries.
+fn version_files_with_kind_in(dir: &Utf8Path) -> Result<Vec<(Utf8PathBuf, bool)>, String> {
+    let mut out: Vec<(Utf8PathBuf, bool)> = Vec::new();
+    #[cfg(unix)]
+    let root_snap = crate::global::cached_dir_snapshot(dir.as_std_path())
+        .filter(|s| s.keys().all(|k| k.to_str().is_some()));
+    #[cfg(not(unix))]
+    let root_snap: Option<()> = None;
+
+    #[cfg(unix)]
+    let mut config_snap: Option<crate::global::DirSnapshot> = None;
+
+    #[cfg(unix)]
+    if let Some(ref snap) = root_snap {
+        for n in RUBY_VERSION_FILES {
+            match snap.get(std::ffi::OsStr::new(n)) {
+                Some(crate::global::EntryKind::RegularFile) => out.push((dir.join(n), true)),
+                Some(crate::global::EntryKind::Other) => out.push((dir.join(n), false)),
+                Some(crate::global::EntryKind::Directory) | None => {}
             }
         }
-        names.sort();
+        let mut names: Vec<(Utf8PathBuf, bool)> = Vec::new();
+        for (k, kind) in snap.iter() {
+            let Some(name) = k.to_str() else { continue };
+            if mise_file_name(name) {
+                match kind {
+                    crate::global::EntryKind::RegularFile => names.push((dir.join(name), true)),
+                    crate::global::EntryKind::Other => names.push((dir.join(name), false)),
+                    crate::global::EntryKind::Directory => {}
+                }
+            }
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
         out.extend(names);
+
+        if matches!(
+            snap.get(std::ffi::OsStr::new(".config")),
+            Some(crate::global::EntryKind::Directory | crate::global::EntryKind::Other)
+        ) {
+            let cfg_dir = dir.join(".config");
+            let csnap = crate::global::cached_dir_snapshot(cfg_dir.as_std_path())
+                .filter(|s| s.keys().all(|k| k.to_str().is_some()));
+            if let Some(ref cs) = csnap {
+                let mut cnames: Vec<(Utf8PathBuf, bool)> = Vec::new();
+                for (k, kind) in cs.iter() {
+                    let Some(name) = k.to_str() else { continue };
+                    if mise_file_name(name) {
+                        match kind {
+                            crate::global::EntryKind::RegularFile => {
+                                cnames.push((cfg_dir.join(name), true))
+                            }
+                            crate::global::EntryKind::Other => {
+                                cnames.push((cfg_dir.join(name), false))
+                            }
+                            crate::global::EntryKind::Directory => {}
+                        }
+                    }
+                }
+                cnames.sort_by(|a, b| a.0.cmp(&b.0));
+                out.extend(cnames);
+                config_snap = csnap;
+            } else {
+                collect_mise_files_direct(&cfg_dir, &mut out)?;
+            }
+        }
     }
+
+    if root_snap.is_none() {
+        out.extend(RUBY_VERSION_FILES.iter().map(|n| (dir.join(n), false)));
+        for d in [dir.to_owned(), dir.join(".config")] {
+            collect_mise_files_direct(&d, &mut out)?;
+        }
+    }
+
     for sub in MISE_CONFIG_DIRS {
+        #[cfg(unix)]
+        if let Some(ref snap) = root_snap {
+            if let Some(rest) = sub.strip_prefix(".config/") {
+                if !matches!(
+                    snap.get(std::ffi::OsStr::new(".config")),
+                    Some(crate::global::EntryKind::Directory | crate::global::EntryKind::Other)
+                ) {
+                    continue;
+                }
+                if let Some(ref cs) = config_snap
+                    && !matches!(
+                        cs.get(std::ffi::OsStr::new(rest)),
+                        Some(crate::global::EntryKind::Directory | crate::global::EntryKind::Other)
+                    )
+                {
+                    continue;
+                }
+            } else if !matches!(
+                snap.get(std::ffi::OsStr::new(sub)),
+                Some(crate::global::EntryKind::Directory | crate::global::EntryKind::Other)
+            ) {
+                continue;
+            }
+        }
         let top = dir.join(sub);
         if !top.is_dir() {
             continue;
@@ -387,9 +598,39 @@ fn version_files_in(dir: &Utf8Path) -> Result<Vec<Utf8PathBuf>, String> {
             }
         }
         found.sort();
-        out.extend(found);
+        out.extend(found.into_iter().map(|p| (p, false)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+fn version_files_in(dir: &Utf8Path) -> Result<Vec<Utf8PathBuf>, String> {
+    Ok(version_files_with_kind_in(dir)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect())
+}
+
+fn collect_mise_files_direct(
+    d: &Utf8Path,
+    out: &mut Vec<(Utf8PathBuf, bool)>,
+) -> Result<(), String> {
+    let rd = match d.read_dir_utf8() {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Ok(()),
+        Err(e) => return Err(format!("listing {d}: {e}")),
+    };
+    let mut names: Vec<Utf8PathBuf> = Vec::new();
+    for e in rd {
+        let e = e.map_err(|e| format!("listing {d}: {e}"))?;
+        if mise_file_name(e.file_name()) {
+            names.push(d.join(e.file_name()));
+        }
+    }
+    names.sort();
+    out.extend(names.into_iter().map(|p| (p, false)));
+    Ok(())
 }
 
 /// The identifiers `config/database.yml`'s ERB may use besides its own
@@ -457,12 +698,7 @@ const DB_ERB_REQUIRES: &[&str] = &["uri"];
 /// application's code, `File`, `Rails`, ...). No such file: no variable.
 pub fn database_env(project_dir: &Utf8Path) -> Result<Vec<String>, String> {
     let path = project_dir.join("config/database.yml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("config/database.yml: {e}")),
-    };
-    erb_env(&text).map_err(|e| format!("config/database.yml: {e}"))
+    early_cache::read_database_env(&path)
 }
 
 /// The Ruby code of each ERB tag of `text` (`<%`, `<%=`, `<%-`; not `<%%`
@@ -675,19 +911,21 @@ fn erb_env(text: &str) -> Result<Vec<String>, String> {
 
 /// The exact Ruby version the checkout declares for the project: every
 /// file from the project dir up to the repository root that declares one
-/// ([`version_files_in`]) must name the same `X.Y.Z`; none, a version that
-/// is not exact, an unreadable file or two different versions is an error
+/// ([`version_files_with_kind_in`]) must name the same `X.Y.Z`; none, a version
+/// that is not exact, an unreadable file or two different versions is an error
 /// (the early plan cannot tell which one the job installs).
+#[cfg(test)]
 pub fn declared_ruby(root: &Utf8Path, project_dir: &Utf8Path) -> Result<DeclaredRuby, String> {
     let mut found: Vec<(String, String)> = Vec::new();
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
-        for f in version_files_in(d)? {
-            if !f.is_file() {
+        for (f, known_file) in version_files_with_kind_in(d)? {
+            if !known_file && !f.is_file() {
                 continue;
             }
             let r = rel(root, &f);
-            let text = std::fs::read_to_string(&f).map_err(|e| format!("{r}: {e}"))?;
+            let text = crate::externals::file_cache::read_utf8_cached(f.as_std_path())
+                .map_err(|e| format!("{r}: {e}"))?;
             if let Some(v) = ruby_in(f.as_str(), &text).map_err(|e| format!("{r}: {e}"))? {
                 found.push((r, v));
             }
@@ -715,17 +953,41 @@ pub fn declared_ruby(root: &Utf8Path, project_dir: &Utf8Path) -> Result<Declared
     })
 }
 
-/// The project's lockfile (`Gemfile.lock`, or `gems.locked` beside a
-/// `gems.rb` without a `Gemfile`), parsed.
-fn read_lockfile(project_dir: &Utf8Path) -> Result<Lockfile, String> {
-    let name = if !project_dir.join("Gemfile").is_file() && project_dir.join("gems.rb").is_file() {
+fn lockfile_name(project_dir: &Utf8Path) -> &'static str {
+    #[cfg(unix)]
+    if let Some(snap) = crate::global::cached_dir_snapshot(project_dir.as_std_path()) {
+        let gemfile_is_file = match snap.get(std::ffi::OsStr::new("Gemfile")) {
+            Some(crate::global::EntryKind::RegularFile) => true,
+            Some(crate::global::EntryKind::Other) => project_dir.join("Gemfile").is_file(),
+            _ => false,
+        };
+        if gemfile_is_file {
+            return "Gemfile.lock";
+        }
+        let gems_rb_is_file = match snap.get(std::ffi::OsStr::new("gems.rb")) {
+            Some(crate::global::EntryKind::RegularFile) => true,
+            Some(crate::global::EntryKind::Other) => project_dir.join("gems.rb").is_file(),
+            _ => false,
+        };
+        return if gems_rb_is_file {
+            "gems.locked"
+        } else {
+            "Gemfile.lock"
+        };
+    }
+    if !project_dir.join("Gemfile").is_file() && project_dir.join("gems.rb").is_file() {
         "gems.locked"
     } else {
         "Gemfile.lock"
-    };
-    let text =
-        std::fs::read_to_string(project_dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
-    parse_lockfile(&text).map_err(|e| format!("{name}: {e}"))
+    }
+}
+
+/// The project's lockfile (`Gemfile.lock`, or `gems.locked` beside a
+/// `gems.rb` without a `Gemfile`), parsed.
+fn read_lockfile(project_dir: &Utf8Path) -> Result<Lockfile, String> {
+    let name = lockfile_name(project_dir);
+    let path = project_dir.join(name);
+    early_cache::read_lockfile(&path, name)
 }
 
 /// Parse a Bundler lockfile: the specs of its source sections, `BUNDLED
@@ -802,14 +1064,365 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
 /// from `vci_collector.rb`, as `VERSION = "0.5.0"`).
 pub fn collector_version(project_dir: &Utf8Path) -> Result<String, String> {
     let dir = vci_adapter::find_ruby_collector(project_dir).map_err(|e| e.to_string())?;
-    let text = std::fs::read_to_string(dir.join("vci_collector.rb"))
-        .map_err(|e| format!("{dir}/vci_collector.rb: {e}"))?;
+    let path = dir.join("vci_collector.rb");
+    early_cache::read_collector_version(&path, &dir)
+}
+
+fn parse_collector_version(text: &str, dir: &Utf8Path) -> Result<String, String> {
     text.lines()
         .find_map(|l| {
             let v = l.trim().strip_prefix("VERSION = \"")?;
             v.strip_suffix('"').map(str::to_owned)
         })
         .ok_or_else(|| format!("{dir}/vci_collector.rb names no VERSION"))
+}
+
+#[cfg(unix)]
+mod early_cache {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    use camino::Utf8Path;
+
+    use super::{Lockfile, erb_env, parse_collector_version, parse_lockfile};
+    use crate::externals::file_cache::{
+        FileFingerprint, Singleflight, evict_shared_utf8, lookup_shared_utf8_with_fp,
+        normalized_path_cow, now_unix_secs, read_file_to_string_sized, store_shared_utf8,
+    };
+
+    const MAX_EARLY_CACHE_ENTRIES: usize = 128;
+
+    type LockfileCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<Lockfile>)>;
+    type CollectorCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<str>)>;
+    type CollectorSf = Singleflight<(PathBuf, FileFingerprint), Arc<str>>;
+    type DbEnvCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<[String]>)>;
+
+    fn lockfile_cache() -> &'static RwLock<LockfileCacheMap> {
+        static CACHE: OnceLock<RwLock<LockfileCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn collector_cache() -> &'static RwLock<CollectorCacheMap> {
+        static CACHE: OnceLock<RwLock<CollectorCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn collector_sf() -> &'static CollectorSf {
+        static SF: OnceLock<CollectorSf> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn db_env_cache() -> &'static RwLock<DbEnvCacheMap> {
+        static CACHE: OnceLock<RwLock<DbEnvCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn evict_if_present<V>(cache: &RwLock<HashMap<PathBuf, V>>, path: &Path) {
+        let has = cache
+            .read()
+            .ok()
+            .is_some_and(|g| !g.is_empty() && g.contains_key(path));
+        if has && let Ok(mut g) = cache.write() {
+            g.remove(path);
+        }
+    }
+
+    pub(super) fn read_lockfile(path: &Utf8Path, name: &str) -> Result<Lockfile, String> {
+        read_lockfile_at(path, name, now_unix_secs())
+    }
+
+    pub(super) fn read_lockfile_at(
+        path: &Utf8Path,
+        name: &str,
+        now_sec: i64,
+    ) -> Result<Lockfile, String> {
+        let std_path = path.as_std_path();
+        let norm = normalized_path_cow(std_path);
+        let meta = match std::fs::metadata(std_path) {
+            Ok(m) => m,
+            Err(e) => {
+                evict_if_present(lockfile_cache(), norm.as_ref());
+                evict_shared_utf8(norm.as_ref());
+                return Err(format!("{name}: {e}"));
+            }
+        };
+        if !meta.file_type().is_file() {
+            evict_if_present(lockfile_cache(), norm.as_ref());
+            evict_shared_utf8(norm.as_ref());
+            let text = std::fs::read_to_string(std_path).map_err(|e| format!("{name}: {e}"))?;
+            return parse_lockfile(&text).map_err(|e| format!("{name}: {e}"));
+        }
+        let fp = FileFingerprint::from_meta(&meta);
+        let racy = fp.is_racy(now_sec);
+        if !racy {
+            if let Some(hit) = lockfile_cache().read().ok().and_then(|g| {
+                g.get(norm.as_ref())
+                    .filter(|(cfp, _)| *cfp == fp)
+                    .map(|(_, v)| (**v).clone())
+            }) {
+                return Ok(hit);
+            }
+            if let Some(text) = lookup_shared_utf8_with_fp(norm.as_ref(), fp) {
+                let parsed = parse_lockfile(&text).map_err(|e| format!("{name}: {e}"))?;
+                if let Ok(mut g) = lockfile_cache().write() {
+                    if g.len() >= MAX_EARLY_CACHE_ENTRIES && !g.contains_key(norm.as_ref()) {
+                        g.clear();
+                    }
+                    g.insert(norm.to_path_buf(), (fp, Arc::new(parsed.clone())));
+                }
+                return Ok(parsed);
+            }
+        } else {
+            evict_if_present(lockfile_cache(), norm.as_ref());
+            evict_shared_utf8(norm.as_ref());
+        }
+        let (open_meta, text) =
+            read_file_to_string_sized(std_path).map_err(|e| format!("{name}: {e}"))?;
+        let open_fp = FileFingerprint::from_meta(&open_meta);
+        let cache_ok =
+            !racy && open_meta.file_type().is_file() && open_fp == fp && !open_fp.is_racy(now_sec);
+        let parsed = parse_lockfile(&text).map_err(|e| format!("{name}: {e}"))?;
+        if cache_ok {
+            store_shared_utf8(norm.as_ref(), open_fp, Arc::from(text), now_sec);
+            if let Ok(mut g) = lockfile_cache().write() {
+                if g.len() >= MAX_EARLY_CACHE_ENTRIES && !g.contains_key(norm.as_ref()) {
+                    g.clear();
+                }
+                g.insert(norm.to_path_buf(), (open_fp, Arc::new(parsed.clone())));
+            }
+        } else {
+            evict_if_present(lockfile_cache(), norm.as_ref());
+            evict_shared_utf8(norm.as_ref());
+        }
+        Ok(parsed)
+    }
+
+    pub(super) fn read_collector_version(
+        path: &Utf8Path,
+        dir: &Utf8Path,
+    ) -> Result<String, String> {
+        read_collector_version_at(path, dir, now_unix_secs())
+    }
+
+    pub(super) fn read_collector_version_at(
+        path: &Utf8Path,
+        dir: &Utf8Path,
+        now_sec: i64,
+    ) -> Result<String, String> {
+        let std_path = path.as_std_path();
+        let norm = normalized_path_cow(std_path);
+        let meta = match std::fs::metadata(std_path) {
+            Ok(m) => m,
+            Err(e) => {
+                evict_if_present(collector_cache(), norm.as_ref());
+                evict_shared_utf8(norm.as_ref());
+                return Err(format!("{dir}/vci_collector.rb: {e}"));
+            }
+        };
+        if !meta.file_type().is_file() {
+            evict_if_present(collector_cache(), norm.as_ref());
+            evict_shared_utf8(norm.as_ref());
+            let text = std::fs::read_to_string(std_path)
+                .map_err(|e| format!("{dir}/vci_collector.rb: {e}"))?;
+            return parse_collector_version(&text, dir);
+        }
+        let fp = FileFingerprint::from_meta(&meta);
+        let racy = fp.is_racy(now_sec);
+        let lookup = || {
+            collector_cache().read().ok().and_then(|g| {
+                g.get(norm.as_ref())
+                    .filter(|(cfp, _)| *cfp == fp)
+                    .map(|(_, v)| Arc::clone(v))
+            })
+        };
+        if !racy {
+            if let Some(hit) = lookup() {
+                return Ok(hit.to_string());
+            }
+            let mut load_err: Option<String> = None;
+            let res = collector_sf().run_or_wait((norm.to_path_buf(), fp), lookup, || {
+                let loaded = (|| -> Result<Arc<str>, String> {
+                    let (open_meta, text) = read_file_to_string_sized(std_path)
+                        .map_err(|e| format!("{dir}/vci_collector.rb: {e}"))?;
+                    let open_fp = FileFingerprint::from_meta(&open_meta);
+                    let cache_ok = open_meta.file_type().is_file()
+                        && open_fp == fp
+                        && !open_fp.is_racy(now_sec);
+                    let ver: Arc<str> = Arc::from(parse_collector_version(&text, dir)?);
+                    if let Ok(mut g) = collector_cache().write() {
+                        if cache_ok {
+                            if g.len() >= MAX_EARLY_CACHE_ENTRIES && !g.contains_key(norm.as_ref())
+                            {
+                                g.clear();
+                            }
+                            g.insert(norm.to_path_buf(), (open_fp, Arc::clone(&ver)));
+                        } else {
+                            g.remove(norm.as_ref());
+                        }
+                    }
+                    Ok(ver)
+                })();
+                match loaded {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        load_err = Some(e);
+                        None
+                    }
+                }
+            });
+            if let Some(ver) = res {
+                return Ok(ver.to_string());
+            }
+            if let Some(e) = load_err {
+                return Err(e);
+            }
+        } else {
+            evict_if_present(collector_cache(), norm.as_ref());
+        }
+        let (_, text) = read_file_to_string_sized(std_path)
+            .map_err(|e| format!("{dir}/vci_collector.rb: {e}"))?;
+        parse_collector_version(&text, dir)
+    }
+
+    pub(super) fn read_database_env(path: &Utf8Path) -> Result<Vec<String>, String> {
+        read_database_env_at(path, now_unix_secs())
+    }
+
+    pub(super) fn read_database_env_at(
+        path: &Utf8Path,
+        now_sec: i64,
+    ) -> Result<Vec<String>, String> {
+        let std_path = path.as_std_path();
+        let norm = normalized_path_cow(std_path);
+        let meta = match std::fs::metadata(std_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                evict_if_present(db_env_cache(), norm.as_ref());
+                evict_shared_utf8(norm.as_ref());
+                return Ok(Vec::new());
+            }
+            Err(e) => {
+                evict_if_present(db_env_cache(), norm.as_ref());
+                evict_shared_utf8(norm.as_ref());
+                return Err(format!("config/database.yml: {e}"));
+            }
+        };
+        if !meta.file_type().is_file() {
+            evict_if_present(db_env_cache(), norm.as_ref());
+            evict_shared_utf8(norm.as_ref());
+            let text = std::fs::read_to_string(std_path)
+                .map_err(|e| format!("config/database.yml: {e}"))?;
+            return erb_env(&text).map_err(|e| format!("config/database.yml: {e}"));
+        }
+        let fp = FileFingerprint::from_meta(&meta);
+        let racy = fp.is_racy(now_sec);
+        if !racy {
+            if let Some(hit) = db_env_cache().read().ok().and_then(|g| {
+                g.get(norm.as_ref())
+                    .filter(|(cfp, _)| *cfp == fp)
+                    .map(|(_, v)| v.to_vec())
+            }) {
+                return Ok(hit);
+            }
+            if let Some(text) = lookup_shared_utf8_with_fp(norm.as_ref(), fp) {
+                let vars = erb_env(&text).map_err(|e| format!("config/database.yml: {e}"))?;
+                if let Ok(mut g) = db_env_cache().write() {
+                    if g.len() >= MAX_EARLY_CACHE_ENTRIES && !g.contains_key(norm.as_ref()) {
+                        g.clear();
+                    }
+                    g.insert(norm.to_path_buf(), (fp, Arc::from(vars.as_slice())));
+                }
+                return Ok(vars);
+            }
+        } else {
+            evict_if_present(db_env_cache(), norm.as_ref());
+            evict_shared_utf8(norm.as_ref());
+        }
+        let (open_meta, text) = match read_file_to_string_sized(std_path) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                evict_if_present(db_env_cache(), norm.as_ref());
+                evict_shared_utf8(norm.as_ref());
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(format!("config/database.yml: {e}")),
+        };
+        let open_fp = FileFingerprint::from_meta(&open_meta);
+        let cache_ok =
+            !racy && open_meta.file_type().is_file() && open_fp == fp && !open_fp.is_racy(now_sec);
+        let vars = erb_env(&text).map_err(|e| format!("config/database.yml: {e}"))?;
+        if cache_ok {
+            store_shared_utf8(norm.as_ref(), open_fp, Arc::from(text), now_sec);
+            if let Ok(mut g) = db_env_cache().write() {
+                if g.len() >= MAX_EARLY_CACHE_ENTRIES && !g.contains_key(norm.as_ref()) {
+                    g.clear();
+                }
+                g.insert(norm.to_path_buf(), (open_fp, Arc::from(vars.as_slice())));
+            }
+        } else {
+            evict_if_present(db_env_cache(), norm.as_ref());
+            evict_shared_utf8(norm.as_ref());
+        }
+        Ok(vars)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_lockfile_cached(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        lockfile_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_collector_cached(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        collector_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_db_env_cached(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        db_env_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
+    }
+}
+
+#[cfg(not(unix))]
+mod early_cache {
+    use camino::Utf8Path;
+
+    use super::{Lockfile, erb_env, parse_collector_version, parse_lockfile};
+
+    pub(super) fn read_lockfile(path: &Utf8Path, name: &str) -> Result<Lockfile, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
+        parse_lockfile(&text).map_err(|e| format!("{name}: {e}"))
+    }
+
+    pub(super) fn read_collector_version(
+        path: &Utf8Path,
+        dir: &Utf8Path,
+    ) -> Result<String, String> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("{dir}/vci_collector.rb: {e}"))?;
+        parse_collector_version(&text, dir)
+    }
+
+    pub(super) fn read_database_env(path: &Utf8Path) -> Result<Vec<String>, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("config/database.yml: {e}")),
+        };
+        erb_env(&text).map_err(|e| format!("config/database.yml: {e}"))
+    }
 }
 
 /// The test frameworks of the bundle as the collector's probe names them
@@ -1668,5 +2281,119 @@ production:
             rows.iter().map(|r| r.0).collect::<Vec<_>>(),
             vec![UNDECIDED]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn early_caches_hit_invalidate_and_fail_closed_when_racy() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(t.path()).unwrap();
+        let future = crate::externals::file_cache::now_unix_secs() + 60;
+        let racy = crate::externals::file_cache::now_unix_secs() - 1;
+
+        // 1. Gemfile.lock cache: racy bypass, non-racy hit, edit & atomic rename invalidation.
+        let lock = root.join("Gemfile.lock");
+        let lock_v1 = "GEM\n  specs:\n    minitest (6.0.6)\n\nBUNDLED WITH\n   4.0.9\n";
+        let lock_v2 = "GEM\n  specs:\n    minitest (6.0.70)\n\nBUNDLED WITH\n   4.0.9\n";
+        let lock_v3 = "GEM\n  specs:\n    minitest (6.0.80)\n\nBUNDLED WITH\n   4.0.9\n";
+        write(root, "Gemfile.lock", lock_v1);
+        let parsed_racy = early_cache::read_lockfile_at(&lock, "Gemfile.lock", racy).unwrap();
+        assert_eq!(parsed_racy.gems["minitest"], vec!["6.0.6"]);
+        assert!(!early_cache::is_lockfile_cached(lock.as_std_path()));
+
+        let parsed1 = early_cache::read_lockfile_at(&lock, "Gemfile.lock", future).unwrap();
+        assert_eq!(parsed1.gems["minitest"], vec!["6.0.6"]);
+        assert!(early_cache::is_lockfile_cached(lock.as_std_path()));
+        assert!(crate::externals::file_cache::is_shared_utf8_cached(
+            lock.as_std_path()
+        ));
+
+        // Edit changes size -> invalidates.
+        write(root, "Gemfile.lock", lock_v2);
+        let parsed2 = early_cache::read_lockfile_at(&lock, "Gemfile.lock", future).unwrap();
+        assert_eq!(parsed2.gems["minitest"], vec!["6.0.70"]);
+
+        // Atomic rename (same length, new inode) -> invalidates.
+        let lock_tmp = root.join("Gemfile.lock.tmp");
+        std::fs::write(&lock_tmp, lock_v3).unwrap();
+        std::fs::rename(&lock_tmp, &lock).unwrap();
+        let parsed3 = early_cache::read_lockfile_at(&lock, "Gemfile.lock", future).unwrap();
+        assert_eq!(parsed3.gems["minitest"], vec!["6.0.80"]);
+
+        // 2. Collector version cache: racy bypass, non-racy hit, edit invalidation.
+        let coll = root.join("vci_collector.rb");
+        write(root, "vci_collector.rb", "VERSION = \"0.5.0\"\n");
+        assert_eq!(
+            early_cache::read_collector_version_at(&coll, root, racy).unwrap(),
+            "0.5.0"
+        );
+        assert!(!early_cache::is_collector_cached(coll.as_std_path()));
+        assert_eq!(
+            early_cache::read_collector_version_at(&coll, root, future).unwrap(),
+            "0.5.0"
+        );
+        assert!(early_cache::is_collector_cached(coll.as_std_path()));
+        write(root, "vci_collector.rb", "VERSION = \"0.5.10\"\n");
+        assert_eq!(
+            early_cache::read_collector_version_at(&coll, root, future).unwrap(),
+            "0.5.10"
+        );
+
+        // 3. database.yml ERB env cache: hit, edit, delete -> empty, racy bypass.
+        let db = root.join("config/database.yml");
+        write(
+            root,
+            "config/database.yml",
+            "test:\n  url: <%= ENV['DB_A'] %>\n",
+        );
+        assert_eq!(
+            early_cache::read_database_env_at(&db, racy).unwrap(),
+            vec!["DB_A"]
+        );
+        assert!(!early_cache::is_db_env_cached(db.as_std_path()));
+        assert_eq!(
+            early_cache::read_database_env_at(&db, future).unwrap(),
+            vec!["DB_A"]
+        );
+        assert!(early_cache::is_db_env_cached(db.as_std_path()));
+        write(
+            root,
+            "config/database.yml",
+            "test:\n  url: <%= ENV['DB_ALPHA'] %>\n",
+        );
+        assert_eq!(
+            early_cache::read_database_env_at(&db, future).unwrap(),
+            vec!["DB_ALPHA"]
+        );
+        std::fs::remove_file(&db).unwrap();
+        assert!(
+            early_cache::read_database_env_at(&db, future)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!early_cache::is_db_env_cached(db.as_std_path()));
+
+        // 4. Unified `declare_with` preserves independent error semantics vs
+        //    `declared_ruby` + `mise_env`.
+        let app = root.join("app");
+        write(root, "app/.ruby-version", "3.4\n"); // invalid ruby
+        write(root, "app/mise.toml", "[env]\nFOO = \"bar\"\n");
+        let d = declare_with(root, &app, None, &|_| None);
+        assert_eq!(d.ruby, declared_ruby(root, &app));
+        assert_eq!(d.mise_env, mise_env(root, &app));
+        assert!(d.ruby.is_err());
+        assert_eq!(
+            d.mise_env.unwrap(),
+            vec![("app/mise.toml".to_owned(), "FOO".to_owned())]
+        );
+
+        // Valid ruby + invalid `[env]` table.
+        write(root, "app/.ruby-version", "3.4.9\n");
+        write(root, "app/mise.toml", "env = 1\n");
+        let d2 = declare_with(root, &app, None, &|_| None);
+        assert_eq!(d2.ruby, declared_ruby(root, &app));
+        assert_eq!(d2.mise_env, mise_env(root, &app));
+        assert!(d2.ruby.is_ok());
+        assert!(d2.mise_env.is_err());
     }
 }
