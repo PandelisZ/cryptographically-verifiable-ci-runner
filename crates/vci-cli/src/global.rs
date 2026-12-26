@@ -42,22 +42,52 @@ enum ConfigRefTarget {
     Missing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AncestorProbeSet {
+    RubyVersion,
+    PythonProject,
+    GoProject,
+    CargoProject,
+    PackageFiles,
+}
+
 struct Collector<'a> {
     repo_root: &'a Utf8Path,
     out: BTreeMap<RepoPath, Observation>,
     visited: BTreeSet<Utf8PathBuf>,
     #[cfg(unix)]
     dir_cache: dir_stat_cache::LocalDirCache,
+    #[cfg(unix)]
+    obs_cacheable: bool,
+    #[cfg(unix)]
+    direct_file_deps: Vec<(std::path::PathBuf, dir_stat_cache::FileFingerprint)>,
 }
 
 impl<'a> Collector<'a> {
     fn new(repo_root: &'a Utf8Path) -> Self {
+        #[cfg(unix)]
+        {
+            Self::new_at(repo_root, dir_stat_cache::now_unix_secs())
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                repo_root,
+                out: BTreeMap::new(),
+                visited: BTreeSet::new(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn new_at(repo_root: &'a Utf8Path, now_sec: i64) -> Self {
         Self {
             repo_root,
             out: BTreeMap::new(),
             visited: BTreeSet::new(),
-            #[cfg(unix)]
-            dir_cache: dir_stat_cache::LocalDirCache::new(),
+            dir_cache: dir_stat_cache::LocalDirCache::new_at(now_sec),
+            obs_cacheable: true,
+            direct_file_deps: Vec::new(),
         }
     }
 
@@ -68,7 +98,47 @@ impl<'a> Collector<'a> {
     fn observe_with_exists(&mut self, abs: &Utf8Path, known_exists: Option<bool>) -> Result<bool> {
         let rp = RepoPath::from_abs(self.repo_root, abs)
             .with_context(|| format!("global input {abs} is outside the repository"))?;
-        let exists = known_exists.unwrap_or_else(|| abs.exists());
+        let exists = match known_exists {
+            Some(e) => e,
+            None => {
+                #[cfg(unix)]
+                {
+                    match std::fs::symlink_metadata(abs.as_std_path()) {
+                        Ok(lmeta) if lmeta.file_type().is_file() => {
+                            let fp = dir_stat_cache::FileFingerprint::from_meta(&lmeta);
+                            if fp.is_racy(self.dir_cache.now_sec()) {
+                                self.obs_cacheable = false;
+                            } else {
+                                self.direct_file_deps
+                                    .push((abs.as_std_path().to_path_buf(), fp));
+                            }
+                            true
+                        }
+                        Ok(lmeta) if !lmeta.file_type().is_symlink() => {
+                            self.obs_cacheable = false;
+                            true
+                        }
+                        Ok(_) => {
+                            // Symlink: fail closed to live `exists()` and never cache.
+                            self.obs_cacheable = false;
+                            abs.exists()
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            self.obs_cacheable = false;
+                            false
+                        }
+                        Err(_) => {
+                            self.obs_cacheable = false;
+                            abs.exists()
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    abs.exists()
+                }
+            }
+        };
         let obs = if exists {
             Observation::Read
         } else {
@@ -76,6 +146,78 @@ impl<'a> Collector<'a> {
         };
         self.out.insert(rp, obs);
         Ok(exists)
+    }
+
+    /// Observe a fixed set of ancestor files (`RUBY_VERSION_FILES`,
+    /// `GO_PROJECT_FILES`, `PYTHON_PROJECT_FILES`, `CARGO_PROJECT_FILES`,
+    /// `PACKAGE_FILES`) inside `dir`, reusing a stat-validated shared cache
+    /// across projects and ecosystems (e.g. `rails` + `rspec` on `demo/` and
+    /// `repo_root/`) when every entry resolves purely from `dir`'s snapshot.
+    fn observe_ancestor_set(
+        &mut self,
+        dir: &Utf8Path,
+        set: AncestorProbeSet,
+        names: &[&str],
+        nested_filter: Option<fn(&str) -> bool>,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        {
+            if let Some((fp, racy)) = self.dir_cache.dir_meta(dir.as_std_path())
+                && !racy
+                && let Some(cached) =
+                    dir_stat_cache::lookup_ancestor_set(self.repo_root, dir, set, fp)
+            {
+                for (rp, obs) in cached.iter() {
+                    self.out.insert(rp.clone(), *obs);
+                }
+                return Ok(());
+            }
+            let mut entries: Vec<(RepoPath, Observation)> = Vec::with_capacity(names.len());
+            let mut all_pure = true;
+            for n in names {
+                let (known, pure) =
+                    self.dir_cache
+                        .exists_under_pure(dir.as_std_path(), n, nested_filter);
+                if !pure {
+                    all_pure = false;
+                }
+                let abs = dir.join(n);
+                let exists = self.observe_with_exists(&abs, known)?;
+                if all_pure {
+                    let rp = RepoPath::from_abs(self.repo_root, &abs)
+                        .with_context(|| format!("global input {abs} is outside the repository"))?;
+                    entries.push((
+                        rp,
+                        if exists {
+                            Observation::Read
+                        } else {
+                            Observation::Probe
+                        },
+                    ));
+                }
+            }
+            if all_pure
+                && let Some((fp, racy)) = self.dir_cache.dir_meta(dir.as_std_path())
+                && !racy
+            {
+                dir_stat_cache::store_ancestor_set(
+                    self.repo_root,
+                    dir,
+                    set,
+                    fp,
+                    Arc::from(entries),
+                );
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = set;
+            for n in names {
+                self.observe_in_dir(dir, n, nested_filter)?;
+            }
+            Ok(())
+        }
     }
 
     fn observe_in_dir(
@@ -558,9 +700,12 @@ fn pytest_observations(
 ) -> Result<()> {
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
-        for n in PYTHON_PROJECT_FILES {
-            c.observe_in_dir(d, n, None)?;
-        }
+        c.observe_ancestor_set(
+            d,
+            AncestorProbeSet::PythonProject,
+            PYTHON_PROJECT_FILES,
+            None,
+        )?;
         if d == repo_root || !d.starts_with(repo_root) {
             break;
         }
@@ -595,9 +740,7 @@ const GO_PROJECT_FILES: &[&str] = &["go.mod", "go.sum", "go.work", "go.work.sum"
 fn go_observations(c: &mut Collector, repo_root: &Utf8Path, project_dir: &Utf8Path) -> Result<()> {
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
-        for n in GO_PROJECT_FILES {
-            c.observe_in_dir(d, n, None)?;
-        }
+        c.observe_ancestor_set(d, AncestorProbeSet::GoProject, GO_PROJECT_FILES, None)?;
         if d == repo_root || !d.starts_with(repo_root) {
             break;
         }
@@ -650,9 +793,12 @@ fn cargo_observations(
     let allow_cargo_subdir: fn(&str) -> bool = |seg| seg == ".cargo";
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
-        for n in CARGO_PROJECT_FILES {
-            c.observe_in_dir(d, n, Some(allow_cargo_subdir))?;
-        }
+        c.observe_ancestor_set(
+            d,
+            AncestorProbeSet::CargoProject,
+            CARGO_PROJECT_FILES,
+            Some(allow_cargo_subdir),
+        )?;
         if d == repo_root || !d.starts_with(repo_root) {
             break;
         }
@@ -688,7 +834,10 @@ mod dir_stat_cache {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use anyhow::{Context, Result};
-    use camino::Utf8Path;
+    use camino::{Utf8Path, Utf8PathBuf};
+    use vci_core::{Observation, RepoPath};
+
+    use super::AncestorProbeSet;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum EntryKind {
@@ -698,7 +847,7 @@ mod dir_stat_cache {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    struct DirFingerprint {
+    pub(super) struct DirFingerprint {
         dev: u64,
         ino: u64,
         mtime_sec: i64,
@@ -708,7 +857,7 @@ mod dir_stat_cache {
     }
 
     impl DirFingerprint {
-        fn from_meta(m: &std::fs::Metadata) -> Self {
+        pub(super) fn from_meta(m: &std::fs::Metadata) -> Self {
             Self {
                 dev: m.dev(),
                 ino: m.ino(),
@@ -722,7 +871,7 @@ mod dir_stat_cache {
         /// Mirrors `rails_probe::is_stat_racy`: bypass cross-call caching while
         /// the directory was modified within the current 1-second granularity
         /// window (or 2 seconds on coarse `nsec == 0` filesystems).
-        fn is_racy(self, now_sec: i64) -> bool {
+        pub(super) fn is_racy(self, now_sec: i64) -> bool {
             self.mtime_sec >= now_sec
                 || self.ctime_sec >= now_sec
                 || (self.mtime_nsec == 0 && self.mtime_sec.saturating_add(1) >= now_sec)
@@ -731,7 +880,7 @@ mod dir_stat_cache {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    struct FileFingerprint {
+    pub(super) struct FileFingerprint {
         dev: u64,
         ino: u64,
         len: u64,
@@ -742,7 +891,7 @@ mod dir_stat_cache {
     }
 
     impl FileFingerprint {
-        fn from_meta(m: &std::fs::Metadata) -> Self {
+        pub(super) fn from_meta(m: &std::fs::Metadata) -> Self {
             Self {
                 dev: m.dev(),
                 ino: m.ino(),
@@ -754,7 +903,7 @@ mod dir_stat_cache {
             }
         }
 
-        fn is_racy(self, now_sec: i64) -> bool {
+        pub(super) fn is_racy(self, now_sec: i64) -> bool {
             self.mtime_sec >= now_sec
                 || self.ctime_sec >= now_sec
                 || (self.mtime_nsec == 0 && self.mtime_sec.saturating_add(1) >= now_sec)
@@ -1035,14 +1184,14 @@ mod dir_stat_cache {
     /// is racy, returns `None` so small nested dirs fall back to direct stat.
     #[cfg(test)]
     pub(super) fn listing_at(dir: &Path, now_sec: i64) -> Option<DirSnapshot> {
-        listing_at_opts(dir, now_sec, false)
+        listing_meta_at_opts(dir, now_sec, false).map(|(_, _, s)| s)
     }
 
-    pub(super) fn listing_at_opts(
+    pub(super) fn listing_meta_at_opts(
         dir: &Path,
         now_sec: i64,
         skip_racy_read_dir: bool,
-    ) -> Option<DirSnapshot> {
+    ) -> Option<(DirFingerprint, bool, DirSnapshot)> {
         let lmeta = std::fs::symlink_metadata(dir).ok()?;
         if !lmeta.file_type().is_dir() {
             if let Ok(mut g) = cache().write() {
@@ -1060,7 +1209,7 @@ mod dir_stat_cache {
             })
         };
         if !racy && let Some(hit) = lookup() {
-            return Some(hit);
+            return Some((fp, false, hit));
         }
         if racy && skip_racy_read_dir {
             if let Ok(mut g) = cache().write() {
@@ -1096,22 +1245,173 @@ mod dir_stat_cache {
             Some(snap)
         };
 
-        if !racy {
+        let snap = if !racy {
             dir_sf().run_or_wait((dir.to_path_buf(), fp), lookup, load_and_store)
         } else {
             load_and_store()
+        }?;
+        Some((fp, racy, snap))
+    }
+
+    type AncestorCacheKey = (Utf8PathBuf, Utf8PathBuf, AncestorProbeSet);
+    type AncestorCacheVal = (DirFingerprint, Arc<[(RepoPath, Observation)]>);
+
+    fn ancestor_cache() -> &'static RwLock<HashMap<AncestorCacheKey, AncestorCacheVal>> {
+        static CACHE: OnceLock<RwLock<HashMap<AncestorCacheKey, AncestorCacheVal>>> =
+            OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    pub(super) fn lookup_ancestor_set(
+        repo_root: &Utf8Path,
+        dir: &Utf8Path,
+        set: AncestorProbeSet,
+        fp: DirFingerprint,
+    ) -> Option<Arc<[(RepoPath, Observation)]>> {
+        let key = (repo_root.to_owned(), dir.to_owned(), set);
+        ancestor_cache().read().ok().and_then(|g| {
+            g.get(&key)
+                .filter(|(cfp, _)| *cfp == fp)
+                .map(|(_, entries)| Arc::clone(entries))
+        })
+    }
+
+    pub(super) fn store_ancestor_set(
+        repo_root: &Utf8Path,
+        dir: &Utf8Path,
+        set: AncestorProbeSet,
+        fp: DirFingerprint,
+        entries: Arc<[(RepoPath, Observation)]>,
+    ) {
+        let key = (repo_root.to_owned(), dir.to_owned(), set);
+        if let Ok(mut g) = ancestor_cache().write() {
+            if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(&key) {
+                g.clear();
+            }
+            g.insert(key, (fp, entries));
         }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub(super) enum ObsCacheKey {
+        Rails {
+            repo_root: Utf8PathBuf,
+            project_dir: Utf8PathBuf,
+            candidates: Vec<Utf8PathBuf>,
+        },
+        Go {
+            repo_root: Utf8PathBuf,
+            project_dir: Utf8PathBuf,
+        },
+        Pytest {
+            repo_root: Utf8PathBuf,
+            project_dir: Utf8PathBuf,
+            test_dir: Utf8PathBuf,
+        },
+        Cargo {
+            repo_root: Utf8PathBuf,
+            project_dir: Utf8PathBuf,
+            pkg_dir: Utf8PathBuf,
+        },
+    }
+
+    #[derive(Clone)]
+    struct CachedObservations {
+        dirs: Vec<(PathBuf, DirFingerprint)>,
+        files: Vec<(PathBuf, FileFingerprint)>,
+        obs: Arc<[(RepoPath, Observation)]>,
+    }
+
+    fn observations_cache() -> &'static RwLock<HashMap<ObsCacheKey, CachedObservations>> {
+        static CACHE: OnceLock<RwLock<HashMap<ObsCacheKey, CachedObservations>>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    pub(super) fn lookup_observations(
+        key: &ObsCacheKey,
+        now_sec: i64,
+    ) -> Option<Vec<(RepoPath, Observation)>> {
+        let entry = observations_cache()
+            .read()
+            .ok()
+            .and_then(|g| g.get(key).cloned())?;
+        for (dir, expected_fp) in &entry.dirs {
+            let Ok(lmeta) = std::fs::symlink_metadata(dir) else {
+                if let Ok(mut g) = observations_cache().write() {
+                    g.remove(key);
+                }
+                return None;
+            };
+            if !lmeta.file_type().is_dir() {
+                if let Ok(mut g) = observations_cache().write() {
+                    g.remove(key);
+                }
+                return None;
+            }
+            let fp = DirFingerprint::from_meta(&lmeta);
+            if fp != *expected_fp || fp.is_racy(now_sec) {
+                if let Ok(mut g) = observations_cache().write() {
+                    g.remove(key);
+                }
+                return None;
+            }
+        }
+        for (file, expected_fp) in &entry.files {
+            let Ok(lmeta) = std::fs::symlink_metadata(file) else {
+                if let Ok(mut g) = observations_cache().write() {
+                    g.remove(key);
+                }
+                return None;
+            };
+            if !lmeta.file_type().is_file() {
+                if let Ok(mut g) = observations_cache().write() {
+                    g.remove(key);
+                }
+                return None;
+            }
+            let fp = FileFingerprint::from_meta(&lmeta);
+            if fp != *expected_fp || fp.is_racy(now_sec) {
+                if let Ok(mut g) = observations_cache().write() {
+                    g.remove(key);
+                }
+                return None;
+            }
+        }
+        Some(entry.obs.to_vec())
+    }
+
+    pub(super) fn store_observations(
+        key: ObsCacheKey,
+        dirs: Vec<(PathBuf, DirFingerprint)>,
+        files: Vec<(PathBuf, FileFingerprint)>,
+        obs: &[(RepoPath, Observation)],
+    ) {
+        if let Ok(mut g) = observations_cache().write() {
+            if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(&key) {
+                g.clear();
+            }
+            g.insert(
+                key,
+                CachedObservations {
+                    dirs,
+                    files,
+                    obs: Arc::from(obs),
+                },
+            );
+        }
+    }
+
+    type LocalDirEntry = (DirFingerprint, bool, DirSnapshot);
+
     pub(super) struct LocalDirCache {
         now_sec: i64,
-        entries: Vec<(PathBuf, Option<DirSnapshot>)>,
+        entries: Vec<(PathBuf, Option<LocalDirEntry>)>,
     }
 
     impl LocalDirCache {
-        pub(super) fn new() -> Self {
+        pub(super) fn new_at(now_sec: i64) -> Self {
             Self {
-                now_sec: now_unix_secs(),
+                now_sec,
                 entries: Vec::with_capacity(6),
             }
         }
@@ -1124,13 +1424,39 @@ mod dir_stat_cache {
             self.entries.iter().any(|(p, _)| p.as_path() == dir)
         }
 
-        fn get_or_load(&mut self, dir: &Path, skip_racy_read_dir: bool) -> Option<&DirSnapshot> {
+        fn get_or_load_entry(
+            &mut self,
+            dir: &Path,
+            skip_racy_read_dir: bool,
+        ) -> Option<&(DirFingerprint, bool, DirSnapshot)> {
             if let Some(idx) = self.entries.iter().position(|(p, _)| p.as_path() == dir) {
                 return self.entries[idx].1.as_ref();
             }
-            let snap = listing_at_opts(dir, self.now_sec, skip_racy_read_dir);
-            self.entries.push((dir.to_path_buf(), snap));
+            let loaded = listing_meta_at_opts(dir, self.now_sec, skip_racy_read_dir);
+            self.entries.push((dir.to_path_buf(), loaded));
             self.entries.last().and_then(|(_, s)| s.as_ref())
+        }
+
+        pub(super) fn dir_meta(&mut self, dir: &Path) -> Option<(DirFingerprint, bool)> {
+            self.get_or_load_entry(dir, false)
+                .map(|(fp, racy, _)| (*fp, *racy))
+        }
+
+        pub(super) fn all_non_racy_dir_fps(&self) -> Option<Vec<(PathBuf, DirFingerprint)>> {
+            let mut out = Vec::with_capacity(self.entries.len());
+            for (path, entry) in &self.entries {
+                let (fp, racy, _) = entry.as_ref()?;
+                if *racy {
+                    return None;
+                }
+                out.push((path.clone(), *fp));
+            }
+            Some(out)
+        }
+
+        fn get_or_load(&mut self, dir: &Path, skip_racy_read_dir: bool) -> Option<&DirSnapshot> {
+            self.get_or_load_entry(dir, skip_racy_read_dir)
+                .map(|(_, _, s)| s)
         }
 
         pub(super) fn entry_kind(&mut self, dir: &Path, name: &str) -> Option<Option<EntryKind>> {
@@ -1149,6 +1475,55 @@ mod dir_stat_cache {
             }
         }
 
+        /// Resolve whether `base.join(rel)` exists and also report whether the
+        /// answer was determined purely from `base`'s own snapshot (no symlink
+        /// and no descent into an existing nested subdirectory).
+        pub(super) fn exists_under_pure(
+            &mut self,
+            base: &Path,
+            rel: &str,
+            nested_filter: Option<fn(&str) -> bool>,
+        ) -> (Option<bool>, bool) {
+            if !rel.contains('/') {
+                let known = self.exists_entry(base, rel);
+                return (known, known.is_some());
+            }
+            let mut cur_dir = base.to_path_buf();
+            let mut parts = rel.split('/').peekable();
+            let mut depth = 0usize;
+            while let Some(part) = parts.next() {
+                if part.is_empty() || part == "." || part == ".." {
+                    return (None, false);
+                }
+                let is_last = parts.peek().is_none();
+                let Some(snap) = self.get_or_load(&cur_dir, depth > 0) else {
+                    return (None, false);
+                };
+                match snap.get(OsStr::new(part)) {
+                    None => return (Some(false), depth == 0),
+                    Some(EntryKind::RegularFile) => return (Some(is_last), depth == 0),
+                    Some(EntryKind::Directory) => {
+                        if is_last {
+                            return (Some(true), depth == 0);
+                        }
+                        if depth == 0
+                            && let Some(allow) = nested_filter
+                            && !allow(part)
+                        {
+                            return (None, false);
+                        }
+                        if depth > 0 && nested_filter.is_some() {
+                            return (None, false);
+                        }
+                        cur_dir.push(part);
+                        depth += 1;
+                    }
+                    Some(EntryKind::Other) => return (None, false),
+                }
+            }
+            (None, false)
+        }
+
         /// Resolve whether `base.join(rel)` exists using call-local + live-stat-
         /// validated directory snapshots. When `nested_filter` is `Some(pred)`,
         /// nested subdirectories are only read if `pred(first_segment)` is true.
@@ -1160,47 +1535,31 @@ mod dir_stat_cache {
             rel: &str,
             nested_filter: Option<fn(&str) -> bool>,
         ) -> Option<bool> {
-            if !rel.contains('/') {
-                return self.exists_entry(base, rel);
-            }
-            let mut cur_dir = base.to_path_buf();
-            let mut parts = rel.split('/').peekable();
-            let mut depth = 0usize;
-            while let Some(part) = parts.next() {
-                if part.is_empty() || part == "." || part == ".." {
-                    return None;
-                }
-                let is_last = parts.peek().is_none();
-                let snap = self.get_or_load(&cur_dir, depth > 0)?;
-                match snap.get(OsStr::new(part)) {
-                    None => return Some(false),
-                    Some(EntryKind::RegularFile) => return Some(is_last),
-                    Some(EntryKind::Directory) => {
-                        if is_last {
-                            return Some(true);
-                        }
-                        if depth == 0
-                            && let Some(allow) = nested_filter
-                            && !allow(part)
-                        {
-                            return None;
-                        }
-                        if depth > 0 && nested_filter.is_some() {
-                            return None;
-                        }
-                        cur_dir.push(part);
-                        depth += 1;
-                    }
-                    Some(EntryKind::Other) => return None,
-                }
-            }
-            None
+            self.exists_under_pure(base, rel, nested_filter).0
         }
     }
 
     #[cfg(test)]
     pub(super) fn is_cached(dir: &Path) -> bool {
         cache().read().is_ok_and(|g| g.contains_key(dir))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_ancestor_cached(
+        repo_root: &Utf8Path,
+        dir: &Utf8Path,
+        set: AncestorProbeSet,
+    ) -> bool {
+        ancestor_cache()
+            .read()
+            .is_ok_and(|g| g.contains_key(&(repo_root.to_owned(), dir.to_owned(), set)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_observations_cached(key: &ObsCacheKey) -> bool {
+        observations_cache()
+            .read()
+            .is_ok_and(|g| g.contains_key(key))
     }
 
     #[cfg(test)]
@@ -1227,24 +1586,21 @@ mod dir_stat_cache {
 fn rails_observations(
     c: &mut Collector,
     repo_root: &Utf8Path,
-    adapter: &dyn Adapter,
-    test_abs: &Utf8Path,
+    project_dir: &Utf8Path,
+    candidates: &[Utf8PathBuf],
 ) -> Result<()> {
-    let project_dir = adapter.project_dir();
     // Cache-list `project_dir` and `project_dir/config` (which holds 4
     // candidates), avoiding `read_dir` on single-candidate dirs (`bin/`,
     // `test/`, `config/environments/`).
     let allow_config_subdir: fn(&str) -> bool = |seg| seg == "config";
 
-    for p in adapter.config_candidates_for(test_abs) {
-        c.observe_under(project_dir, &p, Some(allow_config_subdir))?;
+    for p in candidates {
+        c.observe_under(project_dir, p, Some(allow_config_subdir))?;
     }
 
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
-        for n in RUBY_VERSION_FILES {
-            c.observe_in_dir(d, n, None)?;
-        }
+        c.observe_ancestor_set(d, AncestorProbeSet::RubyVersion, RUBY_VERSION_FILES, None)?;
         if d == repo_root || !d.starts_with(repo_root) {
             break;
         }
@@ -1270,9 +1626,7 @@ fn node_test_observations(
     let project_dir = adapter.project_dir();
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
-        for n in PACKAGE_FILES {
-            c.observe_in_dir(d, n, None)?;
-        }
+        c.observe_ancestor_set(d, AncestorProbeSet::PackageFiles, PACKAGE_FILES, None)?;
         // What patch-package (an accepted install script) applies to
         // node_modules, whose packages are identified only by version.
         c.observe_tree_in_dir(d, "patches")?;
@@ -1326,9 +1680,7 @@ fn vitest_observations(
     // Package metadata and lockfiles from the project dir up to the repo root.
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
-        for n in PACKAGE_FILES {
-            c.observe_in_dir(d, n, None)?;
-        }
+        c.observe_ancestor_set(d, AncestorProbeSet::PackageFiles, PACKAGE_FILES, None)?;
         if d == repo_root || !d.starts_with(repo_root) {
             break;
         }
@@ -1379,8 +1731,100 @@ pub fn observations(
     adapter: &dyn Adapter,
     test_abs: &Utf8Path,
 ) -> Result<Vec<(RepoPath, Observation)>> {
+    #[cfg(unix)]
+    {
+        observations_at(
+            repo_root,
+            adapter,
+            test_abs,
+            dir_stat_cache::now_unix_secs(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let project_dir = adapter.project_dir();
+        let mut c = Collector::new(repo_root);
+        // vci.toml is not a file input since 2.7.0: what of it a test runs
+        // under is recorded as the `vci:config` external (ctx::CONFIG_EXTERNAL).
+        match adapter.name() {
+            "vitest" => {
+                vitest_observations(&mut c, repo_root, adapter, test_abs)?;
+            }
+            "node-test" => {
+                node_test_observations(&mut c, repo_root, adapter, test_abs)?;
+            }
+            "pytest" => {
+                pytest_observations(&mut c, repo_root, project_dir, test_abs)?;
+            }
+            "go" => {
+                go_observations(&mut c, repo_root, project_dir)?;
+            }
+            "cargo" => {
+                cargo_observations(&mut c, repo_root, project_dir, test_abs)?;
+            }
+            "rails" => {
+                let candidates = adapter.config_candidates_for(test_abs);
+                rails_observations(&mut c, repo_root, project_dir, &candidates)?;
+            }
+            other => bail!("no global input rules for adapter {other:?}"),
+        }
+        Ok(c.out.into_iter().collect())
+    }
+}
+
+#[cfg(unix)]
+fn observations_at(
+    repo_root: &Utf8Path,
+    adapter: &dyn Adapter,
+    test_abs: &Utf8Path,
+    now_sec: i64,
+) -> Result<Vec<(RepoPath, Observation)>> {
     let project_dir = adapter.project_dir();
-    let mut c = Collector::new(repo_root);
+    let rails_candidates = if adapter.name() == "rails" {
+        Some(adapter.config_candidates_for(test_abs))
+    } else {
+        None
+    };
+    let cache_key = match adapter.name() {
+        "rails" => rails_candidates
+            .as_ref()
+            .map(|cands| dir_stat_cache::ObsCacheKey::Rails {
+                repo_root: repo_root.to_owned(),
+                project_dir: project_dir.to_owned(),
+                candidates: cands.clone(),
+            }),
+        "go" => Some(dir_stat_cache::ObsCacheKey::Go {
+            repo_root: repo_root.to_owned(),
+            project_dir: project_dir.to_owned(),
+        }),
+        "pytest" => test_abs
+            .starts_with(project_dir)
+            .then(|| test_abs.parent())
+            .flatten()
+            .map(|td| dir_stat_cache::ObsCacheKey::Pytest {
+                repo_root: repo_root.to_owned(),
+                project_dir: project_dir.to_owned(),
+                test_dir: td.to_owned(),
+            }),
+        "cargo" => {
+            let pkg = vci_adapter::unit_package_dir(test_abs);
+            pkg.starts_with(project_dir)
+                .then(|| dir_stat_cache::ObsCacheKey::Cargo {
+                    repo_root: repo_root.to_owned(),
+                    project_dir: project_dir.to_owned(),
+                    pkg_dir: pkg,
+                })
+        }
+        _ => None,
+    };
+
+    if let Some(ref key) = cache_key
+        && let Some(hit) = dir_stat_cache::lookup_observations(key, now_sec)
+    {
+        return Ok(hit);
+    }
+
+    let mut c = Collector::new_at(repo_root, now_sec);
     // vci.toml is not a file input since 2.7.0: what of it a test runs
     // under is recorded as the `vci:config` external (ctx::CONFIG_EXTERNAL).
     match adapter.name() {
@@ -1400,11 +1844,19 @@ pub fn observations(
             cargo_observations(&mut c, repo_root, project_dir, test_abs)?;
         }
         "rails" => {
-            rails_observations(&mut c, repo_root, adapter, test_abs)?;
+            let cands = rails_candidates.as_deref().unwrap_or(&[]);
+            rails_observations(&mut c, repo_root, project_dir, cands)?;
         }
         other => bail!("no global input rules for adapter {other:?}"),
     }
-    Ok(c.out.into_iter().collect())
+    let out: Vec<(RepoPath, Observation)> = c.out.into_iter().collect();
+    if let Some(key) = cache_key
+        && c.obs_cacheable
+        && let Some(dirs) = c.dir_cache.all_non_racy_dir_fps()
+    {
+        dir_stat_cache::store_observations(key, dirs, c.direct_file_deps, &out);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2230,5 +2682,137 @@ mod tests {
             );
         }
         assert_eq!(first_lits.as_ref(), ["./setup"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_ancestor_and_observations_cache_hits_and_invalidation() {
+        let (_t, root) = tmp_repo();
+        write(
+            &root,
+            "demo/rails-app/Gemfile",
+            "source \"https://rubygems.org\"\n",
+        );
+        write(&root, "demo/rails-app/Gemfile.lock", "GEM\n");
+        write(
+            &root,
+            "demo/rspec-app/Gemfile",
+            "source \"https://rubygems.org\"\ngem \"rspec-rails\"\n",
+        );
+        write(
+            &root,
+            "demo/rspec-app/Gemfile.lock",
+            "GEM\n  specs:\n    rspec-core (3.13.0)\n    rspec-rails (7.1.0)\n",
+        );
+        for app in ["demo/rails-app", "demo/rspec-app"] {
+            write(&root, &format!("{app}/bin/rails"), "#!/usr/bin/env ruby\n");
+            write(&root, &format!("{app}/config/application.rb"), "");
+            write(&root, &format!("{app}/config/environments/test.rb"), "");
+        }
+        write(&root, "demo/rails-app/test/test_helper.rb", "");
+        write(&root, "demo/rails-app/test/models/a_test.rb", "");
+        write(&root, "demo/rails-app/test/models/b_test.rb", "");
+        write(&root, "demo/rspec-app/.rspec", "--require spec_helper\n");
+        write(&root, "demo/rspec-app/spec/spec_helper.rb", "");
+        write(&root, "demo/rspec-app/spec/models/a_spec.rb", "");
+        write(&root, "demo/rspec-app/spec/models/b_spec.rb", "");
+
+        let demo = root.join("demo");
+        let rails_dir = root.join("demo/rails-app");
+        let rspec_dir = root.join("demo/rspec-app");
+        let rails = vci_adapter::RailsAdapter::new(&rails_dir);
+        let rspec = vci_adapter::RailsAdapter::new(&rspec_dir);
+        let rails_a = rails_dir.join("test/models/a_test.rb");
+        let rails_b = rails_dir.join("test/models/b_test.rb");
+        let rspec_a = rspec_dir.join("spec/models/a_spec.rb");
+        let rspec_b = rspec_dir.join("spec/models/b_spec.rb");
+
+        let future_now = dir_stat_cache::now_unix_secs().saturating_add(3600);
+
+        // Fresh temp dirs at real wall clock must not populate either cache.
+        let r0 = observations(&root, &rails, &rails_a).unwrap();
+        assert!(!dir_stat_cache::is_ancestor_cached(
+            &root,
+            &demo,
+            AncestorProbeSet::RubyVersion
+        ));
+
+        // Non-racy call populates shared ancestor cache (`demo/` + `root/`) and
+        // full observations cache for `rails-app`.
+        let r1 = observations_at(&root, &rails, &rails_a, future_now).unwrap();
+        assert_eq!(r1, r0);
+        assert!(dir_stat_cache::is_ancestor_cached(
+            &root,
+            &demo,
+            AncestorProbeSet::RubyVersion
+        ));
+        assert!(dir_stat_cache::is_ancestor_cached(
+            &root,
+            &root,
+            AncestorProbeSet::RubyVersion
+        ));
+        let rails_key = dir_stat_cache::ObsCacheKey::Rails {
+            repo_root: root.clone(),
+            project_dir: rails_dir.clone(),
+            candidates: rails.config_candidates_for(&rails_a),
+        };
+        assert!(dir_stat_cache::is_observations_cached(&rails_key));
+
+        // Second Rails unit hits observations cache with identical output.
+        let r2 = observations_at(&root, &rails, &rails_b, future_now).unwrap();
+        assert_eq!(r2, r1);
+
+        // Sibling RSpec app reuses shared ancestor cache (`demo/`, `root/`) and
+        // populates its own observations cache entry.
+        let s1 = observations_at(&root, &rspec, &rspec_a, future_now).unwrap();
+        let s2 = observations_at(&root, &rspec, &rspec_b, future_now).unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(find(&s1, "demo/rspec-app/.rspec"), Some(&Observation::Read));
+        assert_eq!(find(&s1, "demo/.mise.toml"), Some(&Observation::Probe));
+
+        // Creating `.mise.toml` in `demo/` immediately invalidates both
+        // `observations_cache` and `ancestor_cache` on live `observations()`.
+        write(&root, "demo/.mise.toml", "[tools]\nruby = \"3.4.9\"\n");
+        let r3 = observations(&root, &rails, &rails_a).unwrap();
+        let s3 = observations(&root, &rspec, &rspec_a).unwrap();
+        assert_eq!(find(&r3, "demo/.mise.toml"), Some(&Observation::Read));
+        assert_eq!(find(&s3, "demo/.mise.toml"), Some(&Observation::Read));
+        std::fs::remove_file(demo.join(".mise.toml")).unwrap();
+
+        // Re-populate non-racy cache, then delete a direct-checked file
+        // (`bin/rails`) and confirm immediate invalidation.
+        let r4 = observations_at(&root, &rails, &rails_a, future_now).unwrap();
+        assert_eq!(
+            find(&r4, "demo/rails-app/bin/rails"),
+            Some(&Observation::Read)
+        );
+        assert!(dir_stat_cache::is_observations_cached(&rails_key));
+
+        std::fs::remove_file(rails_dir.join("bin/rails")).unwrap();
+        let r5 = observations(&root, &rails, &rails_a).unwrap();
+        assert_eq!(
+            find(&r5, "demo/rails-app/bin/rails"),
+            Some(&Observation::Probe)
+        );
+        assert!(!dir_stat_cache::is_observations_cached(&rails_key));
+
+        // Replacing `bin/rails` with a dangling symlink must never cache and
+        // must immediately flip Probe -> Read when external target is created.
+        let ext = root.join("ext_rails_bin");
+        std::os::unix::fs::symlink(&ext, rails_dir.join("bin/rails")).unwrap();
+        let r6 = observations_at(&root, &rails, &rails_a, future_now).unwrap();
+        assert_eq!(
+            find(&r6, "demo/rails-app/bin/rails"),
+            Some(&Observation::Probe)
+        );
+        assert!(!dir_stat_cache::is_observations_cached(&rails_key));
+
+        std::fs::write(&ext, "#!/usr/bin/env ruby\n").unwrap();
+        let r7 = observations_at(&root, &rails, &rails_a, future_now).unwrap();
+        assert_eq!(
+            find(&r7, "demo/rails-app/bin/rails"),
+            Some(&Observation::Read)
+        );
+        assert!(!dir_stat_cache::is_observations_cached(&rails_key));
     }
 }

@@ -56,10 +56,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+#[cfg(test)]
+use crate::cache_util::probe_cache_dirs;
 use crate::cache_util::{
-    NativeBinaryIdentity, StatFingerprint, apply_env, describe, env_var_pub, hash_env_matching,
-    hash_optional_file, native_binary_identity_at, probe_cache_dirs, probe_cache_disabled,
-    read_checked_cache, resolve_native_executable, write_checked_cache,
+    GitRepo, NativeBinaryIdentity, StatFingerprint, apply_env, canonicalize_path_cached,
+    canonicalize_utf8_cached, describe, env_var_pub, find_git_repo, find_git_root_fast,
+    hash_env_matching, hash_optional_file, native_binary_identity_at, probe_cache_dirs_with_git,
+    probe_cache_disabled, read_checked_cache, resolve_native_executable, write_checked_cache,
 };
 use crate::{
     Adapter, AdapterError, ChildEnv, InstalledExternals, ListedFile, Observed, RunOutput,
@@ -275,6 +278,7 @@ pub struct GoAdapter {
     raw_project_dir: Utf8PathBuf,
     project_dir: Utf8PathBuf,
     project_dir_is_canonical: bool,
+    git_repo: OnceLock<Option<GitRepo>>,
     repo_root: Utf8PathBuf,
     go: OsString,
     probe: OnceLock<Result<GoEnv, String>>,
@@ -358,7 +362,7 @@ impl GoAdapter {
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
         let raw_project_dir = project_dir.to_owned();
-        let (project_dir, project_dir_is_canonical) = match project_dir.canonicalize_utf8() {
+        let (project_dir, project_dir_is_canonical) = match canonicalize_utf8_cached(project_dir) {
             Ok(canon) => (canon, true),
             Err(_) => (project_dir.to_owned(), false),
         };
@@ -370,6 +374,7 @@ impl GoAdapter {
             raw_project_dir,
             project_dir,
             project_dir_is_canonical,
+            git_repo: OnceLock::new(),
             repo_root,
             go,
             probe: OnceLock::new(),
@@ -1162,14 +1167,14 @@ fn parse_modules_with_local_mods(
     let cache_canon = if gomodcache.is_empty() {
         None
     } else {
-        std::fs::canonicalize(gomodcache).ok()
+        canonicalize_path_cached(Path::new(gomodcache)).ok()
     };
     let mut record_local = |m: &golist::GoModule| {
         if m.go_mod.is_empty() {
             return;
         }
         let in_cache = cache_canon.as_ref().is_some_and(|c| {
-            std::fs::canonicalize(&m.go_mod)
+            canonicalize_path_cached(Path::new(&m.go_mod))
                 .ok()
                 .is_some_and(|p| p.starts_with(c))
         });
@@ -1697,10 +1702,7 @@ fn hash_opt_bytes(h: &mut Sha256, tag: &str, bytes: Option<&[u8]>) {
 
 /// The directory holding `.git` above (or at) `dir`; `dir` itself if none.
 fn repo_root_of(dir: &Utf8Path) -> Utf8PathBuf {
-    dir.ancestors()
-        .find(|d| d.join(".git").exists())
-        .unwrap_or(dir)
-        .to_owned()
+    find_git_root_fast(dir).unwrap_or_else(|| dir.to_owned())
 }
 
 fn is_inside_clone_canonical(
@@ -1727,7 +1729,7 @@ fn is_inside_clone(
     if is_inside_clone_canonical(path, project_dir, raw_project_dir, repo_root) {
         return true;
     }
-    if let Ok(canon) = std::fs::canonicalize(path)
+    if let Ok(canon) = canonicalize_path_cached(path)
         && is_inside_clone_canonical(&canon, project_dir, raw_project_dir, repo_root)
     {
         return true;
@@ -2347,8 +2349,22 @@ impl GoAdapter {
                 return bases.iter().map(|b| b.join(bucket)).collect();
             }
         }
-        let non_portable_bases =
-            probe_cache_dirs(&self.project_dir, &self.raw_project_dir, env, "");
+        let git_repo = self
+            .git_repo
+            .get_or_init(|| find_git_repo(&self.project_dir));
+        let raw_git_repo = if self.raw_project_dir != self.project_dir {
+            find_git_repo(&self.raw_project_dir)
+        } else {
+            None
+        };
+        let non_portable_bases = probe_cache_dirs_with_git(
+            &self.project_dir,
+            &self.raw_project_dir,
+            git_repo.as_ref(),
+            raw_git_repo.as_ref(),
+            env,
+            "",
+        );
         let portable_bases = reorder_xdg_first(non_portable_bases.clone(), env, "");
         let out = if portable {
             portable_bases.iter().map(|b| b.join(bucket)).collect()
@@ -2380,6 +2396,15 @@ impl GoAdapter {
     }
 
     fn go_cache_key_parts(&self, env: &ChildEnv) -> Option<GoCacheParts> {
+        self.go_cache_key_parts_with_hints(env, false, false)
+    }
+
+    fn go_cache_key_parts_with_hints(
+        &self,
+        env: &ChildEnv,
+        known_no_go_work: bool,
+        known_no_vendor: bool,
+    ) -> Option<GoCacheParts> {
         if probe_cache_disabled(env, GO_PROBE_CACHE_ENV) {
             return None;
         }
@@ -2481,6 +2506,9 @@ impl GoAdapter {
         h.update(b"ancestor-go-work:\0");
         for ancestor in self.project_dir.ancestors() {
             for name in ["go.work", "go.work.sum"] {
+                if known_no_go_work && name == "go.work" {
+                    continue;
+                }
                 let p = ancestor.join(name);
                 match std::fs::symlink_metadata(&p) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -2496,6 +2524,9 @@ impl GoAdapter {
                     Err(_) => return None,
                 }
             }
+        }
+        if !known_no_go_work {
+            let _ = self.ancestor_go_work.set(has_ancestor_go_work);
         }
         if !found_ancestor_work {
             h.update(b"none\0");
@@ -2549,23 +2580,30 @@ impl GoAdapter {
         }
 
         let vendor_dir = self.project_dir.join("vendor");
-        let vendor_present = match std::fs::symlink_metadata(&vendor_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    portable = false;
+        let vendor_present = if known_no_vendor {
+            h.update(b"vendor=no\0");
+            false
+        } else {
+            let present = match std::fs::symlink_metadata(&vendor_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        portable = false;
+                    }
+                    h.update(if vendor_dir.is_dir() {
+                        b"vendor=dir\0".as_slice()
+                    } else {
+                        b"vendor=no\0".as_slice()
+                    });
+                    true
                 }
-                h.update(if vendor_dir.is_dir() {
-                    b"vendor=dir\0".as_slice()
-                } else {
-                    b"vendor=no\0".as_slice()
-                });
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                h.update(b"vendor=no\0");
-                false
-            }
-            Err(_) => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    h.update(b"vendor=no\0");
+                    false
+                }
+                Err(_) => return None,
+            };
+            let _ = self.vendor_present.set(present);
+            present
         };
         let vendor_modules = if vendor_present {
             read_optional_non_symlink(vendor_dir.join("modules.txt").as_std_path(), &mut portable)?
@@ -2994,10 +3032,10 @@ impl GoAdapter {
         let Some(goroot_check) = self.capture_goroot_check_cached(goroot) else {
             return;
         };
-        let Ok(goroot_canon) = std::fs::canonicalize(goroot) else {
+        let Ok(goroot_canon) = canonicalize_path_cached(Path::new(goroot)) else {
             return;
         };
-        let gomodcache_canon = std::fs::canonicalize(gomodcache).ok();
+        let gomodcache_canon = canonicalize_path_cached(Path::new(gomodcache)).ok();
         let repo_root = &self.repo_root;
         if key.portable {
             if is_inside_clone(
@@ -3096,14 +3134,13 @@ impl GoAdapter {
             self.project_dir_is_canonical,
             env,
             cache_parts,
+            || self.has_ancestor_go_work(),
         )?;
-        match cache_parts.map(|p| p.vendor_present) {
-            Some(true) => return Err("vendor dir present"),
-            Some(false) => {}
-            None => match std::fs::symlink_metadata(self.project_dir.join("vendor")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err("vendor dir present"),
-            },
+        let vendor_present = cache_parts
+            .map(|p| p.vendor_present)
+            .unwrap_or_else(|| self.has_vendor_dir());
+        if vendor_present {
+            return Err("vendor dir present");
         }
         let owned_go_mod;
         let go_mod_text = match cache_parts {
@@ -3408,7 +3445,7 @@ fn encode_cached_path(
         if !expect_dir && !meta.is_file() {
             return None;
         }
-        if p.canonicalize_utf8().ok().as_deref() != Some(p) {
+        if canonicalize_utf8_cached(p).ok().as_deref() != Some(p) {
             return None;
         }
         let rel = p.strip_prefix(project_dir).ok()?;
@@ -3418,7 +3455,7 @@ fn encode_cached_path(
         return Some(CachedPath::ProjectRel(rel.to_string()));
     }
     let gomodcache_canon = gomodcache_canon?;
-    let canon = std::fs::canonicalize(p).ok()?;
+    let canon = canonicalize_path_cached(p.as_std_path()).ok()?;
     if canon.starts_with(project_dir.as_std_path()) {
         return None;
     }
@@ -3705,7 +3742,15 @@ fn fast_list_env_ok(
     project_dir: &Utf8Path,
     env: &ChildEnv,
 ) -> Result<(), &'static str> {
-    fast_list_env_ok_with_parts(go_bin, project_dir, true, env, None)
+    fast_list_env_ok_with_parts(go_bin, project_dir, true, env, None, || {
+        for ancestor in project_dir.ancestors() {
+            match std::fs::symlink_metadata(ancestor.join("go.work")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return true,
+            }
+        }
+        false
+    })
 }
 
 fn fast_list_env_ok_with_parts(
@@ -3714,11 +3759,12 @@ fn fast_list_env_ok_with_parts(
     project_dir_is_canonical: bool,
     env: &ChildEnv,
     parts: Option<&GoCacheParts>,
+    check_ancestor_go_work: impl FnOnce() -> bool,
 ) -> Result<(), &'static str> {
     if parts.is_none() {
         if !project_dir.is_absolute()
             || !project_dir_is_canonical
-            || project_dir.canonicalize_utf8().ok().as_deref() != Some(project_dir)
+            || canonicalize_utf8_cached(project_dir).ok().as_deref() != Some(project_dir)
         {
             return Err("non-canonical project_dir");
         }
@@ -3752,17 +3798,12 @@ fn fast_list_env_ok_with_parts(
         }
     };
     if !gowork_off {
-        if let Some(p) = parts {
-            if p.has_ancestor_go_work {
-                return Err("ancestor go.work present");
-            }
-        } else {
-            for ancestor in project_dir.ancestors() {
-                match std::fs::symlink_metadata(ancestor.join("go.work")) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    _ => return Err("ancestor go.work present"),
-                }
-            }
+        let has_work = match parts {
+            Some(p) => p.has_ancestor_go_work,
+            None => check_ancestor_go_work(),
+        };
+        if has_work {
+            return Err("ancestor go.work present");
         }
     }
     Ok(())
@@ -4040,13 +4081,13 @@ impl GoAdapter {
             if gomodcache_path.is_some_and(|gmc| dir.as_std_path().starts_with(gmc)) {
                 continue;
             }
-            let canon = match dir.canonicalize_utf8() {
+            let canon = match canonicalize_utf8_cached(&dir) {
                 Ok(c) => c,
                 Err(_) => {
                     if std::fs::create_dir_all(&dir).is_err() {
                         continue;
                     }
-                    let Ok(c) = dir.canonicalize_utf8() else {
+                    let Ok(c) = canonicalize_utf8_cached(&dir) else {
                         continue;
                     };
                     c
@@ -4078,7 +4119,7 @@ impl GoAdapter {
         let goroot_check = self.capture_goroot_check_with_hint(goroot, go_id_hint)?;
         let key = overlay_cache_key(goroot, &goroot_check)?;
         let gomodcache_canon = (!gomodcache.is_empty())
-            .then(|| std::fs::canonicalize(gomodcache).ok())
+            .then(|| canonicalize_path_cached(Path::new(gomodcache)).ok())
             .flatten();
         let cache_dir = self.overlay_cache_dir(env, gomodcache, gomodcache_canon.as_deref())?;
         let final_dir = cache_dir.join(&key);
@@ -4484,7 +4525,8 @@ impl Adapter for GoAdapter {
     /// `vci plan` runs everything.
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
         let mut pre_fast_dirs: Option<Vec<Utf8PathBuf>> = None;
-        if self.fast_list_env_ok_cached(env).is_ok()
+        let fast_env_ok_direct = self.fast_list_env_ok_cached(env).is_ok();
+        if fast_env_ok_direct
             && let Some(go_mod_bytes) = self.direct_go_mod_bytes()
             && let Some(direct_go) =
                 self.try_direct_probe_no_spawn(env, Some(&go_mod_bytes), Some(false))
@@ -4526,7 +4568,10 @@ impl Adapter for GoAdapter {
             }
         }
 
-        let cache_parts = self.go_cache_key_parts(env);
+        let known_no_go_work = self.ancestor_go_work.get() == Some(&false);
+        let known_no_vendor = self.vendor_present.get() == Some(&false);
+        let cache_parts =
+            self.go_cache_key_parts_with_hints(env, known_no_go_work, known_no_vendor);
         let list_key = cache_parts
             .as_ref()
             .map(|p| p.finish_tagged(self, GO_LIST_CACHE_TAG));
@@ -4567,6 +4612,7 @@ impl Adapter for GoAdapter {
                 self.project_dir_is_canonical,
                 env,
                 cache_parts.as_ref(),
+                || self.has_ancestor_go_work(),
             )
             .is_ok();
 
@@ -4599,7 +4645,11 @@ impl Adapter for GoAdapter {
                 golist::scan_module_test_dirs_with_gomod(
                     &self.project_dir,
                     cache_parts.as_ref().map(|p| p.go_mod_bytes.as_slice()),
-                    cache_parts.as_ref().map(|p| p.vendor_present),
+                    Some(
+                        cache_parts
+                            .as_ref()
+                            .map_or_else(|| self.has_vendor_dir(), |p| p.vendor_present),
+                    ),
                     GO_LIST_MAX_DIRS,
                     GO_LIST_MAX_GO_FILES,
                     GO_LIST_MAX_GO_BYTES,
@@ -4688,7 +4738,10 @@ impl Adapter for GoAdapter {
         if let Some(direct) = self.try_direct_externals_no_spawn(env) {
             return Ok(Some(direct));
         }
-        let cache_parts = self.go_cache_key_parts(env);
+        let known_no_go_work = self.ancestor_go_work.get() == Some(&false);
+        let known_no_vendor = self.vendor_present.get() == Some(&false);
+        let cache_parts =
+            self.go_cache_key_parts_with_hints(env, known_no_go_work, known_no_vendor);
         let mod_key = cache_parts
             .as_ref()
             .map(|p| p.finish_tagged(self, GO_MODULES_CACHE_TAG));
@@ -5557,6 +5610,7 @@ replace ( example.com/inline => ./inline )
             raw_project_dir: clone_a.clone(),
             project_dir: clone_a.clone(),
             project_dir_is_canonical: true,
+            git_repo: OnceLock::new(),
             repo_root: repo_root_of(&clone_a),
             go: poison_go.clone().into_os_string(),
             probe: OnceLock::new(),
@@ -5578,6 +5632,7 @@ replace ( example.com/inline => ./inline )
             raw_project_dir: clone_b.clone(),
             project_dir: clone_b.clone(),
             project_dir_is_canonical: true,
+            git_repo: OnceLock::new(),
             repo_root: repo_root_of(&clone_b),
             go: poison_go.into_os_string(),
             probe: OnceLock::new(),
@@ -8774,5 +8829,95 @@ replace ( example.com/inline => ./inline )
                 "symlinked go.mod must fail closed to None"
             );
         }
+    }
+
+    #[test]
+    fn go_vendor_gowork_and_git_repo_dedup_parity() {
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&tmp).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("demo/go-app");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(proj.join("a")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::write(proj.join("go.mod"), "module example.com/dedup\n\ngo 1.22\n").unwrap();
+        std::fs::write(
+            proj.join("a/a_test.go"),
+            "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+
+        let mut vars: Vec<(OsString, OsString)> = Vec::new();
+        for k in ["PATH", "HOME", "GOPATH", "GOMODCACHE", "GOROOT"] {
+            if let Some(v) = std::env::var_os(k) {
+                vars.push((k.into(), v));
+            }
+        }
+        vars.push(("XDG_CACHE_HOME".into(), xdg.as_str().into()));
+        let env: ChildEnv = Some(vars);
+
+        let a = GoAdapter::new(&proj);
+        assert_eq!(a.repo_root, repo);
+        // `git_repo` stays lazy until `cache_dirs_for` needs it.
+        assert!(a.git_repo.get().is_none());
+
+        // `go_cache_key_parts_with_hints` must produce byte-identical cache keys
+        // whether hints are pre-populated or probed live, and populate OnceLocks.
+        assert!(a.ancestor_go_work.get().is_none());
+        assert!(a.vendor_present.get().is_none());
+        let live_key = a
+            .go_cache_key_parts(&env)
+            .unwrap()
+            .finish_tagged(&a, GO_PROBE_CACHE_TAG);
+        assert_eq!(a.ancestor_go_work.get(), Some(&false));
+        assert_eq!(a.vendor_present.get(), Some(&false));
+
+        let hinted_key = a
+            .go_cache_key_parts_with_hints(&env, true, true)
+            .unwrap()
+            .finish_tagged(&a, GO_PROBE_CACHE_TAG);
+        assert_eq!(live_key, hinted_key);
+
+        // `direct_gomod_precheck` succeeds with `cache_parts = None` using cached
+        // `has_ancestor_go_work` / `has_vendor_dir`.
+        assert!(a.direct_gomod_precheck(&env, None).is_ok());
+
+        // `cache_dirs_for` lazily populates `self.git_repo` and matches `probe_cache_dirs`.
+        let dirs = a.cache_dirs_for(&env, "bkt", false);
+        assert_eq!(dirs, probe_cache_dirs(&proj, &proj, &env, "bkt"));
+        assert_eq!(
+            a.git_repo
+                .get()
+                .and_then(|g| g.as_ref())
+                .map(|g| &g.common_dir),
+            Some(&repo.join(".git"))
+        );
+
+        // Verify vendor/go.work presence still fails closed on a fresh adapter.
+        std::fs::create_dir_all(proj.join("vendor")).unwrap();
+        let a_vendor = GoAdapter::new(&proj);
+        assert!(a_vendor.direct_gomod_precheck(&env, None).is_err());
+        assert_eq!(a_vendor.vendor_present.get(), Some(&true));
+        std::fs::remove_dir_all(proj.join("vendor")).unwrap();
+
+        std::fs::write(repo.join("go.work"), "go 1.22\n\nuse ./demo/go-app\n").unwrap();
+        let a_work = GoAdapter::new(&proj);
+        assert!(a_work.direct_gomod_precheck(&env, None).is_err());
+        assert_eq!(a_work.ancestor_go_work.get(), Some(&true));
+
+        // GOWORK=off bypasses ancestor go.work check without failing.
+        let mut gowork_off_vars = env.clone().unwrap();
+        gowork_off_vars.push(("GOWORK".into(), "off".into()));
+        let env_off: ChildEnv = Some(gowork_off_vars);
+        let a_off = GoAdapter::new(&proj);
+        assert!(a_off.direct_gomod_precheck(&env_off, None).is_ok());
+        assert!(
+            a_off.ancestor_go_work.get().is_none(),
+            "GOWORK=off should not unnecessarily walk ancestors for go.work"
+        );
     }
 }
