@@ -11,11 +11,14 @@
 #   scripts/ci-ws-cache.sh clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
+#   scripts/ci-ws-cache.sh bump-preserved
 #   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]
+#   scripts/ci-ws-cache.sh emit-save-paths
 set -euo pipefail
 
 cmd=${1:-}
 MANIFEST="target/debug/.vci-ci-src-manifest.tsv"
+PRESERVED_NON_GO="target/.vci-preserved-non-go"
 RUSTUP_CHECK_BASE="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
 
 rustup_check_prefetch() {
@@ -724,16 +727,19 @@ restore_mtimes() {
     --sqlite-postgres) mode="sqlite-postgres" ;;
   esac
 
+  rm -f "$PRESERVED_NON_GO"
+
   if [ ! -f "$MANIFEST" ]; then
     echo "ci-ws-cache: no workspace source manifest (cold workspace build)"
     return 0
   fi
 
-  python3 - "$MANIFEST" "$mode" <<'PY'
+  python3 - "$MANIFEST" "$mode" "$PRESERVED_NON_GO" <<'PY'
 import hashlib, os, re, subprocess, sys, time
 
 manifest = sys.argv[1]
 mode = sys.argv[2]
+preserved_marker = sys.argv[3]
 saved_src = {}
 saved_art = {}
 saved_cli_hash = None
@@ -860,12 +866,17 @@ current_digests = {rel: sha256_file(rel) for rel in current_files}
 
 # In mode == "all" (exclusively store-cli*), store-cli-bins excludes non-Go
 # adapter modules unreachable from GoAdapter, so adapter-only PRs hit
-# bins-cache and leave store-cli-ws older than HEAD on those modules. When
-# neither vci-cli nor any Go/shared vci-adapter file changed (and no adapter
-# module was added or deleted), keep those non-Go adapter files at their cached
-# mtime so Cargo treats the 110k-line libvci_adapter rlib as Fresh instead of
-# recompiling it on every subsequent vci-git/vci-store PR.
+# bins-cache and leave store-cli-ws older than HEAD on those modules. When no
+# Go/shared vci-adapter file changed (and no adapter module was added or
+# deleted), keep those non-Go adapter files at their cached mtime so Cargo
+# treats the 110k-line libvci_adapter rlib as Fresh instead of recompiling it
+# on every subsequent vci-git/vci-store PR (even if an earlier vci-cli-only PR
+# hit ws-cache and left saved_cli_hash older than HEAD). When vci-cli changed
+# since the saved manifest, record the preserved paths in preserved_marker so
+# the compile step can bump them and retry fail-closed if rustc reports an ABI
+# mismatch against libvci_adapter.rlib.
 preserve_non_go = False
+cli_unchanged = True
 excluded_exact = set()
 excluded_prefixes = ()
 if mode == "all":
@@ -890,6 +901,7 @@ if mode == "all":
                 adapter_ok = False
                 break
     if adapter_ok:
+        preserve_non_go = True
         cli_files = git_files(["crates/vci-cli/Cargo.toml", "crates/vci-cli/build.rs", "crates/vci-cli/src"])
         if saved_cli_hash is not None:
             h = hashlib.sha256()
@@ -899,12 +911,8 @@ if mode == "all":
                 with open(rel, "rb") as f:
                     h.update(f.read())
                 h.update(b"\0")
-            preserve_non_go = (h.hexdigest() == saved_cli_hash)
+            cli_unchanged = (h.hexdigest() == saved_cli_hash)
         else:
-            # Fail-closed fallback for pre-existing store-cli-ws manifests
-            # created before CLI hashing: any main commit that edited vci-cli
-            # missed store-cli-bins and refreshed store-cli-ws, so checking
-            # HEAD^1..HEAD catches PRs editing both a non-Go adapter and vci-cli.
             res = subprocess.run(
                 [
                     "git", "diff", "--quiet", "HEAD^1", "--",
@@ -913,11 +921,11 @@ if mode == "all":
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            preserve_non_go = (res.returncode == 0)
+            cli_unchanged = (res.returncode == 0)
 
 bump_ns = max(time.time_ns(), max_ns + 2_000_000_000)
 restored = 0
-preserved = 0
+preserved_files = []
 changed = 0
 deleted = 0
 
@@ -933,10 +941,16 @@ for rel in current_files:
         and (rel in excluded_exact or rel.startswith(excluded_prefixes))
     ):
         os.utime(rel, ns=(prev[1], prev[1]))
-        preserved += 1
+        preserved_files.append(rel)
     else:
         os.utime(rel, ns=(bump_ns, bump_ns))
         changed += 1
+
+if preserved_files and not cli_unchanged:
+    os.makedirs(os.path.dirname(preserved_marker), exist_ok=True)
+    with open(preserved_marker, "w", encoding="utf-8") as f:
+        for rel in preserved_files:
+            f.write(rel + "\n")
 
 touched_manifests = set()
 for rel in saved_src:
@@ -949,11 +963,87 @@ for rel in saved_src:
                 os.utime(crate_toml, ns=(bump_ns, bump_ns))
                 touched_manifests.add(crate_toml)
 
-extra = f", {preserved} non-Go adapter preserved" if preserved else ""
+preserved = len(preserved_files)
+if preserved:
+    spec = " (speculative across vci-cli change)" if not cli_unchanged else ""
+    extra = f", {preserved} non-Go adapter preserved{spec}"
+else:
+    extra = ""
 print(
     f"ci-ws-cache: restored mtimes for {restored}/{len(current_files)} source file(s) "
     f"and {art_restored} artifact(s) ({changed} changed, {deleted} deleted{extra})"
 )
+PY
+}
+
+bump_preserved() {
+  if [ ! -s "$PRESERVED_NON_GO" ]; then
+    rm -f "$PRESERVED_NON_GO"
+    return 1
+  fi
+
+  python3 - "$PRESERVED_NON_GO" <<'PY'
+import os, sys, time
+
+marker = sys.argv[1]
+with open(marker, "r", encoding="utf-8") as f:
+    paths = [line.rstrip("\n") for line in f if line.strip()]
+os.remove(marker)
+
+existing = [p for p in paths if os.path.isfile(p)]
+if not existing:
+    sys.exit(1)
+
+max_ns = max(os.stat(p).st_mtime_ns for p in existing)
+bump_ns = max(time.time_ns(), max_ns + 2_000_000_000)
+for p in existing:
+    os.utime(p, ns=(bump_ns, bump_ns))
+print(
+    f"ci-ws-cache: bumped mtimes for {len(existing)} speculatively preserved non-Go adapter file(s)",
+    file=sys.stderr,
+)
+PY
+}
+
+emit_save_paths() {
+  python3 - "$MANIFEST" <<'PY'
+import os, sys
+
+manifest = sys.argv[1]
+paths = []
+
+build_root = "target/debug/build"
+if os.path.isdir(build_root):
+    with os.scandir(build_root) as it:
+        for entry in sorted(it, key=lambda e: e.name):
+            if entry.name.startswith("vci-") and entry.name != "vci-cli" and not entry.name.startswith("vci-cli-"):
+                paths.append(os.path.join(build_root, entry.name))
+
+deps_root = "target/debug/deps"
+if os.path.isdir(deps_root):
+    with os.scandir(deps_root) as it:
+        for entry in sorted(it, key=lambda e: e.name):
+            if entry.name.startswith("libvci_") and entry.is_file(follow_symlinks=False):
+                paths.append(os.path.join(deps_root, entry.name))
+
+fp_root = "target/debug/.fingerprint"
+if os.path.isdir(fp_root):
+    with os.scandir(fp_root) as it:
+        for entry in sorted(it, key=lambda e: e.name):
+            if entry.name.startswith("vci-") and entry.name != "vci-cli" and not entry.name.startswith("vci-cli-"):
+                paths.append(os.path.join(fp_root, entry.name))
+
+if os.path.isfile(manifest):
+    paths.append(manifest)
+
+if not paths:
+    sys.exit("ci-ws-cache: emit-save-paths found no workspace artifacts")
+
+delim = "VCI_WS_SAVE_PATHS_EOF"
+print(f"ws_save_paths<<{delim}")
+for p in paths:
+    print(p)
+print(delim)
 PY
 }
 
@@ -1337,12 +1427,20 @@ case "$cmd" in
     shift
     restore_mtimes "$@"
     ;;
+  bump-preserved)
+    shift
+    bump_preserved "$@"
+    ;;
   save-manifest)
     shift
     save_manifest "$@"
     ;;
+  emit-save-paths)
+    shift
+    emit_save_paths "$@"
+    ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]|emit-save-paths" >&2
     exit 2
     ;;
 esac

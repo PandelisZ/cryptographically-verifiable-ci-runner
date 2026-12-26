@@ -3141,25 +3141,35 @@ jobs:
             offline=$1
             json_out=$2
             shift 2
-            if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-              err=$(mktemp)
-              rc=0
-              cargo "$@" --offline >"$json_out" 2>"$err" || rc=$?
-              cat "$err" >&2
-              if [ "$rc" -ne 0 ]; then
-                if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
-                  rm -f "$err"
-                  echo "store-cli: --offline compile missed local registry; retrying online" >&2
-                  cargo "$@" >"$json_out"
+            run_cargo() {
+              if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+                err=$(mktemp)
+                rc=0
+                cargo "$@" --offline >"$json_out" 2>"$err" || rc=$?
+                cat "$err" >&2
+                if [ "$rc" -ne 0 ]; then
+                  if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                    rm -f "$err"
+                    echo "store-cli: --offline compile missed local registry; retrying online" >&2
+                    cargo "$@" >"$json_out"
+                  else
+                    rm -f "$err"
+                    return "$rc"
+                  fi
                 else
                   rm -f "$err"
-                  exit "$rc"
                 fi
               else
-                rm -f "$err"
+                cargo "$@" >"$json_out"
               fi
-            else
-              cargo "$@" >"$json_out"
+            }
+            if ! run_cargo "$@"; then
+              if scripts/ci-ws-cache.sh bump-preserved; then
+                echo "store-cli: retrying compile with bumped non-Go adapter sources" >&2
+                run_cargo "$@"
+              else
+                exit 1
+              fi
             fi
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
             --config profile.dev.package.vci-adapter.codegen-units=64 \
@@ -3201,6 +3211,7 @@ jobs:
           scripts/ci-bg.sh start go-warm --
           nice -n 10 scripts/ci-warm-gocache.sh --download-mods
       - name: Wait for the store CLI test compile
+        id: compile-wait
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
@@ -3264,6 +3275,7 @@ jobs:
             target/debug/deps/vci-*
           if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
             scripts/ci-ws-cache.sh save-manifest
+            scripts/ci-ws-cache.sh emit-save-paths >> "$GITHUB_OUTPUT"
           fi
           rm -f "$json"
       - name: Wait for Go build cache warmup
@@ -3275,7 +3287,8 @@ jobs:
         # a_shared_input_manifest_the_store_refuses_is_not_relied_on) and
         # store-cli-credential runs store_select in parallel so every test lands
         # in exactly one job. Overlap the slim ws-cache save with test
-        # execution on bins-miss.
+        # execution on bins-miss (renice -4 keeps tests ahead of cache-save
+        # without starving zstdmt or upload behind 23x CFS weight).
         env:
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
@@ -3283,17 +3296,13 @@ jobs:
           GOMAXPROCS: "1"
         run: >-
           scripts/ci-bg.sh start store-cli-tests -- bash -euo pipefail -c
-          'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-cargo-test.sh --store-cli-lpt'
+          'sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-cargo-test.sh --store-cli-lpt'
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
-          path: |
-            target/debug/build/vci-*
-            target/debug/deps/libvci_*
-            target/debug/.fingerprint/vci-*
-            target/debug/.vci-ci-src-manifest.tsv
+          path: ${{ steps.compile-wait.outputs.ws_save_paths }}
           key: ${{ steps.ws-key.outputs.key }}
       # store-cli-libsql owns saving the shared store-cli-bins-v14 and
       # store-cli-go-overlay-v1 caches on main (it has no ws-cache save and
@@ -3476,25 +3485,35 @@ jobs:
             offline=$1
             json_out=$2
             shift 2
-            if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-              err=$(mktemp)
-              rc=0
-              cargo "$@" --offline >"$json_out" 2>"$err" || rc=$?
-              cat "$err" >&2
-              if [ "$rc" -ne 0 ]; then
-                if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
-                  rm -f "$err"
-                  echo "store-cli-libsql: --offline compile missed local registry; retrying online" >&2
-                  cargo "$@" >"$json_out"
+            run_cargo() {
+              if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+                err=$(mktemp)
+                rc=0
+                cargo "$@" --offline >"$json_out" 2>"$err" || rc=$?
+                cat "$err" >&2
+                if [ "$rc" -ne 0 ]; then
+                  if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                    rm -f "$err"
+                    echo "store-cli-libsql: --offline compile missed local registry; retrying online" >&2
+                    cargo "$@" >"$json_out"
+                  else
+                    rm -f "$err"
+                    return "$rc"
+                  fi
                 else
                   rm -f "$err"
-                  exit "$rc"
                 fi
               else
-                rm -f "$err"
+                cargo "$@" >"$json_out"
               fi
-            else
-              cargo "$@" >"$json_out"
+            }
+            if ! run_cargo "$@"; then
+              if scripts/ci-ws-cache.sh bump-preserved; then
+                echo "store-cli-libsql: retrying compile with bumped non-Go adapter sources" >&2
+                run_cargo "$@"
+              else
+                exit 1
+              fi
             fi
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
             --config profile.dev.package.vci-adapter.codegen-units=64 \
@@ -3608,11 +3627,11 @@ jobs:
           scripts/ci-bg.sh wait libsql-sqld
           sqld_pid=$(cat "${{ runner.temp }}/vci-shared-sqld/sqld.pid" 2>/dev/null || true)
           if [ -n "$sqld_pid" ] && kill -0 "$sqld_pid" 2>/dev/null; then
-            sudo -n renice -n -16 -p "$sqld_pid" >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p "$sqld_pid" >/dev/null 2>&1 || true
             sudo -n ionice -c 2 -n 0 -p "$sqld_pid" >/dev/null 2>&1 || true
           fi
           scripts/ci-bg.sh start store-cli-libsql-tests -- bash -euo pipefail -c \
-            'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-libsql-tests.sh'
+            'sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-libsql-tests.sh'
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -3797,25 +3816,35 @@ jobs:
             offline=$1
             json_out=$2
             shift 2
-            if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-              err=$(mktemp)
-              rc=0
-              cargo "$@" --offline >"$json_out" 2>"$err" || rc=$?
-              cat "$err" >&2
-              if [ "$rc" -ne 0 ]; then
-                if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
-                  rm -f "$err"
-                  echo "store-cli-credential: --offline compile missed local registry; retrying online" >&2
-                  cargo "$@" >"$json_out"
+            run_cargo() {
+              if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+                err=$(mktemp)
+                rc=0
+                cargo "$@" --offline >"$json_out" 2>"$err" || rc=$?
+                cat "$err" >&2
+                if [ "$rc" -ne 0 ]; then
+                  if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                    rm -f "$err"
+                    echo "store-cli-credential: --offline compile missed local registry; retrying online" >&2
+                    cargo "$@" >"$json_out"
+                  else
+                    rm -f "$err"
+                    return "$rc"
+                  fi
                 else
                   rm -f "$err"
-                  exit "$rc"
                 fi
               else
-                rm -f "$err"
+                cargo "$@" >"$json_out"
               fi
-            else
-              cargo "$@" >"$json_out"
+            }
+            if ! run_cargo "$@"; then
+              if scripts/ci-ws-cache.sh bump-preserved; then
+                echo "store-cli-credential: retrying compile with bumped non-Go adapter sources" >&2
+                run_cargo "$@"
+              else
+                exit 1
+              fi
             fi
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/credential-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
             --config profile.dev.package.vci-adapter.codegen-units=64 \
@@ -3972,14 +4001,14 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          CARGO_TEST_CRED_REST_THREADS: "5"
+          CARGO_TEST_CRED_REST_THREADS: "6"
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait libsql-sqld
           scripts/ci-bg.sh start credential-tests -- bash -euo pipefail -c \
-            'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-cargo-test.sh --store-cli-cred-lpt'
+            'sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-cargo-test.sh --store-cli-cred-lpt'
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-cache.outputs.cache-hit != 'true'
         continue-on-error: true
