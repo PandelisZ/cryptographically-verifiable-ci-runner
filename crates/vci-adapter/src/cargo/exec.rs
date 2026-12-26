@@ -781,10 +781,10 @@ pub(crate) fn cargo_exe(
             let canon = entry
                 .canonical
                 .and_then(|c| Utf8PathBuf::from_path_buf(c).ok())
-                .or_else(|| res.canonicalize_utf8().ok());
+                .or_else(|| crate::cache_util::canonicalize_utf8_cached(&res).ok());
             (Some(res), canon)
         } else {
-            let real = program_path.canonicalize_utf8().ok();
+            let real = crate::cache_util::canonicalize_utf8_cached(&program_path).ok();
             (Some(program_path.clone()), real)
         }
     } else if let Some(path) = var("PATH")
@@ -794,7 +794,10 @@ pub(crate) fn cargo_exe(
         let canon = entry
             .canonical
             .and_then(|c| Utf8PathBuf::from_path_buf(c).ok())
-            .or_else(|| res.as_ref().and_then(|p| p.canonicalize_utf8().ok()));
+            .or_else(|| {
+                res.as_ref()
+                    .and_then(|p| crate::cache_util::canonicalize_utf8_cached(p).ok())
+            });
         (res, canon)
     } else {
         (None, None)

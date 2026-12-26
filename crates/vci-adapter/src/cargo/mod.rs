@@ -66,7 +66,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::cache_util::{
-    ExternalCacheRoots, GitRepo, find_git_repo, looks_like_shim_path, stat_fingerprint_from_meta,
+    ExternalCacheRoots, GitRepo, canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo,
+    find_git_root_fast, looks_like_shim_path, stat_fingerprint_from_meta,
 };
 use crate::golang::normalise;
 use crate::pytest::{
@@ -1100,7 +1101,7 @@ fn rustc_sysroot(target_dir: &Utf8Path, known_sysroot: Option<&Utf8Path>) -> Opt
 }
 
 fn canonical(p: &Utf8Path) -> Utf8PathBuf {
-    p.canonicalize_utf8().unwrap_or_else(|_| normalise(p))
+    canonicalize_utf8_cached(p).unwrap_or_else(|_| normalise(p))
 }
 
 /// `path` (inside `repo_root`) with every symlinked directory on the way
@@ -1207,10 +1208,7 @@ fn repo_root_of(dir: &Utf8Path) -> Utf8PathBuf {
     if let Some(root) = ReceiptSharedGuard::current_repo_root(dir) {
         return root;
     }
-    dir.ancestors()
-        .find(|d| d.join(".git").exists())
-        .unwrap_or(dir)
-        .to_owned()
+    find_git_root_fast(dir).unwrap_or_else(|| dir.to_owned())
 }
 
 /// Every variable of the child environment.
@@ -1385,9 +1383,8 @@ impl CargoAdapter {
     /// is the workspace root (where `Cargo.lock` lives).
     pub fn new(project_dir: &Utf8Path) -> Self {
         let raw_project_dir = project_dir.to_owned();
-        let project_dir = project_dir
-            .canonicalize_utf8()
-            .unwrap_or_else(|_| project_dir.to_owned());
+        let project_dir =
+            canonicalize_utf8_cached(project_dir).unwrap_or_else(|_| project_dir.to_owned());
         let cargo = std::env::var_os(CARGO_BIN_ENV)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "cargo".into());
@@ -2228,7 +2225,12 @@ impl CargoAdapter {
                         let (sysroot, plain) =
                             probe_sysroot_and_cfg(early_syscfg, &mut overlap_prep)?;
                         if sysroot == d.sysroot {
-                            direct_versions_to_cache = early_cache_entry;
+                            direct_versions_to_cache = early_cache_entry.map(|mut entry| {
+                                if entry.versions.plain_cfg.is_none() {
+                                    entry.versions.plain_cfg = Some(plain.clone());
+                                }
+                                entry
+                            });
                             (v.cargo_vv, v.rustc_vv, (sysroot, plain))
                         } else {
                             // Fail closed: fall back to live `cargo -vV` and `rustc -vV`.
@@ -4297,6 +4299,14 @@ fn native_binary_identity_from_canonical(
     if !meta.is_file() {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: `f` is a valid open fd; `posix_fadvise` is strictly advisory.
+        unsafe {
+            let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
+    }
     let stat = stat_fingerprint_from_meta(&meta);
     const EDGE: usize = 4096;
     let mut head = vec![0u8; EDGE.min(meta.len() as usize)];
@@ -4470,7 +4480,7 @@ impl CargoBinCache {
             _ => (None, None),
         };
         let canonical = (!has_shims_component(&resolved))
-            .then(|| std::fs::canonicalize(&resolved).ok())
+            .then(|| canonicalize_path_cached(&resolved).ok())
             .flatten();
 
         Some(ResolvedCargoBin {
@@ -4953,36 +4963,167 @@ struct AncestorDotCargoScan {
     files: Vec<AncestorDotCargoFile>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedDotCargoStatus {
+    Absent,
+    Dir,
+    NotDir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DotCargoDirProbe {
+    Absent,
+    Dir,
+    NotDir,
+    SymlinkDir,
+    Error,
+}
+
+const MAX_DOT_CARGO_DIR_CACHE_ENTRIES: usize = 1024;
+
+#[cfg(test)]
+static DOT_CARGO_CACHE_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static DOT_CARGO_CACHE_MISSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DotCargoDirCacheEntry {
+    stat: StatFingerprint,
+    #[cfg(unix)]
+    nlink: u64,
+    status: CachedDotCargoStatus,
+}
+
+fn dir_stat_is_non_racy(st: &StatFingerprint, now: (i64, u32)) -> bool {
+    let cutoff = now.0.saturating_sub(1);
+    st.mtime_sec < cutoff && st.ctime_sec < cutoff
+}
+
+fn dot_cargo_dir_cache() -> &'static RwLock<HashMap<Utf8PathBuf, DotCargoDirCacheEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<Utf8PathBuf, DotCargoDirCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Stat-validated process-wide probe of `<dir>/.cargo` that memoizes non-racy
+/// regular `Absent` (ENOENT), `Dir`, and `NotDir` results across adapters and
+/// `CargoConfigsCtx` calls while failing closed (never caching) on symlinks or
+/// I/O errors.
+fn probe_dot_cargo_dir_at(dir: &Utf8Path, now: Option<(i64, u32)>) -> DotCargoDirProbe {
+    let cached = dot_cargo_dir_cache()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(dir)
+        .cloned();
+    if let (Some(expected), Some(now)) = (cached, now) {
+        if let Ok(lmeta) = std::fs::symlink_metadata(dir.as_std_path())
+            && lmeta.file_type().is_dir()
+        {
+            let cur_stat = stat_fingerprint_from_meta(&lmeta);
+            #[cfg(unix)]
+            let nlink_ok = {
+                use std::os::unix::fs::MetadataExt as _;
+                lmeta.nlink() == expected.nlink
+            };
+            #[cfg(not(unix))]
+            let nlink_ok = true;
+            if cur_stat == expected.stat && nlink_ok && dir_stat_is_non_racy(&cur_stat, now) {
+                #[cfg(test)]
+                DOT_CARGO_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return match expected.status {
+                    CachedDotCargoStatus::Absent => DotCargoDirProbe::Absent,
+                    CachedDotCargoStatus::Dir => DotCargoDirProbe::Dir,
+                    CachedDotCargoStatus::NotDir => DotCargoDirProbe::NotDir,
+                };
+            }
+        }
+        dot_cargo_dir_cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(dir);
+    }
+
+    #[cfg(test)]
+    DOT_CARGO_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+
+    let dot_cargo = dir.join(".cargo");
+    let (probe, cacheable) = match std::fs::symlink_metadata(dot_cargo.as_std_path()) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                match std::fs::metadata(dot_cargo.as_std_path()) {
+                    Ok(target_meta) if target_meta.is_dir() => (DotCargoDirProbe::SymlinkDir, None),
+                    Ok(_) => (DotCargoDirProbe::NotDir, None),
+                    Err(_) => (DotCargoDirProbe::Error, None),
+                }
+            } else if meta.is_dir() {
+                (DotCargoDirProbe::Dir, Some(CachedDotCargoStatus::Dir))
+            } else {
+                (DotCargoDirProbe::NotDir, Some(CachedDotCargoStatus::NotDir))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (DotCargoDirProbe::Absent, Some(CachedDotCargoStatus::Absent))
+        }
+        Err(_) => (DotCargoDirProbe::Error, None),
+    };
+
+    if let (Some(status), Some(now)) = (cacheable, now)
+        && let Ok(dir_meta) = std::fs::symlink_metadata(dir.as_std_path())
+        && dir_meta.file_type().is_dir()
+    {
+        let dir_stat = stat_fingerprint_from_meta(&dir_meta);
+        if dir_stat_is_non_racy(&dir_stat, now) {
+            #[cfg(unix)]
+            let nlink = {
+                use std::os::unix::fs::MetadataExt as _;
+                dir_meta.nlink()
+            };
+            let mut guard = dot_cargo_dir_cache()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_DOT_CARGO_DIR_CACHE_ENTRIES && !guard.contains_key(dir) {
+                guard.clear();
+            }
+            guard.insert(
+                dir.to_owned(),
+                DotCargoDirCacheEntry {
+                    stat: dir_stat,
+                    #[cfg(unix)]
+                    nlink,
+                    status,
+                },
+            );
+        }
+    }
+
+    probe
+}
+
+fn probe_dot_cargo_dir(dir: &Utf8Path) -> DotCargoDirProbe {
+    probe_dot_cargo_dir_at(dir, now_unix_timespec())
+}
+
 impl AncestorDotCargoScan {
     fn scan(project_dir: &Utf8Path, repo_root: &Utf8Path) -> Self {
         let mut portable = true;
         let mut hash_ok = true;
         let mut files = Vec::new();
+        let now = now_unix_timespec();
 
         for (depth, d) in project_dir.ancestors().enumerate() {
-            let dot_cargo = d.join(".cargo");
-            match std::fs::symlink_metadata(dot_cargo.as_std_path()) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        portable = false;
-                        match std::fs::metadata(dot_cargo.as_std_path()) {
-                            Ok(target_meta) if target_meta.is_dir() => {}
-                            Ok(_) => continue,
-                            Err(_) => {
-                                hash_ok = false;
-                                continue;
-                            }
-                        }
-                    } else if !meta.is_dir() {
-                        continue;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
+            match probe_dot_cargo_dir_at(d, now) {
+                DotCargoDirProbe::Absent | DotCargoDirProbe::NotDir => continue,
+                DotCargoDirProbe::Error => {
                     hash_ok = false;
                     continue;
                 }
+                DotCargoDirProbe::SymlinkDir => {
+                    portable = false;
+                }
+                DotCargoDirProbe::Dir => {}
             }
+            let dot_cargo = d.join(".cargo");
             let inside = d.starts_with(repo_root);
             for name in ["config.toml", "config"] {
                 let p = dot_cargo.join(name);
@@ -5010,7 +5151,7 @@ impl AncestorDotCargoScan {
                         .and_then(|t| toml::from_str::<toml::Table>(t).map_err(|e| e.to_string())),
                     Err(e) => Err(e.clone()),
                 };
-                let canon_path = std::fs::canonicalize(p.as_std_path()).ok();
+                let canon_path = canonicalize_path_cached(p.as_std_path()).ok();
                 files.push(AncestorDotCargoFile {
                     path: p,
                     inside,
@@ -5049,31 +5190,28 @@ struct AncestorProbeCache {
     toolchain_scan: Mutex<ToolchainFileScan>,
 }
 
-/// Fast path for `find_git_repo` when `canonical_start` is already canonical,
-/// avoiding redundant `canonicalize_utf8` `readlink` chains on every cold probe.
+/// Resolve the enclosing git repository via `cache_util::find_git_root_fast`
+/// when `canonical_start` is already canonical, avoiding redundant `canonicalize`
+/// `readlink` chains on plain `.git` directories while falling back to
+/// `cache_util::find_git_repo` for worktrees, gitfiles, and symlinks.
 fn find_git_repo_from_canonical(canonical_start: &Utf8Path) -> Option<GitRepo> {
-    for dir in canonical_start.ancestors() {
-        let dot_git = dir.join(".git");
-        let Ok(lmeta) = std::fs::symlink_metadata(&dot_git) else {
-            continue;
-        };
-        if lmeta.file_type().is_dir() {
-            match std::fs::read_to_string(dot_git.join("commondir")) {
-                Ok(s) if !s.trim().is_empty() => return find_git_repo(canonical_start),
-                _ => {
-                    return Some(GitRepo {
-                        root: dir.to_owned(),
-                        raw_root: dir.to_owned(),
-                        common_dir: dot_git,
-                    });
-                }
+    let dir = find_git_root_fast(canonical_start)?;
+    let dot_git = dir.join(".git");
+    if let Ok(lmeta) = std::fs::symlink_metadata(&dot_git)
+        && lmeta.file_type().is_dir()
+    {
+        match std::fs::read_to_string(dot_git.join("commondir")) {
+            Ok(s) if !s.trim().is_empty() => return find_git_repo(canonical_start),
+            _ => {
+                return Some(GitRepo {
+                    root: dir.clone(),
+                    raw_root: dir,
+                    common_dir: dot_git,
+                });
             }
         }
-        if lmeta.file_type().is_file() || lmeta.file_type().is_symlink() {
-            return find_git_repo(canonical_start);
-        }
     }
-    None
+    find_git_repo(canonical_start)
 }
 
 impl AncestorProbeCache {
@@ -5302,7 +5440,7 @@ impl SharedEnvCtx {
             {
                 let p = cp.as_std_path().to_path_buf();
                 let canon = (!has_shims_component(&p))
-                    .then(|| std::fs::canonicalize(&p).ok())
+                    .then(|| canonicalize_path_cached(&p).ok())
                     .flatten();
                 let link = std::fs::read_link(&p).ok();
                 (Some(p), canon, link)
@@ -5333,7 +5471,7 @@ impl SharedEnvCtx {
                 {
                     return Some(cc.clone());
                 }
-                std::fs::canonicalize(p).ok()
+                canonicalize_path_cached(p).ok()
             })
         };
 
@@ -5412,7 +5550,7 @@ impl SharedEnvCtx {
                     && let Ok(lmeta) = std::fs::symlink_metadata(dir.as_std_path())
                     && lmeta.file_type().is_symlink()
                 {
-                    let canon = std::fs::canonicalize(dir.as_std_path()).ok()?;
+                    let canon = canonicalize_path_cached(dir.as_std_path()).ok()?;
                     if is_canon_inside_clone(
                         &canon,
                         &self.project_dir,
@@ -5455,7 +5593,7 @@ impl SharedEnvCtx {
                     Err(_) => return None,
                 };
                 if lmeta.file_type().is_symlink() {
-                    let canon = std::fs::canonicalize(dir.as_std_path()).ok()?;
+                    let canon = canonicalize_path_cached(dir.as_std_path()).ok()?;
                     if is_canon_inside_clone(
                         &canon,
                         &self.project_dir,
@@ -5554,6 +5692,7 @@ impl SharedEnvCtx {
                 &self.repo_root,
                 env,
                 Some(self.ancestors.dot_cargo()),
+                self.cargo_canon.as_deref(),
             )
         })
     }
@@ -5626,8 +5765,10 @@ impl SharedEnvCtx {
                     if !is_valid_toolchain_spec(ov_tc) {
                         return None;
                     }
-                    let canon_ov =
-                        Utf8PathBuf::from_path_buf(std::fs::canonicalize(ov_path).ok()?).ok()?;
+                    let canon_ov = Utf8PathBuf::from_path_buf(
+                        canonicalize_path_cached(Path::new(ov_path)).ok()?,
+                    )
+                    .ok()?;
                     if !self.project_dir.starts_with(&canon_ov) {
                         return None;
                     }
@@ -5741,7 +5882,7 @@ impl SharedEnvCtx {
         } else if !rustc_lmeta.file_type().is_file() || !is_executable_meta(&rustc_lmeta) {
             return None;
         }
-        let sysroot = Utf8PathBuf::from_path_buf(std::fs::canonicalize(&tc_path).ok()?).ok()?;
+        let sysroot = Utf8PathBuf::from_path_buf(canonicalize_path_cached(&tc_path).ok()?).ok()?;
         let bin_non_symlink = std::fs::symlink_metadata(&bin_dir)
             .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink());
         let cargo_canon = if bin_non_symlink && !cargo_is_symlink {
@@ -5750,7 +5891,7 @@ impl SharedEnvCtx {
                 .join(exe_name("cargo"))
                 .into_std_path_buf()
         } else {
-            std::fs::canonicalize(&cargo_path).ok()?
+            canonicalize_path_cached(&cargo_path).ok()?
         };
         let rustc_canon = if bin_non_symlink && !rustc_is_symlink {
             sysroot
@@ -5758,7 +5899,7 @@ impl SharedEnvCtx {
                 .join(exe_name("rustc"))
                 .into_std_path_buf()
         } else {
-            std::fs::canonicalize(&rustc_path).ok()?
+            canonicalize_path_cached(&rustc_path).ok()?
         };
         if is_rustup_proxy_path(&cargo_canon) || is_rustup_proxy_path(&rustc_canon) {
             return None;
@@ -5871,6 +6012,19 @@ fn is_canon_inside_clone(
     .any(|r| canon_path.starts_with(r))
 }
 
+fn is_clean_abs_prefix_of_canon(path: &Path, canon: &Path) -> bool {
+    path.is_absolute()
+        && path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::Normal(_)
+            )
+        })
+        && canon.starts_with(path)
+}
+
 fn is_inside_clone(
     path: &Path,
     project_dir: &Utf8Path,
@@ -5880,7 +6034,7 @@ fn is_inside_clone(
     if is_canon_inside_clone(path, project_dir, raw_project_dir, repo_root) {
         return true;
     }
-    if let Ok(canon) = std::fs::canonicalize(path)
+    if let Ok(canon) = canonicalize_path_cached(path)
         && is_canon_inside_clone(&canon, project_dir, raw_project_dir, repo_root)
     {
         return true;
@@ -5924,7 +6078,7 @@ fn path_starts_with_override(project: &Path, override_path: &Path) -> bool {
     if project.starts_with(override_path) {
         return true;
     }
-    if let Ok(canon_ov) = std::fs::canonicalize(override_path)
+    if let Ok(canon_ov) = canonicalize_path_cached(override_path)
         && project.starts_with(&canon_ov)
     {
         return true;
@@ -6397,7 +6551,16 @@ impl RustupCtx {
                 portable,
             });
         };
-        if is_inside_clone(rh, project_dir, raw_project_dir, repo_root) {
+        let rh_already_canon = shared
+            .and_then(|s| s.direct_tc.get())
+            .and_then(|o| o.as_ref())
+            .is_some_and(|d| is_clean_abs_prefix_of_canon(rh, d.sysroot.as_std_path()));
+        let rh_inside = if rh_already_canon {
+            is_canon_inside_clone(rh, project_dir, raw_project_dir, repo_root)
+        } else {
+            is_inside_clone(rh, project_dir, raw_project_dir, repo_root)
+        };
+        if rh_inside {
             portable = false;
         }
 
@@ -6537,7 +6700,7 @@ impl ConfigCollector {
                 .and_then(|t| toml::from_str::<toml::Table>(t).map_err(|e| e.to_string())),
             Err(e) => Err(e.to_string()),
         };
-        let canon_path = std::fs::canonicalize(p).ok();
+        let canon_path = canonicalize_path_cached(p).ok();
 
         if self.hash_ok {
             match (&bytes_res, &canon_path) {
@@ -6652,7 +6815,7 @@ impl CargoConfigsCtx {
         repo_root: &Utf8Path,
         env: &ChildEnv,
     ) -> Self {
-        Self::compute_with_ancestors(project_dir, raw_project_dir, repo_root, env, None)
+        Self::compute_with_ancestors(project_dir, raw_project_dir, repo_root, env, None, None)
     }
 
     fn compute_with_ancestors(
@@ -6661,13 +6824,21 @@ impl CargoConfigsCtx {
         repo_root: &Utf8Path,
         env: &ChildEnv,
         ancestor_scan: Option<&AncestorDotCargoScan>,
+        known_canon_descendant: Option<&Path>,
     ) -> Self {
         let mut portable = true;
         let ch = cargo_home(env);
-        if let Some(ref ch_path) = ch
-            && is_inside_clone(ch_path, project_dir, raw_project_dir, repo_root)
-        {
-            portable = false;
+        if let Some(ref ch_path) = ch {
+            let ch_inside = if known_canon_descendant
+                .is_some_and(|c| is_clean_abs_prefix_of_canon(ch_path, c))
+            {
+                is_canon_inside_clone(ch_path, project_dir, raw_project_dir, repo_root)
+            } else {
+                is_inside_clone(ch_path, project_dir, raw_project_dir, repo_root)
+            };
+            if ch_inside {
+                portable = false;
+            }
         }
         let ch_entries: Vec<(&'static str, PathBuf, std::io::Result<std::fs::Metadata>)> = ch
             .as_ref()
@@ -6687,7 +6858,7 @@ impl CargoConfigsCtx {
             .filter_map(|(_, p, meta)| {
                 meta.as_ref()
                     .ok()
-                    .and_then(|_| std::fs::canonicalize(p).ok())
+                    .and_then(|_| canonicalize_path_cached(p).ok())
             })
             .collect();
 
@@ -6710,29 +6881,18 @@ impl CargoConfigsCtx {
             }
         } else {
             for (depth, d) in project_dir.ancestors().enumerate() {
-                let dot_cargo = d.join(".cargo");
-                match std::fs::symlink_metadata(dot_cargo.as_std_path()) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            col.portable = false;
-                            match std::fs::metadata(dot_cargo.as_std_path()) {
-                                Ok(target_meta) if target_meta.is_dir() => {}
-                                Ok(_) => continue,
-                                Err(_) => {
-                                    col.hash_ok = false;
-                                    continue;
-                                }
-                            }
-                        } else if !meta.is_dir() {
-                            continue;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => {
+                match probe_dot_cargo_dir(d) {
+                    DotCargoDirProbe::Absent | DotCargoDirProbe::NotDir => continue,
+                    DotCargoDirProbe::Error => {
                         col.hash_ok = false;
                         continue;
                     }
+                    DotCargoDirProbe::SymlinkDir => {
+                        col.portable = false;
+                    }
+                    DotCargoDirProbe::Dir => {}
                 }
+                let dot_cargo = d.join(".cargo");
                 let inside = d.starts_with(repo_root);
                 for name in ["config.toml", "config"] {
                     let p = dot_cargo.join(name);
@@ -7058,7 +7218,7 @@ impl CargoAdapter {
             ctx.rustc_path = resolve_executable_path(rustc, env);
             ctx.rustc_canon = ctx.rustc_path.as_deref().and_then(|p| {
                 (!has_shims_component(p) && is_executable_file(p))
-                    .then(|| std::fs::canonicalize(p).ok())
+                    .then(|| canonicalize_path_cached(p).ok())
                     .flatten()
             });
             ctx.rustc_id = OnceLock::new();
@@ -10692,5 +10852,75 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             ctx.cache_dirs_existing(&env, CARGO_PROBE_CACHE_BUCKET, true),
             vec![write_dirs[0].clone()]
         );
+    }
+
+    #[test]
+    fn dot_cargo_dir_cache_memoizes_enoent_and_invalidates_on_stat_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // Use a future clock (+10s) so the freshly created tempdir is non-racy
+        // without sleeping in unit tests.
+        let now = now_unix_timespec().unwrap();
+        let future = Some((now.0 + 10, now.1));
+
+        // 1. Cold miss -> Absent (ENOENT) stored in cache; second call hits cache.
+        let hits_before = DOT_CARGO_CACHE_HITS.load(Ordering::Relaxed);
+        assert_eq!(
+            probe_dot_cargo_dir_at(&sub, future),
+            DotCargoDirProbe::Absent
+        );
+        assert_eq!(
+            probe_dot_cargo_dir_at(&sub, future),
+            DotCargoDirProbe::Absent
+        );
+        assert!(
+            DOT_CARGO_CACHE_HITS.load(Ordering::Relaxed) > hits_before,
+            "second probe on unchanged non-racy dir must hit DOT_CARGO_DIR_CACHE"
+        );
+
+        // 2. Creating `<sub/.cargo>` bumps `<sub`'s mtime/ctime -> invalidates immediately.
+        std::fs::create_dir(sub.join(".cargo")).unwrap();
+        let future2 = Some((now.0 + 20, now.1));
+        assert_eq!(probe_dot_cargo_dir_at(&sub, future2), DotCargoDirProbe::Dir);
+        let hits_dir = DOT_CARGO_CACHE_HITS.load(Ordering::Relaxed);
+        assert_eq!(probe_dot_cargo_dir_at(&sub, future2), DotCargoDirProbe::Dir);
+        assert!(
+            DOT_CARGO_CACHE_HITS.load(Ordering::Relaxed) > hits_dir,
+            "Dir entry must also be memoized on unchanged non-racy dir"
+        );
+
+        // 3. Removing `<sub/.cargo>` invalidates back to Absent.
+        std::fs::remove_dir(sub.join(".cargo")).unwrap();
+        let future3 = Some((now.0 + 30, now.1));
+        assert_eq!(
+            probe_dot_cargo_dir_at(&sub, future3),
+            DotCargoDirProbe::Absent
+        );
+
+        // 4. Symlinked `<sub/.cargo>` invalidates Absent once mtime ticks and is never cached.
+        #[cfg(unix)]
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let ext = root.join("ext-cargo");
+            std::fs::create_dir(&ext).unwrap();
+            std::os::unix::fs::symlink(&ext, sub.join(".cargo")).unwrap();
+            let future4 = Some((now.0 + 40, now.1));
+            let misses_before = DOT_CARGO_CACHE_MISSES.load(Ordering::Relaxed);
+            assert_eq!(
+                probe_dot_cargo_dir_at(&sub, future4),
+                DotCargoDirProbe::SymlinkDir
+            );
+            assert_eq!(
+                probe_dot_cargo_dir_at(&sub, future4),
+                DotCargoDirProbe::SymlinkDir
+            );
+            assert!(
+                DOT_CARGO_CACHE_MISSES.load(Ordering::Relaxed) >= misses_before + 2,
+                "symlinked .cargo must never be cached"
+            );
+        }
     }
 }

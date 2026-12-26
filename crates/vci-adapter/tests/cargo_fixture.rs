@@ -563,4 +563,30 @@ fn direct_versions_xdg_cache_writes_async_joins_on_drop_and_matches_uncached() {
         !xdg_off.join("vci/cargo-direct-versions-v1").exists(),
         "VCI_CARGO_PROBE_CACHE=0 must not write cargo-direct-versions-v1"
     );
+
+    // 4. Corrupt/truncated XDG cache files fail closed and recover identical ToolVersions.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        for bucket in [
+            "cargo-direct-versions-v1",
+            "cargo-direct-tc-v1",
+            "cargo-probe-v2",
+        ] {
+            let dir = xdg.join("vci").join(bucket);
+            if dir.is_dir() {
+                for ent in std::fs::read_dir(&dir).unwrap().flatten() {
+                    if ent.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                        std::fs::write(ent.path(), b"{corrupt-json-truncated").unwrap();
+                    }
+                }
+            }
+        }
+        let v_recovered = CargoAdapter::new(&ws)
+            .tool_versions_with_env(&env_cached)
+            .unwrap();
+        assert_eq!(
+            v_recovered, v_uncached,
+            "corrupt XDG cache files must fall back cleanly to exact ToolVersions"
+        );
+    }
 }

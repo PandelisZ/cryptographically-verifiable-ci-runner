@@ -84,8 +84,13 @@ pub(crate) fn resolve_target_dir(
         project_dir.join("target")
     };
 
-    if std::fs::symlink_metadata(raw.as_std_path()).is_ok_and(|m| m.file_type().is_symlink()) {
-        return None;
+    match std::fs::symlink_metadata(raw.as_std_path()) {
+        Ok(m) if m.file_type().is_symlink() => return None,
+        Ok(_) if raw.parent() == Some(project_dir) => return Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && raw.parent() == Some(project_dir) => {
+            return Some(raw);
+        }
+        _ => {}
     }
     Some(canonical(&raw))
 }
