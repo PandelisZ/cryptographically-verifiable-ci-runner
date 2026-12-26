@@ -1,11 +1,11 @@
 //! Vitest adapter: drives `vitest` through a generated wrapper config that
 //! adds the `@vci/vitest` collectors, and parses their JSONL output.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,8 @@ const MAX_CONFIG_IMPORT_DEPTH: usize = 8;
 const MAX_STAT_MEMO_SMALL_UTF8: usize = 2048;
 const MAX_STAT_MEMO_FILES: usize = 64;
 const MAX_STAT_MEMO_NODE_MODULES: usize = 8;
+const MAX_STAT_MEMO_DIRS: usize = 64;
+const MAX_STAT_MEMO_DIR_ENTRIES: usize = 256;
 
 /// Ephemeral tool cache directories inside `node_modules/` created by Vite /
 /// Vitest / VCI during `vitest list` or `vitest run`. Ignoring them in the
@@ -299,10 +301,148 @@ struct VitestStatMemoNodeModulesEntry {
     sentinel_mask: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VitestStatMemoDirEntry {
+    stat: StatFingerprint,
+    /// `(name, tag)` where `0 = File`, `1 = Dir`. Entries containing symlinks,
+    /// special files, or non-UTF-8 names are never persisted so they fail closed.
+    entries: Vec<(String, u8)>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct VitestProjectStatMemo {
     files: BTreeMap<String, VitestStatMemoFileEntry>,
     node_modules: BTreeMap<String, VitestStatMemoNodeModulesEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dirs: BTreeMap<String, VitestStatMemoDirEntry>,
+}
+
+/// Process-wide stat-validated bridge sharing non-symlink UTF-8 files (e.g.
+/// `vitest.config.ts`) and directory listings already read or loaded from
+/// `vitest-stat-memo-v1` with `vci-cli::global` so downstream global-input
+/// observation avoids duplicate `openat`/`read`/`read_dir` syscalls.
+/// Callers must pass their own live `symlink_metadata` fingerprint and skip
+/// lookups inside their racy-timestamp window.
+mod shared_fs_bridge {
+    use super::*;
+
+    const MAX_ENTRIES: usize = 128;
+
+    type Utf8Map = HashMap<PathBuf, (StatFingerprint, Arc<str>)>;
+    type DirEntries = Arc<[(String, u8)]>;
+    type DirMap = HashMap<PathBuf, (StatFingerprint, DirEntries)>;
+
+    fn utf8_cache() -> &'static RwLock<Utf8Map> {
+        static CACHE: OnceLock<RwLock<Utf8Map>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn dir_cache() -> &'static RwLock<DirMap> {
+        static CACHE: OnceLock<RwLock<DirMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    pub(super) fn store_utf8(path: &Path, stat: &StatFingerprint, text: &str) {
+        if text.len() as u64 > MAX_CACHED_FILE_BYTES {
+            return;
+        }
+        if let Ok(mut g) = utf8_cache().write() {
+            if g.len() >= MAX_ENTRIES && !g.contains_key(path) {
+                g.clear();
+            }
+            g.insert(path.to_path_buf(), (stat.clone(), Arc::from(text)));
+        }
+    }
+
+    pub(super) fn store_dir(
+        path: &Path,
+        stat: &StatFingerprint,
+        entries: &[(String, CachedEntryKind)],
+    ) {
+        if entries.len() > MAX_STAT_MEMO_DIR_ENTRIES {
+            return;
+        }
+        let encoded: DirEntries = entries
+            .iter()
+            .map(|(name, kind)| {
+                let tag = match kind {
+                    CachedEntryKind::File => 0u8,
+                    CachedEntryKind::Dir => 1u8,
+                    CachedEntryKind::Symlink | CachedEntryKind::Other => 2u8,
+                };
+                (name.clone(), tag)
+            })
+            .collect::<Vec<_>>()
+            .into();
+        if let Ok(mut g) = dir_cache().write() {
+            if g.len() >= MAX_ENTRIES && !g.contains_key(path) {
+                g.clear();
+            }
+            g.insert(path.to_path_buf(), (stat.clone(), encoded));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lookup_utf8(
+        path: &Path,
+        dev: u64,
+        ino: u64,
+        len: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
+    ) -> Option<Arc<str>> {
+        let g = utf8_cache().read().ok()?;
+        let (st, text) = g.get(path)?;
+        if st.dev == dev
+            && st.ino == ino
+            && st.size == len
+            && st.mtime_sec == mtime_sec
+            && i64::from(st.mtime_nsec) == mtime_nsec
+            && st.ctime_sec == ctime_sec
+            && i64::from(st.ctime_nsec) == ctime_nsec
+        {
+            Some(Arc::clone(text))
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lookup_dir(
+        dir: &Path,
+        dev: u64,
+        ino: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
+    ) -> Option<DirEntries> {
+        let g = dir_cache().read().ok()?;
+        let (st, entries) = g.get(dir)?;
+        if st.dev == dev
+            && st.ino == ino
+            && st.mtime_sec == mtime_sec
+            && i64::from(st.mtime_nsec) == mtime_nsec
+            && st.ctime_sec == ctime_sec
+            && i64::from(st.ctime_nsec) == ctime_nsec
+        {
+            Some(Arc::clone(entries))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_for_test() {
+        if let Ok(mut g) = utf8_cache().write() {
+            g.clear();
+        }
+        if let Ok(mut g) = dir_cache().write() {
+            g.clear();
+        }
+    }
 }
 
 fn vitest_stat_memo_key(project_dir: &Utf8Path) -> String {
@@ -534,7 +674,7 @@ impl NodeBinCache {
         program: &OsStr,
         env: &ChildEnv,
         now: Option<(i64, u32)>,
-        node_elf_dirs: impl FnOnce(&Path) -> Vec<Utf8PathBuf>,
+        node_elf_dirs: impl FnOnce(&Path) -> (Vec<Utf8PathBuf>, Option<Utf8PathBuf>),
     ) -> Option<ResolvedNodeBin> {
         let key = NodeBinCacheKey::new(program, env);
         let mut guard = self.state.lock().ok()?;
@@ -633,11 +773,14 @@ impl NodeBinCache {
         {
             let st = stat_fingerprint_from_meta(&meta);
             if stat_is_stable_for_cache(&st, now_ts) {
-                let dirs = node_elf_dirs(&canonical);
-                if !dirs.is_empty() {
+                let (dirs, lazy_fb) = node_elf_dirs(&canonical);
+                if !dirs.is_empty() || lazy_fb.is_some() {
                     let cache_key = node_elf_cache_key(&canonical);
-                    if let Some(entry) = read_checked_cache::<NodeElfCacheEntry>(&dirs, &cache_key)
-                    {
+                    if let Some(entry) = read_checked_cache_with_lazy_fallback::<NodeElfCacheEntry>(
+                        &dirs,
+                        lazy_fb.as_ref(),
+                        &cache_key,
+                    ) {
                         let canon_str = canonical.to_string_lossy();
                         if entry.stable_at_write
                             && entry.canonical_path == canon_str.as_ref()
@@ -1405,6 +1548,14 @@ struct NodeVersionCacheEntry {
     node_version: String,
 }
 
+struct NodeVersionCacheCtx {
+    node_bin: NativeBinaryIdentity,
+    key: String,
+    read_dirs: Vec<Utf8PathBuf>,
+    write_dirs: Vec<Utf8PathBuf>,
+    lazy_fb: Option<Utf8PathBuf>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct VitestToolsCacheEntry {
     portable: bool,
@@ -1505,6 +1656,58 @@ fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) -> bool {
     now.1.saturating_sub(latest.1) >= 20_000_000
 }
 
+fn read_checked_cache_with_lazy_fallback<T: for<'de> Deserialize<'de>>(
+    primary_dirs: &[Utf8PathBuf],
+    lazy_fallback: Option<&Utf8PathBuf>,
+    key: &str,
+) -> Option<T> {
+    if !primary_dirs.is_empty()
+        && let Some(hit) = read_checked_cache::<T>(primary_dirs, key)
+    {
+        return Some(hit);
+    }
+    if let Some(fb) = lazy_fallback
+        && !primary_dirs.contains(fb)
+        && std::fs::symlink_metadata(fb.as_std_path()).is_ok_and(|m| m.file_type().is_dir())
+    {
+        return read_checked_cache::<T>(std::slice::from_ref(fb), key);
+    }
+    None
+}
+
+fn dir_entries_persistable_in_stat_memo(snap: &CachedDirEntry) -> bool {
+    !snap.has_non_utf8
+        && snap.entries.len() <= MAX_STAT_MEMO_DIR_ENTRIES
+        && snap
+            .entries
+            .iter()
+            .all(|(_, k)| matches!(k, CachedEntryKind::File | CachedEntryKind::Dir))
+}
+
+fn read_cached_utf8_or_disk(
+    path: &Path,
+    cache: Option<&VitestFsCacheSync>,
+    now: Option<(i64, u32)>,
+) -> Option<String> {
+    if let (Some(c), Some(now_ts)) = (cache, now)
+        && let Ok(lmeta) = std::fs::symlink_metadata(path)
+        && !lmeta.file_type().is_symlink()
+        && lmeta.is_file()
+    {
+        let st = stat_fingerprint_from_meta(&lmeta);
+        if stat_is_stable_for_cache(&st, now_ts)
+            && let Ok(guard) = c.lock()
+            && let Some(hit) = guard.files.get(path)
+            && hit.stat == st
+            && let Some(bytes) = hit.bytes.as_deref()
+            && let Ok(s) = std::str::from_utf8(bytes)
+        {
+            return Some(s.to_owned());
+        }
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 fn read_and_sha256_file_with_meta(
     path: &Path,
     meta: &std::fs::Metadata,
@@ -1519,20 +1722,39 @@ fn read_and_sha256_file_with_meta(
     let want_bytes = keep_bytes && meta.len() <= MAX_CACHED_FILE_BYTES;
     if !want_bytes {
         let mut hasher = Sha256::new();
-        let mut buf = [0u8; 32 * 1024];
         let mut total = 0u64;
-        loop {
-            match f.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total = total.saturating_add(n as u64);
-                    if total > MAX_RACY_HASH_BYTES {
-                        return None;
+        if meta.len() <= 64 * 1024 {
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total = total.saturating_add(n as u64);
+                        if total > MAX_RACY_HASH_BYTES {
+                            return None;
+                        }
+                        hasher.update(&buf[..n]);
                     }
-                    hasher.update(&buf[..n]);
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
+            }
+        } else {
+            let buf_len = (meta.len() as usize).min(256 * 1024).saturating_add(1);
+            let mut buf = vec![0u8; buf_len];
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total = total.saturating_add(n as u64);
+                        if total > MAX_RACY_HASH_BYTES {
+                            return None;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
             }
         }
         return Some((hex::encode(hasher.finalize()), None));
@@ -1898,19 +2120,25 @@ fn capture_portable_file_check_cached_mode(
             symlink_target,
             sha256,
         };
-        if !is_symlink
-            && let Some(c) = cache
-            && let Ok(mut guard) = c.lock()
-        {
-            guard.files.insert(
-                path.to_path_buf(),
-                CachedFileEntry {
-                    stat: st,
-                    check: check.clone(),
-                    bytes: bytes.clone(),
-                },
-            );
-            guard.stat_memo_dirty = true;
+        if !is_symlink {
+            if let Some(b) = bytes.as_deref()
+                && let Ok(text) = std::str::from_utf8(b)
+            {
+                shared_fs_bridge::store_utf8(path, &st, text);
+            }
+            if let Some(c) = cache
+                && let Ok(mut guard) = c.lock()
+            {
+                guard.files.insert(
+                    path.to_path_buf(),
+                    CachedFileEntry {
+                        stat: st,
+                        check: check.clone(),
+                        bytes: bytes.clone(),
+                    },
+                );
+                guard.stat_memo_dirty = true;
+            }
         }
         Some((check, bytes))
     } else if tmeta.is_dir() {
@@ -2874,7 +3102,7 @@ fn track_js_config_graph(
     let text = match pre_read_bytes {
         Some(b) => std::str::from_utf8(b).ok()?,
         None => {
-            owned_text = std::fs::read_to_string(config_path).ok()?;
+            owned_text = read_cached_utf8_or_disk(config_path.as_std_path(), cache, now)?;
             &owned_text
         }
     };
@@ -3031,8 +3259,20 @@ fn read_dir_snapshot_cached(
     cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<CachedDirEntry> {
+    read_dir_snapshot_cached_inner(dir, cache, now, true)
+}
+
+fn read_dir_snapshot_cached_inner(
+    dir: &Path,
+    cache: Option<&VitestFsCacheSync>,
+    now: Option<(i64, u32)>,
+    allow_symlink_dir: bool,
+) -> Option<CachedDirEntry> {
     let lmeta = std::fs::symlink_metadata(dir).ok()?;
     let is_symlink = lmeta.file_type().is_symlink();
+    if is_symlink && !allow_symlink_dir {
+        return None;
+    }
     let meta = if is_symlink {
         std::fs::metadata(dir).ok()?
     } else {
@@ -3102,11 +3342,25 @@ fn read_dir_snapshot_cached(
         entries,
         has_non_utf8,
     };
-    if !is_symlink
-        && let Some(c) = cache
-        && let Ok(mut guard) = c.lock()
-    {
-        guard.dirs.insert(dir.to_path_buf(), snap.clone());
+    if !is_symlink {
+        if !snap.has_non_utf8 {
+            shared_fs_bridge::store_dir(dir, &snap.stat, &snap.entries);
+        }
+        if let Some(c) = cache
+            && let Ok(mut guard) = c.lock()
+        {
+            let should_mark_dirty = dir_entries_persistable_in_stat_memo(&snap)
+                && now.is_some_and(|now_ts| stat_is_stable_for_cache(&snap.stat, now_ts))
+                && (guard.dirs.len() < MAX_STAT_MEMO_DIRS || guard.dirs.contains_key(dir))
+                && guard
+                    .dirs
+                    .get(dir)
+                    .is_none_or(|prev| prev.stat != snap.stat);
+            guard.dirs.insert(dir.to_path_buf(), snap.clone());
+            if should_mark_dirty {
+                guard.stat_memo_dirty = true;
+            }
+        }
     }
     Some(snap)
 }
@@ -3197,45 +3451,44 @@ fn capture_project_dir_checks_full(
             }
             root_snap = Some(snap);
         } else {
-            let lmeta = std::fs::symlink_metadata(std_dir).ok()?;
-            if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+            let snap = read_dir_snapshot_cached_inner(std_dir, cache, now, false)?;
+            if snap.has_non_utf8 {
                 return None;
             }
-            for ent in std::fs::read_dir(std_dir).ok()? {
-                let ent = ent.ok()?;
-                let name = ent.file_name();
-                let name_str = name.to_str()?;
-                let ft = ent.file_type().ok()?;
-                if !IGNORED_PROJECT_DIR_ENTRIES.contains(&name_str) {
-                    rows.push((os_name_bytes(&name), file_type_tag(ft)));
+            for (name_str, kind) in &snap.entries {
+                if !IGNORED_PROJECT_DIR_ENTRIES.contains(&name_str.as_str()) {
+                    rows.push((name_str.as_bytes().to_vec(), kind.tag()));
                 }
-                if SKIP_WALK_DIRS.contains(&name_str) {
+                if SKIP_WALK_DIRS.contains(&name_str.as_str()) {
                     continue;
                 }
                 if static_eligible
                     && (name_str.contains(['\\', '\r', '\n', '\u{2028}', '\u{2029}'])
-                        || !(ft.is_file() || ft.is_dir()))
+                        || !matches!(kind, CachedEntryKind::File | CachedEntryKind::Dir))
                 {
                     static_eligible = false;
                 }
                 let child = dir.join(name_str);
-                if ft.is_symlink() {
-                    // Fail closed on symlinked directories (or broken symlinks) inside the project tree.
-                    let Ok(tmeta) = std::fs::metadata(child.as_std_path()) else {
-                        return None;
-                    };
-                    if tmeta.is_dir() {
-                        return None;
+                match kind {
+                    CachedEntryKind::Symlink => {
+                        // Fail closed on symlinked directories (or broken symlinks) inside the project tree.
+                        let Ok(tmeta) = std::fs::metadata(child.as_std_path()) else {
+                            return None;
+                        };
+                        if tmeta.is_dir() {
+                            return None;
+                        }
                     }
-                } else if ft.is_dir() {
-                    subdirs.push(child);
-                } else if ft.is_file() && static_eligible {
-                    if static_files.len() >= MAX_STATIC_WALKED_FILES {
-                        static_eligible = false;
-                        static_files.clear();
-                    } else {
-                        static_files.push(Utf8Path::new(&rel_path).join(name_str));
+                    CachedEntryKind::Dir => subdirs.push(child),
+                    CachedEntryKind::File if static_eligible => {
+                        if static_files.len() >= MAX_STATIC_WALKED_FILES {
+                            static_eligible = false;
+                            static_files.clear();
+                        } else {
+                            static_files.push(Utf8Path::new(&rel_path).join(name_str));
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -3337,6 +3590,42 @@ impl Drop for SnapshotOpGuard<'_> {
 }
 
 impl VitestAdapter {
+    /// Stat-validated lookup into small UTF-8 files already read or loaded from
+    /// `vitest-stat-memo-v1` in this process. Intended for `vci-cli::global`.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_cached_utf8_if_stat_matches(
+        path: &Path,
+        dev: u64,
+        ino: u64,
+        len: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
+    ) -> Option<Arc<str>> {
+        shared_fs_bridge::lookup_utf8(
+            path, dev, ino, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec,
+        )
+    }
+
+    /// Stat-validated lookup into non-symlink directory snapshots already read
+    /// or loaded from `vitest-stat-memo-v1` in this process. Each tuple is
+    /// `(name, tag)` with `0 = File`, `1 = Dir`, `2 = Other/Symlink`.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_cached_dir_if_stat_matches(
+        dir: &Path,
+        dev: u64,
+        ino: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
+    ) -> Option<Arc<[(String, u8)]>> {
+        shared_fs_bridge::lookup_dir(dir, dev, ino, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)
+    }
+
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
         let raw_project_dir = project_dir.to_owned();
@@ -3459,11 +3748,28 @@ impl VitestAdapter {
         stop_root_for(&self.project_dir)
     }
 
-    fn node_elf_cache_dirs_for_path(
+    fn node_elf_cache_dirs_for_read_with_fallback(
         &self,
         env: &ChildEnv,
         canonical_node: &Path,
-        for_read: bool,
+    ) -> (Vec<Utf8PathBuf>, Option<Utf8PathBuf>) {
+        if !cfg!(unix) || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV) {
+            return (Vec::new(), None);
+        }
+        let stop_root = self.cached_stop_root();
+        let portable = !is_canonical_inside_clone(
+            canonical_node,
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+        );
+        self.cache_dirs_for_read_with_fallback(env, NODE_ELF_CACHE_BUCKET, portable)
+    }
+
+    fn node_elf_cache_dirs_for_write(
+        &self,
+        env: &ChildEnv,
+        canonical_node: &Path,
     ) -> Vec<Utf8PathBuf> {
         if !cfg!(unix) || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV) {
             return Vec::new();
@@ -3475,11 +3781,7 @@ impl VitestAdapter {
             &self.raw_project_dir,
             &stop_root,
         );
-        if for_read {
-            self.cache_dirs_for_read(env, NODE_ELF_CACHE_BUCKET, portable)
-        } else {
-            self.cache_dirs_for(env, NODE_ELF_CACHE_BUCKET, portable)
-        }
+        self.cache_dirs_for(env, NODE_ELF_CACHE_BUCKET, portable)
     }
 
     fn cached_resolve_node_bin_full(
@@ -3488,7 +3790,7 @@ impl VitestAdapter {
         now: Option<(i64, u32)>,
     ) -> Option<ResolvedNodeBin> {
         self.node_bin_cache.resolve(&self.node, env, now, |canon| {
-            self.node_elf_cache_dirs_for_path(env, canon, true)
+            self.node_elf_cache_dirs_for_read_with_fallback(env, canon)
         })
     }
 
@@ -3524,7 +3826,7 @@ impl VitestAdapter {
             return;
         }
         let canonical = Path::new(&bin.canonical_path);
-        let dirs = self.node_elf_cache_dirs_for_path(env, canonical, false);
+        let dirs = self.node_elf_cache_dirs_for_write(env, canonical);
         if dirs.is_empty() {
             return;
         }
@@ -3591,17 +3893,27 @@ impl VitestAdapter {
         }
         let _load_guard = StatMemoLoadGuard(&self.fs_cache);
 
-        let dirs = self.vitest_xdg_cache_dirs_for_read(env, VITEST_STAT_MEMO_BUCKET);
-        if dirs.is_empty() {
+        let (dirs, lazy_fb) =
+            self.vitest_xdg_cache_dirs_for_read_with_fallback(env, VITEST_STAT_MEMO_BUCKET);
+        if dirs.is_empty() && lazy_fb.is_none() {
             return;
         }
         let key = vitest_stat_memo_key(&self.project_dir);
-        let Some(memo) = read_checked_cache::<VitestProjectStatMemo>(&dirs, &key) else {
+        let Some(memo) = read_checked_cache_with_lazy_fallback::<VitestProjectStatMemo>(
+            &dirs,
+            lazy_fb.as_ref(),
+            &key,
+        ) else {
             return;
         };
+        let mut bridge_utf8 = Vec::new();
+        let mut bridge_dirs = Vec::new();
         if let Ok(mut guard) = self.fs_cache.lock() {
             for (path_str, f) in memo.files {
                 let pb = PathBuf::from(path_str);
+                if let Some(text) = f.small_utf8.as_ref() {
+                    bridge_utf8.push((pb.clone(), f.stat.clone(), text.clone()));
+                }
                 guard.files.entry(pb).or_insert_with(|| CachedFileEntry {
                     stat: f.stat,
                     check: PortableFileCheck::File {
@@ -3622,6 +3934,39 @@ impl VitestAdapter {
                         sentinel_mask: nm.sentinel_mask,
                     });
             }
+            for (path_str, d) in memo.dirs {
+                if d.entries.len() > MAX_STAT_MEMO_DIR_ENTRIES {
+                    continue;
+                }
+                let mut decoded = Vec::with_capacity(d.entries.len());
+                let mut valid = true;
+                for (name, tag) in d.entries {
+                    match tag {
+                        0 => decoded.push((name, CachedEntryKind::File)),
+                        1 => decoded.push((name, CachedEntryKind::Dir)),
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                let pb = PathBuf::from(path_str);
+                bridge_dirs.push((pb.clone(), d.stat.clone(), decoded.clone()));
+                guard.dirs.entry(pb).or_insert_with(|| CachedDirEntry {
+                    stat: d.stat,
+                    entries: decoded,
+                    has_non_utf8: false,
+                });
+            }
+        }
+        for (pb, stat, text) in bridge_utf8 {
+            shared_fs_bridge::store_utf8(&pb, &stat, &text);
+        }
+        for (pb, stat, entries) in bridge_dirs {
+            shared_fs_bridge::store_dir(&pb, &stat, &entries);
         }
     }
 
@@ -3695,12 +4040,46 @@ impl VitestAdapter {
                         },
                     );
                 }
-                if files.is_empty() && node_modules.is_empty() {
+                let mut dirs = BTreeMap::new();
+                for (path, entry) in &guard.dirs {
+                    if dirs.len() >= MAX_STAT_MEMO_DIRS {
+                        break;
+                    }
+                    if !stat_is_stable_for_cache(&entry.stat, now_ts)
+                        || !dir_entries_persistable_in_stat_memo(entry)
+                    {
+                        continue;
+                    }
+                    let Some(path_str) = path.to_str() else {
+                        continue;
+                    };
+                    let encoded = entry
+                        .entries
+                        .iter()
+                        .map(|(name, kind)| {
+                            let tag = match kind {
+                                CachedEntryKind::File => 0u8,
+                                CachedEntryKind::Dir => 1u8,
+                                CachedEntryKind::Symlink | CachedEntryKind::Other => 2u8,
+                            };
+                            (name.clone(), tag)
+                        })
+                        .collect();
+                    dirs.insert(
+                        path_str.to_owned(),
+                        VitestStatMemoDirEntry {
+                            stat: entry.stat.clone(),
+                            entries: encoded,
+                        },
+                    );
+                }
+                if files.is_empty() && node_modules.is_empty() && dirs.is_empty() {
                     None
                 } else {
                     Some(VitestProjectStatMemo {
                         files,
                         node_modules,
+                        dirs,
                     })
                 }
             } else {
@@ -3942,7 +4321,7 @@ impl VitestAdapter {
         &self,
         env: &ChildEnv,
         bucket: &str,
-    ) -> Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)> {
+    ) -> Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>, Option<Utf8PathBuf>)> {
         let synth = self.cache_env_for(env);
         let eff = synth.as_ref().unwrap_or(env);
         let xdg_os = env_var_pub(eff, "XDG_CACHE_HOME")?;
@@ -4037,7 +4416,7 @@ impl VitestAdapter {
             return None;
         }
 
-        let mut read_dirs = Vec::with_capacity(2);
+        let mut read_dirs = Vec::with_capacity(1);
         let mut write_dirs = Vec::with_capacity(2);
         if bucket.is_empty() {
             read_dirs.push(vci_dir.clone());
@@ -4057,6 +4436,7 @@ impl VitestAdapter {
                 Err(_) => return None,
             }
         }
+        let mut lazy_git_fallback = None;
         if let Some(repo) = self.cached_git_repo() {
             let git_bucket = if bucket.is_empty() {
                 repo.common_dir.join("vci")
@@ -4066,30 +4446,31 @@ impl VitestAdapter {
             if !write_dirs.contains(&git_bucket) {
                 write_dirs.push(git_bucket.clone());
             }
-            if !read_dirs.contains(&git_bucket)
-                && std::fs::symlink_metadata(git_bucket.as_std_path())
-                    .is_ok_and(|m| m.file_type().is_dir())
-            {
-                read_dirs.push(git_bucket);
+            if !read_dirs.contains(&git_bucket) {
+                lazy_git_fallback = Some(git_bucket);
             }
         }
-        Some((read_dirs, write_dirs))
+        Some((read_dirs, write_dirs, lazy_git_fallback))
     }
 
     fn vitest_xdg_cache_dirs(&self, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
         #[cfg(unix)]
-        if let Some((_, write_dirs)) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
+        if let Some((_, write_dirs, _)) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
             return write_dirs;
         }
         self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket))
     }
 
-    fn vitest_xdg_cache_dirs_for_read(&self, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
+    fn vitest_xdg_cache_dirs_for_read_with_fallback(
+        &self,
+        env: &ChildEnv,
+        bucket: &str,
+    ) -> (Vec<Utf8PathBuf>, Option<Utf8PathBuf>) {
         #[cfg(unix)]
-        if let Some((read_dirs, _)) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
-            return read_dirs;
+        if let Some((read_dirs, _, lazy_fb)) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
+            return (read_dirs, lazy_fb);
         }
-        self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket))
+        (self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket)), None)
     }
 
     fn vitest_local_cache_dirs(&self, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
@@ -4104,16 +4485,16 @@ impl VitestAdapter {
         }
     }
 
-    fn cache_dirs_for_read(
+    fn cache_dirs_for_read_with_fallback(
         &self,
         env: &ChildEnv,
         bucket: &str,
         portable: bool,
-    ) -> Vec<Utf8PathBuf> {
+    ) -> (Vec<Utf8PathBuf>, Option<Utf8PathBuf>) {
         if portable {
-            self.vitest_xdg_cache_dirs_for_read(env, bucket)
+            self.vitest_xdg_cache_dirs_for_read_with_fallback(env, bucket)
         } else {
-            self.vitest_local_cache_dirs(env, bucket)
+            (self.vitest_local_cache_dirs(env, bucket), None)
         }
     }
 
@@ -4122,17 +4503,17 @@ impl VitestAdapter {
         env: &ChildEnv,
         bucket: &str,
         portable: bool,
-    ) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
+    ) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>, Option<Utf8PathBuf>) {
         if portable {
             #[cfg(unix)]
-            if let Some(pair) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
-                return pair;
+            if let Some(triple) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
+                return triple;
             }
             let dirs = self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket));
-            (dirs.clone(), dirs)
+            (dirs.clone(), dirs, None)
         } else {
             let dirs = self.vitest_local_cache_dirs(env, bucket);
-            (dirs.clone(), dirs)
+            (dirs.clone(), dirs, None)
         }
     }
 
@@ -4140,12 +4521,7 @@ impl VitestAdapter {
         &self,
         env: &ChildEnv,
         known_node_bin: Option<&NativeBinaryIdentity>,
-    ) -> Option<(
-        NativeBinaryIdentity,
-        String,
-        Vec<Utf8PathBuf>,
-        Vec<Utf8PathBuf>,
-    )> {
+    ) -> Option<NodeVersionCacheCtx> {
         if !cfg!(unix)
             || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
             || node_options_non_empty(env)
@@ -4168,16 +4544,25 @@ impl VitestAdapter {
             &stop_root,
         );
         let key = node_cache_key(&node_bin);
-        let (read_dirs, write_dirs) = self.cache_dirs_rw(env, VITEST_NODE_CACHE_BUCKET, portable);
-        Some((node_bin, key, read_dirs, write_dirs))
+        let (read_dirs, write_dirs, lazy_fb) =
+            self.cache_dirs_rw(env, VITEST_NODE_CACHE_BUCKET, portable);
+        Some(NodeVersionCacheCtx {
+            node_bin,
+            key,
+            read_dirs,
+            write_dirs,
+            lazy_fb,
+        })
     }
 
     fn read_node_version_cache_from_ctx(
         node_bin: &NativeBinaryIdentity,
         key: &str,
         dirs: &[Utf8PathBuf],
+        lazy_fb: Option<&Utf8PathBuf>,
     ) -> Option<String> {
-        let entry: NodeVersionCacheEntry = read_checked_cache(dirs, key)?;
+        let entry: NodeVersionCacheEntry =
+            read_checked_cache_with_lazy_fallback(dirs, lazy_fb, key)?;
         if !entry.stable_at_write || entry.node_bin != *node_bin {
             return None;
         }
@@ -4298,9 +4683,11 @@ impl VitestAdapter {
     fn read_tools_cache(
         &self,
         dirs: &[Utf8PathBuf],
+        lazy_fb: Option<&Utf8PathBuf>,
         snap: &VitestToolsSnapshot,
     ) -> Option<ToolVersions> {
-        let entry: VitestToolsCacheEntry = read_checked_cache(dirs, &snap.key)?;
+        let entry: VitestToolsCacheEntry =
+            read_checked_cache_with_lazy_fallback(dirs, lazy_fb, &snap.key)?;
         if entry.portable != snap.portable
             || !entry.node_stable_at_write
             || entry.node_bin != snap.node_bin
@@ -4442,9 +4829,11 @@ impl VitestAdapter {
     fn read_list_cache(
         &self,
         dirs: &[Utf8PathBuf],
+        lazy_fb: Option<&Utf8PathBuf>,
         snap: &VitestListSnapshot,
     ) -> Option<Vec<ListedFile>> {
-        let entry: VitestListCacheEntry = read_checked_cache(dirs, &snap.key)?;
+        let entry: VitestListCacheEntry =
+            read_checked_cache_with_lazy_fallback(dirs, lazy_fb, &snap.key)?;
         if entry.portable != snap.portable
             || !entry.node_stable_at_write
             || entry.node_bin != snap.node_bin
@@ -4662,7 +5051,11 @@ impl VitestAdapter {
                     ) => {
                         let text = match bytes.as_deref() {
                             Some(b) => std::str::from_utf8(b).ok().map(str::to_owned),
-                            None => std::fs::read_to_string(&p).ok(),
+                            None => read_cached_utf8_or_disk(
+                                p.as_std_path(),
+                                Some(&self.fs_cache),
+                                Some(now),
+                            ),
                         };
                         static_user_config = text.map(Some);
                     }
@@ -4678,7 +5071,11 @@ impl VitestAdapter {
                     let text = match bytes.as_deref() {
                         Some(b) => std::str::from_utf8(b).ok()?,
                         None => {
-                            owned_text = std::fs::read_to_string(&p).ok()?;
+                            owned_text = read_cached_utf8_or_disk(
+                                p.as_std_path(),
+                                Some(&self.fs_cache),
+                                Some(now),
+                            )?;
                             &owned_text
                         }
                     };
@@ -4804,9 +5201,14 @@ impl VitestAdapter {
         known_cached_elf_version: Option<Option<&str>>,
     ) -> Result<String, AdapterError> {
         let mut cache_ctx = self.node_version_cache_ctx(env, known_node_bin);
-        if let Some((ref bin, ref key, ref read_dirs, _)) = cache_ctx
-            && !read_dirs.is_empty()
-            && let Some(cached) = Self::read_node_version_cache_from_ctx(bin, key, read_dirs)
+        if let Some(ref ctx) = cache_ctx
+            && (!ctx.read_dirs.is_empty() || ctx.lazy_fb.is_some())
+            && let Some(cached) = Self::read_node_version_cache_from_ctx(
+                &ctx.node_bin,
+                &ctx.key,
+                &ctx.read_dirs,
+                ctx.lazy_fb.as_ref(),
+            )
         {
             return Ok(cached);
         }
@@ -4817,11 +5219,11 @@ impl VitestAdapter {
             known_node_edges,
             known_cached_elf_version,
         ) {
-            if let Some((bin, key, _, write_dirs)) = cache_ctx
+            if let Some(ctx) = cache_ctx
                 .take()
                 .or_else(|| self.node_version_cache_ctx(env, probed_bin.as_ref()))
             {
-                self.write_node_version_cache_from_ctx(bin, key, write_dirs, &ver);
+                self.write_node_version_cache_from_ctx(ctx.node_bin, ctx.key, ctx.write_dirs, &ver);
             }
             return Ok(ver);
         }
@@ -4841,11 +5243,11 @@ impl VitestAdapter {
             .trim()
             .trim_start_matches('v')
             .to_owned();
-        if let Some((bin, key, _, write_dirs)) = cache_ctx
+        if let Some(ctx) = cache_ctx
             .take()
             .or_else(|| self.node_version_cache_ctx(env, known_node_bin))
         {
-            self.write_node_version_cache_from_ctx(bin, key, write_dirs, &node);
+            self.write_node_version_cache_from_ctx(ctx.node_bin, ctx.key, ctx.write_dirs, &node);
         }
         Ok(node)
     }
@@ -6565,15 +6967,28 @@ mod static_list {
 
     /// True when the installed Vitest + Vite pair supports `--configLoader native`
     /// (Vite >= 6.1.0, stock Vitest 4.x/5.x CLI).
+    #[cfg(test)]
     pub(super) fn supports_native_config_loader(root: &Utf8Path, bin: &Utf8Path) -> bool {
+        supports_native_config_loader_cached(root, bin, None)
+    }
+
+    pub(super) fn supports_native_config_loader_cached(
+        root: &Utf8Path,
+        bin: &Utf8Path,
+        cache: Option<&VitestFsCacheSync>,
+    ) -> bool {
         if root.as_str().contains('\\') {
             return false;
         }
         let Some(vitest_dir) = bin.parent() else {
             return false;
         };
+        let now = current_unix_time();
         let package = vitest_dir.join("package.json");
-        let Ok(pj) = read_json(&package) else {
+        let Some(pj_src) = read_cached_utf8_or_disk(package.as_std_path(), cache, now) else {
+            return false;
+        };
+        let Ok(pj) = serde_json::from_str::<Value>(&pj_src) else {
             return false;
         };
         let Some(version) = pj["version"].as_str() else {
@@ -6585,7 +7000,9 @@ mod static_list {
         if pj["name"] != "vitest"
             || !(4..6).contains(&vitest_major)
             || walk_up_find(root, "node_modules/vitest/package.json").as_ref() != Some(&package)
-            || std::fs::read_to_string(bin).ok().as_deref().map(str::trim)
+            || read_cached_utf8_or_disk(bin.as_std_path(), cache, now)
+                .as_deref()
+                .map(str::trim)
                 != Some("#!/usr/bin/env node\nimport './dist/cli.js'")
         {
             return false;
@@ -6597,10 +7014,16 @@ mod static_list {
         let Some(vite_pj) = vite_pj else {
             return false;
         };
-        let Ok(vite_ver) = package_version(&vite_pj) else {
+        let Some(vite_src) = read_cached_utf8_or_disk(vite_pj.as_std_path(), cache, now) else {
             return false;
         };
-        let Some((vite_major, vite_minor)) = parse_semver_major_minor(&vite_ver) else {
+        let Ok(vite_json) = serde_json::from_str::<Value>(&vite_src) else {
+            return false;
+        };
+        let Some(vite_ver) = vite_json["version"].as_str() else {
+            return false;
+        };
+        let Some((vite_major, vite_minor)) = parse_semver_major_minor(vite_ver) else {
             return false;
         };
         (vite_major, vite_minor) >= (6, 1)
@@ -6609,32 +7032,41 @@ mod static_list {
     /// Inspect `root` for a single static user config (or no config at all).
     /// Fails closed (`None`) on workspaces, multiple configs, unknown config
     /// extensions, symlinks, or any config rejected by `parse`.
+    #[cfg(test)]
     pub(super) fn load_static_config_for_root(root: &Utf8Path) -> Option<Option<String>> {
+        load_static_config_for_root_cached(root, None)
+    }
+
+    pub(super) fn load_static_config_for_root_cached(
+        root: &Utf8Path,
+        cache: Option<&VitestFsCacheSync>,
+    ) -> Option<Option<String>> {
+        let now = current_unix_time();
+        let snap = read_dir_snapshot_cached(root.as_std_path(), cache, now)?;
+        if snap.has_non_utf8 {
+            return None;
+        }
         let mut config_name: Option<String> = None;
-        for entry in std::fs::read_dir(root.as_std_path()).ok()? {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            let n = name.to_str()?;
+        for (n, kind) in &snap.entries {
             let lower = n.to_ascii_lowercase();
             if lower.starts_with("vitest.workspace.") {
                 return None;
             }
-            if USER_CONFIG_NAMES.contains(&n) {
+            if USER_CONFIG_NAMES.contains(&n.as_str()) {
                 if config_name.is_some() {
                     return None;
                 }
-                let ft = entry.file_type().ok()?;
-                if !ft.is_file() {
+                if *kind != CachedEntryKind::File {
                     return None;
                 }
-                config_name = Some(n.to_owned());
+                config_name = Some(n.clone());
             } else if lower.starts_with("vitest.config.") || lower.starts_with("vite.config.") {
                 return None;
             }
         }
         match config_name {
             Some(name) => {
-                let src = std::fs::read_to_string(root.join(name)).ok()?;
+                let src = read_cached_utf8_or_disk(root.join(name).as_std_path(), cache, now)?;
                 parse(&src)?;
                 Some(Some(src))
             }
@@ -6775,13 +7207,14 @@ impl Adapter for VitestAdapter {
         let cache_dirs_pair = snapshot
             .as_ref()
             .map(|snap| self.cache_dirs_rw(env, VITEST_LIST_CACHE_BUCKET, snap.portable));
-        if let (Some(snap), Some((read_dirs, _))) = (snapshot.as_ref(), cache_dirs_pair.as_ref())
-            && !read_dirs.is_empty()
-            && let Some(cached) = self.read_list_cache(read_dirs, snap)
+        if let (Some(snap), Some((read_dirs, _, lazy_fb))) =
+            (snapshot.as_ref(), cache_dirs_pair.as_ref())
+            && (!read_dirs.is_empty() || lazy_fb.is_some())
+            && let Some(cached) = self.read_list_cache(read_dirs, lazy_fb.as_ref(), snap)
         {
             return Ok(cached);
         }
-        let cache_dirs = cache_dirs_pair.map(|(_, write_dirs)| write_dirs);
+        let cache_dirs = cache_dirs_pair.map(|(_, write_dirs, _)| write_dirs);
         let bin = match snapshot.as_ref() {
             Some(snap) => snap.vitest_bin_path.clone(),
             None => self.vitest_bin()?,
@@ -6863,13 +7296,14 @@ impl Adapter for VitestAdapter {
         let cache_dirs_pair = snapshot
             .as_ref()
             .map(|snap| self.cache_dirs_rw(env, VITEST_TOOLS_CACHE_BUCKET, snap.portable));
-        if let (Some(snap), Some((read_dirs, _))) = (snapshot.as_ref(), cache_dirs_pair.as_ref())
-            && !read_dirs.is_empty()
-            && let Some(cached) = self.read_tools_cache(read_dirs, snap)
+        if let (Some(snap), Some((read_dirs, _, lazy_fb))) =
+            (snapshot.as_ref(), cache_dirs_pair.as_ref())
+            && (!read_dirs.is_empty() || lazy_fb.is_some())
+            && let Some(cached) = self.read_tools_cache(read_dirs, lazy_fb.as_ref(), snap)
         {
             return Ok(cached);
         }
-        let cache_dirs = cache_dirs_pair.map(|(_, write_dirs)| write_dirs);
+        let cache_dirs = cache_dirs_pair.map(|(_, write_dirs, _)| write_dirs);
         let node = self.resolve_node_version_with_bin(
             env,
             snapshot.as_ref().map(|s| &s.node_bin),
@@ -6980,9 +7414,12 @@ impl Adapter for VitestAdapter {
             .as_ref()
             .map(|cc| self.spawn_compile_cache_preseed(&bin, &plugin, cc, env));
         let static_src = if !node_options_non_empty(env)
-            && static_list::supports_native_config_loader(&self.project_dir, &bin)
-        {
-            static_list::load_static_config_for_root(&self.project_dir)
+            && static_list::supports_native_config_loader_cached(
+                &self.project_dir,
+                &bin,
+                Some(&self.fs_cache),
+            ) {
+            static_list::load_static_config_for_root_cached(&self.project_dir, Some(&self.fs_cache))
         } else {
             None
         };
@@ -9090,6 +9527,179 @@ mod tests {
         assert!(
             tmp_leftovers.is_empty(),
             "leftover tmp files: {tmp_leftovers:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vitest_stat_memo_dirs_persistence_warm_zero_bg_threads_and_shared_bridge() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        shared_fs_bridge::clear_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let project = base.join("proj");
+        let xdg = base.join("xdg");
+        let home = base.join("home");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(project.join("symdir")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let cfg_file = project.join("vitest.config.ts");
+        std::fs::write(&cfg_file, "export default { test: { globals: true } };\n").unwrap();
+        std::fs::write(project.join("src/a.test.ts"), "export {};\n").unwrap();
+        std::os::unix::fs::symlink(
+            project.join("src/a.test.ts"),
+            project.join("symdir/link.test.ts"),
+        )
+        .unwrap();
+
+        // Verify sized single-buffer SHA-256 hashing for <= 64 KiB and > 64 KiB files.
+        for size in [40 * 1024usize, 120 * 1024usize] {
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let fpath = base.join(format!("blob_{size}.bin"));
+            std::fs::write(&fpath, &payload).unwrap();
+            let meta = std::fs::metadata(&fpath).unwrap();
+            let (got, bytes) =
+                read_and_sha256_file_with_meta(fpath.as_std_path(), &meta, false).unwrap();
+            assert!(bytes.is_none());
+            assert_eq!(got, hex::encode(Sha256::digest(&payload)));
+        }
+
+        let env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), OsString::from(xdg.as_str())),
+            ("HOME".into(), OsString::from(home.as_str())),
+        ]);
+        let future = current_unix_time().map(|(s, n)| (s + 3600, n));
+
+        // 1. Cold adapter walks project dirs and reads config, then flushes stat memo.
+        let a1 = VitestAdapter::new(&project);
+        let (cfg_check_1, cfg_bytes_1) = capture_portable_file_check_cached(
+            cfg_file.as_std_path(),
+            &project,
+            &project,
+            &project,
+            false,
+            true,
+            Some(a1.fs_cache.as_ref()),
+            future,
+        )
+        .unwrap();
+        assert!(cfg_bytes_1.is_some());
+        let (dirs_1, _, _) =
+            capture_project_dir_checks_full(&project, Some(a1.fs_cache.as_ref()), future).unwrap();
+        // Wait past the 20 ms racy-timestamp guard so flush persists entries.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        a1.flush_persistent_memos_if_idle(&env);
+        a1.flush_cache_writes();
+
+        let memo_dir = xdg.join("vci").join(VITEST_STAT_MEMO_BUCKET);
+        let memo_key = vitest_stat_memo_key(&project);
+        let memo: VitestProjectStatMemo =
+            read_checked_cache(std::slice::from_ref(&memo_dir), &memo_key)
+                .expect("persisted stat memo");
+        assert!(memo.dirs.contains_key(project.as_str()));
+        assert!(memo.dirs.contains_key(project.join("src").as_str()));
+        assert!(
+            !memo.dirs.contains_key(project.join("symdir").as_str()),
+            "directories containing symlinks must never be persisted in vitest-stat-memo-v1"
+        );
+
+        // 2. Clear shared bridge, then load warm adapter: warm walk must hit memo dirs
+        //    without marking `stat_memo_dirty` or spawning any background writer thread,
+        //    and must repopulate the shared UTF-8 & dir bridge.
+        shared_fs_bridge::clear_for_test();
+        let a2 = VitestAdapter::new(&project);
+        a2.ensure_stat_memo_loaded(&env);
+        let cfg_meta = std::fs::symlink_metadata(&cfg_file).unwrap();
+        let bridged_cfg = VitestAdapter::lookup_cached_utf8_if_stat_matches(
+            cfg_file.as_std_path(),
+            cfg_meta.dev(),
+            cfg_meta.ino(),
+            cfg_meta.len(),
+            cfg_meta.mtime(),
+            cfg_meta.mtime_nsec(),
+            cfg_meta.ctime(),
+            cfg_meta.ctime_nsec(),
+        )
+        .expect("warm stat memo must seed shared UTF-8 bridge");
+        assert_eq!(
+            bridged_cfg.as_ref(),
+            "export default { test: { globals: true } };\n"
+        );
+
+        let src_dir = project.join("src");
+        let src_meta = std::fs::symlink_metadata(&src_dir).unwrap();
+        let bridged_dir = VitestAdapter::lookup_cached_dir_if_stat_matches(
+            src_dir.as_std_path(),
+            src_meta.dev(),
+            src_meta.ino(),
+            src_meta.mtime(),
+            src_meta.mtime_nsec(),
+            src_meta.ctime(),
+            src_meta.ctime_nsec(),
+        )
+        .expect("warm stat memo must seed shared dir bridge");
+        assert!(
+            bridged_dir
+                .iter()
+                .any(|(name, tag)| name == "a.test.ts" && *tag == 0)
+        );
+
+        let (cfg_check_2, _) = capture_portable_file_check_cached(
+            cfg_file.as_std_path(),
+            &project,
+            &project,
+            &project,
+            false,
+            true,
+            Some(a2.fs_cache.as_ref()),
+            future,
+        )
+        .unwrap();
+        assert_eq!(cfg_check_2, cfg_check_1);
+        let (dirs_2, _, _) =
+            capture_project_dir_checks_full(&project, Some(a2.fs_cache.as_ref()), future).unwrap();
+        assert_eq!(dirs_2, dirs_1);
+        a2.flush_persistent_memos_if_idle(&env);
+        assert!(
+            !a2.bg_writer.has_spawned_worker(),
+            "warm dir/file stat-memo hits must spawn 0 background writer threads"
+        );
+
+        // 3. Mutating `vitest.config.ts` or `src/` immediately misses the shared bridge.
+        std::fs::write(&cfg_file, "export default { test: { globals: false } };\n").unwrap();
+        let cfg_meta_mut = std::fs::symlink_metadata(&cfg_file).unwrap();
+        assert!(
+            VitestAdapter::lookup_cached_utf8_if_stat_matches(
+                cfg_file.as_std_path(),
+                cfg_meta_mut.dev(),
+                cfg_meta_mut.ino(),
+                cfg_meta_mut.len(),
+                cfg_meta_mut.mtime(),
+                cfg_meta_mut.mtime_nsec(),
+                cfg_meta_mut.ctime(),
+                cfg_meta_mut.ctime_nsec(),
+            )
+            .is_none(),
+            "mutated config must miss shared UTF-8 bridge"
+        );
+
+        std::fs::write(src_dir.join("b.test.ts"), "export {};\n").unwrap();
+        let src_meta_mut = std::fs::symlink_metadata(&src_dir).unwrap();
+        assert!(
+            VitestAdapter::lookup_cached_dir_if_stat_matches(
+                src_dir.as_std_path(),
+                src_meta_mut.dev(),
+                src_meta_mut.ino(),
+                src_meta_mut.mtime(),
+                src_meta_mut.mtime_nsec(),
+                src_meta_mut.ctime(),
+                src_meta_mut.ctime_nsec(),
+            )
+            .is_none(),
+            "mutated directory must miss shared dir bridge"
         );
     }
 }
