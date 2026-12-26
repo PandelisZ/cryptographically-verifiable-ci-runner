@@ -239,16 +239,15 @@ PY
 }
 
 run_store_cli_cred_lpt() {
-  local json err_log bucket_dir out_libsql out_select_heavy out_select_rest out_cred_top out_cred_rest
+  local json err_log bucket_dir out_libsql out_select out_cred_top out_cred_rest
   json=$(mktemp)
   err_log=$(mktemp)
   bucket_dir=$(mktemp -d)
   out_libsql=$(mktemp)
-  out_select_heavy=$(mktemp)
-  out_select_rest=$(mktemp)
+  out_select=$(mktemp)
   out_cred_top=$(mktemp)
   out_cred_rest=$(mktemp)
-  trap 'rm -rf "$bucket_dir" "$json" "$err_log" "$out_libsql" "$out_select_heavy" "$out_select_rest" "$out_cred_top" "$out_cred_rest"' EXIT
+  trap 'rm -rf "$bucket_dir" "$json" "$err_log" "$out_libsql" "$out_select" "$out_cred_top" "$out_cred_rest"' EXIT
 
   local target_dir=${CARGO_TARGET_DIR:-target}
   local prebuilt_libsql="$target_dir/debug/.vci-ci-cred-libsql"
@@ -333,35 +332,26 @@ def list_tests(exe):
 select_expected = [n for n in list_tests(select_bin) if not (warm_skip and n == warm_skip)]
 cred_expected = list_tests(cred_bin)
 
-select_heavy_set = {
-    "a_local_file_url_with_a_query_is_refused_and_never_printed",
-}
-# Balance the 14 store_credential tests 7 vs 7 across two OS processes while
-# launching the two alphabetically-last heavy tests (an_environment_token...
-# and the_token_command_supplies...) at t=0 and running all 6 fail_open tests
-# in cred_rest in a single wave (eliminating wave-2 straggler skew).
+# Run store_select in one OS process so its OnceLock attested repo template is
+# built once across all 8 tests (a_local_file_url... sorts first so it starts
+# at t=0). Balance the 14 store_credential tests 5 vs 9: cred_top runs the 2
+# heavy tests + 2s hang + 2 fail_open (--test-threads=5, 4 CPU-active at
+# nice -2) while cred_rest runs a_plan + 8 fail_open (--test-threads=4, 2 exact
+# waves of 4 at nice 0) so all three shards finish together around ~10s without
+# starving overlapped actions/cache/save@v4 (nice 0).
 cred_top_set = {
     "a_token_command_that_hangs_is_stopped_and_fails_open",
     "the_token_command_supplies_the_token_and_nothing_else_sees_it",
     "an_environment_token_is_never_sent_to_a_url_from_vci_toml",
     "a_token_command_that_fails_fails_open_pipeline",
     "a_token_command_that_fails_fails_open_wrapper",
-    "a_token_command_that_fails_fails_open_exit_nonzero",
-    "a_token_command_that_fails_fails_open_empty_output",
 }
 
 buckets = {
-    "select_heavy": [],
-    "select_rest": [],
+    "select_all": list(select_expected),
     "cred_top": [],
     "cred_rest": [],
 }
-
-for name in select_expected:
-    if name in select_heavy_set:
-        buckets["select_heavy"].append(name)
-    else:
-        buckets["select_rest"].append(name)
 
 for name in cred_expected:
     if name in cred_top_set:
@@ -369,7 +359,7 @@ for name in cred_expected:
     else:
         buckets["cred_rest"].append(name)
 
-sel_assigned = buckets["select_heavy"] + buckets["select_rest"]
+sel_assigned = buckets["select_all"]
 cred_assigned = buckets["cred_top"] + buckets["cred_rest"]
 if len(sel_assigned) != len(select_expected) or len(set(sel_assigned)) != len(select_expected):
     sys.exit("ci-cargo-test: store_select LPT partition mismatch")
@@ -382,54 +372,40 @@ for key, items in buckets.items():
             f.write(item + "\n")
 PY
 
-  local select_heavy select_rest cred_top cred_rest
-  mapfile -t select_heavy < "$bucket_dir/select_heavy"
-  mapfile -t select_rest < "$bucket_dir/select_rest"
+  local select_all cred_top cred_rest
+  mapfile -t select_all < "$bucket_dir/select_all"
   mapfile -t cred_top < "$bucket_dir/cred_top"
   mapfile -t cred_rest < "$bucket_dir/cred_rest"
 
-  local pid_libsql="" pid_select_heavy="" pid_select_rest="" pid_cred_top="" pid_cred_rest=""
+  local pid_libsql="" pid_select="" pid_cred_top="" pid_cred_rest=""
   "$libsql_bin" tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture >"$out_libsql" 2>&1 &
   pid_libsql=$!
 
-  # select_heavy is a single serial chain of 7 full Go `vci run`s + 37 CLI
-  # commands (~8 work units); give this 1 thread a strong CFS lead (-16 vs -4
-  # peers) so 4-vCPU contention never stretches it into the critical-path tail
-  # while keeping parent tests at -4 so overlapped actions/cache/save@v4 (nice 0)
-  # still gets CPU on the remaining 3 cores.
-  if [ "${#select_heavy[@]}" -gt 0 ]; then
-    (
-      sudo -n renice -n -16 -p $$ >/dev/null 2>&1 || true
-      exec "$select_bin" --exact "${select_heavy[@]}" --test-threads=1
-    ) >"$out_select_heavy" 2>&1 &
-    pid_select_heavy=$!
-  fi
-
-  # Two balanced 7 + 7 store_credential OS processes: 2 of cred_top's 7 tests
-  # sleep 2s so --test-threads=7 starts both alphabetically-last heavy tests at
-  # t=0, while cred_rest (--test-threads=6, same priority) finishes a_plan in
-  # ~0.2s and runs all 6 fail_open tests in one wave with zero wave-2 tail.
+  # Launch the 2 heaviest store_credential tests (+ 2s hang sleep + 2 fail_open)
+  # at t=0 with parent nice -2 (only 4 CPU-active threads) so all 5 start at
+  # t=0 while cred_rest, store_select, and overlapped cache save share nice 0.
   if [ "${#cred_top[@]}" -gt 0 ]; then
-    "$cred_bin" --exact "${cred_top[@]}" --test-threads=7 >"$out_cred_top" 2>&1 &
+    "$cred_bin" --exact "${cred_top[@]}" --test-threads=5 >"$out_cred_top" 2>&1 &
     pid_cred_top=$!
   fi
 
-  if [ "${#select_rest[@]}" -gt 0 ]; then
-    nice -n 1 "$select_bin" --exact "${select_rest[@]}" --test-threads=3 >"$out_select_rest" 2>&1 &
-    pid_select_rest=$!
+  # Single store_select process shares one OnceLock attested template across all
+  # 8 tests (a_local_file_url... runs on thread 1, 7 fast tests on thread 2).
+  if [ "${#select_all[@]}" -gt 0 ]; then
+    nice -n 2 "$select_bin" --exact "${select_all[@]}" --test-threads=2 >"$out_select" 2>&1 &
+    pid_select=$!
   fi
 
-  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-6}
+  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-4}
   if [ "${#cred_rest[@]}" -gt 0 ]; then
-    "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
+    nice -n 2 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
     pid_cred_rest=$!
   fi
 
   local pair p f
   for pair in \
     "$pid_libsql:$out_libsql" \
-    "$pid_select_heavy:$out_select_heavy" \
-    "$pid_select_rest:$out_select_rest" \
+    "$pid_select:$out_select" \
     "$pid_cred_top:$out_cred_top" \
     "$pid_cred_rest:$out_cred_rest"; do
     p=${pair%%:*}
