@@ -663,18 +663,12 @@ impl GitMetaStore {
             return Some(Vec::new());
         }
         let total = rows.len();
-        let avail_par = || -> usize {
-            static AVAIL_PAR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *AVAIL_PAR.get_or_init(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-            })
-        };
         let mut workers = if total < 4 {
             1
         } else {
-            avail_par().min(total).min(8)
+            crate::gix_read::available_parallelism_cached()
+                .min(total)
+                .min(8)
         };
         let needs_size_sort = sort_by_size
             && rows.iter().any(|(env, raw)| {
@@ -760,18 +754,12 @@ impl GitMetaStore {
             return Some(Vec::new());
         }
         let total = rows.len();
-        let avail_par = || -> usize {
-            static AVAIL_PAR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *AVAIL_PAR.get_or_init(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-            })
-        };
         let mut workers = if total < 4 {
             1
         } else {
-            avail_par().min(total).min(8)
+            crate::gix_read::available_parallelism_cached()
+                .min(total)
+                .min(8)
         };
         let needs_size_sort = sort_by_size
             && rows.iter().any(|(env, raw)| {

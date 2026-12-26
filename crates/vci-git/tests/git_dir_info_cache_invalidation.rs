@@ -438,3 +438,291 @@ fn memo_file_create_modify_remove_invalidates_ro_scope_memo_cache() {
     let gm2 = GitMetaStore::new(open_repo(&clone_a));
     assert!(gm2.passing_on(tree16).is_empty());
 }
+
+#[test]
+fn packed_refs_absent_created_updated_and_removed_invalidates_cache() {
+    let tmp = TempDir::new().unwrap();
+    let root = utf8(&tmp);
+    git(&root, &["init", "-q", "-b", "main"]);
+    write(&root, "f.txt", "v1\n");
+    git(&root, &["add", "f.txt"]);
+    git(&root, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["branch", "topic", &c1]);
+
+    let packed_path = root.join(".git/packed-refs");
+    assert!(!packed_path.exists());
+    // Backdate `.git` so `settled_dir_stamp` caches `has_packed_refs = false`.
+    let _ = std::process::Command::new("touch")
+        .args(["-d", "10 seconds ago", root.join(".git").as_str()])
+        .status();
+
+    let repo = open_repo(&root);
+    // Prime the absent `packed-refs` cache on repeated misses and hits.
+    assert!(repo.resolve("refs/heads/does-not-exist").is_err());
+    assert!(repo.resolve("refs/heads/does-not-exist").is_err());
+    assert_eq!(repo.resolve("refs/heads/topic").unwrap(), c1);
+
+    // Pack refs so `refs/heads/topic` exists ONLY in `packed-refs`.
+    git(&root, &["pack-refs", "--all"]);
+    assert!(packed_path.exists());
+    assert!(!root.join(".git/refs/heads/topic").exists());
+    assert_eq!(repo.resolve("refs/heads/topic").unwrap(), c1);
+    assert!(repo.resolve("refs/heads/does-not-exist").is_err());
+
+    // Advance `topic` and re-pack: cached `packed-refs` must see the new OID.
+    git(&root, &["checkout", "-q", "topic"]);
+    write(&root, "f.txt", "v2\n");
+    git(&root, &["commit", "-q", "-am", "c2"]);
+    let c2 = git(&root, &["rev-parse", "HEAD"]);
+    assert_ne!(c1, c2);
+    git(&root, &["checkout", "-q", "main"]);
+    git(&root, &["pack-refs", "--all"]);
+    assert!(!root.join(".git/refs/heads/topic").exists());
+    assert_eq!(repo.resolve("refs/heads/topic").unwrap(), c2);
+
+    // Removing `packed-refs` must invalidate the cached packed entry immediately.
+    std::fs::remove_file(&packed_path).unwrap();
+    assert!(repo.resolve("refs/heads/topic").is_err());
+}
+
+#[test]
+fn diverged_merge_base_is_ancestor_grafts_and_replace_invalidation() {
+    let tmp = TempDir::new().unwrap();
+    let root = utf8(&tmp);
+    git(&root, &["init", "-q", "-b", "main"]);
+    write(&root, "base.txt", "base\n");
+    git(&root, &["add", "base.txt"]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+
+    // Diverged branch `a` (2 commits ahead) and branch `b` (3 commits ahead).
+    git(&root, &["checkout", "-q", "-b", "branch-a", &base]);
+    write(&root, "a1.txt", "a1\n");
+    git(&root, &["add", "a1.txt"]);
+    git(&root, &["commit", "-q", "-m", "a1"]);
+    let a1 = git(&root, &["rev-parse", "HEAD"]);
+    write(&root, "a2.txt", "a2\n");
+    git(&root, &["add", "a2.txt"]);
+    git(&root, &["commit", "-q", "-m", "a2"]);
+    let a2 = git(&root, &["rev-parse", "HEAD"]);
+
+    git(&root, &["checkout", "-q", "-b", "branch-b", &base]);
+    write(&root, "b1.txt", "b1\n");
+    git(&root, &["add", "b1.txt"]);
+    git(&root, &["commit", "-q", "-m", "b1"]);
+    let b1 = git(&root, &["rev-parse", "HEAD"]);
+    write(&root, "b2.txt", "b2\n");
+    git(&root, &["add", "b2.txt"]);
+    git(&root, &["commit", "-q", "-m", "b2"]);
+    let b2 = git(&root, &["rev-parse", "HEAD"]);
+
+    // Disjoint orphan root.
+    git(&root, &["checkout", "-q", "--orphan", "orphan-br"]);
+    git(&root, &["rm", "-rfq", "."]);
+    write(&root, "o.txt", "orphan\n");
+    git(&root, &["add", "o.txt"]);
+    git(&root, &["commit", "-q", "-m", "orphan"]);
+    let orphan = git(&root, &["rev-parse", "HEAD"]);
+
+    // Criss-cross merge between `a1` and `b1`.
+    git(&root, &["checkout", "-q", "-b", "cc-1", &a1]);
+    git(&root, &["merge", "-q", "--no-edit", &b1]);
+    let cc1 = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["checkout", "-q", "-b", "cc-2", &b1]);
+    git(&root, &["merge", "-q", "--no-edit", &a1]);
+    let cc2 = git(&root, &["rev-parse", "HEAD"]);
+
+    // Backdate `.git/info` and `.git/refs` so `settled_dir_stamp` genuinely
+    // populates `GIT_DIR_INFO_CACHE` with `has_info_grafts = false` and
+    // `has_replace_dir = false`.
+    let _ = std::process::Command::new("touch")
+        .args([
+            "-d",
+            "10 seconds ago",
+            root.join(".git/info").as_str(),
+            root.join(".git/refs").as_str(),
+        ])
+        .status();
+
+    let repo = open_repo(&root);
+    // Warm direct DAG caches.
+    assert_eq!(repo.merge_base(&a2, &b2).unwrap(), base);
+    assert_eq!(repo.merge_base(&base, &a2).unwrap(), base);
+    assert!(repo.merge_base(&a2, &orphan).is_err());
+    // Criss-cross must return one of the valid LCAs (`a1` or `b1`), matching git.
+    let cc_lca = repo.merge_base(&cc1, &cc2).unwrap();
+    assert!(
+        cc_lca == a1 || cc_lca == b1,
+        "unexpected criss-cross LCA {cc_lca}"
+    );
+
+    // Adding `info/grafts` to sever `a2`'s parent must invalidate cached DAG
+    // safety immediately so `merge_base(&a2, &b2)` sees the graft.
+    let grafts_path = root.join(".git/info/grafts");
+    std::fs::create_dir_all(grafts_path.parent().unwrap()).unwrap();
+    std::fs::write(&grafts_path, format!("{a2}\n")).unwrap();
+    assert!(repo.merge_base(&a2, &b2).is_err());
+    std::fs::remove_file(&grafts_path).unwrap();
+    assert_eq!(repo.merge_base(&a2, &b2).unwrap(), base);
+
+    // Adding a `refs/replace/<oid>` entry must invalidate cached `has_replace_dir`
+    // and fall back cleanly to `git` (which runs with `GIT_NO_REPLACE_OBJECTS=1`).
+    let replace_dir = root.join(".git/refs/replace");
+    std::fs::create_dir_all(&replace_dir).unwrap();
+    std::fs::write(replace_dir.join(&a2), format!("{orphan}\n")).unwrap();
+    assert_eq!(repo.merge_base(&a2, &b2).unwrap(), base);
+    std::fs::remove_file(replace_dir.join(&a2)).unwrap();
+    std::fs::remove_dir(&replace_dir).unwrap();
+    assert_eq!(repo.merge_base(&a2, &b2).unwrap(), base);
+}
+
+#[test]
+fn loose_tree_mutations_and_repack_preserve_direct_pack_odb_coherence() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, clone_a, clone_b) = seed_bare_with_two_clones(&tmp);
+
+    // Seed initial attestations from clone A and fetch in clone B.
+    {
+        let repo_a = open_repo(&clone_a);
+        let sa = AttestStore::new(&repo_a);
+        for i in 0..8 {
+            sa.put(
+                &format!("unit/init-{i:02}"),
+                SIGNER,
+                &hex64(10 + i),
+                format!(r#"{{"v":{i}}}"#).as_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(sa.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    }
+    {
+        let repo_b = open_repo(&clone_b);
+        let sb = AttestStore::new(&repo_b);
+        assert!(sb.fetch(Some("origin")).unwrap().found);
+    }
+
+    // Unpack all packs in clone A so commits and trees are loose, then perform
+    // a diverged push from clone B followed by a diverged loose-tree push from A.
+    let pack_dir = clone_a.join(".git/objects/pack");
+    if pack_dir.exists() {
+        for entry in std::fs::read_dir(&pack_dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("pack") {
+                let moved = tmp.path().join(p.file_name().unwrap());
+                std::fs::rename(&p, &moved).unwrap();
+                let idx = p.with_extension("idx");
+                if idx.exists() {
+                    std::fs::remove_file(&idx).unwrap();
+                }
+                let pack_bytes = std::fs::read(&moved).unwrap();
+                let mut child = std::process::Command::new("git")
+                    .current_dir(&clone_a)
+                    .arg("unpack-objects")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                std::io::Write::write_all(child.stdin.as_mut().unwrap(), &pack_bytes).unwrap();
+                assert!(child.wait().unwrap().success());
+                std::fs::remove_file(&moved).unwrap();
+            }
+        }
+    }
+
+    {
+        let repo_b = open_repo(&clone_b);
+        let sb = AttestStore::new(&repo_b);
+        sb.put("unit/remote-1", SIGNER, &hex64(200), br#"{"r":1}"#)
+            .unwrap();
+        assert_eq!(sb.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    }
+
+    let repo_a = open_repo(&clone_a);
+    let sa = AttestStore::new(&repo_a);
+    for i in 0..6 {
+        sa.put(
+            &format!("unit/loose-{i:02}"),
+            SIGNER,
+            &hex64(300 + i),
+            format!(r#"{{"l":{i}}}"#).as_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(sa.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    // Repack clone A (`git repack -ad`) so all loose objects vanish into a pack,
+    // then perform another diverged push cycle using the SAME `Repo` handle.
+    git(&clone_a, &["repack", "-adq"]);
+    {
+        let repo_b = open_repo(&clone_b);
+        let sb = AttestStore::new(&repo_b);
+        assert!(sb.fetch(Some("origin")).unwrap().found);
+        sb.put("unit/remote-2", SIGNER, &hex64(400), br#"{"r":2}"#)
+            .unwrap();
+        assert_eq!(sb.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    }
+    sa.put("unit/post-repack", SIGNER, &hex64(500), br#"{"p":1}"#)
+        .unwrap();
+    assert_eq!(sa.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    // Verify all keys exist on the bare remote and pass strict `git fsck`.
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+    git(&clone_a, &["fsck", "--full", "--no-dangling"]);
+    let repo_b = open_repo(&clone_b);
+    let sb = AttestStore::new(&repo_b);
+    assert!(sb.fetch(Some("origin")).unwrap().found);
+    let entries = sb.list(None).unwrap();
+    assert_eq!(entries.len(), 8 + 6 + 3);
+}
+
+#[test]
+fn gitfile_repo_and_cold_missing_db_invalidation() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let wt = base.join("gitfile-wt");
+    let separate_gd = base.join("separate.git");
+    std::fs::create_dir_all(&wt).unwrap();
+    git(
+        &wt,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            separate_gd.as_str(),
+        ],
+    );
+    assert!(wt.join(".git").is_file());
+    write(&wt, "hello.txt", "world\n");
+    git(&wt, &["add", "hello.txt"]);
+    git(&wt, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&wt, &["rev-parse", "HEAD"]);
+
+    let repo = open_repo(&wt);
+    assert_eq!(repo.head_commit().unwrap(), c1);
+
+    // Cold missing `git-meta.sqlite` probes must return empty without error,
+    // and writing via `AttestStore` must invalidate the missing-DB cache.
+    let store = AttestStore::new(&repo);
+    assert!(store.list(None).unwrap().is_empty());
+    assert!(store.list(None).unwrap().is_empty());
+    store
+        .put("unit/gitfile", SIGNER, &hex64(600), br#"{"gf":true}"#)
+        .unwrap();
+    let list = store.list(None).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].target, "path:unit/gitfile");
+
+    // Advance HEAD & pack refs in the separate gitdir.
+    git(&wt, &["branch", "alt", &c1]);
+    git(&wt, &["pack-refs", "--all"]);
+    write(&wt, "hello.txt", "world2\n");
+    git(&wt, &["commit", "-q", "-am", "c2"]);
+    let c2 = git(&wt, &["rev-parse", "HEAD"]);
+    assert_eq!(repo.head_commit().unwrap(), c2);
+    assert_eq!(repo.resolve("refs/heads/alt").unwrap(), c1);
+}
