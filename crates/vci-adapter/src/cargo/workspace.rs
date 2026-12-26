@@ -176,7 +176,7 @@ pub(crate) fn try_load_direct_workspace(
                 return None;
             }
         }
-        if !root.join("Cargo.lock").is_file() {
+        if !adapter.has_lock_file() {
             return None;
         }
 

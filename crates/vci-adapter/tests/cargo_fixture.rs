@@ -590,3 +590,129 @@ fn direct_versions_xdg_cache_writes_async_joins_on_drop_and_matches_uncached() {
         );
     }
 }
+
+#[test]
+fn direct_versions_xdg_cache_tamper_rustflags_and_cargo_lock_single_read_parity() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: cargo is not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+    let ws = root.join("ws");
+    let xdg = root.join("xdg");
+    let xdg_off = root.join("xdg-off");
+    std::fs::create_dir_all(ws.join("p/src")).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(&xdg_off).unwrap();
+    std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"p\"]\n").unwrap();
+    std::fs::write(
+        ws.join("p/Cargo.toml"),
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("p/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let env_cached = base_env(&[("XDG_CACHE_HOME", xdg.as_str())]);
+    let env_uncached = base_env(&[
+        ("XDG_CACHE_HOME", xdg_off.as_str()),
+        ("VCI_CARGO_PROBE_CACHE", "0"),
+    ]);
+
+    // 1. Cold run populates cargo-direct-versions-v1 via lazy BgCacheWriter and drains on Drop.
+    let (v_cold, files_a, ext_a) = {
+        let a = CargoAdapter::new(&ws);
+        let tv = a.tool_versions_with_env(&env_cached).unwrap();
+        let files = a.list_test_files(&env_cached).unwrap();
+        let ext = a.installed_externals(&env_cached).unwrap();
+        (tv, files, ext)
+    };
+    // Opposite call order (installed_externals -> list_test_files) must match byte-for-byte
+    // while sharing the memoized Cargo.lock bytes.
+    let (files_b, ext_b) = {
+        let b = CargoAdapter::new(&ws);
+        let ext = b.installed_externals(&env_cached).unwrap();
+        let files = b.list_test_files(&env_cached).unwrap();
+        (files, ext)
+    };
+    assert_eq!(files_a, files_b);
+    assert_eq!(ext_a, ext_b);
+
+    let v_uncached = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_uncached)
+        .unwrap();
+    assert_eq!(v_cold, v_uncached);
+
+    // 2. Custom RUSTFLAGS reuses warm cargo-direct-versions-v1 for cargo/rustc identity
+    // while recomputing exact flag-adjusted rust_cfg.
+    let env_flags = base_env(&[
+        ("XDG_CACHE_HOME", xdg.as_str()),
+        ("RUSTFLAGS", "--cfg vci_fixture_custom_flag"),
+    ]);
+    let env_flags_uncached = base_env(&[
+        ("XDG_CACHE_HOME", xdg_off.as_str()),
+        ("VCI_CARGO_PROBE_CACHE", "0"),
+        ("RUSTFLAGS", "--cfg vci_fixture_custom_flag"),
+    ]);
+    let v_flags_cached = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_flags)
+        .unwrap();
+    let v_flags_uncached = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_flags_uncached)
+        .unwrap();
+    assert_eq!(v_flags_cached, v_flags_uncached);
+    assert!(
+        v_flags_cached
+            .rust_cfg
+            .iter()
+            .any(|c| c == "vci_fixture_custom_flag")
+    );
+
+    // 3. Semantic tamper of cached cargo-direct-versions-v1 JSON (forged cargo_vv or mutated proof
+    // stat size) must fail closed and recover exact ToolVersions with zero leftover .tmp* files.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let dv_dir = xdg.join("vci/cargo-direct-versions-v1");
+        if dv_dir.is_dir() {
+            let mut tampered = 0usize;
+            for ent in std::fs::read_dir(&dv_dir).unwrap().flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    let raw = std::fs::read_to_string(&p).unwrap();
+                    let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    if let Some(size) = val.pointer_mut("/proof/cargo_stat/size") {
+                        *size = serde_json::json!(0);
+                        tampered += 1;
+                    }
+                    if let Some(cvv) = val.pointer_mut("/versions/cargo_vv") {
+                        *cvv = serde_json::json!("cargo 0.0.0 (deadbeef0 1970-01-01)\n");
+                    }
+                    std::fs::write(&p, serde_json::to_vec(&val).unwrap()).unwrap();
+                }
+            }
+            if tampered > 0 {
+                let v_recovered = {
+                    let a = CargoAdapter::new(&ws);
+                    a.tool_versions_with_env(&env_cached).unwrap()
+                };
+                assert_eq!(
+                    v_recovered, v_uncached,
+                    "tampered proof stat in cargo-direct-versions-v1 must fail closed"
+                );
+                for ent in std::fs::read_dir(&dv_dir).unwrap().flatten() {
+                    let n = ent.file_name().to_string_lossy().into_owned();
+                    assert!(!n.starts_with(".tmp"), "leftover temp file after Drop: {n}");
+                }
+            }
+        }
+    }
+}
