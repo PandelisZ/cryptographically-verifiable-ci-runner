@@ -62,7 +62,7 @@ use crate::rails_probe::{
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
     rails_xdg_cache_dirs_with_parent_status_for, read_probe_file_cached_with_version,
-    read_regular_file_with_stat, resolve_ruby_native_executable,
+    read_regular_file_with_stat, read_shared_optional_file_cached, resolve_ruby_native_executable,
     ruby_native_executable_is_in_flight, verify_paths_exist_batched,
     verify_relocatable_tracked_files_parallel,
 };
@@ -2010,23 +2010,24 @@ impl RailsAdapter {
             (ruby_bin, files)
         };
 
-        let hash_optional_file_capture =
+        let mut shared_dir_stats: HashMap<PathBuf, Option<(StatFingerprint, bool)>> =
+            HashMap::new();
+        let mut hash_shared_optional_file_capture =
             |h: &mut Sha256, label: &str, path: &Path| -> std::io::Result<Option<Vec<u8>>> {
                 h.update(label.as_bytes());
                 h.update(b"\0");
-                match std::fs::read(path) {
-                    Ok(bytes) => {
+                match read_shared_optional_file_cached(path, &mut shared_dir_stats)? {
+                    Some(bytes) => {
                         h.update(b"F");
                         h.update((bytes.len() as u64).to_le_bytes());
-                        h.update(&bytes);
+                        h.update(bytes.as_slice());
                         h.update(b"\0");
-                        Ok(Some(bytes))
+                        Ok(Some((*bytes).clone()))
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    None => {
                         h.update(b"A\0");
                         Ok(None)
                     }
-                    Err(e) => Err(e),
                 }
             };
 
@@ -2171,7 +2172,7 @@ impl RailsAdapter {
         let mut repo_bundle_config_bytes: Option<Option<Vec<u8>>> = None;
         if repo_root != self.project_dir {
             repo_bundle_config_bytes = Some(
-                hash_optional_file_capture(
+                hash_shared_optional_file_capture(
                     h,
                     "repo/.bundle/config",
                     repo_root.join(".bundle/config").as_std_path(),
@@ -2200,13 +2201,13 @@ impl RailsAdapter {
         {
             let p = PathBuf::from(&home).join(".bundle").join("config");
             home_bundle_config_bytes =
-                Some(hash_optional_file_capture(h, "HOME/.bundle/config", &p).ok()?);
+                Some(hash_shared_optional_file_capture(h, "HOME/.bundle/config", &p).ok()?);
         }
         if let Some(home) = env_var_pub(env, "HOME")
             && !home.is_empty()
         {
             let p = PathBuf::from(home).join(".gemrc");
-            hash_optional_file(h, "HOME/.gemrc", &p).ok()?;
+            hash_shared_optional_file_capture(h, "HOME/.gemrc", &p).ok()?;
         }
 
         hash_env_matching(h, env, |k| {
