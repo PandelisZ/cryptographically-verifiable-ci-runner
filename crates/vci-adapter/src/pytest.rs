@@ -31,7 +31,7 @@
 //! One pytest process per test file, for attestation (`run_collect`) and in
 //! CI (`run_plain` with files), so both see the same per-file isolation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -592,6 +592,10 @@ struct EnvProbe {
 #[derive(Debug, Default)]
 struct CanonCache {
     entries: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// Real non-symlink directories already verified during canonicalization
+    /// (e.g. `.venv/bin` while resolving `.venv/bin/python`), avoiding
+    /// redundant `is_real_non_symlink_dir` stats in the same probe.
+    known_real_dirs: Mutex<HashSet<PathBuf>>,
 }
 
 impl CanonCache {
@@ -599,6 +603,13 @@ impl CanonCache {
         if let Ok(mut map) = self.entries.lock() {
             Self::insert_canonical_ancestors(&mut map, canon);
         }
+    }
+
+    fn is_known_real_dir(&self, dir: &Path) -> bool {
+        self.known_real_dirs
+            .lock()
+            .ok()
+            .is_some_and(|dirs| dirs.contains(dir))
     }
 
     fn insert_canonical_ancestors(map: &mut HashMap<PathBuf, PathBuf>, canon: &Path) {
@@ -612,22 +623,40 @@ impl CanonCache {
     }
 
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        self.canonicalize_with_leaf_stat(path).map(|(p, _)| p)
+    }
+
+    /// Canonicalize `path` and, when the leaf component was freshly statted as
+    /// a non-symlink during this call, also return its live `StatFingerprint`
+    /// so callers can avoid an immediate duplicate `statx` on the resolved leaf.
+    fn canonicalize_with_leaf_stat(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<(PathBuf, Option<StatFingerprint>)> {
         if let Ok(map) = self.entries.lock() {
             if let Some(hit) = map.get(path) {
-                return Ok(hit.clone());
+                return Ok((hit.clone(), None));
             }
             // Fast path: when `path` is an absolute normalized path under an
             // already-seeded canonical ancestor with 1..=4 trailing components,
             // resolve only those trailing components via `symlink_metadata` +
             // `read_link` when targets already land in seeded canonical paths
             // (avoiding glibc `realpath()`'s full-prefix `readlink` walk).
-            if let Some(fast) = Self::try_canonicalize_from_seeded(&map, path) {
+            let mut real_dirs = Vec::new();
+            if let Some((fast, leaf_stat)) =
+                Self::try_canonicalize_from_seeded(&map, path, &mut real_dirs)
+            {
                 drop(map);
                 if let Ok(mut map) = self.entries.lock() {
                     Self::insert_canonical_ancestors(&mut map, &fast);
                     map.insert(path.to_path_buf(), fast.clone());
                 }
-                return Ok(fast);
+                if !real_dirs.is_empty()
+                    && let Ok(mut dirs) = self.known_real_dirs.lock()
+                {
+                    dirs.extend(real_dirs);
+                }
+                return Ok((fast, leaf_stat));
             }
         }
         let canon = std::fs::canonicalize(path)?;
@@ -635,26 +664,28 @@ impl CanonCache {
             Self::insert_canonical_ancestors(&mut map, &canon);
             map.insert(path.to_path_buf(), canon.clone());
         }
-        Ok(canon)
+        Ok((canon, None))
     }
 
     fn try_canonicalize_from_seeded(
         map: &HashMap<PathBuf, PathBuf>,
         path: &Path,
-    ) -> Option<PathBuf> {
-        Self::try_canonicalize_from_seeded_inner(map, path, 0)
+        real_dirs: &mut Vec<PathBuf>,
+    ) -> Option<(PathBuf, Option<StatFingerprint>)> {
+        Self::try_canonicalize_from_seeded_inner(map, path, 0, real_dirs)
     }
 
     fn try_canonicalize_from_seeded_inner(
         map: &HashMap<PathBuf, PathBuf>,
         path: &Path,
         depth: usize,
-    ) -> Option<PathBuf> {
+        real_dirs: &mut Vec<PathBuf>,
+    ) -> Option<(PathBuf, Option<StatFingerprint>)> {
         if depth > 3 || !path.is_absolute() {
             return None;
         }
         if let Some(hit) = map.get(path) {
-            return Some(hit.clone());
+            return Some((hit.clone(), None));
         }
         let mut tail: Vec<&OsStr> = Vec::with_capacity(8);
         let mut anc = path;
@@ -675,10 +706,14 @@ impl CanonCache {
             anc = parent;
         }
         let mut cur = base_canon?;
-        for name in tail.into_iter().rev() {
+        let mut leaf_stat = None;
+        let total = tail.len();
+        for (idx, name) in tail.into_iter().rev().enumerate() {
+            let is_last = idx + 1 == total;
             cur.push(name);
             if let Some(hit) = map.get(&cur) {
                 cur = hit.clone();
+                leaf_stat = None;
                 continue;
             }
             let meta = std::fs::symlink_metadata(&cur).ok()?;
@@ -697,18 +732,28 @@ impl CanonCache {
                 };
                 if let Some(hit) = map.get(&resolved) {
                     cur = hit.clone();
+                    leaf_stat = None;
                     continue;
                 }
-                if let Some(sub) =
-                    Self::try_canonicalize_from_seeded_inner(map, &resolved, depth + 1)
+                if let Some((sub, sub_stat)) =
+                    Self::try_canonicalize_from_seeded_inner(map, &resolved, depth + 1, real_dirs)
                 {
                     cur = sub;
+                    leaf_stat = sub_stat;
                     continue;
                 }
                 cur = std::fs::canonicalize(&resolved).ok()?;
+                leaf_stat = None;
+            } else {
+                if meta.file_type().is_dir() {
+                    real_dirs.push(cur.clone());
+                }
+                if is_last {
+                    leaf_stat = Some(stat_fingerprint_from_meta(&meta));
+                }
             }
         }
-        Some(cur)
+        Some((cur, leaf_stat))
     }
 
     fn canonicalize_utf8(&self, path: &Utf8Path) -> std::io::Result<Utf8PathBuf> {
@@ -726,6 +771,16 @@ fn canonicalize_cached(cache: Option<&CanonCache>, path: &Path) -> std::io::Resu
     match cache {
         Some(c) => c.canonicalize(path),
         None => std::fs::canonicalize(path),
+    }
+}
+
+fn canonicalize_with_leaf_stat_cached(
+    cache: Option<&CanonCache>,
+    path: &Path,
+) -> std::io::Result<(PathBuf, Option<StatFingerprint>)> {
+    match cache {
+        Some(c) => c.canonicalize_with_leaf_stat(path),
+        None => Ok((std::fs::canonicalize(path)?, None)),
     }
 }
 
@@ -849,15 +904,17 @@ impl<T> Drop for InFlightGuard<'_, T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfigEntryPresence {
     RegularFile,
+    Dir,
     SymlinkOrOther,
 }
 
-/// Compact, zero-allocation presence bitmap for the 15 config/version/hook
+/// Compact, zero-allocation presence bitmap for the 16 config/version/hook/git
 /// filenames probed across `pytest_list::locate_config`,
-/// `probe_cache_keys_with_git`, `collect_probe_input_stats_with_git`,
-/// `direct_venv_config_clean_with_git`, and `dir_has_no_site_customize`.
+/// `PytestAdapter::git_root_with_presences`, `probe_cache_keys_with_git`,
+/// `collect_probe_input_stats_with_git`, `direct_venv_config_clean_with_git`,
+/// and `dir_has_no_site_customize`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ConfigDirPresence([Option<ConfigEntryPresence>; 15]);
+pub(crate) struct ConfigDirPresence([Option<ConfigEntryPresence>; 16]);
 
 impl ConfigDirPresence {
     fn slot(name: &str) -> Option<usize> {
@@ -877,6 +934,7 @@ impl ConfigDirPresence {
             "sitecustomize" => Some(12),
             "usercustomize.py" => Some(13),
             "usercustomize" => Some(14),
+            ".git" => Some(15),
             _ => None,
         }
     }
@@ -1084,40 +1142,379 @@ struct CachedConfigDir {
 /// fail-closed to direct per-filename `stat`/`open` probes.
 const MAX_CONFIG_DIR_ENTRIES: usize = 128;
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastDirEntryType {
+    File,
+    Dir,
+    Symlink,
+    Other,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastReadDirError {
+    NotFound,
+    NotDirOrSymlink,
+    TooManyEntries,
+    Io,
+}
+
+/// Open `dir` atomically with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+/// `fstat` its descriptor for `StatFingerprint`, and stream directory entries via
+/// direct `SYS_getdents64` — eliminating the separate pre-`statx` call and
+/// avoiding glibc `fdopendir`'s extra `fcntl` + 32 KiB heap allocation.
+#[cfg(target_os = "linux")]
+fn for_each_dir_entry_no_symlink<F>(
+    dir: &Path,
+    max_entries: Option<usize>,
+    mut on_entry: F,
+) -> Result<StatFingerprint, FastReadDirError>
+where
+    F: FnMut(&[u8], FastDirEntryType) -> Result<(), FastReadDirError>,
+{
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| FastReadDirError::Io)?;
+    // SAFETY: `c_path` is a valid NUL-terminated path string; flags open a
+    // directory descriptor atomically without following symlinks.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ENOENT) => FastReadDirError::NotFound,
+            Some(libc::ELOOP | libc::ENOTDIR) => FastReadDirError::NotDirOrSymlink,
+            _ => FastReadDirError::Io,
+        });
+    }
+    // SAFETY: `fd` is a freshly opened owned file descriptor; `File` guarantees
+    // `close(fd)` on every return or unwind path.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(|_| FastReadDirError::Io)?;
+    if !meta.file_type().is_dir() {
+        return Err(FastReadDirError::NotDirOrSymlink);
+    }
+    let dir_stat = stat_fingerprint_from_meta(&meta);
+
+    // 16 KiB 8-byte-aligned stack buffer fits typical project, cache, and stdlib
+    // directories in 1-2 `getdents64` calls with zero heap allocation.
+    let mut aligned_buf = [0u64; 2048];
+    let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+    let buf_len = aligned_buf.len() * std::mem::size_of::<u64>();
+    let mut count = 0usize;
+
+    loop {
+        // SAFETY: `file.as_raw_fd()` is a valid open directory fd and
+        // `[buf_ptr, buf_ptr + buf_len)` is valid writable memory.
+        let nread =
+            unsafe { libc::syscall(libc::SYS_getdents64, file.as_raw_fd(), buf_ptr, buf_len) };
+        if nread < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(FastReadDirError::Io);
+        }
+        if nread == 0 {
+            break;
+        }
+        let total = usize::try_from(nread).map_err(|_| FastReadDirError::Io)?;
+        if total > buf_len {
+            return Err(FastReadDirError::Io);
+        }
+        // SAFETY: kernel wrote `total` initialized bytes into `aligned_buf`.
+        let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
+        let mut pos = 0usize;
+        while pos < total {
+            if pos + 19 > total {
+                return Err(FastReadDirError::Io);
+            }
+            let reclen = usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
+            if reclen < 19 || pos + reclen > total {
+                return Err(FastReadDirError::Io);
+            }
+            let d_type = bytes[pos + 18];
+            let raw_name = &bytes[pos + 19..pos + reclen];
+            let name_end = raw_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw_name.len());
+            let name = &raw_name[..name_end];
+            pos += reclen;
+
+            if name.is_empty() || name == b"." || name == b".." {
+                continue;
+            }
+            count += 1;
+            if max_entries.is_some_and(|limit| count > limit) {
+                return Err(FastReadDirError::TooManyEntries);
+            }
+            let entry_type = match d_type {
+                libc::DT_REG => FastDirEntryType::File,
+                libc::DT_DIR => FastDirEntryType::Dir,
+                libc::DT_LNK => FastDirEntryType::Symlink,
+                libc::DT_UNKNOWN => FastDirEntryType::Unknown,
+                _ => FastDirEntryType::Other,
+            };
+            on_entry(name, entry_type)?;
+        }
+    }
+
+    Ok(dir_stat)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_unknown_entry_type(dir: &Path, name: &OsStr) -> FastDirEntryType {
+    match std::fs::symlink_metadata(dir.join(name)) {
+        Ok(m) if m.file_type().is_symlink() => FastDirEntryType::Symlink,
+        Ok(m) if m.file_type().is_file() => FastDirEntryType::File,
+        Ok(m) if m.file_type().is_dir() => FastDirEntryType::Dir,
+        _ => FastDirEntryType::Other,
+    }
+}
+
+/// Process-wide stat-validated singleflight cache for `uv.lock` reads across
+/// `PytestAdapter::load_project_uv_lock`, `collect_probe_input_stats_with_git`,
+/// `compute_probe_cache_keys_with_git`, and `verify_pyproject_lock_and_expected_dists`.
+/// Preserves fail-closed non-symlink `stat` + racy-mtime/ctime validation so
+/// same-second mutations are always re-read while stable runs open `uv.lock` once.
+const MAX_UV_LOCK_CACHE_ENTRIES: usize = 64;
+
+struct UvLockSlot {
+    memo: Mutex<SingleFlightMemo<CachedUvLock>>,
+    ready: Condvar,
+}
+
+impl UvLockSlot {
+    fn new() -> Self {
+        Self {
+            memo: Mutex::new(SingleFlightMemo::default()),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+fn uv_lock_cache_slot(path: &Path) -> Option<Arc<UvLockSlot>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<UvLockSlot>>>> = OnceLock::new();
+    let map_mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().ok()?;
+    if let Some(slot) = map.get(path) {
+        return Some(Arc::clone(slot));
+    }
+    if map.len() >= MAX_UV_LOCK_CACHE_ENTRIES {
+        map.clear();
+    }
+    let slot = Arc::new(UvLockSlot::new());
+    map.insert(path.to_path_buf(), Arc::clone(&slot));
+    Some(slot)
+}
+
+fn load_uv_lock_cached(
+    lock_path: &Path,
+    #[cfg(test)] disk_reads: Option<&AtomicUsize>,
+) -> std::io::Result<LoadedUvLock> {
+    let Some(slot) = uv_lock_cache_slot(lock_path) else {
+        #[cfg(test)]
+        if let Some(c) = disk_reads {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        let (bytes, stat) = read_file_and_non_symlink_stat(lock_path)?;
+        return Ok(LoadedUvLock {
+            bytes: Arc::new(bytes),
+            stat,
+        });
+    };
+    let mut guard = slot
+        .memo
+        .lock()
+        .map_err(|_| std::io::Error::other("uv_lock_cache poisoned"))?;
+    loop {
+        if guard.in_flight {
+            let wait_gen = guard.flight_gen;
+            while guard.in_flight {
+                guard = slot
+                    .ready
+                    .wait(guard)
+                    .map_err(|_| std::io::Error::other("uv_lock_cache poisoned"))?;
+            }
+            if let Some((done_gen, ref res)) = guard.last_flight
+                && done_gen == wait_gen
+            {
+                return Ok(LoadedUvLock {
+                    bytes: Arc::clone(&res.bytes),
+                    stat: Some(res.stat.clone()),
+                });
+            }
+            continue;
+        }
+        if let Some(ref cached) = guard.cached {
+            let cached_stat = cached.stat.clone();
+            let cached_bytes = Arc::clone(&cached.bytes);
+            drop(guard);
+            let live_stat = stat_non_symlink(lock_path);
+            if live_stat.as_ref() == Some(&cached_stat)
+                && current_unix_time()
+                    .is_some_and(|now| stat_is_stable_for_cache(&cached_stat, now))
+            {
+                return Ok(LoadedUvLock {
+                    bytes: cached_bytes,
+                    stat: Some(cached_stat),
+                });
+            }
+            guard = slot
+                .memo
+                .lock()
+                .map_err(|_| std::io::Error::other("uv_lock_cache poisoned"))?;
+            if guard.in_flight {
+                continue;
+            }
+            if let Some(ref refreshed) = guard.cached {
+                if live_stat.as_ref() == Some(&refreshed.stat)
+                    && current_unix_time()
+                        .is_some_and(|now| stat_is_stable_for_cache(&refreshed.stat, now))
+                {
+                    return Ok(LoadedUvLock {
+                        bytes: Arc::clone(&refreshed.bytes),
+                        stat: Some(refreshed.stat.clone()),
+                    });
+                }
+                if refreshed.stat != cached_stat {
+                    continue;
+                }
+            }
+        }
+        guard.flight_gen = guard.flight_gen.wrapping_add(1);
+        let my_gen = guard.flight_gen;
+        guard.in_flight = true;
+        drop(guard);
+        let inflight = InFlightGuard::new(&slot.memo, &slot.ready, my_gen);
+        #[cfg(test)]
+        if let Some(c) = disk_reads {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        let (bytes, stat_opt) = match read_file_and_non_symlink_stat(lock_path) {
+            Ok(pair) => pair,
+            Err(e) => {
+                inflight.finish(Some(None), None);
+                return Err(e);
+            }
+        };
+        let bytes = Arc::new(bytes);
+        let next_cached = stat_opt.as_ref().map(|st| CachedUvLock {
+            stat: st.clone(),
+            bytes: Arc::clone(&bytes),
+        });
+        inflight.finish(Some(next_cached.clone()), next_cached);
+        return Ok(LoadedUvLock {
+            bytes,
+            stat: stat_opt,
+        });
+    }
+}
+
+fn load_uv_lock_cached_default(lock_path: &Path) -> std::io::Result<LoadedUvLock> {
+    #[cfg(test)]
+    {
+        load_uv_lock_cached(lock_path, None)
+    }
+    #[cfg(not(test))]
+    {
+        load_uv_lock_cached(lock_path)
+    }
+}
+
+fn snapshot_uv_lock_cached(lock_path: &Path) -> Option<LoadedUvLock> {
+    let slot = uv_lock_cache_slot(lock_path)?;
+    let guard = slot.memo.lock().ok()?;
+    let cached = guard.cached.as_ref()?;
+    Some(LoadedUvLock {
+        bytes: Arc::clone(&cached.bytes),
+        stat: Some(cached.stat.clone()),
+    })
+}
+
 fn lookup_config_dir_cached(
     cache: &Mutex<HashMap<Utf8PathBuf, CachedConfigDir>>,
     dir: &Utf8Path,
 ) -> Option<ConfigDirPresence> {
-    let cur_stat = stat_non_symlink(dir.as_std_path())?;
+    // Fast path when `dir` is already in `cache`: 1 `stat_non_symlink` validates
+    // freshness and skips `openat`/`getdents64` completely on hits.
     if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(dir)
-        && cached.dir_stat == cur_stat
+        && let Some(cached) = guard.get(dir).cloned()
     {
-        return Some(cached.presence);
-    }
-    let rd = std::fs::read_dir(dir.as_std_path()).ok()?;
-    let mut presence = ConfigDirPresence::default();
-    let mut count = 0usize;
-    for entry in rd {
-        count += 1;
-        if count > MAX_CONFIG_DIR_ENTRIES {
-            return None;
+        drop(guard);
+        let cur_stat = stat_non_symlink(dir.as_std_path())?;
+        if cached.dir_stat == cur_stat {
+            return Some(cached.presence);
         }
-        let ent = entry.ok()?;
-        let fname = ent.file_name();
-        let Some(name) = fname.to_str() else {
-            continue;
-        };
-        if ConfigDirPresence::slot(name).is_none() {
-            continue;
-        }
-        let state = match ent.file_type() {
-            Ok(ft) if ft.is_symlink() => ConfigEntryPresence::SymlinkOrOther,
-            Ok(ft) if ft.is_file() => ConfigEntryPresence::RegularFile,
-            _ => ConfigEntryPresence::SymlinkOrOther,
-        };
-        presence.set(name, state);
     }
+    #[cfg(target_os = "linux")]
+    let (cur_stat, presence) = {
+        let mut presence = ConfigDirPresence::default();
+        let cur_stat = for_each_dir_entry_no_symlink(
+            dir.as_std_path(),
+            Some(MAX_CONFIG_DIR_ENTRIES),
+            |raw_name, mut etype| {
+                let Ok(name) = std::str::from_utf8(raw_name) else {
+                    return Ok(());
+                };
+                if ConfigDirPresence::slot(name).is_none() {
+                    return Ok(());
+                }
+                if etype == FastDirEntryType::Unknown {
+                    etype = resolve_unknown_entry_type(dir.as_std_path(), OsStr::new(name));
+                }
+                let state = match etype {
+                    FastDirEntryType::File => ConfigEntryPresence::RegularFile,
+                    FastDirEntryType::Dir => ConfigEntryPresence::Dir,
+                    FastDirEntryType::Symlink
+                    | FastDirEntryType::Other
+                    | FastDirEntryType::Unknown => ConfigEntryPresence::SymlinkOrOther,
+                };
+                presence.set(name, state);
+                Ok(())
+            },
+        )
+        .ok()?;
+        (cur_stat, presence)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (cur_stat, presence) = {
+        let cur_stat = stat_non_symlink(dir.as_std_path())?;
+        let rd = std::fs::read_dir(dir.as_std_path()).ok()?;
+        let mut presence = ConfigDirPresence::default();
+        let mut count = 0usize;
+        for entry in rd {
+            count += 1;
+            if count > MAX_CONFIG_DIR_ENTRIES {
+                return None;
+            }
+            let ent = entry.ok()?;
+            let fname = ent.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if ConfigDirPresence::slot(name).is_none() {
+                continue;
+            }
+            let state = match ent.file_type() {
+                Ok(ft) if ft.is_symlink() => ConfigEntryPresence::SymlinkOrOther,
+                Ok(ft) if ft.is_file() => ConfigEntryPresence::RegularFile,
+                Ok(ft) if ft.is_dir() => ConfigEntryPresence::Dir,
+                _ => ConfigEntryPresence::SymlinkOrOther,
+            };
+            presence.set(name, state);
+        }
+        (cur_stat, presence)
+    };
     let is_non_racy =
         current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&cur_stat, now));
     if is_non_racy && let Ok(mut guard) = cache.lock() {
@@ -1142,13 +1539,6 @@ pub struct PytestAdapter {
     plugin_dir_memo: OnceLock<Utf8PathBuf>,
     canon_cache: Arc<CanonCache>,
     pyproject_memo: Mutex<Option<CachedPyproject>>,
-    /// Stat-validated buffer + fingerprint for `<project_dir>/uv.lock` shared
-    /// across `verify_pyproject_lock_and_expected_dists`,
-    /// `DirectVenvCacheWriteTask`, and deferred `compute_probe_cache_keys_with_git`
-    /// with in-flight singleflight deduplication so concurrent cold threads
-    /// open and read `uv.lock` once.
-    uv_lock_memo: Mutex<SingleFlightMemo<CachedUvLock>>,
-    uv_lock_ready: Condvar,
     /// Stat-validated singleflight memo for `<project_dir>/.python-version`
     /// shared across `verify_direct_venv`, `probe_cache_keys_with_git`, and
     /// deferred background probe-cache key computation.
@@ -1163,6 +1553,9 @@ pub struct PytestAdapter {
     /// ancestor probes, and background probe/venv cache writes.
     config_dir_cache: Arc<Mutex<HashMap<Utf8PathBuf, CachedConfigDir>>>,
     probe: OnceLock<Result<EnvProbe, String>>,
+    /// Lazily discovered canonical git working-tree root (without forcing
+    /// `.git/commondir` resolution), reusing `config_dir_cache` on ancestors.
+    git_root: OnceLock<Option<Utf8PathBuf>>,
     git_repo: OnceLock<Option<GitRepo>>,
     raw_git_repo: OnceLock<Option<GitRepo>>,
     /// Memoized verification and identity of native (non-shim) `self.uv` keyed
@@ -1307,8 +1700,6 @@ impl PytestAdapter {
             plugin_dir_memo: OnceLock::new(),
             canon_cache,
             pyproject_memo: Mutex::new(None),
-            uv_lock_memo: Mutex::new(SingleFlightMemo::default()),
-            uv_lock_ready: Condvar::new(),
             python_version_memo: Mutex::new(SingleFlightMemo::default()),
             python_version_ready: Condvar::new(),
             #[cfg(test)]
@@ -1317,6 +1708,7 @@ impl PytestAdapter {
             python_version_disk_reads: AtomicUsize::new(0),
             config_dir_cache: Arc::new(Mutex::new(HashMap::new())),
             probe: OnceLock::new(),
+            git_root: OnceLock::new(),
             git_repo: OnceLock::new(),
             raw_git_repo: OnceLock::new(),
             native_uv_memo: Mutex::new(None),
@@ -1391,12 +1783,94 @@ impl PytestAdapter {
         (key == &want).then(|| stop_root.clone())
     }
 
+    /// Discover the canonical enclosing git working-tree root (without forcing
+    /// `.git/commondir` resolution when `.git` is a regular directory) while
+    /// capturing fresh `ConfigDirPresence` snapshots for every scanned ancestor
+    /// between `project_dir` and the working-tree root.
+    fn git_root_with_presences(
+        &self,
+    ) -> (Option<Utf8PathBuf>, HashMap<Utf8PathBuf, ConfigDirPresence>) {
+        let mut presences = HashMap::with_capacity(4);
+        if let Some(known_root) = self.git_root.get() {
+            let stop = known_root.as_deref().unwrap_or(self.project_dir.as_path());
+            for dir in self.project_dir.ancestors() {
+                if let Some(pres) = self.lookup_config_dir(dir) {
+                    presences.insert(dir.to_owned(), pres);
+                }
+                if dir == stop {
+                    break;
+                }
+            }
+            return (known_root.clone(), presences);
+        }
+
+        let mut discovered: Option<Utf8PathBuf> = None;
+        for dir in self.project_dir.ancestors() {
+            if dir != self.project_dir.as_path() && dir.components().count() < 4 {
+                let repo = find_git_repo_from_canonical(dir);
+                if let Some(ref g) = repo {
+                    self.canon_cache.seed_canonical(g.root.as_std_path());
+                }
+                discovered = repo.as_ref().map(|g| g.root.clone());
+                let _ = self.git_repo.set(repo);
+                break;
+            }
+            let Some(pres) = self.lookup_config_dir(dir) else {
+                let repo = find_git_repo_from_canonical(dir);
+                if let Some(ref g) = repo {
+                    self.canon_cache.seed_canonical(g.root.as_std_path());
+                }
+                discovered = repo.as_ref().map(|g| g.root.clone());
+                let _ = self.git_repo.set(repo);
+                break;
+            };
+            presences.insert(dir.to_owned(), pres);
+            match pres.get(".git") {
+                None => continue,
+                Some(ConfigEntryPresence::Dir) => {
+                    self.canon_cache.seed_canonical(dir.as_std_path());
+                    discovered = Some(dir.to_owned());
+                    break;
+                }
+                Some(ConfigEntryPresence::RegularFile | ConfigEntryPresence::SymlinkOrOther) => {
+                    let repo = find_git_repo_from_canonical(dir);
+                    if let Some(ref g) = repo {
+                        self.canon_cache.seed_canonical(g.root.as_std_path());
+                    }
+                    discovered = repo.as_ref().map(|g| g.root.clone());
+                    let _ = self.git_repo.set(repo);
+                    break;
+                }
+            }
+        }
+        let _ = self.git_root.set(discovered);
+        (self.git_root.get().cloned().flatten(), presences)
+    }
+
+    fn git_root(&self) -> Option<&Utf8Path> {
+        if let Some(repo) = self.git_repo.get() {
+            return repo.as_ref().map(|g| g.root.as_path());
+        }
+        if self.git_root.get().is_none() {
+            let _ = self.git_root_with_presences();
+        }
+        self.git_root.get().and_then(|r| r.as_deref())
+    }
+
     fn git_repo(&self) -> Option<&GitRepo> {
         self.git_repo
             .get_or_init(|| {
-                let repo = find_git_repo_from_canonical(&self.project_dir);
+                let start = match self.git_root.get() {
+                    Some(Some(root)) => root.as_path(),
+                    Some(None) => return None,
+                    None => self.project_dir.as_path(),
+                };
+                let repo = find_git_repo_from_canonical(start);
                 if let Some(ref g) = repo {
                     self.canon_cache.seed_canonical(g.root.as_std_path());
+                    let _ = self.git_root.set(Some(g.root.clone()));
+                } else {
+                    let _ = self.git_root.set(None);
                 }
                 repo
             })
@@ -1430,84 +1904,20 @@ impl PytestAdapter {
         lookup_config_dir_cached(&self.config_dir_cache, dir)
     }
 
-    /// Read `<project_dir>/uv.lock` once per adapter via `O_NOFOLLOW|O_NONBLOCK`
-    /// while its non-symlink stat fingerprint stays unchanged, sharing the raw
-    /// bytes and `StatFingerprint` across direct-venv verification and deferred
-    /// probe-cache key computation with in-flight singleflight deduplication.
+    /// Read `<project_dir>/uv.lock` through the process-wide stat-validated
+    /// singleflight `uv_lock_cache` via `O_NOFOLLOW|O_NONBLOCK` while its
+    /// non-symlink stat fingerprint stays stable and unchanged, sharing the raw
+    /// bytes and `StatFingerprint` across direct-venv verification,
+    /// `collect_probe_input_stats_with_git`, and probe-cache key computation.
     fn load_project_uv_lock(&self) -> Option<LoadedUvLock> {
         let lock_path = self.project_dir.join("uv.lock");
-        let mut guard = self.uv_lock_memo.lock().ok()?;
-        loop {
-            if guard.in_flight {
-                let wait_gen = guard.flight_gen;
-                while guard.in_flight {
-                    guard = self.uv_lock_ready.wait(guard).ok()?;
-                }
-                if let Some((done_gen, ref res)) = guard.last_flight
-                    && done_gen == wait_gen
-                {
-                    return Some(LoadedUvLock {
-                        bytes: Arc::clone(&res.bytes),
-                        stat: Some(res.stat.clone()),
-                    });
-                }
-                continue;
-            }
-            if let Some(ref cached) = guard.cached {
-                let cached_stat = cached.stat.clone();
-                let cached_bytes = Arc::clone(&cached.bytes);
-                drop(guard);
-                let live_stat = stat_non_symlink(lock_path.as_std_path());
-                if live_stat.as_ref() == Some(&cached_stat)
-                    && current_unix_time()
-                        .is_some_and(|now| stat_is_stable_for_cache(&cached_stat, now))
-                {
-                    return Some(LoadedUvLock {
-                        bytes: cached_bytes,
-                        stat: Some(cached_stat),
-                    });
-                }
-                guard = self.uv_lock_memo.lock().ok()?;
-                if guard.in_flight {
-                    continue;
-                }
-                if let Some(ref refreshed) = guard.cached {
-                    if live_stat.as_ref() == Some(&refreshed.stat)
-                        && current_unix_time()
-                            .is_some_and(|now| stat_is_stable_for_cache(&refreshed.stat, now))
-                    {
-                        return Some(LoadedUvLock {
-                            bytes: Arc::clone(&refreshed.bytes),
-                            stat: Some(refreshed.stat.clone()),
-                        });
-                    }
-                    if refreshed.stat != cached_stat {
-                        continue;
-                    }
-                }
-            }
-            guard.flight_gen = guard.flight_gen.wrapping_add(1);
-            let my_gen = guard.flight_gen;
-            guard.in_flight = true;
-            drop(guard);
-            let inflight = InFlightGuard::new(&self.uv_lock_memo, &self.uv_lock_ready, my_gen);
-            #[cfg(test)]
-            self.uv_lock_disk_reads.fetch_add(1, Ordering::Relaxed);
-            let Ok((bytes, stat_opt)) = read_file_and_non_symlink_stat(lock_path.as_std_path())
-            else {
-                inflight.finish(Some(None), None);
-                return None;
-            };
-            let bytes = Arc::new(bytes);
-            let next_cached = stat_opt.as_ref().map(|st| CachedUvLock {
-                stat: st.clone(),
-                bytes: Arc::clone(&bytes),
-            });
-            inflight.finish(Some(next_cached.clone()), next_cached);
-            return Some(LoadedUvLock {
-                bytes,
-                stat: stat_opt,
-            });
+        #[cfg(test)]
+        {
+            load_uv_lock_cached(lock_path.as_std_path(), Some(&self.uv_lock_disk_reads)).ok()
+        }
+        #[cfg(not(test))]
+        {
+            load_uv_lock_cached(lock_path.as_std_path()).ok()
         }
     }
 
@@ -1689,12 +2099,7 @@ impl PytestAdapter {
     }
 
     fn snapshot_project_uv_lock(&self) -> Option<LoadedUvLock> {
-        let guard = self.uv_lock_memo.lock().ok()?;
-        let cached = guard.cached.as_ref()?;
-        Some(LoadedUvLock {
-            bytes: Arc::clone(&cached.bytes),
-            stat: Some(cached.stat.clone()),
-        })
+        snapshot_uv_lock_cached(self.project_dir.join("uv.lock").as_std_path())
     }
 
     fn snapshot_project_python_version(&self) -> Option<LoadedPythonVersion> {
@@ -1787,19 +2192,29 @@ impl PytestAdapter {
     }
 
     fn resolve_uv_paths(&self, env: &ChildEnv) -> Option<(PathBuf, PathBuf)> {
+        self.resolve_uv_paths_with_stat(env).map(|(r, c, _)| (r, c))
+    }
+
+    fn resolve_uv_paths_with_stat(
+        &self,
+        env: &ChildEnv,
+    ) -> Option<(PathBuf, PathBuf, Option<StatFingerprint>)> {
         let path_val = env_var(env, "PATH");
-        if let Some(hit) = self.lookup_uv_paths_memo(&path_val) {
-            return Some(hit);
+        if let Some((r, c)) = self.lookup_uv_paths_memo(&path_val) {
+            return Some((r, c, None));
         }
         let resolved = resolve_executable_path(&self.uv, env)?;
-        let canon = self.canon_cache.canonicalize(&resolved).ok()?;
+        let (canon, leaf_stat) = self
+            .canon_cache
+            .canonicalize_with_leaf_stat(&resolved)
+            .ok()?;
         if looks_like_shim_path(&resolved, &canon) {
             return None;
         }
         if let Ok(mut guard) = self.uv_path_memo.lock() {
             *guard = Some((path_val, resolved.clone(), canon.clone()));
         }
-        Some((resolved, canon))
+        Some((resolved, canon, leaf_stat))
     }
 
     /// Use this plugin directory instead of looking it up.
@@ -1883,36 +2298,83 @@ impl PytestAdapter {
     }
 
     fn run_probe(&self, env: &ChildEnv) -> Result<EnvProbe, AdapterError> {
-        let git_repo = self.git_repo();
+        let (git_root, probe_dir_presences) = self.git_root_with_presences();
         let raw_git_repo = self.raw_git_repo();
         let cache_enabled = !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE");
-        let external_roots = PytestCacheRoots::resolve(
+        let external_roots = PytestCacheRoots::resolve_lazy(
             &self.project_dir,
             &self.raw_project_dir,
-            git_repo,
+            git_root.as_deref(),
             raw_git_repo,
+            self.git_repo.get().and_then(|r| r.as_ref()),
+            Some(Arc::clone(&self.canon_cache)),
             env,
         );
+        let cur_stop = git_root.as_deref().unwrap_or(self.project_dir.as_path());
+        let mut stat_key: Option<String> = None;
+
+        // Warm fast path: when `$XDG_CACHE_HOME/vci/pytest-probe-stat-v1` exists,
+        // probe it directly before touching `<git-common-dir>/vci`, `.git/commondir`,
+        // or `$HOME/.cache/vci`.
+        let mut checked_xdg_stat_dir: Option<Utf8PathBuf> = None;
+        if cfg!(unix)
+            && cache_enabled
+            && let Some(xdg_stat_dir) =
+                external_roots.explicit_xdg_existing_dir(PYTEST_PROBE_STAT_CACHE_BUCKET)
+        {
+            stat_key = self.probe_stat_lookup_key(env);
+            if let Some(skey) = stat_key.as_deref()
+                && let Some((probe, uv_config_clean)) = read_pytest_probe_stat_cache_with_stop_root(
+                    std::slice::from_ref(&xdg_stat_dir),
+                    skey,
+                    cur_stop,
+                    &self.uv,
+                    env,
+                    Some(&self.canon_cache),
+                    Some(&|| self.resolve_uv_paths_with_stat(env)),
+                    Some(&probe_dir_presences),
+                )
+            {
+                self.record_verified_native_uv(env);
+                if uv_config_clean {
+                    self.record_uv_config_clean(env, cur_stop.to_owned());
+                }
+                return Ok(probe);
+            }
+            checked_xdg_stat_dir = Some(xdg_stat_dir);
+        }
+
+        // Cold or non-XDG path: resolve `git_repo` starting directly at `git_root`
+        // (zero upward `.git` re-walk) and check remaining cache roots.
+        let git_repo = self.git_repo();
+        external_roots.attach_git_repo(git_repo);
         let (stat_dirs, existing_stat_dirs) = if cfg!(unix) && cache_enabled {
             external_roots.probe_dirs_split(PYTEST_PROBE_STAT_CACHE_BUCKET)
         } else {
             (Vec::new(), Vec::new())
         };
-        let stat_key = if !existing_stat_dirs.is_empty() {
-            self.probe_stat_lookup_key(env)
-        } else {
-            None
+        let remaining_stat_dirs: Vec<Utf8PathBuf> = match checked_xdg_stat_dir.as_ref() {
+            Some(done) => existing_stat_dirs
+                .iter()
+                .filter(|d| *d != done)
+                .cloned()
+                .collect(),
+            None => existing_stat_dirs,
         };
-        if let Some(skey) = stat_key.as_deref()
-            && let Some((probe, uv_config_clean)) = read_pytest_probe_stat_cache_with_git(
-                &existing_stat_dirs,
+        if !remaining_stat_dirs.is_empty() && stat_key.is_none() {
+            stat_key = self.probe_stat_lookup_key(env);
+        }
+        if !remaining_stat_dirs.is_empty()
+            && let Some(skey) = stat_key.as_deref()
+            && let Some((probe, uv_config_clean)) = read_pytest_probe_stat_cache_with_stop_root(
+                &remaining_stat_dirs,
                 skey,
-                &self.project_dir,
-                git_repo,
+                cur_stop,
                 &self.uv,
                 env,
                 Some(&self.canon_cache),
-                Some(&|| self.resolve_uv_paths(env)),
+                Some(&|| self.resolve_uv_paths_with_stat(env)),
+                Some(&probe_dir_presences),
             )
         {
             self.record_verified_native_uv(env);
@@ -1938,7 +2400,12 @@ impl PytestAdapter {
             !existing_portable_dirs.is_empty() || !existing_local_dirs.is_empty();
 
         let cache_keys = if has_existing_probe_cache {
-            let keys = self.probe_cache_keys_with_git(env, git_repo, raw_git_repo);
+            let keys = self.probe_cache_keys_with_git_and_presences(
+                env,
+                git_repo,
+                raw_git_repo,
+                Some(&probe_dir_presences),
+            );
             if let Some(ref k) = keys {
                 self.record_verified_native_uv(env);
                 if k.uv_config_clean {
@@ -2033,12 +2500,14 @@ impl PytestAdapter {
             Option<NativeBinaryIdentity>,
             Option<PrecomputedProbeWriteData>,
         );
-        let run_cold_probe = || -> Result<ColdProbeOutcome, AdapterError> {
+        let run_cold_probe = |preloaded_pyproject: Option<LoadedPyproject>| -> Result<ColdProbeOutcome, AdapterError> {
             if let Some((probe, line, deps, py_bin, precomputed)) = self.try_direct_venv_probe_full(
                 env,
                 known_uv_bin,
                 preloaded_inputs,
                 &external_roots,
+                Some(&probe_dir_presences),
+                preloaded_pyproject,
             ) {
                 return Ok((probe, line, Some(deps), py_bin, Some(precomputed)));
             }
@@ -2082,19 +2551,23 @@ impl PytestAdapter {
         // fast path resolves inline (~0.02 ms); only overlap on a scoped
         // thread when we would otherwise shell out to `uv python dir`.
         let mut fast_uv_config_clean = false;
-        let (probe_res, managed_dir) = if let Some(fast_managed) =
-            self.fast_path_uv_python_dir(env, known_uv_bin)
-        {
+        let (probe_res, managed_dir) = if let Some((fast_managed, fast_pyproject)) = self
+            .fast_path_uv_python_dir_with_presences(
+                env,
+                known_uv_bin,
+                git_root.as_deref(),
+                Some(&probe_dir_presences),
+            ) {
             let stop = git_repo
                 .map(|g| g.root.clone())
                 .unwrap_or_else(|| self.project_dir.clone());
             self.record_uv_config_clean(env, stop);
             fast_uv_config_clean = true;
-            (run_cold_probe(), Some(fast_managed))
+            (run_cold_probe(fast_pyproject), Some(fast_managed))
         } else {
             std::thread::scope(|s| {
                 let uv_dir_handle = s.spawn(|| self.uv_python_dir_with_uv_bin(env, known_uv_bin));
-                let res = run_cold_probe();
+                let res = run_cold_probe(None);
                 let managed = uv_dir_handle.join().ok().flatten();
                 (res, managed)
             })
@@ -2117,6 +2590,7 @@ impl PytestAdapter {
             let uv_owned = self.uv.clone();
             let canon_cache = Arc::clone(&self.canon_cache);
             let config_dir_cache = Arc::clone(&self.config_dir_cache);
+            let bg_dir_presences = probe_dir_presences;
             let probe_for_bg = (deferred_direct.is_some()
                 || (has_probe_cache_write && line.is_empty()))
             .then(|| probe.clone());
@@ -2130,8 +2604,12 @@ impl PytestAdapter {
                 .then(|| self.snapshot_project_python_version())
                 .flatten();
             self.spawn_cache_write(move || {
-                let config_lookup =
-                    |dir: &Utf8Path| lookup_config_dir_cached(&config_dir_cache, dir);
+                let config_lookup = |dir: &Utf8Path| {
+                    bg_dir_presences
+                        .get(dir)
+                        .copied()
+                        .or_else(|| lookup_config_dir_cached(&config_dir_cache, dir))
+                };
                 let resolved_keys = if has_probe_cache_write
                     && (!portable_dirs.is_empty() || !local_dirs.is_empty())
                     && deps_opt.is_some()
@@ -2582,6 +3060,17 @@ impl PytestAdapter {
         env: &ChildEnv,
         known_uv_bin: Option<&NativeBinaryIdentity>,
     ) -> Option<String> {
+        self.fast_path_uv_python_dir_with_presences(env, known_uv_bin, None, None)
+            .map(|(dir, _)| dir)
+    }
+
+    fn fast_path_uv_python_dir_with_presences(
+        &self,
+        env: &ChildEnv,
+        known_uv_bin: Option<&NativeBinaryIdentity>,
+        known_git_root: Option<&Utf8Path>,
+        dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
+    ) -> Option<(String, Option<LoadedPyproject>)> {
         if !cfg!(unix) || self.uv != OsStr::new("uv") || self.raw_project_dir != self.project_dir {
             return None;
         }
@@ -2600,7 +3089,7 @@ impl PytestAdapter {
                     .any(|c| matches!(c, std::path::Component::ParentDir))
                 && p.is_dir()
             {
-                return Some(s.to_owned());
+                return Some((s.to_owned(), None));
             }
             return None;
         }
@@ -2669,10 +3158,10 @@ impl PytestAdapter {
             }
         }
 
-        let repo_root = self
-            .git_repo()
-            .map(|g| g.root.as_path())
+        let repo_root = known_git_root
+            .or_else(|| self.git_root())
             .unwrap_or(self.project_dir.as_path());
+        let mut loaded_project_pyproject: Option<LoadedPyproject> = None;
         for dir in self.project_dir.ancestors() {
             if clean_stop
                 .as_deref()
@@ -2684,7 +3173,9 @@ impl PytestAdapter {
             // and shared with `list_test_files` / `collect_direct_venv_optional_paths`).
             // Ancestors strictly above `repo_root` (e.g. `/tmp`, `/home`, `/`)
             // are checked with 2 direct `symlink_metadata` calls instead of `read_dir`.
-            let dir_pres = if dir.starts_with(repo_root) {
+            let dir_pres = if let Some(hit) = dir_presences.and_then(|m| m.get(dir).copied()) {
+                Some(hit)
+            } else if dir.starts_with(repo_root) {
                 self.lookup_config_dir(dir)
             } else {
                 None
@@ -2695,7 +3186,9 @@ impl PytestAdapter {
                 }
                 match pres.get("pyproject.toml") {
                     None => continue,
-                    Some(ConfigEntryPresence::SymlinkOrOther) => return None,
+                    Some(ConfigEntryPresence::Dir | ConfigEntryPresence::SymlinkOrOther) => {
+                        return None;
+                    }
                     Some(ConfigEntryPresence::RegularFile) => {
                         if dir == self.project_dir.as_path() {
                             let loaded = self.load_project_pyproject().ok()?;
@@ -2706,6 +3199,7 @@ impl PytestAdapter {
                             {
                                 return None;
                             }
+                            loaded_project_pyproject = Some(loaded);
                             continue;
                         }
                     }
@@ -2748,7 +3242,9 @@ impl PytestAdapter {
         if !candidate.is_dir() {
             return None;
         }
-        candidate.to_str().map(str::to_owned)
+        candidate
+            .to_str()
+            .map(|s| (s.to_owned(), loaded_project_pyproject))
     }
 
     /// Resolve `uv python dir` with a fail-closed standard-path fast-path and
@@ -5645,11 +6141,22 @@ impl PytestAdapter {
         );
     }
 
+    #[cfg(test)]
     fn probe_cache_keys_with_git(
         &self,
         env: &ChildEnv,
         git_repo: Option<&GitRepo>,
         raw_git_repo: Option<&GitRepo>,
+    ) -> Option<PytestProbeCacheKeys> {
+        self.probe_cache_keys_with_git_and_presences(env, git_repo, raw_git_repo, None)
+    }
+
+    fn probe_cache_keys_with_git_and_presences(
+        &self,
+        env: &ChildEnv,
+        git_repo: Option<&GitRepo>,
+        raw_git_repo: Option<&GitRepo>,
+        dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
     ) -> Option<PytestProbeCacheKeys> {
         if probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE") {
             return None;
@@ -5658,7 +6165,11 @@ impl PytestAdapter {
         let loaded_pyproject = self.load_project_pyproject().ok()?;
         let loaded_uv_lock = self.load_project_uv_lock();
         let loaded_python_version = self.load_project_python_version().ok();
-        let lookup = |dir: &Utf8Path| self.lookup_config_dir(dir);
+        let lookup = |dir: &Utf8Path| {
+            dir_presences
+                .and_then(|m| m.get(dir).copied())
+                .or_else(|| self.lookup_config_dir(dir))
+        };
         compute_probe_cache_keys_with_git(
             &self.project_dir,
             &self.raw_project_dir,
@@ -5728,6 +6239,34 @@ impl PytestAdapter {
         Option<VerifiedDirectVenvExtras>,
         Option<DirectVenvCacheWriteTask>,
     )> {
+        self.verify_direct_venv_inner_with_hints(
+            env,
+            require_pytest_script,
+            known_uv_bin,
+            preloaded,
+            external_roots,
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_direct_venv_inner_with_hints(
+        &self,
+        env: &ChildEnv,
+        require_pytest_script: bool,
+        known_uv_bin: Option<&NativeBinaryIdentity>,
+        preloaded: Option<&PreloadedProjectInputs>,
+        external_roots: Option<&PytestCacheRoots>,
+        dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
+        preloaded_pyproject: Option<LoadedPyproject>,
+        defer_base_lib_dir_check: bool,
+    ) -> Option<(
+        VerifiedDirectVenv,
+        Option<VerifiedDirectVenvExtras>,
+        Option<DirectVenvCacheWriteTask>,
+    )> {
         // Never bypass a custom VCI_UV wrapper; require native `uv` on PATH so
         // missing-uv errors still surface through `not_installed`.
         if self.uv != OsStr::new("uv") {
@@ -5737,14 +6276,14 @@ impl PytestAdapter {
             return None;
         }
 
-        let git_repo = self.git_repo();
-        let raw_git_repo = self.raw_git_repo();
         let cache_key =
             direct_venv_cache_key(&self.project_dir, &self.uv, env, require_pytest_script);
         let (cache_dirs, existing_cache_dirs) = if cache_key.is_some() {
             if let Some(roots) = external_roots {
                 roots.probe_dirs_split(PYTEST_DIRECT_VENV_CACHE_BUCKET)
             } else {
+                let git_repo = self.git_repo();
+                let raw_git_repo = self.raw_git_repo();
                 let dirs = probe_cache_dirs_with_git(
                     &self.project_dir,
                     &self.raw_project_dir,
@@ -5766,7 +6305,7 @@ impl PytestAdapter {
                 &existing_cache_dirs,
                 key,
                 &self.project_dir,
-                git_repo,
+                self.git_repo(),
                 &self.uv,
                 env,
                 require_pytest_script,
@@ -5786,7 +6325,7 @@ impl PytestAdapter {
                 &existing_cache_dirs,
                 &probe_key,
                 &self.project_dir,
-                git_repo,
+                self.git_repo(),
                 &self.uv,
                 env,
                 false,
@@ -5810,10 +6349,15 @@ impl PytestAdapter {
         let config_clean = match preloaded {
             Some(p) => p.direct_venv_config_clean,
             None => {
-                let config_lookup = |d: &Utf8Path| self.lookup_config_dir(d);
-                direct_venv_config_clean_with_git(
+                let stop_root = self.git_root().unwrap_or(self.project_dir.as_path());
+                let config_lookup = |d: &Utf8Path| {
+                    dir_presences
+                        .and_then(|m| m.get(d).copied())
+                        .or_else(|| self.lookup_config_dir(d))
+                };
+                direct_venv_config_clean_with_stop_root(
                     &self.project_dir,
-                    git_repo,
+                    stop_root,
                     env,
                     self.lookup_uv_config_clean_stop_root(env).as_deref(),
                     Some(&config_lookup),
@@ -5917,7 +6461,7 @@ impl PytestAdapter {
         }
 
         let loaded_pyproject = if preloaded.is_none() {
-            self.load_project_pyproject().ok()
+            preloaded_pyproject.or_else(|| self.load_project_pyproject().ok())
         } else {
             None
         };
@@ -5938,7 +6482,11 @@ impl PytestAdapter {
             return None;
         }
 
-        let base_lib_dir = base_lib_dir_from_pyvenv_home(home, py_ver);
+        let base_lib_dir = if defer_base_lib_dir_check {
+            base_lib_dir_candidate(home, py_ver)
+        } else {
+            base_lib_dir_from_pyvenv_home(home, py_ver)
+        };
 
         let verified = VerifiedDirectVenv {
             canon_venv,
@@ -6045,6 +6593,8 @@ impl PytestAdapter {
             None,
             None,
             &external_roots,
+            None,
+            None,
         )
         .and_then(|(p, l, d, _, _)| {
             let line = if l.is_empty() {
@@ -6080,6 +6630,7 @@ impl PytestAdapter {
             extras.as_ref(),
             &mut write_task,
             &external_roots,
+            None,
         )
         .and_then(|(p, l, d, _, _)| {
             let line = if l.is_empty() {
@@ -6097,6 +6648,8 @@ impl PytestAdapter {
         known_uv_bin: Option<&NativeBinaryIdentity>,
         preloaded: Option<&PreloadedProjectInputs>,
         external_roots: &PytestCacheRoots,
+        dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
+        preloaded_pyproject: Option<LoadedPyproject>,
     ) -> Option<(
         EnvProbe,
         String,
@@ -6110,9 +6663,12 @@ impl PytestAdapter {
             known_uv_bin,
             preloaded,
             external_roots,
+            dir_presences,
+            preloaded_pyproject,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_direct_venv_probe_with_uv_and_script(
         &self,
         env: &ChildEnv,
@@ -6120,6 +6676,8 @@ impl PytestAdapter {
         known_uv_bin: Option<&NativeBinaryIdentity>,
         preloaded: Option<&PreloadedProjectInputs>,
         external_roots: &PytestCacheRoots,
+        dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
+        preloaded_pyproject: Option<LoadedPyproject>,
     ) -> Option<(
         EnvProbe,
         String,
@@ -6130,12 +6688,16 @@ impl PytestAdapter {
         if direct_venv_probe_disabled(env) {
             return None;
         }
-        let (venv, extras, write_task) = self.verify_direct_venv_inner(
+        let defer_base_lib_check = !pure_rust_venv_probe_disabled(env);
+        let (mut venv, extras, write_task) = self.verify_direct_venv_inner_with_hints(
             env,
             false,
             known_uv_bin,
             preloaded,
             Some(external_roots),
+            dir_presences,
+            preloaded_pyproject,
+            defer_base_lib_check,
         )?;
 
         // Pure-Rust `.venv` direct probe (0 Python processes spawned).
@@ -6150,10 +6712,19 @@ impl PytestAdapter {
                 extras.as_ref(),
                 &mut pending_write_task,
                 external_roots,
+                dir_presences,
             );
             if let Some(res) = pure_res {
                 return Some(res);
             }
+        }
+        if defer_base_lib_check
+            && venv
+                .base_lib_dir
+                .as_ref()
+                .is_some_and(|p| !p.as_std_path().is_dir())
+        {
+            venv.base_lib_dir = None;
         }
         let py_bin = extras.as_ref().map(|e| e.py_bin.clone());
         let mut fallback_precomputed = PrecomputedProbeWriteData::default();
@@ -6302,6 +6873,7 @@ impl PytestAdapter {
         extras: Option<&VerifiedDirectVenvExtras>,
         write_task: &mut Option<DirectVenvCacheWriteTask>,
         external_roots: &PytestCacheRoots,
+        dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
     ) -> Option<(
         EnvProbe,
         String,
@@ -6329,13 +6901,18 @@ impl PytestAdapter {
         // symlinks that could diverge `sys.prefix` or escape `.venv`).
         // When `extras.is_some()`, `verify_direct_venv_inner` + `site_scan`
         // already verified `.venv`, `.venv/lib`, `.venv/lib/pythonX.Y`, and
-        // `.venv/lib/pythonX.Y/site-packages` via `symlink_metadata`.
+        // `.venv/lib/pythonX.Y/site-packages` via `symlink_metadata`, and
+        // `canon_cache` records `.venv/bin` while resolving `.venv/bin/python`.
         let venv_raw = self.project_dir.join(".venv");
         if let Some(e) = extras {
             if !e.venv_is_real_dir || venv_raw != venv.canon_venv {
                 fallback!("venv_symlink");
             }
-            if !is_real_non_symlink_dir(venv.bin_dir.as_std_path()) {
+            if !self
+                .canon_cache
+                .is_known_real_dir(venv.bin_dir.as_std_path())
+                && !is_real_non_symlink_dir(venv.bin_dir.as_std_path())
+            {
                 fallback!("venv_bin_or_sp_symlink");
             }
         } else {
@@ -6527,10 +7104,13 @@ impl PytestAdapter {
                 .join("lib")
                 .join(format!("python{}.{}", py_ver.0, py_ver.1))
         };
-        let project_no_site_customize = self.lookup_config_dir(&self.project_dir).map_or_else(
-            || dir_has_no_site_customize(&self.project_dir),
-            |pres| pres.has_no_site_customize(),
-        );
+        let project_no_site_customize = dir_presences
+            .and_then(|m| m.get(&self.project_dir).copied())
+            .or_else(|| self.lookup_config_dir(&self.project_dir))
+            .map_or_else(
+                || dir_has_no_site_customize(&self.project_dir),
+                |pres| pres.has_no_site_customize(),
+            );
         if !project_no_site_customize {
             fallback!("base_lib_or_sitecustomize");
         }
@@ -6932,16 +7512,16 @@ fn compute_probe_cache_keys_with_git(
             }
             continue;
         }
-        match read_file_and_non_symlink_stat(lock_p.as_std_path()) {
-            Ok((bytes, st_opt)) => {
+        match load_uv_lock_cached_default(lock_p.as_std_path()) {
+            Ok(loaded) => {
                 if stats_ok {
-                    if let Some(ref st) = st_opt {
+                    if let Some(ref st) = loaded.stat {
                         input_stats.push((lock_p.to_string(), Some(st.clone())));
                     } else {
                         stats_ok = false;
                     }
                 }
-                uv_lock = Some((depth, dir.to_owned(), Arc::new(bytes), st_opt));
+                uv_lock = Some((depth, dir.to_owned(), loaded.bytes, loaded.stat));
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -7373,7 +7953,7 @@ fn batch_script_for_plugin(plugin: &Utf8Path) -> Option<Utf8PathBuf> {
     script.is_file().then_some(script)
 }
 
-fn base_lib_dir_from_pyvenv_home(home: &str, py_ver: (u32, u32, u32)) -> Option<Utf8PathBuf> {
+fn base_lib_dir_candidate(home: &str, py_ver: (u32, u32, u32)) -> Option<Utf8PathBuf> {
     let home_path = Path::new(home);
     let cand = if cfg!(windows) {
         home_path.join("Lib")
@@ -7383,10 +7963,15 @@ fn base_lib_dir_from_pyvenv_home(home: &str, py_ver: (u32, u32, u32)) -> Option<
             .join("lib")
             .join(format!("python{}.{}", py_ver.0, py_ver.1))
     };
-    if !cand.is_dir() {
+    Utf8PathBuf::from_path_buf(cand).ok()
+}
+
+fn base_lib_dir_from_pyvenv_home(home: &str, py_ver: (u32, u32, u32)) -> Option<Utf8PathBuf> {
+    let cand = base_lib_dir_candidate(home, py_ver)?;
+    if !cand.as_std_path().is_dir() {
         return None;
     }
-    Utf8PathBuf::from_path_buf(cand).ok()
+    Some(cand)
 }
 
 fn dir_has_no_site_customize(dir: &Utf8Path) -> bool {
@@ -7582,14 +8167,13 @@ fn direct_venv_env_vars_clean(env: &ChildEnv) -> bool {
     true
 }
 
-fn direct_venv_config_clean_with_git(
+fn direct_venv_config_clean_with_stop_root(
     project_dir: &Utf8Path,
-    git_repo: Option<&GitRepo>,
+    stop_root: &Utf8Path,
     env: &ChildEnv,
     uv_clean_stop: Option<&Utf8Path>,
     config_dir_lookup: Option<ConfigDirLookup<'_>>,
 ) -> bool {
-    let stop_root = git_repo.map(|g| g.root.as_path()).unwrap_or(project_dir);
     let uv_already_clean = uv_clean_stop.is_some_and(|s| s == stop_root);
     for dir in project_dir.ancestors() {
         let dir_presence = config_dir_lookup.and_then(|lookup| lookup(dir));
@@ -7597,7 +8181,7 @@ fn direct_venv_config_clean_with_git(
             match dir_presence {
                 Some(pres) => match pres.get(name) {
                     None => false,
-                    Some(ConfigEntryPresence::RegularFile) => true,
+                    Some(ConfigEntryPresence::RegularFile | ConfigEntryPresence::Dir) => true,
                     Some(ConfigEntryPresence::SymlinkOrOther) => dir.join(name).exists(),
                 },
                 None => dir.join(name).exists(),
@@ -8736,7 +9320,7 @@ fn verify_pyproject_lock_and_expected_dists(
     }
     proj_dev.sort();
 
-    let owned_lock_bytes: Vec<u8>;
+    let owned_lock_bytes: Arc<Vec<u8>>;
     let lock_text: &str = match preloaded
         .and_then(|p| p.uv_lock_bytes.as_deref().map(Vec::as_slice))
         .or_else(|| loaded_uv_lock.map(|l| l.bytes.as_slice()))
@@ -8744,9 +9328,9 @@ fn verify_pyproject_lock_and_expected_dists(
         Some(bytes) => std::str::from_utf8(bytes).ok()?,
         None => {
             owned_lock_bytes =
-                read_file_and_non_symlink_stat(project_dir.join("uv.lock").as_std_path())
+                load_uv_lock_cached_default(project_dir.join("uv.lock").as_std_path())
                     .ok()?
-                    .0;
+                    .bytes;
             std::str::from_utf8(&owned_lock_bytes).ok()?
         }
     };
@@ -9327,43 +9911,118 @@ fn read_exact_venv_site_packages_detailed(
         (None, canon_venv.join("Lib").join("site-packages"))
     } else {
         let lib_dir = canon_venv.join("lib");
-        let lib_meta = std::fs::symlink_metadata(lib_dir.as_std_path()).ok()?;
-        if !lib_meta.file_type().is_dir() {
-            return None;
-        }
         let expected_py = format!("python{}.{}", py_ver.0, py_ver.1);
-        for ent in std::fs::read_dir(&lib_dir).ok()? {
-            let ent = ent.ok()?;
-            let n = ent.file_name().to_str()?.to_owned();
-            if n.starts_with("python") && n != expected_py {
+        #[cfg(target_os = "linux")]
+        let (lib_stat, py_dir_confirmed) = {
+            let mut saw_expected_dir = false;
+            let mut saw_expected_unknown = false;
+            let lib_stat =
+                for_each_dir_entry_no_symlink(lib_dir.as_std_path(), None, |raw_name, etype| {
+                    let Ok(n) = std::str::from_utf8(raw_name) else {
+                        return Err(FastReadDirError::Io);
+                    };
+                    if n.starts_with("python") && n != expected_py {
+                        return Err(FastReadDirError::Io);
+                    }
+                    if n == expected_py {
+                        match etype {
+                            FastDirEntryType::Dir => saw_expected_dir = true,
+                            FastDirEntryType::Unknown => saw_expected_unknown = true,
+                            _ => return Err(FastReadDirError::NotDirOrSymlink),
+                        }
+                    }
+                    Ok(())
+                })
+                .ok()?;
+            (lib_stat, saw_expected_dir && !saw_expected_unknown)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (lib_stat, py_dir_confirmed) = {
+            let lib_meta = std::fs::symlink_metadata(lib_dir.as_std_path()).ok()?;
+            if !lib_meta.file_type().is_dir() {
                 return None;
             }
-        }
+            for ent in std::fs::read_dir(&lib_dir).ok()? {
+                let ent = ent.ok()?;
+                let n = ent.file_name().to_str()?.to_owned();
+                if n.starts_with("python") && n != expected_py {
+                    return None;
+                }
+            }
+            (stat_fingerprint_from_meta(&lib_meta), false)
+        };
         let py_dir = lib_dir.join(expected_py);
-        if !is_real_non_symlink_dir(py_dir.as_std_path()) {
+        if !py_dir_confirmed && !is_real_non_symlink_dir(py_dir.as_std_path()) {
             return None;
         }
-        (
-            Some(stat_fingerprint_from_meta(&lib_meta)),
-            py_dir.join("site-packages"),
-        )
+        (Some(lib_stat), py_dir.join("site-packages"))
     };
-    let sp_meta = std::fs::symlink_metadata(site_packages.as_std_path()).ok()?;
-    if !sp_meta.file_type().is_dir() {
-        return None;
-    }
-    let site_packages_stat = stat_fingerprint_from_meta(&sp_meta);
 
-    let mut raw_entries: Vec<(OsString, std::fs::FileType, PathBuf)> = Vec::new();
-    for ent in std::fs::read_dir(&site_packages).ok()? {
-        let ent = ent.ok()?;
-        let name = ent.file_name();
-        let ft = ent.file_type().ok()?;
-        if name == OsStr::new("__pycache__") && ft.is_dir() && !ft.is_symlink() {
-            continue;
-        }
-        raw_entries.push((name, ft, ent.path()));
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SpEntryKind {
+        File,
+        Dir,
+        Symlink,
+        Other,
     }
+
+    #[cfg(target_os = "linux")]
+    let (site_packages_stat, raw_entries) = {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut raw_entries: Vec<(OsString, SpEntryKind, PathBuf)> = Vec::new();
+        let sp_stat = for_each_dir_entry_no_symlink(
+            site_packages.as_std_path(),
+            None,
+            |raw_name, mut etype| {
+                let name = OsStr::from_bytes(raw_name).to_os_string();
+                if etype == FastDirEntryType::Unknown {
+                    etype = resolve_unknown_entry_type(site_packages.as_std_path(), &name);
+                }
+                let kind = match etype {
+                    FastDirEntryType::File => SpEntryKind::File,
+                    FastDirEntryType::Dir => SpEntryKind::Dir,
+                    FastDirEntryType::Symlink => SpEntryKind::Symlink,
+                    FastDirEntryType::Other | FastDirEntryType::Unknown => SpEntryKind::Other,
+                };
+                if name == OsStr::new("__pycache__") && kind == SpEntryKind::Dir {
+                    return Ok(());
+                }
+                let full = site_packages.as_std_path().join(&name);
+                raw_entries.push((name, kind, full));
+                Ok(())
+            },
+        )
+        .ok()?;
+        (sp_stat, raw_entries)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (site_packages_stat, raw_entries) = {
+        let sp_meta = std::fs::symlink_metadata(site_packages.as_std_path()).ok()?;
+        if !sp_meta.file_type().is_dir() {
+            return None;
+        }
+        let sp_stat = stat_fingerprint_from_meta(&sp_meta);
+        let mut raw_entries: Vec<(OsString, SpEntryKind, PathBuf)> = Vec::new();
+        for ent in std::fs::read_dir(&site_packages).ok()? {
+            let ent = ent.ok()?;
+            let name = ent.file_name();
+            let ft = ent.file_type().ok()?;
+            let kind = if ft.is_symlink() {
+                SpEntryKind::Symlink
+            } else if ft.is_dir() {
+                SpEntryKind::Dir
+            } else if ft.is_file() {
+                SpEntryKind::File
+            } else {
+                SpEntryKind::Other
+            };
+            if name == OsStr::new("__pycache__") && kind == SpEntryKind::Dir {
+                continue;
+            }
+            raw_entries.push((name, kind, ent.path()));
+        }
+        (sp_stat, raw_entries)
+    };
 
     let mut installed: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut site_child_stats: Vec<(String, StatFingerprint)> = Vec::new();
@@ -9371,7 +10030,7 @@ fn read_exact_venv_site_packages_detailed(
     let mut direct_url_bytes: Vec<Vec<u8>> = Vec::new();
     let mut digest_entries: Vec<SiteDirDigestEntry> = Vec::with_capacity(raw_entries.len());
 
-    for (os_name, ft, full) in raw_entries {
+    for (os_name, kind, full) in raw_entries {
         let name = os_name.to_str()?;
         let is_dist_info = ends_with_ignore_ascii_case(name, ".dist-info");
         let is_forbidden_hook = ends_with_ignore_ascii_case(name, ".pth")
@@ -9380,7 +10039,7 @@ fn read_exact_venv_site_packages_detailed(
             || ends_with_ignore_ascii_case(name, ".egg-link")
             || is_site_or_user_customize_name(name);
 
-        if ft.is_symlink() {
+        if kind == SpEntryKind::Symlink {
             // Any symlink inside site-packages whose target escapes `.venv`
             // (or is a symlinked metadata/hook file) fails closed.
             if is_dist_info || is_forbidden_hook {
@@ -9392,7 +10051,7 @@ fn read_exact_venv_site_packages_detailed(
             }
         }
         if name == "_virtualenv.pth" {
-            if !ft.is_file() {
+            if kind != SpEntryKind::File {
                 return None;
             }
             let (bytes, st) = read_non_symlink_file_and_stat(&full).ok()??;
@@ -9415,7 +10074,7 @@ fn read_exact_venv_site_packages_detailed(
             return None;
         }
         if is_dist_info {
-            if !ft.is_dir() {
+            if kind != SpEntryKind::Dir {
                 return None;
             }
             let d_meta = std::fs::symlink_metadata(&full).ok()?;
@@ -9553,42 +10212,76 @@ impl PytestVciRoot {
 
     fn scan_state(&self) -> &VciRootScanState {
         self.state.get_or_init(|| {
-            let meta = match std::fs::symlink_metadata(self.vci_dir.as_std_path()) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return VciRootScanState::Absent;
+            #[cfg(target_os = "linux")]
+            {
+                let mut slots = [CacheBucketEntryState::Absent; 6];
+                match for_each_dir_entry_no_symlink(
+                    self.vci_dir.as_std_path(),
+                    Some(128),
+                    |raw_name, mut etype| {
+                        let Ok(name) = std::str::from_utf8(raw_name) else {
+                            return Ok(());
+                        };
+                        let Some(slot) = Self::bucket_slot(name) else {
+                            return Ok(());
+                        };
+                        if etype == FastDirEntryType::Unknown {
+                            etype = resolve_unknown_entry_type(
+                                self.vci_dir.as_std_path(),
+                                OsStr::new(name),
+                            );
+                        }
+                        slots[slot] = match etype {
+                            FastDirEntryType::Dir => CacheBucketEntryState::RealDir,
+                            _ => CacheBucketEntryState::SymlinkOrOther,
+                        };
+                        Ok(())
+                    },
+                ) {
+                    Ok(_) => VciRootScanState::Scanned(slots),
+                    Err(FastReadDirError::NotFound) => VciRootScanState::Absent,
+                    Err(_) => VciRootScanState::Fallback,
                 }
-                Err(_) => return VciRootScanState::Fallback,
-            };
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return VciRootScanState::Fallback;
             }
-            let Ok(rd) = std::fs::read_dir(self.vci_dir.as_std_path()) else {
-                return VciRootScanState::Fallback;
-            };
-            let mut slots = [CacheBucketEntryState::Absent; 6];
-            let mut count = 0usize;
-            for entry in rd {
-                count += 1;
-                if count > 128 {
+            #[cfg(not(target_os = "linux"))]
+            {
+                let meta = match std::fs::symlink_metadata(self.vci_dir.as_std_path()) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return VciRootScanState::Absent;
+                    }
+                    Err(_) => return VciRootScanState::Fallback,
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                     return VciRootScanState::Fallback;
                 }
-                let Ok(ent) = entry else {
+                let Ok(rd) = std::fs::read_dir(self.vci_dir.as_std_path()) else {
                     return VciRootScanState::Fallback;
                 };
-                let fname = ent.file_name();
-                let Some(name) = fname.to_str() else {
-                    continue;
-                };
-                let Some(slot) = Self::bucket_slot(name) else {
-                    continue;
-                };
-                slots[slot] = match ent.file_type() {
-                    Ok(ft) if ft.is_dir() && !ft.is_symlink() => CacheBucketEntryState::RealDir,
-                    _ => CacheBucketEntryState::SymlinkOrOther,
-                };
+                let mut slots = [CacheBucketEntryState::Absent; 6];
+                let mut count = 0usize;
+                for entry in rd {
+                    count += 1;
+                    if count > 128 {
+                        return VciRootScanState::Fallback;
+                    }
+                    let Ok(ent) = entry else {
+                        return VciRootScanState::Fallback;
+                    };
+                    let fname = ent.file_name();
+                    let Some(name) = fname.to_str() else {
+                        continue;
+                    };
+                    let Some(slot) = Self::bucket_slot(name) else {
+                        continue;
+                    };
+                    slots[slot] = match ent.file_type() {
+                        Ok(ft) if ft.is_dir() && !ft.is_symlink() => CacheBucketEntryState::RealDir,
+                        _ => CacheBucketEntryState::SymlinkOrOther,
+                    };
+                }
+                VciRootScanState::Scanned(slots)
             }
-            VciRootScanState::Scanned(slots)
         })
     }
 
@@ -9650,18 +10343,70 @@ fn pytest_default_user_cache_root(env: &ChildEnv) -> Option<Utf8PathBuf> {
     p.is_absolute().then(|| p.join(".cache"))
 }
 
+fn is_inside_any_with_canon(
+    canon_cache: Option<&CanonCache>,
+    path: &Utf8Path,
+    roots: &[Utf8PathBuf],
+) -> bool {
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return true;
+    }
+    if let Some(cache) = canon_cache
+        && path.is_absolute()
+    {
+        // Fast path: if `path` exists (e.g. `$XDG_CACHE_HOME/vci`), resolve it
+        // directly through `CanonCache` so already-seeded prefixes like `/tmp`
+        // or `/home/ubuntu` skip glibc `realpath()`'s full-prefix `readlink` walk.
+        if let Ok(canon) = cache.canonicalize_utf8(path) {
+            return roots.iter().any(|root| canon.starts_with(root));
+        }
+        // When `path` does not exist yet, resolve its deepest existing ancestor
+        // via `CanonCache` and lexically apply trailing components (matching
+        // `cache_util::resolve_for_containment` semantics).
+        let mut tail: Vec<&str> = Vec::with_capacity(4);
+        let mut anc = path;
+        while let Some(parent) = anc.parent() {
+            let Some(name) = anc.file_name() else {
+                return is_inside_any(path, roots);
+            };
+            tail.push(name);
+            if let Ok(mut out) = cache.canonicalize_utf8(parent) {
+                for seg in tail.into_iter().rev() {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            out.pop();
+                        }
+                        _ => out.push(seg),
+                    }
+                }
+                return roots.iter().any(|root| out.starts_with(root));
+            }
+            anc = parent;
+        }
+    }
+    is_inside_any(path, roots)
+}
+
 /// Pytest-local wrapper around the external cache roots (`$XDG_CACHE_HOME/vci`,
 /// `<git-common-dir>/vci`, `$HOME/.cache/vci`) that scans each parent `vci/`
-/// directory at most once across all 4 pytest cache buckets in `run_probe`,
-/// collapsing ~21 per-bucket ENOENT `statx` calls on cold caches to <= 3.
+/// directory at most once across all 6 pytest cache buckets in `run_probe`,
+/// lazily deferring `$HOME/.cache/vci` containment checks and `<git-common-dir>/vci`
+/// scans when `$XDG_CACHE_HOME` already hits on warm probes.
 struct PytestCacheRoots {
     working_tree_roots: Vec<Utf8PathBuf>,
+    canon_cache: Option<Arc<CanonCache>>,
     explicit_xdg: Option<PytestVciRoot>,
-    git_common: Option<PytestVciRoot>,
-    default_user: Option<PytestVciRoot>,
+    git_common: OnceLock<Option<PytestVciRoot>>,
+    /// Working-tree root (or project dir) used to lazily resolve `git_common`
+    /// only when `.git/vci` is actually needed.
+    lazy_git_start: Option<Utf8PathBuf>,
+    default_user_candidate: Option<Utf8PathBuf>,
+    default_user: OnceLock<Option<PytestVciRoot>>,
 }
 
 impl PytestCacheRoots {
+    #[cfg(test)]
     fn resolve(
         project_dir: &Utf8Path,
         raw_project_dir: &Utf8Path,
@@ -9681,20 +10426,117 @@ impl PytestCacheRoots {
         push_unique(&mut working_tree_roots, project_dir.to_owned());
         push_unique(&mut working_tree_roots, raw_project_dir.to_owned());
 
-        let check_vci_dir = |root: Utf8PathBuf| -> Option<PytestVciRoot> {
+        let explicit_xdg = pytest_explicit_xdg_cache_root(env).and_then(|root| {
             let vci_dir = root.join("vci");
             (!is_inside_any(&vci_dir, &working_tree_roots))
                 .then(|| PytestVciRoot::new(vci_dir, true))
-        };
-        let explicit_xdg = pytest_explicit_xdg_cache_root(env).and_then(check_vci_dir);
-        let git_common = git_repo.map(|g| PytestVciRoot::new(g.common_dir.join("vci"), false));
-        let default_user = pytest_default_user_cache_root(env).and_then(check_vci_dir);
+        });
+        let git_common = OnceLock::new();
+        let _ =
+            git_common.set(git_repo.map(|g| PytestVciRoot::new(g.common_dir.join("vci"), false)));
+        let default_user_candidate = pytest_default_user_cache_root(env).map(|r| r.join("vci"));
         Self {
             working_tree_roots,
+            canon_cache: None,
             explicit_xdg,
             git_common,
-            default_user,
+            lazy_git_start: None,
+            default_user_candidate,
+            default_user: OnceLock::new(),
         }
+    }
+
+    /// Resolve external cache roots from a known working-tree root without
+    /// eagerly resolving `.git/commondir` or checking `$HOME/.cache/vci`
+    /// containment — both are deferred until actually needed on a cache miss.
+    fn resolve_lazy(
+        project_dir: &Utf8Path,
+        raw_project_dir: &Utf8Path,
+        git_root: Option<&Utf8Path>,
+        raw_git_repo: Option<&GitRepo>,
+        known_git_repo: Option<&GitRepo>,
+        canon_cache: Option<Arc<CanonCache>>,
+        env: &ChildEnv,
+    ) -> Self {
+        let mut working_tree_roots = Vec::new();
+        if let Some(root) = git_root {
+            push_unique(&mut working_tree_roots, root.to_owned());
+        }
+        if let Some(g) = known_git_repo {
+            push_unique(&mut working_tree_roots, g.root.clone());
+            push_unique(&mut working_tree_roots, g.raw_root.clone());
+        }
+        if let Some(g) = raw_git_repo {
+            push_unique(&mut working_tree_roots, g.root.clone());
+            push_unique(&mut working_tree_roots, g.raw_root.clone());
+        }
+        push_unique(&mut working_tree_roots, project_dir.to_owned());
+        push_unique(&mut working_tree_roots, raw_project_dir.to_owned());
+
+        let explicit_xdg = pytest_explicit_xdg_cache_root(env).and_then(|root| {
+            let vci_dir = root.join("vci");
+            (!is_inside_any_with_canon(canon_cache.as_deref(), &vci_dir, &working_tree_roots))
+                .then(|| PytestVciRoot::new(vci_dir, true))
+        });
+        let git_common = OnceLock::new();
+        let lazy_git_start = if let Some(g) = known_git_repo {
+            let _ = git_common.set(Some(PytestVciRoot::new(g.common_dir.join("vci"), false)));
+            None
+        } else if let Some(root) = git_root {
+            Some(root.to_owned())
+        } else {
+            let _ = git_common.set(None);
+            None
+        };
+        let default_user_candidate = pytest_default_user_cache_root(env).map(|r| r.join("vci"));
+        Self {
+            working_tree_roots,
+            canon_cache,
+            explicit_xdg,
+            git_common,
+            lazy_git_start,
+            default_user_candidate,
+            default_user: OnceLock::new(),
+        }
+    }
+
+    fn attach_git_repo(&self, repo: Option<&GitRepo>) {
+        let _ = self
+            .git_common
+            .set(repo.map(|g| PytestVciRoot::new(g.common_dir.join("vci"), false)));
+    }
+
+    fn git_common_root(&self) -> Option<&PytestVciRoot> {
+        self.git_common
+            .get_or_init(|| {
+                let start = self.lazy_git_start.as_deref()?;
+                let repo = find_git_repo_from_canonical(start)?;
+                Some(PytestVciRoot::new(repo.common_dir.join("vci"), false))
+            })
+            .as_ref()
+    }
+
+    fn default_user_root(&self) -> Option<&PytestVciRoot> {
+        self.default_user
+            .get_or_init(|| {
+                let vci_dir = self.default_user_candidate.as_ref()?;
+                (!is_inside_any_with_canon(
+                    self.canon_cache.as_deref(),
+                    vci_dir,
+                    &self.working_tree_roots,
+                ))
+                .then(|| PytestVciRoot::new(vci_dir.clone(), true))
+            })
+            .as_ref()
+    }
+
+    /// Fast warm-probe helper: if `$XDG_CACHE_HOME` is explicitly set (outside
+    /// the working tree) and `bucket` already exists under `$XDG_CACHE_HOME/vci`,
+    /// return it without touching `<git-common-dir>/vci` or `$HOME/.cache/vci`.
+    fn explicit_xdg_existing_dir(&self, bucket: &str) -> Option<Utf8PathBuf> {
+        let r = self.explicit_xdg.as_ref()?;
+        let (dir_opt, exists) = r.classify_bucket(bucket, &self.working_tree_roots);
+        exists.then_some(dir_opt).flatten()
     }
 
     fn push_root_bucket(
@@ -9719,10 +10561,10 @@ impl PytestCacheRoots {
         if let Some(ref r) = self.explicit_xdg {
             self.push_root_bucket(r, bucket, &mut all, &mut existing);
         }
-        if let Some(ref r) = self.git_common {
+        if let Some(r) = self.git_common_root() {
             self.push_root_bucket(r, bucket, &mut all, &mut existing);
         }
-        if let Some(ref r) = self.default_user {
+        if let Some(r) = self.default_user_root() {
             self.push_root_bucket(r, bucket, &mut all, &mut existing);
         }
         (all, existing)
@@ -9735,11 +10577,11 @@ impl PytestCacheRoots {
             self.push_root_bucket(r, bucket, &mut all, &mut existing);
         }
         if all.is_empty()
-            && let Some(ref r) = self.default_user
+            && let Some(r) = self.default_user_root()
         {
             self.push_root_bucket(r, bucket, &mut all, &mut existing);
         }
-        if let Some(ref r) = self.git_common {
+        if let Some(r) = self.git_common_root() {
             self.push_root_bucket(r, bucket, &mut all, &mut existing);
         }
         (all, existing)
@@ -10119,18 +10961,12 @@ fn scan_clean_stdlib_dir(
     forbid_sqlite_ssl_so: bool,
     find_sysconfigdata: bool,
 ) -> Option<(PrecomputedDirFingerprint, Option<PathBuf>)> {
-    let lmeta = std::fs::symlink_metadata(dir.as_std_path()).ok()?;
-    if !lmeta.file_type().is_dir() {
-        return None;
-    }
-    let dir_stat = stat_fingerprint_from_meta(&lmeta);
-    let rd = std::fs::read_dir(dir).ok()?;
     let mut names: Vec<OsString> = Vec::new();
     let mut sysconfigdata: Option<PathBuf> = None;
-    for ent in rd {
-        let ent = ent.ok()?;
-        let os_name = ent.file_name();
-        let name = os_name.to_str()?;
+    let dir_stat = for_each_dir_entry_no_symlink(dir.as_std_path(), None, |raw_name, mut etype| {
+        let Ok(name) = std::str::from_utf8(raw_name) else {
+            return Err(FastReadDirError::Io);
+        };
         if ends_with_ignore_ascii_case(name, ".dist-info")
             || ends_with_ignore_ascii_case(name, ".egg-info")
             || ends_with_ignore_ascii_case(name, ".egg")
@@ -10138,28 +10974,30 @@ fn scan_clean_stdlib_dir(
             || ends_with_ignore_ascii_case(name, ".pth")
             || is_site_or_user_customize_name(name)
         {
-            return None;
+            return Err(FastReadDirError::Io);
         }
         if forbid_sqlite_ssl_so && (name.starts_with("_sqlite3") || name.starts_with("_ssl")) {
-            return None;
+            return Err(FastReadDirError::Io);
         }
         if find_sysconfigdata && name.starts_with("_sysconfigdata__linux_") && name.ends_with(".py")
         {
             if sysconfigdata.is_some() {
-                return None;
+                return Err(FastReadDirError::Io);
             }
-            sysconfigdata = Some(ent.path());
+            sysconfigdata = Some(dir.as_std_path().join(name));
         }
-        if os_name == OsStr::new("__pycache__")
-            && ent
-                .file_type()
-                .ok()
-                .is_some_and(|ft| ft.is_dir() && !ft.is_symlink())
-        {
-            continue;
+        if name == "__pycache__" {
+            if etype == FastDirEntryType::Unknown {
+                etype = resolve_unknown_entry_type(dir.as_std_path(), OsStr::new(name));
+            }
+            if etype == FastDirEntryType::Dir {
+                return Ok(());
+            }
         }
-        names.push(os_name);
-    }
+        names.push(OsString::from(name));
+        Ok(())
+    })
+    .ok()?;
     let fp = PrecomputedDirFingerprint::from_plain_names(
         names,
         Some(PytestSysPathStatCheck {
@@ -14593,6 +15431,10 @@ fn read_pytest_probe_stat_cache(
     .map(|(probe, _)| probe)
 }
 
+type UvPathsWithStatResolver<'a> =
+    &'a dyn Fn() -> Option<(PathBuf, PathBuf, Option<StatFingerprint>)>;
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn read_pytest_probe_stat_cache_with_git(
     dirs: &[Utf8PathBuf],
@@ -14604,11 +15446,35 @@ fn read_pytest_probe_stat_cache_with_git(
     canon_cache: Option<&CanonCache>,
     uv_paths_resolver: Option<&dyn Fn() -> Option<(PathBuf, PathBuf)>>,
 ) -> Option<(EnvProbe, bool)> {
+    let stop_root = git_repo.map(|g| g.root.as_path()).unwrap_or(project_dir);
+    let wrapped = uv_paths_resolver.map(|f| move || f().map(|(r, c)| (r, c, None)));
+    read_pytest_probe_stat_cache_with_stop_root(
+        dirs,
+        key,
+        stop_root,
+        uv,
+        env,
+        canon_cache,
+        wrapped.as_ref().map(|f| f as UvPathsWithStatResolver<'_>),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_pytest_probe_stat_cache_with_stop_root(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    cur_stop: &Utf8Path,
+    uv: &OsStr,
+    env: &ChildEnv,
+    canon_cache: Option<&CanonCache>,
+    uv_paths_resolver: Option<UvPathsWithStatResolver<'_>>,
+    dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
+) -> Option<(EnvProbe, bool)> {
     if !cfg!(unix) {
         return None;
     }
     let entry: PytestStatCacheEntry = read_checked_cache(dirs, key)?;
-    let cur_stop = git_repo.map(|g| g.root.as_path()).unwrap_or(project_dir);
     if cur_stop.as_str() != entry.stop_root {
         return None;
     }
@@ -14622,12 +15488,12 @@ fn read_pytest_probe_stat_cache_with_git(
 
     // Verify `uv` resolves to the exact same canonical binary and stat without
     // reading 8 KiB of the binary on every warm plan.
-    let (uv_resolved, uv_canon) = match uv_paths_resolver {
+    let (uv_resolved, uv_canon, uv_leaf_stat) = match uv_paths_resolver {
         Some(f) => f()?,
         None => {
             let r = resolve_executable_path(uv, env)?;
-            let c = canonicalize_cached(canon_cache, &r).ok()?;
-            (r, c)
+            let (c, st) = canonicalize_with_leaf_stat_cached(canon_cache, &r).ok()?;
+            (r, c, st)
         }
     };
     if looks_like_shim_path(&uv_resolved, &uv_canon) {
@@ -14636,19 +15502,34 @@ fn read_pytest_probe_stat_cache_with_git(
     if uv_canon.to_string_lossy() != entry.uv_canonical_path {
         return None;
     }
-    if stat_fingerprint(&uv_canon).as_ref() != Some(&entry.uv_stat) {
+    let live_uv_stat = uv_leaf_stat.or_else(|| stat_fingerprint(&uv_canon));
+    if live_uv_stat.as_ref() != Some(&entry.uv_stat) {
         return None;
     }
 
     // Verify every probe input file (`pyproject.toml`, `uv.lock`, `.python-version`,
     // `uv.toml`, etc.) matches its recorded presence/stat fingerprint.
+    // When `dir_presences` already freshly scanned the entry's parent directory
+    // during this `run_probe`, tracked filenames proven absent there skip the
+    // redundant ENOENT `statx`.
     for (path, expected) in &entry.input_stats {
         let p = Path::new(path);
         match expected {
-            None => match std::fs::symlink_metadata(p) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return None,
-            },
+            None => {
+                if let Some(pres_map) = dir_presences
+                    && let Some(utf8_p) = Utf8Path::from_path(p)
+                    && let (Some(parent), Some(fname)) = (utf8_p.parent(), utf8_p.file_name())
+                    && ConfigDirPresence::slot(fname).is_some()
+                    && let Some(pres) = pres_map.get(parent)
+                    && pres.get(fname).is_none()
+                {
+                    continue;
+                }
+                match std::fs::symlink_metadata(p) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return None,
+                }
+            }
             Some(exp) => {
                 if stat_non_symlink(p).as_ref() != Some(exp) {
                     return None;
@@ -14672,14 +15553,15 @@ fn read_pytest_probe_stat_cache_with_git(
         return None;
     }
     let py_orig = Path::new(&entry.sys_executable);
-    let py_canon = canonicalize_cached(canon_cache, py_orig).ok()?;
+    let (py_canon, py_leaf_stat) = canonicalize_with_leaf_stat_cached(canon_cache, py_orig).ok()?;
     if looks_like_shim_path(py_orig, &py_canon) {
         return None;
     }
     if py_canon.to_string_lossy() != entry.executable_canonical_path {
         return None;
     }
-    if stat_fingerprint(&py_canon).as_ref() != Some(&entry.executable_stat) {
+    let live_py_stat = py_leaf_stat.or_else(|| stat_fingerprint(&py_canon));
+    if live_py_stat.as_ref() != Some(&entry.executable_stat) {
         return None;
     }
 
@@ -22461,5 +23343,204 @@ dependencies = [
             "grandparent ancestor must be seeded"
         );
         assert!(entries.contains_key(&base));
+    }
+
+    #[test]
+    fn uv_lock_cache_deduplicates_across_adapters_and_invalidates_on_racy_or_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let lock = proj.join("uv.lock");
+        std::fs::write(&lock, "version = 1\n# alpha\n").unwrap();
+
+        // Set mtime/ctime outside the racy window so stable caching activates.
+        #[cfg(unix)]
+        {
+            let past = std::time::SystemTime::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap();
+            let ft = std::fs::FileTimes::new().set_modified(past);
+            std::fs::File::options()
+                .write(true)
+                .open(&lock)
+                .unwrap()
+                .set_times(ft)
+                .unwrap();
+        }
+
+        let a1 = PytestAdapter::new(&proj);
+        let a2 = PytestAdapter::new(&proj);
+
+        let first = a1.load_project_uv_lock().expect("first load");
+        assert_eq!(a1.uv_lock_disk_reads.load(Ordering::Relaxed), 1);
+
+        // On Unix, `ctime` updates when `set_times` runs, so only assert cross-adapter
+        // hit when `stat_is_stable_for_cache` actually holds (non-racy ctime & mtime).
+        let is_stable = first.stat.as_ref().is_some_and(|st| {
+            current_unix_time().is_some_and(|now| stat_is_stable_for_cache(st, now))
+        });
+        let second = a2.load_project_uv_lock().expect("second adapter load");
+        assert_eq!(second.bytes.as_slice(), first.bytes.as_slice());
+        if is_stable {
+            assert_eq!(
+                a2.uv_lock_disk_reads.load(Ordering::Relaxed),
+                0,
+                "second adapter must reuse process-wide uv_lock_cache when stat is stable"
+            );
+        }
+
+        // Mutation must invalidate immediately.
+        std::fs::write(&lock, "version = 1\n# beta-updated\n").unwrap();
+        let third = a2.load_project_uv_lock().expect("post-mutation load");
+        assert_eq!(third.bytes.as_slice(), b"version = 1\n# beta-updated\n");
+
+        // Deletion must fail closed.
+        std::fs::remove_file(&lock).unwrap();
+        assert!(a1.load_project_uv_lock().is_none());
+        assert!(a2.load_project_uv_lock().is_none());
+    }
+
+    #[test]
+    fn git_root_with_presences_finds_git_dir_and_handles_worktree_git_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+
+        // Standard repo: `<base>/repo/.git` directory + nested project `<base>/repo/demo/app`.
+        let repo = base.join("repo");
+        let app = repo.join("demo/app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+
+        let adapter = PytestAdapter::new(&app);
+        let (root, presences) = adapter.git_root_with_presences();
+        assert_eq!(root.as_deref(), Some(repo.as_path()));
+        assert_eq!(
+            presences.get(&repo).and_then(|p| p.get(".git")),
+            Some(ConfigEntryPresence::Dir)
+        );
+        assert_eq!(
+            presences.get(&app).and_then(|p| p.get("pyproject.toml")),
+            Some(ConfigEntryPresence::RegularFile)
+        );
+        // Full `git_repo()` starts at `root` and resolves the matching `common_dir`.
+        let full = adapter.git_repo().expect("git_repo must resolve");
+        assert_eq!(full.root, repo);
+        assert_eq!(full.common_dir, repo.join(".git"));
+
+        // Linked worktree: `<base>/wt/.git` is a regular file pointing to `common_git/worktrees/w1`.
+        let common_git = base.join("common.git");
+        let wt_git = common_git.join("worktrees/w1");
+        let wt_app = base.join("wt/sub/app");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_app).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(base.join("wt/.git"), format!("gitdir: {wt_git}\n")).unwrap();
+
+        let wt_adapter = PytestAdapter::new(&wt_app);
+        let (wt_root, wt_presences) = wt_adapter.git_root_with_presences();
+        assert_eq!(wt_root.as_deref(), Some(base.join("wt").as_path()));
+        assert_eq!(
+            wt_presences
+                .get(&base.join("wt"))
+                .and_then(|p| p.get(".git")),
+            Some(ConfigEntryPresence::RegularFile)
+        );
+        let wt_full = wt_adapter.git_repo().expect("worktree git_repo");
+        assert_eq!(wt_full.root, base.join("wt"));
+        assert_eq!(wt_full.common_dir, common_git);
+
+        // Malformed `.git` file must fail closed (`None`), matching `find_git_repo`.
+        let bad_app = base.join("bad/pkg");
+        std::fs::create_dir_all(&bad_app).unwrap();
+        std::fs::write(base.join("bad/.git"), "not-a-gitdir-pointer\n").unwrap();
+        let bad_adapter = PytestAdapter::new(&bad_app);
+        let (bad_root, _) = bad_adapter.git_root_with_presences();
+        assert!(bad_root.is_none());
+        assert!(bad_adapter.git_repo().is_none());
+    }
+
+    #[test]
+    fn pytest_cache_roots_lazy_xdg_fast_path_and_canon_containment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let repo = base.join("repo");
+        let xdg = base.join("xdg");
+        let home = base.join("home");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(xdg.join("vci").join(PYTEST_PROBE_STAT_CACHE_BUCKET)).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let canon = Arc::new(CanonCache::default());
+        canon.seed_canonical(repo.as_std_path());
+
+        let env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()),
+            ("HOME".into(), home.clone().into_os_string()),
+        ]);
+        let roots = PytestCacheRoots::resolve_lazy(
+            &repo,
+            &repo,
+            Some(&repo),
+            None,
+            None,
+            Some(Arc::clone(&canon)),
+            &env,
+        );
+        // Fast warm XDG stat bucket lookup must succeed without resolving `git_common`
+        // or touching `default_user`.
+        assert_eq!(
+            roots.explicit_xdg_existing_dir(PYTEST_PROBE_STAT_CACHE_BUCKET),
+            Some(xdg.join("vci").join(PYTEST_PROBE_STAT_CACHE_BUCKET))
+        );
+        assert!(roots.git_common.get().is_none());
+        assert!(roots.default_user.get().is_none());
+
+        // Symlinked XDG pointing into working tree must be rejected fail-closed.
+        #[cfg(unix)]
+        {
+            let inside = repo.join("inside-cache");
+            let link_xdg = base.join("link-xdg");
+            std::fs::create_dir_all(&inside).unwrap();
+            std::os::unix::fs::symlink(&inside, &link_xdg).unwrap();
+            let env_escape: ChildEnv = Some(vec![
+                ("XDG_CACHE_HOME".into(), link_xdg.into_os_string()),
+                ("HOME".into(), home.into_os_string()),
+            ]);
+            let escaped = PytestCacheRoots::resolve_lazy(
+                &repo,
+                &repo,
+                Some(&repo),
+                None,
+                None,
+                Some(canon),
+                &env_escape,
+            );
+            assert!(
+                escaped
+                    .explicit_xdg_existing_dir(PYTEST_PROBE_STAT_CACHE_BUCKET)
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canon_cache_records_known_real_dirs_and_leaf_stat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = base.join(".venv/bin");
+        let target = base.join("py/bin/python3.14");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"#!/bin/sh\n").unwrap();
+        let link = bin.join("python");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let cache = CanonCache::default();
+        cache.seed_canonical(&base);
+        let (canon, leaf_stat) = cache.canonicalize_with_leaf_stat(&link).unwrap();
+        assert_eq!(canon, target);
+        assert_eq!(leaf_stat, stat_fingerprint(&target));
+        assert!(cache.is_known_real_dir(&bin));
     }
 }
