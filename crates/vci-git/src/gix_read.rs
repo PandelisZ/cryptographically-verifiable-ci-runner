@@ -40,6 +40,7 @@ pub(crate) struct DiscoveredRepo {
     pub bare: bool,
     pub gix_repo: Option<gix::Repository>,
     pub has_full_config: bool,
+    pub pack_stamp: Option<Option<FileStamp>>,
 }
 
 const THREAD_REPO_CACHE_MAX: usize = 8;
@@ -61,7 +62,7 @@ fn full_config_open_options() -> gix::open::Options {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -72,7 +73,7 @@ struct FileStamp {
     ctime: (i64, i64),
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
     {
@@ -255,6 +256,12 @@ struct SharedRepoEntry {
     odb_dirty: bool,
 }
 
+struct HeadCacheEntry {
+    git_dir: std::path::PathBuf,
+    stamp: FileStamp,
+    raw: String,
+}
+
 struct ParsedPackedRefs {
     has_replace: bool,
     refs: HashMap<String, gix::ObjectId>,
@@ -279,9 +286,38 @@ struct OdbObjCacheEntry {
 
 static LIVE_SHARED_REPOS: std::sync::Mutex<Vec<SharedRepoEntry>> =
     std::sync::Mutex::new(Vec::new());
+static HEAD_CACHE: std::sync::Mutex<Vec<HeadCacheEntry>> = std::sync::Mutex::new(Vec::new());
 static PACKED_REFS_CACHE: std::sync::Mutex<Vec<PackedRefsCacheEntry>> =
     std::sync::Mutex::new(Vec::new());
 static ODB_OBJ_CACHE: std::sync::Mutex<Vec<OdbObjCacheEntry>> = std::sync::Mutex::new(Vec::new());
+
+fn read_head_raw_cached(git_dir: &Path) -> Option<String> {
+    let head_path = git_dir.join("HEAD");
+    let stamp = file_stamp(&head_path)?;
+    {
+        let cache = HEAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache
+            .iter()
+            .rev()
+            .find(|e| e.git_dir == git_dir && e.stamp == stamp)
+        {
+            return Some(entry.raw.clone());
+        }
+    }
+    let raw = std::fs::read_to_string(&head_path).ok()?;
+    let mut cache = HEAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|e| e.git_dir == git_dir) {
+        cache.remove(pos);
+    } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+        cache.remove(0);
+    }
+    cache.push(HeadCacheEntry {
+        git_dir: git_dir.to_path_buf(),
+        stamp,
+        raw: raw.clone(),
+    });
+    Some(raw)
+}
 
 fn read_packed_refs_cached(common_dir: &Path) -> Option<std::sync::Arc<ParsedPackedRefs>> {
     let packed_path = common_dir.join("packed-refs");
@@ -952,6 +988,7 @@ pub(crate) fn open_isolated_local_odb(root: &Path) -> Option<gix::OdbHandle> {
 /// `Repo::discover`). When `has_full_config` is true, the same handle also
 /// seeds `config_repo` so `open_with_config` needs zero additional `.git/config`
 /// opens.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cache_isolated_repo(
     cache_id: u64,
     root: &Utf8Path,
@@ -960,11 +997,20 @@ pub(crate) fn cache_isolated_repo(
     bare: bool,
     repo: Option<gix::Repository>,
     has_full_config: bool,
+    precomputed_pack_stamp: Option<Option<FileStamp>>,
 ) {
     let git_dir_buf = git_dir.as_std_path().to_path_buf();
     let common_dir_buf = common_dir.as_std_path().to_path_buf();
     let pack_dir = common_dir_buf.join("objects").join("pack");
-    let pack_stamp = file_stamp(&pack_dir);
+    let pack_stamp = precomputed_pack_stamp.unwrap_or_else(|| {
+        if repo.is_none() {
+            let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = shared.iter().rev().find(|e| e.common_dir == common_dir_buf) {
+                return existing.pack_stamp;
+            }
+        }
+        file_stamp(&pack_dir)
+    });
     let config_path = common_dir_buf.join("config");
     let config_repo = if has_full_config && let Some(r) = repo.as_ref() {
         Some(build_cached_config_repo(r.clone(), config_env_key()))
@@ -1019,11 +1065,15 @@ pub(crate) fn cache_isolated_repo(
 }
 
 /// Evict `cache_id` from the current thread's cache and the process-wide live
-/// cache (called when the last clone of a `Repo` is dropped). Returns `true`
-/// when no other cached `Repo` handle or active `REPO_SCOPE` for `root` remains
-/// on this thread, signaling that thread-local SQLite caches for `root` should
-/// be closed.
-pub(crate) fn evict_isolated_repo(cache_id: u64, root: &Utf8Path) -> bool {
+/// cache (called when the last clone of a `Repo` is dropped). Returns
+/// `(clear_thread_sqlite, clear_global_sqlite)`:
+/// - `clear_thread_sqlite` is `true` when no other cached `Repo` handle or
+///   active `REPO_SCOPE` for `root` remains on this thread.
+/// - `clear_global_sqlite` is `true` when no live `Repo` handle for `root`
+///   remains on ANY thread in the process, signaling that process-wide RO
+///   SQLite handles for `root` should also be closed so no fd outlives the
+///   last repository handle.
+pub(crate) fn evict_isolated_repo(cache_id: u64, root: &Utf8Path) -> (bool, bool) {
     let target = root.as_std_path();
     let mut evicted_common_dir: Option<std::path::PathBuf> = None;
     let remaining_in_shared = {
@@ -1044,21 +1094,18 @@ pub(crate) fn evict_isolated_repo(cache_id: u64, root: &Utf8Path) -> bool {
         cache.iter().any(|e| e.root == target)
     });
     let active_scope = REPO_SCOPE.with(|cell| cell.borrow().iter().any(|e| e.root == target));
-    if !remaining_in_shared
-        && !remaining_in_cache
-        && !active_scope
-        && let Some(cd) = evicted_common_dir.as_deref()
-    {
+    let clear_global = !remaining_in_shared && !remaining_in_cache && !active_scope;
+    if clear_global && let Some(cd) = evicted_common_dir.as_deref() {
         clear_odb_and_packed_caches_for_common_dir(cd);
     }
     if remaining_in_cache {
-        return false;
+        return (false, clear_global);
     }
     if !active_scope {
         let _ = take_odb_dirty_probe(target);
-        true
+        (true, clear_global)
     } else {
-        false
+        (false, clear_global)
     }
 }
 
@@ -1340,6 +1387,8 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
             }
         });
     }
+    let opened_pack_dir = repo.common_dir().join("objects").join("pack");
+    let opened_pack_stamp = file_stamp(&opened_pack_dir);
     let shared_meta = {
         let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
         shared.iter().rev().find(|e| e.root == root).map(|e| {
@@ -1355,9 +1404,8 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(entry) = cache.iter_mut().rev().find(|e| e.root == root) {
-            let pack_dir = repo.common_dir().join("objects").join("pack");
-            entry.pack_stamp = file_stamp(&pack_dir);
-            entry.pack_dir = pack_dir;
+            entry.pack_stamp = opened_pack_stamp;
+            entry.pack_dir = opened_pack_dir;
             entry.repo = Some(repo.clone());
             entry.odb = None;
             entry.odb_dirty = false;
@@ -1365,7 +1413,6 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
             if cache.len() >= THREAD_REPO_CACHE_MAX {
                 cache.remove(0);
             }
-            let pack_stamp = file_stamp(&pack_dir);
             let config_path = common_dir.join("config");
             cache.push(IsolatedCacheEntry {
                 cache_id,
@@ -1374,7 +1421,7 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
                 common_dir,
                 bare,
                 pack_dir,
-                pack_stamp,
+                pack_stamp: opened_pack_stamp,
                 config_path,
                 repo: Some(repo.clone()),
                 odb: None,
@@ -1616,7 +1663,8 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             return None;
         }
         let repo = entry.repo.as_ref()?;
-        if file_stamp(&entry.pack_dir) != entry.pack_stamp {
+        let current_pack_stamp = file_stamp(&entry.pack_dir);
+        if current_pack_stamp != entry.pack_stamp {
             entry.repo = None;
             entry.odb = None;
             entry.odb_dirty = false;
@@ -1635,9 +1683,12 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             entry.git_dir.clone(),
             entry.common_dir.clone(),
             entry.bare,
+            current_pack_stamp,
         ))
     });
-    if let Some((repo, has_full_config, root_p, git_dir_p, common_dir_p, bare)) = cached_root {
+    if let Some((repo, has_full_config, root_p, git_dir_p, common_dir_p, bare, pack_stamp)) =
+        cached_root
+    {
         if !bare && canon_dir.starts_with(&git_dir_p) {
             return None;
         }
@@ -1652,6 +1703,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             bare,
             gix_repo: Some(repo),
             has_full_config,
+            pack_stamp: Some(pack_stamp),
         });
     }
 
@@ -1683,7 +1735,8 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                     && !canon_dir.starts_with(&e.git_dir)
                     && no_nested_git(&e.root, &canon_dir))
         })?;
-        if !entry.git_dir.exists() || file_stamp(&entry.pack_dir) != entry.pack_stamp {
+        let current_pack_stamp = file_stamp(&entry.pack_dir);
+        if !entry.git_dir.exists() || current_pack_stamp != entry.pack_stamp {
             return None;
         }
         if allow_full_config
@@ -1697,6 +1750,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                 entry.git_dir.clone(),
                 entry.common_dir.clone(),
                 entry.bare,
+                current_pack_stamp,
             ));
         }
         Some((
@@ -1706,9 +1760,12 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             entry.git_dir.clone(),
             entry.common_dir.clone(),
             entry.bare,
+            current_pack_stamp,
         ))
     });
-    if let Some((repo, has_full_config, root_p, git_dir_p, common_dir_p, bare)) = thread_hit {
+    if let Some((repo, has_full_config, root_p, git_dir_p, common_dir_p, bare, pack_stamp)) =
+        thread_hit
+    {
         if !bare && canon_dir.starts_with(&git_dir_p) {
             return None;
         }
@@ -1723,6 +1780,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             bare,
             gix_repo: repo,
             has_full_config,
+            pack_stamp: Some(pack_stamp),
         });
     }
     let shared_hit = {
@@ -1736,7 +1794,8 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         });
         if let Some(pos) = pos {
             let entry = &shared[pos];
-            if !entry.git_dir.exists() || file_stamp(&entry.pack_dir) != entry.pack_stamp {
+            let current_pack_stamp = file_stamp(&entry.pack_dir);
+            if !entry.git_dir.exists() || current_pack_stamp != entry.pack_stamp {
                 shared.remove(pos);
                 None
             } else {
@@ -1745,13 +1804,14 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                     entry.git_dir.clone(),
                     entry.common_dir.clone(),
                     entry.bare,
+                    current_pack_stamp,
                 ))
             }
         } else {
             None
         }
     };
-    if let Some((root_p, git_dir_p, common_dir_p, bare)) = shared_hit {
+    if let Some((root_p, git_dir_p, common_dir_p, bare, pack_stamp)) = shared_hit {
         if !bare && canon_dir.starts_with(&git_dir_p) {
             return None;
         }
@@ -1771,6 +1831,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             bare,
             gix_repo: None,
             has_full_config: false,
+            pack_stamp: Some(pack_stamp),
         });
     }
 
@@ -1854,6 +1915,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                     bare: false,
                     gix_repo: None,
                     has_full_config: false,
+                    pack_stamp: None,
                 });
             }
         }
@@ -1882,6 +1944,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                 bare: false,
                 gix_repo: Some(repo),
                 has_full_config,
+                pack_stamp: None,
             });
         }
     }
@@ -1950,6 +2013,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         bare,
         gix_repo: Some(repo),
         has_full_config,
+        pack_stamp: None,
     })
 }
 
@@ -3846,7 +3910,7 @@ fn collect_missing_diff_objects<O: gix::objs::Find + gix::objs::FindHeader>(
 /// Returns `Some(Ok(oid))` on a valid target OID, `Some(Err(()))` on an unborn
 /// branch, or `None` to fall back to `gix-ref` (e.g. reftable or chained symref).
 fn resolve_head_oid_direct(git_dir: &Path, common_dir: &Path) -> Option<Result<gix::ObjectId, ()>> {
-    let head_raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head_raw = read_head_raw_cached(git_dir)?;
     let head_trimmed = head_raw.trim_end_matches(['\r', '\n']);
     if head_trimmed.len() == 40 {
         let oid = gix::ObjectId::from_hex(head_trimmed.as_bytes()).ok()?;
@@ -4883,7 +4947,7 @@ pub(crate) fn head_symbolic_ref_direct(
     if has_scrubbed_git_env() || common_dir.join("reftable").exists() {
         return None;
     }
-    let raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let raw = read_head_raw_cached(git_dir)?;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
     if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Some(None);
@@ -5636,7 +5700,7 @@ fn is_definitely_absent_simple_ref(repo: &gix::Repository, rev: &str) -> bool {
 /// `None` to fall back to `git`.
 pub(crate) fn head_symbolic_ref_in_repo(repo: &gix::Repository) -> Option<Option<String>> {
     if !repo.common_dir().join("reftable").exists()
-        && let Ok(raw) = std::fs::read_to_string(repo.git_dir().join("HEAD"))
+        && let Some(raw) = read_head_raw_cached(repo.git_dir())
     {
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
