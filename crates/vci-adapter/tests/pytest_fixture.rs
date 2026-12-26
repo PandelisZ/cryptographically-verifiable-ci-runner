@@ -1137,3 +1137,67 @@ fn python_elf_v1_xdg_cache_reused_across_fresh_project_copy() {
     assert_eq!(tv_b_cached, tv_a);
     assert_eq!(tv_b_cached, tv_b_uncached);
 }
+
+#[test]
+#[cfg(unix)]
+fn pytest_adapter_coalesced_elf_and_memo_parity_live() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_tmp, dir)) = copy_fixture() else {
+        return;
+    };
+    let py_ver_out = Command::new(dir.join(".venv/bin/python"))
+        .args([
+            "-c",
+            "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')",
+        ])
+        .output()
+        .unwrap();
+    assert!(py_ver_out.status.success());
+    let exact_py_ver = String::from_utf8_lossy(&py_ver_out.stdout)
+        .trim()
+        .to_owned();
+    std::fs::write(dir.join(".python-version"), format!("{exact_py_ver}\n")).unwrap();
+    let _ = std::fs::remove_dir_all(dir.join(".venv"));
+    let sync = Command::new("uv")
+        .args(["sync", "--locked", "--link-mode=copy", "--quiet"])
+        .current_dir(&dir)
+        .env_remove("VIRTUAL_ENV")
+        .status()
+        .unwrap();
+    assert!(sync.success(), "uv sync --locked failed");
+
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = Utf8PathBuf::from_path_buf(std::fs::canonicalize(xdg_tmp.path()).unwrap()).unwrap();
+    let base_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k != "VIRTUAL_ENV"
+                && k != "XDG_CACHE_HOME"
+                && k != "PYTHONPYCACHEPREFIX"
+                && k != "VCI_PYTEST_PRECOMPILE"
+                && k != "VCI_PYTEST_PROBE_CACHE"
+                && k != "VCI_PROBE_CACHE"
+                && k != "VCI_PYTEST_NO_PURE_RUST_ELF"
+                && k != "LD_LIBRARY_PATH"
+        })
+        .collect();
+
+    let mut vars_elf = base_vars.clone();
+    vars_elf.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+    vars_elf.push(("VCI_PYTEST_PROBE_CACHE".into(), "0".into()));
+    let env_elf = Some(vars_elf);
+
+    let mut vars_subproc = base_vars;
+    vars_subproc.push(("XDG_CACHE_HOME".into(), xdg.into_os_string()));
+    vars_subproc.push(("VCI_PYTEST_PROBE_CACHE".into(), "0".into()));
+    vars_subproc.push(("VCI_PYTEST_NO_PURE_RUST_ELF".into(), "1".into()));
+    let env_subproc = Some(vars_subproc);
+
+    let tv_elf = adapter(&dir).tool_versions_with_env(&env_elf).unwrap();
+    let tv_subproc = adapter(&dir).tool_versions_with_env(&env_subproc).unwrap();
+    assert_eq!(
+        tv_elf, tv_subproc,
+        "coalesced pure-Rust ELF probe must match real Python subprocess probe byte-for-byte"
+    );
+}

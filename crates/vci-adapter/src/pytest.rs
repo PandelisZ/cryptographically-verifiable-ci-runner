@@ -37,7 +37,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -767,6 +767,85 @@ struct LoadedUvLock {
     stat: Option<StatFingerprint>,
 }
 
+#[derive(Debug, Clone)]
+enum CachedPythonVersion {
+    Present {
+        stat: StatFingerprint,
+        bytes: Arc<Vec<u8>>,
+    },
+    Absent,
+}
+
+#[derive(Debug, Clone)]
+enum LoadedPythonVersion {
+    Present {
+        bytes: Arc<Vec<u8>>,
+        stat: Option<StatFingerprint>,
+    },
+    Absent,
+}
+
+#[derive(Debug)]
+struct SingleFlightMemo<T> {
+    cached: Option<T>,
+    in_flight: bool,
+    flight_gen: u64,
+    last_flight: Option<(u64, T)>,
+}
+
+impl<T> Default for SingleFlightMemo<T> {
+    fn default() -> Self {
+        Self {
+            cached: None,
+            in_flight: false,
+            flight_gen: 0,
+            last_flight: None,
+        }
+    }
+}
+
+struct InFlightGuard<'a, T> {
+    memo: &'a Mutex<SingleFlightMemo<T>>,
+    ready: &'a Condvar,
+    flight_gen: u64,
+    armed: bool,
+}
+
+impl<'a, T> InFlightGuard<'a, T> {
+    fn new(memo: &'a Mutex<SingleFlightMemo<T>>, ready: &'a Condvar, flight_gen: u64) -> Self {
+        Self {
+            memo,
+            ready,
+            flight_gen,
+            armed: true,
+        }
+    }
+
+    fn finish(mut self, update_cached: Option<Option<T>>, flight_result: Option<T>) {
+        if let Ok(mut guard) = self.memo.lock() {
+            if let Some(new_val) = update_cached {
+                guard.cached = new_val;
+            }
+            guard.last_flight = flight_result.map(|v| (self.flight_gen, v));
+            guard.in_flight = false;
+        }
+        self.armed = false;
+        self.ready.notify_all();
+    }
+}
+
+impl<T> Drop for InFlightGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut guard) = self.memo.lock() {
+                guard.last_flight = None;
+                guard.in_flight = false;
+            }
+            self.ready.notify_all();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfigEntryPresence {
     RegularFile,
@@ -1064,8 +1143,19 @@ pub struct PytestAdapter {
     /// Stat-validated buffer + fingerprint for `<project_dir>/uv.lock` shared
     /// across `verify_pyproject_lock_and_expected_dists`,
     /// `DirectVenvCacheWriteTask`, and deferred `compute_probe_cache_keys_with_git`
-    /// so cold probes open and read `uv.lock` once instead of twice.
-    uv_lock_memo: Mutex<Option<CachedUvLock>>,
+    /// with in-flight singleflight deduplication so concurrent cold threads
+    /// open and read `uv.lock` once.
+    uv_lock_memo: Mutex<SingleFlightMemo<CachedUvLock>>,
+    uv_lock_ready: Condvar,
+    /// Stat-validated singleflight memo for `<project_dir>/.python-version`
+    /// shared across `verify_direct_venv`, `probe_cache_keys_with_git`, and
+    /// deferred background probe-cache key computation.
+    python_version_memo: Mutex<SingleFlightMemo<CachedPythonVersion>>,
+    python_version_ready: Condvar,
+    #[cfg(test)]
+    uv_lock_disk_reads: AtomicUsize,
+    #[cfg(test)]
+    python_version_disk_reads: AtomicUsize,
     /// Stat-validated, racy-dir-safe per-directory presence cache for config
     /// filenames shared between `pytest_list::locate_config`, `PytestAdapter`
     /// ancestor probes, and background probe/venv cache writes.
@@ -1215,7 +1305,14 @@ impl PytestAdapter {
             plugin_dir_memo: OnceLock::new(),
             canon_cache,
             pyproject_memo: Mutex::new(None),
-            uv_lock_memo: Mutex::new(None),
+            uv_lock_memo: Mutex::new(SingleFlightMemo::default()),
+            uv_lock_ready: Condvar::new(),
+            python_version_memo: Mutex::new(SingleFlightMemo::default()),
+            python_version_ready: Condvar::new(),
+            #[cfg(test)]
+            uv_lock_disk_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            python_version_disk_reads: AtomicUsize::new(0),
             config_dir_cache: Arc::new(Mutex::new(HashMap::new())),
             probe: OnceLock::new(),
             git_repo: OnceLock::new(),
@@ -1334,32 +1431,216 @@ impl PytestAdapter {
     /// Read `<project_dir>/uv.lock` once per adapter via `O_NOFOLLOW|O_NONBLOCK`
     /// while its non-symlink stat fingerprint stays unchanged, sharing the raw
     /// bytes and `StatFingerprint` across direct-venv verification and deferred
-    /// probe-cache key computation.
+    /// probe-cache key computation with in-flight singleflight deduplication.
     fn load_project_uv_lock(&self) -> Option<LoadedUvLock> {
         let lock_path = self.project_dir.join("uv.lock");
-        if let Ok(guard) = self.uv_lock_memo.lock()
-            && let Some(ref cached) = *guard
-            && stat_non_symlink(lock_path.as_std_path()).as_ref() == Some(&cached.stat)
-        {
-            return Some(LoadedUvLock {
-                bytes: Arc::clone(&cached.bytes),
-                stat: Some(cached.stat.clone()),
-            });
-        }
-        let (bytes, stat_opt) = read_file_and_non_symlink_stat(lock_path.as_std_path()).ok()?;
-        let bytes = Arc::new(bytes);
-        if let Some(ref st) = stat_opt
-            && let Ok(mut guard) = self.uv_lock_memo.lock()
-        {
-            *guard = Some(CachedUvLock {
+        let mut guard = self.uv_lock_memo.lock().ok()?;
+        loop {
+            if guard.in_flight {
+                let wait_gen = guard.flight_gen;
+                while guard.in_flight {
+                    guard = self.uv_lock_ready.wait(guard).ok()?;
+                }
+                if let Some((done_gen, ref res)) = guard.last_flight
+                    && done_gen == wait_gen
+                {
+                    return Some(LoadedUvLock {
+                        bytes: Arc::clone(&res.bytes),
+                        stat: Some(res.stat.clone()),
+                    });
+                }
+                continue;
+            }
+            if let Some(ref cached) = guard.cached {
+                let cached_stat = cached.stat.clone();
+                let cached_bytes = Arc::clone(&cached.bytes);
+                drop(guard);
+                let live_stat = stat_non_symlink(lock_path.as_std_path());
+                if live_stat.as_ref() == Some(&cached_stat) {
+                    return Some(LoadedUvLock {
+                        bytes: cached_bytes,
+                        stat: Some(cached_stat),
+                    });
+                }
+                guard = self.uv_lock_memo.lock().ok()?;
+                if guard.in_flight {
+                    continue;
+                }
+                if let Some(ref refreshed) = guard.cached {
+                    if live_stat.as_ref() == Some(&refreshed.stat) {
+                        return Some(LoadedUvLock {
+                            bytes: Arc::clone(&refreshed.bytes),
+                            stat: Some(refreshed.stat.clone()),
+                        });
+                    }
+                    if refreshed.stat != cached_stat {
+                        continue;
+                    }
+                }
+            }
+            guard.flight_gen = guard.flight_gen.wrapping_add(1);
+            let my_gen = guard.flight_gen;
+            guard.in_flight = true;
+            drop(guard);
+            let inflight = InFlightGuard::new(&self.uv_lock_memo, &self.uv_lock_ready, my_gen);
+            #[cfg(test)]
+            self.uv_lock_disk_reads.fetch_add(1, Ordering::Relaxed);
+            let Ok((bytes, stat_opt)) = read_file_and_non_symlink_stat(lock_path.as_std_path())
+            else {
+                inflight.finish(Some(None), None);
+                return None;
+            };
+            let bytes = Arc::new(bytes);
+            let next_cached = stat_opt.as_ref().map(|st| CachedUvLock {
                 stat: st.clone(),
                 bytes: Arc::clone(&bytes),
             });
+            inflight.finish(Some(next_cached.clone()), next_cached);
+            return Some(LoadedUvLock {
+                bytes,
+                stat: stat_opt,
+            });
         }
-        Some(LoadedUvLock {
-            bytes,
-            stat: stat_opt,
-        })
+    }
+
+    /// Read `<project_dir>/.python-version` once per adapter via
+    /// `O_NOFOLLOW|O_NONBLOCK` while its non-symlink stat fingerprint is stable
+    /// and unchanged (or confirmed absent), with in-flight singleflight
+    /// deduplication across concurrent cold threads.
+    fn load_project_python_version(&self) -> std::io::Result<LoadedPythonVersion> {
+        let pin_path = self.project_dir.join(".python-version");
+        let mut guard = self
+            .python_version_memo
+            .lock()
+            .map_err(|_| std::io::Error::other("python_version_memo poisoned"))?;
+        loop {
+            if guard.in_flight {
+                let wait_gen = guard.flight_gen;
+                while guard.in_flight {
+                    guard = self
+                        .python_version_ready
+                        .wait(guard)
+                        .map_err(|_| std::io::Error::other("python_version_memo poisoned"))?;
+                }
+                if let Some((done_gen, ref res)) = guard.last_flight
+                    && done_gen == wait_gen
+                {
+                    return Ok(match res {
+                        CachedPythonVersion::Present { stat, bytes } => {
+                            LoadedPythonVersion::Present {
+                                bytes: Arc::clone(bytes),
+                                stat: Some(stat.clone()),
+                            }
+                        }
+                        CachedPythonVersion::Absent => LoadedPythonVersion::Absent,
+                    });
+                }
+                continue;
+            }
+            if let Some(ref cached) = guard.cached {
+                match cached {
+                    CachedPythonVersion::Present { stat, bytes } => {
+                        let cached_stat = stat.clone();
+                        let cached_bytes = Arc::clone(bytes);
+                        drop(guard);
+                        let live_stat = stat_non_symlink(pin_path.as_std_path());
+                        if live_stat.as_ref() == Some(&cached_stat)
+                            && current_unix_time()
+                                .is_some_and(|now| stat_is_stable_for_cache(&cached_stat, now))
+                        {
+                            return Ok(LoadedPythonVersion::Present {
+                                bytes: cached_bytes,
+                                stat: Some(cached_stat),
+                            });
+                        }
+                        guard = self
+                            .python_version_memo
+                            .lock()
+                            .map_err(|_| std::io::Error::other("python_version_memo poisoned"))?;
+                        if guard.in_flight {
+                            continue;
+                        }
+                        if let Some(CachedPythonVersion::Present {
+                            stat: ref refreshed_stat,
+                            bytes: ref refreshed_bytes,
+                        }) = guard.cached
+                        {
+                            if live_stat.as_ref() == Some(refreshed_stat)
+                                && current_unix_time().is_some_and(|now| {
+                                    stat_is_stable_for_cache(refreshed_stat, now)
+                                })
+                            {
+                                return Ok(LoadedPythonVersion::Present {
+                                    bytes: Arc::clone(refreshed_bytes),
+                                    stat: Some(refreshed_stat.clone()),
+                                });
+                            }
+                            if *refreshed_stat != cached_stat {
+                                continue;
+                            }
+                        } else if matches!(guard.cached, Some(CachedPythonVersion::Absent)) {
+                            continue;
+                        }
+                    }
+                    CachedPythonVersion::Absent => {
+                        drop(guard);
+                        match std::fs::symlink_metadata(pin_path.as_std_path()) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                return Ok(LoadedPythonVersion::Absent);
+                            }
+                            _ => {}
+                        }
+                        guard = self
+                            .python_version_memo
+                            .lock()
+                            .map_err(|_| std::io::Error::other("python_version_memo poisoned"))?;
+                        if guard.in_flight {
+                            continue;
+                        }
+                        if matches!(guard.cached, Some(CachedPythonVersion::Present { .. })) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            guard.flight_gen = guard.flight_gen.wrapping_add(1);
+            let my_gen = guard.flight_gen;
+            guard.in_flight = true;
+            drop(guard);
+            let inflight = InFlightGuard::new(
+                &self.python_version_memo,
+                &self.python_version_ready,
+                my_gen,
+            );
+            #[cfg(test)]
+            self.python_version_disk_reads
+                .fetch_add(1, Ordering::Relaxed);
+            match read_file_and_non_symlink_stat(pin_path.as_std_path()) {
+                Ok((bytes, stat_opt)) => {
+                    let bytes = Arc::new(bytes);
+                    let next_cached = stat_opt.as_ref().map(|st| CachedPythonVersion::Present {
+                        stat: st.clone(),
+                        bytes: Arc::clone(&bytes),
+                    });
+                    inflight.finish(Some(next_cached.clone()), next_cached);
+                    return Ok(LoadedPythonVersion::Present {
+                        bytes,
+                        stat: stat_opt,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    inflight.finish(
+                        Some(Some(CachedPythonVersion::Absent)),
+                        Some(CachedPythonVersion::Absent),
+                    );
+                    return Ok(LoadedPythonVersion::Absent);
+                }
+                Err(e) => {
+                    inflight.finish(Some(None), None);
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// Read and parse `<project_dir>/pyproject.toml` once per adapter while the
@@ -1401,11 +1682,22 @@ impl PytestAdapter {
 
     fn snapshot_project_uv_lock(&self) -> Option<LoadedUvLock> {
         let guard = self.uv_lock_memo.lock().ok()?;
-        let cached = guard.as_ref()?;
+        let cached = guard.cached.as_ref()?;
         Some(LoadedUvLock {
             bytes: Arc::clone(&cached.bytes),
             stat: Some(cached.stat.clone()),
         })
+    }
+
+    fn snapshot_project_python_version(&self) -> Option<LoadedPythonVersion> {
+        let guard = self.python_version_memo.lock().ok()?;
+        match guard.cached.as_ref()? {
+            CachedPythonVersion::Present { stat, bytes } => Some(LoadedPythonVersion::Present {
+                bytes: Arc::clone(bytes),
+                stat: Some(stat.clone()),
+            }),
+            CachedPythonVersion::Absent => Some(LoadedPythonVersion::Absent),
+        }
     }
 
     fn snapshot_project_pyproject(&self) -> Option<LoadedPyproject> {
@@ -1826,6 +2118,9 @@ impl PytestAdapter {
             let bg_uv_lock = deferred_probe_keys
                 .then(|| self.snapshot_project_uv_lock())
                 .flatten();
+            let bg_python_version = deferred_probe_keys
+                .then(|| self.snapshot_project_python_version())
+                .flatten();
             self.spawn_cache_write(move || {
                 let config_lookup =
                     |dir: &Utf8Path| lookup_config_dir_cached(&config_dir_cache, dir);
@@ -1856,6 +2151,7 @@ impl PytestAdapter {
                             uv_bin,
                             loaded_pyproject,
                             bg_uv_lock,
+                            bg_python_version,
                             Some(&config_lookup),
                             fast_uv_config_clean,
                         )
@@ -5353,6 +5649,7 @@ impl PytestAdapter {
         let uv_bin = self.resolve_native_uv(env)?;
         let loaded_pyproject = self.load_project_pyproject().ok()?;
         let loaded_uv_lock = self.load_project_uv_lock();
+        let loaded_python_version = self.load_project_python_version().ok();
         let lookup = |dir: &Utf8Path| self.lookup_config_dir(dir);
         compute_probe_cache_keys_with_git(
             &self.project_dir,
@@ -5363,6 +5660,7 @@ impl PytestAdapter {
             uv_bin,
             loaded_pyproject,
             loaded_uv_lock,
+            loaded_python_version,
             Some(&lookup),
             false,
         )
@@ -5562,7 +5860,18 @@ impl PytestAdapter {
         if !python_preference_matches_home(env, home, Some(&self.canon_cache)) {
             return None;
         }
-        if !python_version_pin_matches(&self.project_dir, py_ver_str, preloaded) {
+        let pin_ok = if let Some(p) = preloaded {
+            python_version_pin_matches_bytes(p.python_version_bytes.as_deref(), py_ver_str)
+        } else {
+            match self.load_project_python_version() {
+                Ok(LoadedPythonVersion::Present { bytes, .. }) => {
+                    python_version_pin_matches_bytes(Some(&bytes), py_ver_str)
+                }
+                Ok(LoadedPythonVersion::Absent) => true,
+                Err(_) => python_version_pin_matches(&self.project_dir, py_ver_str, None),
+            }
+        };
+        if !pin_ok {
             return None;
         }
 
@@ -6544,6 +6853,7 @@ fn compute_probe_cache_keys_with_git(
     uv_bin: NativeBinaryIdentity,
     loaded_pyproject: LoadedPyproject,
     preloaded_uv_lock: Option<LoadedUvLock>,
+    mut preloaded_python_version: Option<LoadedPythonVersion>,
     config_lookup: Option<ConfigDirLookup<'_>>,
     known_user_uv_config_absent: bool,
 ) -> Option<PytestProbeCacheKeys> {
@@ -6725,7 +7035,54 @@ fn compute_probe_cache_keys_with_git(
             let p = dir.join(name);
             let tag = format!("ancestor:{depth}:{name}");
             let is_direct_opt = name != "pytest.ini";
-            let read_opt = if let Some(pres) = dir_presence
+            let read_opt = if depth == 0
+                && name == ".python-version"
+                && let Some(loaded) = preloaded_python_version.take()
+            {
+                h.update(tag.as_bytes());
+                h.update(b"\0");
+                match loaded {
+                    LoadedPythonVersion::Present { bytes, stat } => {
+                        h.update(b"F");
+                        h.update((bytes.len() as u64).to_le_bytes());
+                        h.update(&*bytes);
+                        h.update(b"\0");
+                        let path_str = (stats_ok || (is_direct_opt && direct_venv_opt_ok))
+                            .then(|| p.to_string());
+                        if stats_ok {
+                            if let Some(ref st) = stat {
+                                input_stats
+                                    .push((path_str.clone().unwrap_or_default(), Some(st.clone())));
+                            } else {
+                                stats_ok = false;
+                            }
+                        }
+                        if is_direct_opt && direct_venv_opt_ok {
+                            if let Some(st) = stat {
+                                direct_venv_opt_paths
+                                    .push((path_str.unwrap_or_default(), Some(st)));
+                            } else {
+                                direct_venv_opt_ok = false;
+                            }
+                        }
+                        let raw = Arc::try_unwrap(bytes).unwrap_or_else(|arc| (*arc).clone());
+                        Some(raw)
+                    }
+                    LoadedPythonVersion::Absent => {
+                        h.update(b"A\0");
+                        if stats_ok || (is_direct_opt && direct_venv_opt_ok) {
+                            let path_str = p.to_string();
+                            if stats_ok {
+                                input_stats.push((path_str.clone(), None));
+                            }
+                            if is_direct_opt && direct_venv_opt_ok {
+                                direct_venv_opt_paths.push((path_str, None));
+                            }
+                        }
+                        None
+                    }
+                }
+            } else if let Some(pres) = dir_presence
                 && pres.get(name).is_none()
             {
                 h.update(tag.as_bytes());
@@ -8480,6 +8837,7 @@ fn read_dist_info_metadata(path: &Path) -> Option<(String, String)> {
 }
 
 const DIST_INFO_METADATA_PREFIX_BYTES: usize = 512;
+const DIST_INFO_METADATA_INLINE_MAX_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 enum MetaPrefixParse {
@@ -8837,6 +9195,27 @@ fn read_non_symlink_prefix_and_parse_metadata(
     }
     let st = stat_fingerprint_from_meta(&meta);
     let file_len = meta.len();
+
+    if file_len <= DIST_INFO_METADATA_INLINE_MAX_BYTES {
+        let full = {
+            #[cfg(unix)]
+            {
+                read_all_from_file(&mut file, file_len).map_err(|_| ())?
+            }
+            #[cfg(not(unix))]
+            {
+                let mut buf = Vec::with_capacity((file_len as usize).saturating_add(1));
+                file.read_to_end(&mut buf).map_err(|_| ())?;
+                buf
+            }
+        };
+        let MetaPrefixParse::Done(Some((pkg_name, pkg_ver))) =
+            parse_dist_info_metadata_prefix(&full, true)
+        else {
+            return Err(());
+        };
+        return Ok(Some((pkg_name, pkg_ver, MetaDigestSource::Bytes(full), st)));
+    }
 
     let mut prefix = [0u8; DIST_INFO_METADATA_PREFIX_BYTES];
     let mut filled = 0usize;
@@ -10193,7 +10572,8 @@ fn read_coalesced_file_spans(
             let (next_off, next_len, _) = pending[j];
             let next_end = next_off.checked_add(next_len as u64)?;
             let merged_end = group_end.max(next_end);
-            if next_off <= group_end.saturating_add(max_gap)
+            let page_adjacent = (next_off / 4096) <= (group_end.saturating_sub(1) / 4096) + 1;
+            if (next_off <= group_end.saturating_add(max_gap) || page_adjacent)
                 && merged_end.saturating_sub(group_start) <= max_group_len as u64
             {
                 group_end = merged_end;
@@ -10417,6 +10797,7 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
     #[allow(clippy::too_many_arguments)]
     fn read_coalesced_spans<const N: usize>(
         file: &std::fs::File,
+        edges: Option<&ElfFileEdges>,
         sec_offset: u64,
         sec_size: u64,
         reqs: [Option<(u64, usize)>; N],
@@ -10426,6 +10807,7 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
         scan_stats: &mut ElfSymScanStats,
         kind_bytes: Option<fn(&mut ElfSymScanStats) -> &mut u64>,
     ) -> [bool; N] {
+        let mut ok = [false; N];
         let mut order: [(u64, usize, usize); N] = [(0, 0, 0); N];
         let mut n_active = 0usize;
         for (idx, req) in reqs.iter().enumerate() {
@@ -10436,13 +10818,19 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
                     .checked_add(len as u64)
                     .is_some_and(|end| end <= sec_size)
             {
-                order[n_active] = (rel, len, idx);
-                n_active += 1;
+                if let Some(file_off) = sec_offset.checked_add(rel)
+                    && let Some(slice) = edges.and_then(|e| e.slice(file_off, len as u64))
+                {
+                    out[idx][..len].copy_from_slice(slice);
+                    ok[idx] = true;
+                } else {
+                    order[n_active] = (rel, len, idx);
+                    n_active += 1;
+                }
             }
         }
         order[..n_active].sort_unstable_by_key(|&(rel, _, _)| rel);
 
-        let mut ok = [false; N];
         let mut total_read = 0u64;
         let mut buf = [0u8; 8192];
         let max_buf = max_group_len.min(buf.len());
@@ -10454,7 +10842,11 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
             while j < n_active {
                 let (next_rel, next_len, _) = order[j];
                 let next_end = next_rel + next_len as u64;
-                if next_rel <= group_end.saturating_add(max_gap)
+                let page_adjacent = sec_offset
+                    .checked_add(next_rel)
+                    .zip(sec_offset.checked_add(group_end.saturating_sub(1)))
+                    .is_some_and(|(na, ge)| (na / 4096) <= (ge / 4096) + 1);
+                if (next_rel <= group_end.saturating_add(max_gap) || page_adjacent)
                     && next_end.max(group_end) - group_start <= max_buf as u64
                 {
                     group_end = group_end.max(next_end);
@@ -10491,6 +10883,7 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
         sh_gnuhash: Shdr64,
         hdr: &GnuHashHeader,
         cached_gnuhash: Option<&[u8]>,
+        cached_dynsym_tail: Option<(u64, &[u8])>,
         sh_dynsym: Shdr64,
         sh_dynstr: Shdr64,
         cached_dynstr: Option<&[u8]>,
@@ -10538,6 +10931,7 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
             let mut bbufs = [[0u8; 32]; N];
             let ok = read_coalesced_spans(
                 file,
+                edges,
                 sh_gnuhash.sh_offset,
                 sh_gnuhash.sh_size,
                 bucket_reqs,
@@ -10587,6 +10981,7 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
             }
             let ok = read_coalesced_spans(
                 file,
+                edges,
                 sh_gnuhash.sh_offset,
                 sh_gnuhash.sh_size,
                 chain_reqs,
@@ -10706,17 +11101,44 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
                 break;
             }
             let mut sym_bufs = [[0u8; 32]; N];
-            let sym_ok = read_coalesced_spans(
-                file,
-                sh_dynsym.sh_offset,
-                sh_dynsym.sh_size,
-                dynsym_reqs,
-                4096,
-                8192,
-                &mut sym_bufs,
-                scan_stats,
-                None,
-            );
+            let mut sym_ok = [false; N];
+            let mut pending_dynsym_reqs: [Option<(u64, usize)>; N] = [None; N];
+            let mut has_pending_dynsym = false;
+            for i in 0..N {
+                if let Some((rel, len)) = dynsym_reqs[i] {
+                    if let Some((tail_rel, tail_bytes)) = cached_dynsym_tail
+                        && let Some(local) = rel
+                            .checked_sub(tail_rel)
+                            .and_then(|d| usize::try_from(d).ok())
+                        && let Some(slice) = tail_bytes.get(local..local + len)
+                    {
+                        sym_bufs[i][..len].copy_from_slice(slice);
+                        sym_ok[i] = true;
+                    } else {
+                        pending_dynsym_reqs[i] = Some((rel, len));
+                        has_pending_dynsym = true;
+                    }
+                }
+            }
+            if has_pending_dynsym {
+                let fetched_ok = read_coalesced_spans(
+                    file,
+                    edges,
+                    sh_dynsym.sh_offset,
+                    sh_dynsym.sh_size,
+                    pending_dynsym_reqs,
+                    4096,
+                    8192,
+                    &mut sym_bufs,
+                    scan_stats,
+                    None,
+                );
+                for i in 0..N {
+                    if pending_dynsym_reqs[i].is_some() {
+                        sym_ok[i] = fetched_ok[i];
+                    }
+                }
+            }
             let mut dynstr_file_reqs: Vec<(u64, usize)> = Vec::with_capacity(N + 1);
             let mut dynstr_slot_for_sym: [Option<usize>; N] = [None; N];
             let mut extra_slot: Option<usize> = None;
@@ -11273,17 +11695,42 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
             return None;
         }
         if sh_gnuhash.sh_size <= SMALL_GNUHASH_READ {
-            let bytes = read_or_edge(
-                sh_gnuhash.sh_offset,
-                sh_gnuhash.sh_size,
-                SMALL_GNUHASH_READ,
+            // When `.dynsym` ends immediately at `.gnu.hash`, coalesce up to
+            // two 4 KiB pages of the `.dynsym` tail into the same `pread64` so
+            // high-bucket `.dynsym` entries (e.g. `Py_Version` and
+            // `PyInit__sqlite3` on CPython 3.14) are served from RAM with zero
+            // extra faulted pages.
+            const DYNSYM_TAIL_MAX_BYTES: u64 = 8 * 1024;
+            let (read_off, dynsym_tail_rel, dynsym_tail_len) =
+                if sh_dynsym.sh_offset.checked_add(sh_dynsym.sh_size) == Some(sh_gnuhash.sh_offset)
+                {
+                    let page_floor = (sh_gnuhash.sh_offset & !4095)
+                        .saturating_sub(4096)
+                        .max(sh_dynsym.sh_offset)
+                        .max(sh_gnuhash.sh_offset.saturating_sub(DYNSYM_TAIL_MAX_BYTES));
+                    let tail_len = sh_gnuhash.sh_offset - page_floor;
+                    (page_floor, page_floor - sh_dynsym.sh_offset, tail_len)
+                } else {
+                    (sh_gnuhash.sh_offset, 0, 0)
+                };
+            let total_len = dynsym_tail_len.checked_add(sh_gnuhash.sh_size)?;
+            let combined = read_or_edge(
+                read_off,
+                total_len,
+                SMALL_GNUHASH_READ + DYNSYM_TAIL_MAX_BYTES,
                 &mut scan_stats,
             )?
             .into_owned();
-            scan_stats.gnuhash_bytes_read += bytes.len() as u64;
-            let hdr_arr: [u8; 16] = bytes.get(0..16)?.try_into().ok()?;
+            let tail_len_usize = usize::try_from(dynsym_tail_len).ok()?;
+            let gh_slice = combined.get(tail_len_usize..)?;
+            scan_stats.gnuhash_bytes_read += gh_slice.len() as u64;
+            let hdr_arr: [u8; 16] = gh_slice.get(0..16)?.try_into().ok()?;
             let hdr = parse_gnu_hash_header(&hdr_arr, sh_gnuhash.sh_size)?;
-            Some((sh_gnuhash, hdr, Some(bytes)))
+            Some((
+                sh_gnuhash,
+                hdr,
+                Some((combined, dynsym_tail_rel, tail_len_usize)),
+            ))
         } else {
             let mut hdr_arr = [0u8; 16];
             read_exact_at_counted(file, &mut hdr_arr, sh_gnuhash.sh_offset, &mut scan_stats)?;
@@ -11292,15 +11739,22 @@ fn extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
             Some((sh_gnuhash, hdr, None))
         }
     });
-    if let Some((sh_gnuhash, hdr, cached_gnuhash)) = gnuhash_ready {
+    if let Some((sh_gnuhash, hdr, cached_gnuhash_and_tail)) = gnuhash_ready {
         let dynstr_ref = cached_dynstr.as_deref();
-        let gnuhash_ref = cached_gnuhash.as_deref();
+        let (gnuhash_ref, dynsym_tail_ref) = match cached_gnuhash_and_tail.as_ref() {
+            Some((buf, tail_rel, tail_len)) => {
+                let tail = (*tail_len > 0).then_some((*tail_rel, &buf[..*tail_len]));
+                (Some(&buf[*tail_len..]), tail)
+            }
+            None => (None, None),
+        };
         let ([sqlite_sym, ssl_sym, py_ver_sym], needed_out) = lookup_dynsym_gnu_hash_batch(
             file,
             edges,
             sh_gnuhash,
             &hdr,
             gnuhash_ref,
+            dynsym_tail_ref,
             sh_dynsym,
             sh_dynstr,
             dynstr_ref,
@@ -13668,10 +14122,10 @@ fn stat_non_symlink(path: &Path) -> Option<StatFingerprint> {
 /// `fstat`/`statx` syscall.
 #[cfg(unix)]
 fn read_all_from_file(f: &mut std::fs::File, len_hint: u64) -> std::io::Result<Vec<u8>> {
-    let init = usize::try_from(len_hint)
-        .unwrap_or(0)
-        .min(16 * 1024 * 1024)
-        .saturating_add(1);
+    let expected = usize::try_from(len_hint)
+        .ok()
+        .filter(|&n| n > 0 && n <= 16 * 1024 * 1024);
+    let init = expected.unwrap_or(0).saturating_add(1);
     let mut buf = vec![0u8; init];
     let mut filled = 0usize;
     loop {
@@ -13683,7 +14137,16 @@ fn read_all_from_file(f: &mut std::fs::File, len_hint: u64) -> std::io::Result<V
                 buf.truncate(filled);
                 return Ok(buf);
             }
-            Ok(n) => filled += n,
+            Ok(n) => {
+                // On a regular file, requesting `expected + 1` bytes and
+                // receiving exact `expected` bytes on the first read already
+                // proves EOF without an extra `read(..., 1) = 0` syscall.
+                if filled == 0 && expected == Some(n) {
+                    buf.truncate(n);
+                    return Ok(buf);
+                }
+                filled += n;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
@@ -20875,31 +21338,47 @@ dependencies = [
         let short_meta = "Metadata-Version: 2.1\nName: Short_Pkg\nVersion: 1.0.0\n";
         std::fs::write(d_short.join("METADATA"), short_meta).unwrap();
 
-        // 2. Large METADATA (> 4 KiB) with Name/Version in first 80 bytes
+        // 1b. Medium METADATA (512 B < len <= 16 KiB): coalesced inline single read
+        let d_inline = sp.join("inline_pkg-1.2.3.dist-info");
+        std::fs::create_dir_all(&d_inline).unwrap();
+        let mut inline_meta = String::from(
+            "Metadata-Version: 2.4\nName: Inline-Pkg\nVersion: 1.2.3\nSummary: ok\n\n",
+        );
+        inline_meta.push_str(&"inline readme body line\n".repeat(250));
+        assert!(inline_meta.len() > DIST_INFO_METADATA_PREFIX_BYTES);
+        assert!((inline_meta.len() as u64) <= DIST_INFO_METADATA_INLINE_MAX_BYTES);
+        std::fs::write(d_inline.join("METADATA"), &inline_meta).unwrap();
+
+        // 2. Large METADATA (> 16 KiB) with Name/Version in first 80 bytes (deferred digest)
         let d_large = sp.join("large_pkg-2.3.4.dist-info");
         std::fs::create_dir_all(&d_large).unwrap();
         let mut large_meta =
             String::from("Metadata-Version: 2.4\nName: Large-Pkg\nVersion: 2.3.4\nSummary: ok\n\n");
-        large_meta.push_str(&"long readme body line\n".repeat(300));
+        large_meta.push_str(&"long readme body line\n".repeat(900));
+        assert!((large_meta.len() as u64) > DIST_INFO_METADATA_INLINE_MAX_BYTES);
         std::fs::write(d_large.join("METADATA"), &large_meta).unwrap();
 
-        // 3. Straddling byte 512: Version header crosses the 512-byte boundary
+        // 3. Straddling byte 512 on a > 16 KiB file: Version header crosses the 512-byte boundary
         let d_straddle = sp.join("straddle_pkg-9.8.7.dist-info");
         std::fs::create_dir_all(&d_straddle).unwrap();
         let pad_len = DIST_INFO_METADATA_PREFIX_BYTES - 48;
         let straddle_meta = format!(
-            "Metadata-Version: 2.4\nSummary: {}\nName: Straddle.Pkg\nVersion: 9.8.7\n\nBody\n",
-            "x".repeat(pad_len)
+            "Metadata-Version: 2.4\nSummary: {}\nName: Straddle.Pkg\nVersion: 9.8.7\n\n{}\n",
+            "x".repeat(pad_len),
+            "straddle body line\n".repeat(900)
         );
+        assert!((straddle_meta.len() as u64) > DIST_INFO_METADATA_INLINE_MAX_BYTES);
         std::fs::write(d_straddle.join("METADATA"), &straddle_meta).unwrap();
 
-        // 4. Headers far beyond 512 B (forces full-file fallback on open handle)
+        // 4. Headers far beyond 512 B on a > 16 KiB file (forces full-file fallback on open handle)
         let d_deep = sp.join("deep_pkg-4.5.6.dist-info");
         std::fs::create_dir_all(&d_deep).unwrap();
         let deep_meta = format!(
-            "Metadata-Version: 2.4\nClassifier: {}\nName: Deep_Pkg\nVersion: 4.5.6\n\nBody\n",
-            "y".repeat(DIST_INFO_METADATA_PREFIX_BYTES + 200)
+            "Metadata-Version: 2.4\nClassifier: {}\nName: Deep_Pkg\nVersion: 4.5.6\n\n{}\n",
+            "y".repeat(DIST_INFO_METADATA_PREFIX_BYTES + 200),
+            "deep body line\n".repeat(1200)
         );
+        assert!((deep_meta.len() as u64) > DIST_INFO_METADATA_INLINE_MAX_BYTES);
         std::fs::write(d_deep.join("METADATA"), &deep_meta).unwrap();
 
         // 5. Body-only Name/Version after header separator must fail closed (`None`)
@@ -20915,6 +21394,26 @@ dependencies = [
         assert_eq!(
             scanned.installed.get("short-pkg").map(Vec::as_slice),
             Some(&["1.0.0".to_owned()][..])
+        );
+        assert_eq!(
+            scanned.installed.get("inline-pkg").map(Vec::as_slice),
+            Some(&["1.2.3".to_owned()][..])
+        );
+        let (_, _, inline_src, _) =
+            read_non_symlink_prefix_and_parse_metadata(d_inline.join("METADATA").as_std_path())
+                .unwrap()
+                .unwrap();
+        assert!(
+            matches!(inline_src, MetaDigestSource::Bytes(ref b) if b.len() == inline_meta.len()),
+            "<= 16 KiB METADATA must be coalesced inline into MetaDigestSource::Bytes"
+        );
+        let (_, _, large_src, _) =
+            read_non_symlink_prefix_and_parse_metadata(d_large.join("METADATA").as_std_path())
+                .unwrap()
+                .unwrap();
+        assert!(
+            matches!(large_src, MetaDigestSource::File { .. }),
+            "> 16 KiB METADATA with early headers must stay deferred in MetaDigestSource::File"
         );
         assert_eq!(
             scanned.installed.get("large-pkg").map(Vec::as_slice),
@@ -21234,5 +21733,446 @@ dependencies = [
 
         // Wrong version must fail closed even on large files.
         assert!(verify_linux_sysconfigdata_file_stat(&big, (3, 13, 0)).is_none());
+    }
+
+    #[test]
+    fn uv_lock_singleflight_reads_once_under_concurrent_threads_and_invalidates_on_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let lock_path = proj.join("uv.lock");
+        let v1 = b"version = 1\n# concurrent singleflight v1\n";
+        std::fs::write(&lock_path, v1).unwrap();
+
+        let adapter = Arc::new(PytestAdapter::new(&proj));
+        const N: usize = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(N));
+        let handles: Vec<_> = (0..N)
+            .map(|_| {
+                let a = Arc::clone(&adapter);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    a.load_project_uv_lock().expect("uv.lock must load")
+                })
+            })
+            .collect();
+        let results: Vec<LoadedUvLock> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            adapter.uv_lock_disk_reads.load(Ordering::Relaxed),
+            1,
+            "concurrent cold load_project_uv_lock calls must coalesce into 1 disk read"
+        );
+        for res in &results {
+            assert_eq!(res.bytes.as_slice(), v1);
+            assert!(
+                Arc::ptr_eq(&results[0].bytes, &res.bytes),
+                "all concurrent callers must share the singleflight Arc buffer"
+            );
+        }
+
+        // Editing uv.lock (size change guarantees stat change even within same tick)
+        // must invalidate fail-closed and trigger exactly one fresh read.
+        let v2 = b"version = 1\n# concurrent singleflight v2 with extra bytes\n";
+        std::fs::write(&lock_path, v2).unwrap();
+        let reloaded = adapter.load_project_uv_lock().expect("reloaded uv.lock");
+        assert_eq!(reloaded.bytes.as_slice(), v2);
+        assert_eq!(adapter.uv_lock_disk_reads.load(Ordering::Relaxed), 2);
+        assert!(!Arc::ptr_eq(&results[0].bytes, &reloaded.bytes));
+
+        // Deleting uv.lock must invalidate fail-closed and return None.
+        std::fs::remove_file(&lock_path).unwrap();
+        assert!(adapter.load_project_uv_lock().is_none());
+    }
+
+    #[test]
+    fn python_version_memo_singleflight_and_invalidation_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let pin_path = proj.join(".python-version");
+        let adapter = Arc::new(PytestAdapter::new(&proj));
+
+        // 1. Absent file is memoized and reused on repeated calls without re-reading.
+        assert!(matches!(
+            adapter.load_project_python_version().unwrap(),
+            LoadedPythonVersion::Absent
+        ));
+        assert_eq!(adapter.python_version_disk_reads.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            adapter.load_project_python_version().unwrap(),
+            LoadedPythonVersion::Absent
+        ));
+        assert_eq!(adapter.python_version_disk_reads.load(Ordering::Relaxed), 1);
+
+        // 2. Creating `.python-version` invalidates the Absent memo; once its
+        //    mtime is past the 20 ms racy-stat window, N concurrent threads
+        //    coalesce into strictly 1 disk read and share one Arc buffer.
+        std::fs::write(&pin_path, "3.14.4\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        const N: usize = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(N));
+        let handles: Vec<_> = (0..N)
+            .map(|_| {
+                let a = Arc::clone(&adapter);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    a.load_project_python_version().unwrap()
+                })
+            })
+            .collect();
+        let loaded: Vec<LoadedPythonVersion> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            adapter.python_version_disk_reads.load(Ordering::Relaxed),
+            2,
+            "creating .python-version under N concurrent threads must read disk once"
+        );
+        let first_arc = match &loaded[0] {
+            LoadedPythonVersion::Present { bytes, .. } => {
+                assert_eq!(bytes.as_slice(), b"3.14.4\n");
+                Arc::clone(bytes)
+            }
+            LoadedPythonVersion::Absent => panic!("expected Present"),
+        };
+        for item in &loaded {
+            match item {
+                LoadedPythonVersion::Present { bytes, .. } => {
+                    assert!(Arc::ptr_eq(&first_arc, bytes));
+                }
+                LoadedPythonVersion::Absent => panic!("expected Present"),
+            }
+        }
+
+        // 3. Same-tick, same-length edit (`3.14.4\n` -> `3.14.5\n`) must
+        //    invalidate fail-closed (racy mtime never serves stale memo).
+        std::fs::write(&pin_path, "3.14.5\n").unwrap();
+        match adapter.load_project_python_version().unwrap() {
+            LoadedPythonVersion::Present { bytes, .. } => {
+                assert_eq!(bytes.as_slice(), b"3.14.5\n");
+            }
+            LoadedPythonVersion::Absent => panic!("expected Present after edit"),
+        }
+        assert_eq!(adapter.python_version_disk_reads.load(Ordering::Relaxed), 3);
+
+        // 4. Deleting `.python-version` invalidates back to Absent.
+        std::fs::remove_file(&pin_path).unwrap();
+        assert!(matches!(
+            adapter.load_project_python_version().unwrap(),
+            LoadedPythonVersion::Absent
+        ));
+        assert_eq!(adapter.python_version_disk_reads.load(Ordering::Relaxed), 4);
+
+        // 5. Replacing with a symlink reads bytes for parity but refuses to
+        //    populate stat-backed memo (`stat: None`, snapshot == None).
+        #[cfg(unix)]
+        {
+            let target = proj.join("pin-target");
+            std::fs::write(&target, "3.14.4\n").unwrap();
+            std::os::unix::fs::symlink(&target, &pin_path).unwrap();
+            match adapter.load_project_python_version().unwrap() {
+                LoadedPythonVersion::Present { bytes, stat } => {
+                    assert_eq!(bytes.as_slice(), b"3.14.4\n");
+                    assert!(
+                        stat.is_none(),
+                        "symlinked .python-version must fail closed with stat == None"
+                    );
+                }
+                LoadedPythonVersion::Absent => panic!("expected symlinked Present with stat=None"),
+            }
+            assert!(adapter.snapshot_project_python_version().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_all_from_file_single_read_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, len) in [
+            ("empty", 0usize),
+            ("tiny", 7),
+            ("exact_page", 4096),
+            ("medium", 32 * 1024 + 13),
+        ] {
+            let p = dir.path().join(name);
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+                .collect();
+            std::fs::write(&p, &data).unwrap();
+            let mut f = std::fs::File::open(&p).unwrap();
+            let meta = f.metadata().unwrap();
+            let got = read_all_from_file(&mut f, meta.len()).unwrap();
+            assert_eq!(got, data, "mismatch for {name} ({len} B)");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn elf64_dynsym_tail_gnuhash_coalesce_parity() {
+        // Build an ELF64 where `.dynsym` (~12 KiB, 512 entries) ends
+        // immediately at `.gnu.hash` (<= 16 KiB) with `Py_Version` and
+        // `PyInit__sqlite3` in the trailing 8 KiB of `.dynsym` and
+        // `PyInit__ssl` earlier in `.dynsym`, verifying exact parity and
+        // that `.dynsym` tail entries require zero extra `pread64`s.
+        const TEXT_VA: u64 = 0x10_0000;
+        const RODATA_VA: u64 = 0x20_0000;
+        const SYM_OFF: u32 = 1;
+        const NBUCKETS: usize = 64;
+
+        let gnu_hash_fn = |name: &[u8]| -> u32 {
+            let mut h: u32 = 5381;
+            for &b in name {
+                h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+            }
+            h
+        };
+
+        let mut rodata = vec![0u8; 4096];
+        let pv_off = 64u64;
+        rodata[pv_off as usize..pv_off as usize + 4].copy_from_slice(&0x030e_04f0u32.to_le_bytes());
+        let sq_off = 128u64;
+        let sq_bytes = b"3.50.4\0";
+        rodata[sq_off as usize..sq_off as usize + sq_bytes.len()].copy_from_slice(sq_bytes);
+        let ssl_off = 256u64;
+        let ssl_bytes = b"OpenSSL 3.5.6 7 Apr 2026\0";
+        rodata[ssl_off as usize..ssl_off as usize + ssl_bytes.len()].copy_from_slice(ssl_bytes);
+
+        // `test %edi, %edi; jne +10; lea ssl_str(%rip), %rax; ret`
+        let fn_va = TEXT_VA + 64;
+        let mut text = vec![0x90u8; 1024];
+        let mut fc = Vec::new();
+        fc.extend_from_slice(&[0x85, 0xff, 0x75, 0x08]);
+        let lea_next_va = fn_va + fc.len() as u64 + 7;
+        let disp = ((RODATA_VA + ssl_off) as i64 - lea_next_va as i64) as i32;
+        fc.extend_from_slice(&[0x48, 0x8d, 0x05]);
+        fc.extend_from_slice(&disp.to_le_bytes());
+        fc.push(0xc3);
+        text[64..64 + fc.len()].copy_from_slice(&fc);
+
+        let mut dynstr = vec![0u8];
+        let push_cstr = |buf: &mut Vec<u8>, s: &[u8]| -> u32 {
+            let o = buf.len() as u32;
+            buf.extend_from_slice(s);
+            buf.push(0);
+            o
+        };
+        let libc_off = push_cstr(&mut dynstr, b"libc.so.6");
+        let ssl_init_off = push_cstr(&mut dynstr, b"PyInit__ssl");
+        let sq_init_off = push_cstr(&mut dynstr, b"PyInit__sqlite3");
+        let pv_name_off = push_cstr(&mut dynstr, b"Py_Version");
+        let pad_name_off = push_cstr(&mut dynstr, b"dummy_pad_sym");
+
+        // Place `PyInit__ssl` at low bucket, padding in middle, and
+        // `Py_Version` + `PyInit__sqlite3` in the trailing 8 KiB of `.dynsym`.
+        let mut dynsym = vec![0u8; 24]; // STN_UNDEF
+        let mut buckets = vec![0u32; NBUCKETS];
+        let mut chains: Vec<u32> = Vec::new();
+        let mut push_sym = |st_name: u32, info: u8, shndx: u16, val: u64, sz: u64| {
+            dynsym.extend_from_slice(&st_name.to_le_bytes());
+            dynsym.push(info);
+            dynsym.push(0);
+            dynsym.extend_from_slice(&shndx.to_le_bytes());
+            dynsym.extend_from_slice(&val.to_le_bytes());
+            dynsym.extend_from_slice(&sz.to_le_bytes());
+        };
+
+        type BucketSym = (u32, u32, u8, u16, u64, u64);
+        let mut by_bucket: BTreeMap<usize, Vec<BucketSym>> = BTreeMap::new();
+        // Ensure >= 500 symbols (~12 KiB `.dynsym`) so index 1 is outside the
+        // trailing 8 KiB while the highest buckets sit inside it.
+        for i in 0..500u32 {
+            let fake_h = i.wrapping_mul(2654435761);
+            let b = (fake_h as usize) % NBUCKETS;
+            by_bucket.entry(b).or_default().push((
+                fake_h,
+                pad_name_off,
+                (1 << 4) | 2,
+                1,
+                TEXT_VA,
+                4,
+            ));
+        }
+        for (nm, nm_off, info, shndx, val, sz) in [
+            (
+                &b"PyInit__ssl"[..],
+                ssl_init_off,
+                (1 << 4) | 2,
+                1u16,
+                TEXT_VA,
+                4u64,
+            ),
+            (
+                &b"PyInit__sqlite3"[..],
+                sq_init_off,
+                (1 << 4) | 2,
+                1,
+                TEXT_VA,
+                4,
+            ),
+            (
+                &b"Py_Version"[..],
+                pv_name_off,
+                (1 << 4) | 1,
+                2,
+                RODATA_VA + pv_off,
+                4,
+            ),
+        ] {
+            let h = gnu_hash_fn(nm);
+            by_bucket
+                .entry((h as usize) % NBUCKETS)
+                .or_default()
+                .push((h, nm_off, info, shndx, val, sz));
+        }
+        let mut cur_idx = SYM_OFF;
+        for (b, entries) in by_bucket {
+            buckets[b] = cur_idx;
+            let last = entries.len() - 1;
+            for (k, (h, nm_off, info, shndx, val, sz)) in entries.into_iter().enumerate() {
+                push_sym(nm_off, info, shndx, val, sz);
+                chains.push(if k == last { h | 1 } else { h & !1 });
+                cur_idx += 1;
+            }
+        }
+        let mut gnuhash = Vec::new();
+        gnuhash.extend_from_slice(&(NBUCKETS as u32).to_le_bytes());
+        gnuhash.extend_from_slice(&SYM_OFF.to_le_bytes());
+        gnuhash.extend_from_slice(&1u32.to_le_bytes()); // bloom_size
+        gnuhash.extend_from_slice(&6u32.to_le_bytes()); // bloom_shift
+        gnuhash.extend_from_slice(&u64::MAX.to_le_bytes());
+        for b in &buckets {
+            gnuhash.extend_from_slice(&b.to_le_bytes());
+        }
+        for c in &chains {
+            gnuhash.extend_from_slice(&c.to_le_bytes());
+        }
+        assert!(dynsym.len() > 8192);
+        assert!(gnuhash.len() <= 16 * 1024);
+
+        let mut dynamic = Vec::new();
+        dynamic.extend_from_slice(&1i64.to_le_bytes());
+        dynamic.extend_from_slice(&u64::from(libc_off).to_le_bytes());
+        dynamic.extend_from_slice(&0i64.to_le_bytes());
+        dynamic.extend_from_slice(&0u64.to_le_bytes());
+
+        let mut strtab = vec![0u8];
+        let sq_st = push_cstr(&mut strtab, b"sqlite3_version");
+        let ssl_st = push_cstr(&mut strtab, b"OpenSSL_version");
+        let mut symtab = vec![0u8; 24];
+        for (st_name, info, shndx, val, sz) in [
+            (
+                sq_st,
+                (1 << 4) | 1,
+                2u16,
+                RODATA_VA + sq_off,
+                sq_bytes.len() as u64,
+            ),
+            (ssl_st, (1 << 4) | 2, 1u16, fn_va, fc.len() as u64),
+        ] {
+            symtab.extend_from_slice(&st_name.to_le_bytes());
+            symtab.push(info);
+            symtab.push(0);
+            symtab.extend_from_slice(&shndx.to_le_bytes());
+            symtab.extend_from_slice(&val.to_le_bytes());
+            symtab.extend_from_slice(&sz.to_le_bytes());
+        }
+
+        let mut shstr = vec![0u8];
+        let n_text = push_cstr(&mut shstr, b".text");
+        let n_rodata = push_cstr(&mut shstr, b".rodata");
+        let n_dyn = push_cstr(&mut shstr, b".dynamic");
+        let n_dynstr = push_cstr(&mut shstr, b".dynstr");
+        let n_dynsym = push_cstr(&mut shstr, b".dynsym");
+        let n_gnuhash = push_cstr(&mut shstr, b".gnu.hash");
+        let n_symtab = push_cstr(&mut shstr, b".symtab");
+        let n_strtab = push_cstr(&mut shstr, b".strtab");
+        let n_shstr = push_cstr(&mut shstr, b".shstrtab");
+
+        let mut img = vec![0u8; 64];
+        let append = |buf: &mut Vec<u8>, bytes: &[u8]| -> (u64, u64) {
+            let o = buf.len() as u64;
+            buf.extend_from_slice(bytes);
+            (o, bytes.len() as u64)
+        };
+        let (dn_off, dn_sz) = append(&mut img, &dynamic);
+        // Pad past 4 KiB head edge so `.dynsym` + `.gnu.hash` sit in the file body
+        // with `.gnu.hash` immediately adjacent to `.dynsym`.
+        img.resize(8192, 0);
+        let (dy_off, dy_sz) = append(&mut img, &dynsym);
+        let (gh_off, gh_sz) = append(&mut img, &gnuhash);
+        assert_eq!(dy_off + dy_sz, gh_off);
+        img.resize(img.len().div_ceil(4096) * 4096, 0);
+        let (t_off, t_sz) = append(&mut img, &text);
+        let (r_off, r_sz) = append(&mut img, &rodata);
+        let (ds_off, ds_sz) = append(&mut img, &dynstr);
+        let (sy_off, sy_sz) = append(&mut img, &symtab);
+        let (st_off, st_sz) = append(&mut img, &strtab);
+        let (sh_off, sh_sz) = append(&mut img, &shstr);
+        while !img.len().is_multiple_of(8) {
+            img.push(0);
+        }
+        let e_shoff = img.len() as u64;
+        let push_shdr = |buf: &mut Vec<u8>,
+                         name: u32,
+                         ty: u32,
+                         flags: u64,
+                         addr: u64,
+                         off: u64,
+                         sz: u64,
+                         entsz: u64| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&flags.to_le_bytes());
+            buf.extend_from_slice(&addr.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&8u64.to_le_bytes());
+            buf.extend_from_slice(&entsz.to_le_bytes());
+        };
+        push_shdr(&mut img, 0, 0, 0, 0, 0, 0, 0);
+        push_shdr(&mut img, n_text, 1, 0x6, TEXT_VA, t_off, t_sz, 0);
+        push_shdr(&mut img, n_rodata, 1, 0x2, RODATA_VA, r_off, r_sz, 0);
+        push_shdr(&mut img, n_dyn, 6, 0x3, 0, dn_off, dn_sz, 16);
+        push_shdr(&mut img, n_dynstr, 3, 0x2, 0, ds_off, ds_sz, 0);
+        push_shdr(&mut img, n_dynsym, 11, 0x2, 0, dy_off, dy_sz, 24);
+        push_shdr(&mut img, n_gnuhash, 0x6fff_fff6, 0x2, 0, gh_off, gh_sz, 0);
+        push_shdr(&mut img, n_symtab, 2, 0, 0, sy_off, sy_sz, 24);
+        push_shdr(&mut img, n_strtab, 3, 0, 0, st_off, st_sz, 0);
+        push_shdr(&mut img, n_shstr, 3, 0, 0, sh_off, sh_sz, 0);
+
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2;
+        img[5] = 1;
+        img[6] = 1;
+        img[16..18].copy_from_slice(&3u16.to_le_bytes());
+        img[18..20].copy_from_slice(&62u16.to_le_bytes());
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+        img[52..54].copy_from_slice(&64u16.to_le_bytes());
+        img[58..60].copy_from_slice(&64u16.to_le_bytes());
+        img[60..62].copy_from_slice(&10u16.to_le_bytes());
+        img[62..64].copy_from_slice(&9u16.to_le_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("py_coalesce.elf");
+        std::fs::write(&p, &img).unwrap();
+        let (_, f, edges) = native_binary_identity_file_and_edges(&p, None).unwrap();
+        let (libs, stats) = extract_elf64_static_builtin_libs_from_file_with_edges_and_stats(
+            &f,
+            Some(&edges),
+            (3, 14, 4),
+        )
+        .expect("coalesced ELF must parse");
+        assert_eq!(libs, "sqlite=3.50.4;openssl=OpenSSL 3.5.6 7 Apr 2026");
+        let (libs_no_edges, _) =
+            extract_elf64_static_builtin_libs_from_file_with_stats(&f, (3, 14, 4))
+                .expect("edge-less ELF must match");
+        assert_eq!(libs, libs_no_edges);
+        assert!(
+            stats.pread_calls <= 6,
+            "coalesced dynsym-tail + gnuhash + edges must keep pread_calls <= 6 (got {})",
+            stats.pread_calls
+        );
     }
 }
