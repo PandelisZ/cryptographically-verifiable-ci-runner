@@ -1013,7 +1013,10 @@ fn build_env_keys_with_sysroot(
         .ok()?;
     }
     hash_required_bytes(&mut hasher, "root-cargo-lock", &ctx.lock_bytes);
-    let (cfg_bytes, _) = ctx.shared_ctx.cargo_configs(env).hash_material.as_ref()?;
+    let (cfg_bytes, _) = ctx
+        .shared_ctx
+        .cargo_configs(env)
+        .hash_material(ctx.shared_ctx.cargo_canon_if_resolved())?;
     hasher.update(cfg_bytes);
     // When cargo or rustc is a rustup proxy, `rustup_ctx` above has
     // already hashed every ancestor `rust-toolchain.toml` and `rust-toolchain`.
@@ -1027,7 +1030,7 @@ fn build_env_keys_with_sysroot(
 
     let mut vars = child_vars(env);
     vars.sort();
-    let repo_raw = &ctx.shared_ctx.repo_root;
+    let repo_raw = ctx.shared_ctx.repo_root();
 
     let mut xdg_free_hasher = hasher.clone();
 

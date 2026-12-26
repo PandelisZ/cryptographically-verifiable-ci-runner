@@ -183,10 +183,7 @@ pub(crate) fn try_load_direct_workspace(
         let target_dir = ctx.target_dir(env)?.to_owned();
 
         let root_manifest_path = root.join("Cargo.toml");
-        if !is_regular_file_no_symlink(root_manifest_path.as_std_path()) {
-            return None;
-        }
-        let root_text = std::fs::read_to_string(root_manifest_path.as_std_path()).ok()?;
+        let root_text = read_regular_file_no_symlink_to_string(root_manifest_path.as_std_path())?;
         let root_table: toml::Table = toml::from_str(&root_text).ok()?;
 
         if root_table.contains_key("cargo-features")
@@ -247,7 +244,6 @@ pub(crate) fn try_load_direct_workspace(
                 ws_deps,
                 &member_dir_set,
                 is_standalone,
-                true,
             )?;
             if !seen_ids.insert(pkg.id.clone()) {
                 return None;
@@ -276,6 +272,151 @@ pub(crate) fn try_load_direct_workspace(
     }
 }
 
+#[cfg(unix)]
+fn read_regular_file_no_symlink_to_string(p: &Path) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut stack_buf = [0u8; 8192];
+    let n = loop {
+        match file.read(&mut stack_buf) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    };
+    let bytes = if n < stack_buf.len() {
+        stack_buf[..n].to_vec()
+    } else {
+        let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&stack_buf[..n]);
+        file.read_to_end(&mut out).ok()?;
+        out
+    };
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(not(unix))]
+fn read_regular_file_no_symlink_to_string(p: &Path) -> Option<String> {
+    if !is_regular_file_no_symlink(p) {
+        return None;
+    }
+    std::fs::read_to_string(p).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Regular,
+    Dir,
+    OtherOrSymlink,
+    Unknown,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PkgDirEntries {
+    readme_md: Option<EntryKind>,
+    readme_txt: Option<EntryKind>,
+    readme: Option<EntryKind>,
+    src: Option<EntryKind>,
+    examples: Option<EntryKind>,
+    tests: Option<EntryKind>,
+    benches: Option<EntryKind>,
+    build_rs: Option<EntryKind>,
+}
+
+/// Open `pkg_dir` once with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (verifying
+/// that `pkg_dir` itself is a non-symlink directory) and scan its top-level
+/// entries via `SYS_getdents64` (zero `fcntl`s, zero heap allocations for
+/// irrelevant names) to eliminate per-crate `statx` ENOENT probes for
+/// `README*`, `examples`, `tests`, `benches`, `build.rs`, and `src`.
+#[cfg(target_os = "linux")]
+fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<PkgDirEntries> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let dir_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(pkg_dir)
+        .ok()?;
+    let fd = dir_file.as_raw_fd();
+    let mut entries = PkgDirEntries::default();
+    let mut buf = [0u8; 4096];
+    loop {
+        // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
+        // `buf` is a valid writable stack buffer of length `buf.len()`.
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        let nread = usize::try_from(n).ok()?;
+        let mut pos = 0usize;
+        while pos + 19 <= nread {
+            let reclen = usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
+            if reclen < 19 || pos + reclen > nread {
+                return None;
+            }
+            let d_type = buf[pos + 18];
+            let raw_name = &buf[pos + 19..pos + reclen];
+            let nul = raw_name.iter().position(|&b| b == 0)?;
+            let name = &raw_name[..nul];
+            let kind = match d_type {
+                libc::DT_REG => EntryKind::Regular,
+                libc::DT_DIR => EntryKind::Dir,
+                libc::DT_UNKNOWN => EntryKind::Unknown,
+                _ => EntryKind::OtherOrSymlink,
+            };
+            match name {
+                b"README.md" => entries.readme_md = Some(kind),
+                b"README.txt" => entries.readme_txt = Some(kind),
+                b"README" => entries.readme = Some(kind),
+                b"src" => entries.src = Some(kind),
+                b"examples" => entries.examples = Some(kind),
+                b"tests" => entries.tests = Some(kind),
+                b"benches" => entries.benches = Some(kind),
+                b"build.rs" => entries.build_rs = Some(kind),
+                _ => {}
+            }
+            pos += reclen;
+        }
+    }
+    Some(entries)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<PkgDirEntries> {
+    if !is_dir_no_symlink(pkg_dir) {
+        return None;
+    }
+    Some(PkgDirEntries {
+        readme_md: Some(EntryKind::Unknown),
+        readme_txt: Some(EntryKind::Unknown),
+        readme: Some(EntryKind::Unknown),
+        src: Some(EntryKind::Unknown),
+        examples: Some(EntryKind::Unknown),
+        tests: Some(EntryKind::Unknown),
+        benches: Some(EntryKind::Unknown),
+        build_rs: Some(EntryKind::Unknown),
+    })
+}
+
 fn is_regular_file_no_symlink(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
 }
@@ -300,6 +441,16 @@ fn no_symlinks_under(root: &Utf8Path, descendant: &Utf8Path) -> bool {
     true
 }
 
+/// Verify no intermediate path component strictly between `root` and
+/// `descendant` (excluding `descendant` itself) is a symlink.
+fn no_intermediate_symlinks_under(root: &Utf8Path, descendant: &Utf8Path) -> bool {
+    match descendant.parent() {
+        Some(parent) if parent != root => no_symlinks_under(root, parent),
+        Some(_) => true,
+        None => false,
+    }
+}
+
 fn is_safe_rel_pattern(pat: &str) -> bool {
     !pat.is_empty()
         && !pat.starts_with('/')
@@ -314,6 +465,7 @@ fn resolve_workspace_members(
 ) -> Option<Vec<Utf8PathBuf>> {
     let mut members: BTreeSet<Utf8PathBuf> = BTreeSet::new();
     let has_root_pkg = root_table.get("package").is_some_and(toml::Value::is_table);
+    let has_exclude = ws_tbl.contains_key("exclude");
     if has_root_pkg {
         members.insert(root.to_owned());
     }
@@ -379,10 +531,14 @@ fn resolve_workspace_members(
                 if !dir.starts_with(root) {
                     return None;
                 }
-                if dir != root && !no_symlinks_under(root, &dir) {
-                    return None;
-                }
-                if !is_regular_file_no_symlink(dir.join("Cargo.toml").as_std_path()) {
+                if has_exclude {
+                    if dir != root && !no_symlinks_under(root, &dir) {
+                        return None;
+                    }
+                    if !is_regular_file_no_symlink(dir.join("Cargo.toml").as_std_path()) {
+                        return None;
+                    }
+                } else if dir != root && !no_intermediate_symlinks_under(root, &dir) {
                     return None;
                 }
                 members.insert(dir);
@@ -429,8 +585,11 @@ fn parse_member_package(
     ws_deps: Option<&toml::Table>,
     member_dirs: &BTreeSet<Utf8PathBuf>,
     is_standalone: bool,
-    manifest_already_checked: bool,
 ) -> Option<(Package, Option<Vec<u8>>)> {
+    // Open `pkg_dir` once with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (proving
+    // `pkg_dir` is a non-symlink directory) and scan top-level entries for
+    // `README*`, `src`, `examples`, `tests`, `benches`, and `build.rs`.
+    let dir_entries = scan_pkg_dir_no_symlink(pkg_dir.as_std_path())?;
     let manifest_path = pkg_dir.join("Cargo.toml");
     let owned_table: toml::Table;
     let raw_bytes: Option<Vec<u8>>;
@@ -440,11 +599,7 @@ fn parse_member_package(
             t
         }
         None => {
-            if !manifest_already_checked && !is_regular_file_no_symlink(manifest_path.as_std_path())
-            {
-                return None;
-            }
-            let text = std::fs::read_to_string(manifest_path.as_std_path()).ok()?;
+            let text = read_regular_file_no_symlink_to_string(manifest_path.as_std_path())?;
             owned_table = toml::from_str(&text).ok()?;
             raw_bytes = Some(text.into_bytes());
             &owned_table
@@ -486,14 +641,14 @@ fn parse_member_package(
         Some(toml::Value::String(s)) => Some(s.clone()),
         Some(_) => return None,
     };
-    let readme = resolve_readme(pkg_dir, pkg.get("readme"))?;
+    let readme = resolve_readme(pkg_dir, pkg.get("readme"), &dir_entries)?;
 
     let id = package_id(pkg_dir, &name, &version)?;
 
     let dependencies =
         parse_all_dependencies(ws_root, pkg_dir, tbl, ws_deps, member_dirs, is_standalone)?;
     let features = parse_features(tbl, &dependencies)?;
-    let targets = discover_targets(pkg_dir, &name, pkg, tbl)?;
+    let targets = discover_targets(pkg_dir, &name, pkg, tbl, &dir_entries)?;
     if targets.is_empty() {
         return None;
     }
@@ -590,19 +745,36 @@ fn resolve_pkg_string_vec(
         .collect::<Option<Vec<_>>>()
 }
 
-fn resolve_readme(pkg_dir: &Utf8Path, val: Option<&toml::Value>) -> Option<Option<String>> {
+fn resolve_readme(
+    pkg_dir: &Utf8Path,
+    val: Option<&toml::Value>,
+    dir_entries: &PkgDirEntries,
+) -> Option<Option<String>> {
     match val {
         Some(toml::Value::Boolean(false)) => Some(None),
         Some(toml::Value::String(s)) => Some(Some(s.clone())),
         Some(_) => None,
         None => {
-            for candidate in ["README.md", "README.txt", "README"] {
-                let p = pkg_dir.join(candidate);
-                match std::fs::symlink_metadata(p.as_std_path()) {
-                    Ok(m) if m.file_type().is_file() => return Some(Some(candidate.to_owned())),
-                    Ok(_) => return None,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => return None,
+            for (candidate, hint) in [
+                ("README.md", dir_entries.readme_md),
+                ("README.txt", dir_entries.readme_txt),
+                ("README", dir_entries.readme),
+            ] {
+                match hint {
+                    None => continue,
+                    Some(EntryKind::Regular) => return Some(Some(candidate.to_owned())),
+                    Some(EntryKind::Dir | EntryKind::OtherOrSymlink) => return None,
+                    Some(EntryKind::Unknown) => {
+                        let p = pkg_dir.join(candidate);
+                        match std::fs::symlink_metadata(p.as_std_path()) {
+                            Ok(m) if m.file_type().is_file() => {
+                                return Some(Some(candidate.to_owned()));
+                            }
+                            Ok(_) => return None,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(_) => return None,
+                        }
+                    }
                 }
             }
             Some(None)
@@ -895,7 +1067,22 @@ fn resolve_dep_path(
     if !abs.starts_with(ws_root) || !member_dirs.contains(&abs) {
         return None;
     }
-    if !is_dir_no_symlink(abs.as_std_path()) {
+    // Every member in `member_dirs` is verified symlink-free under `ws_root`
+    // during `try_load_direct_workspace`. Only check on disk if `rel` bounces
+    // `normal/..` through an unverified intermediate component.
+    let mut seen_normal = false;
+    let mut has_bounce = false;
+    for comp in p.components() {
+        match comp {
+            camino::Utf8Component::Normal(_) => seen_normal = true,
+            camino::Utf8Component::ParentDir if seen_normal => {
+                has_bounce = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if has_bounce && !is_dir_no_symlink(abs.as_std_path()) {
         return None;
     }
     Some(abs.to_string())
@@ -956,6 +1143,7 @@ fn discover_targets(
     pkg_name: &str,
     pkg: &toml::Table,
     tbl: &toml::Table,
+    dir_entries: &PkgDirEntries,
 ) -> Option<Vec<Target>> {
     let mut targets = Vec::new();
     let autolib = opt_bool(pkg, "autolib", true)?;
@@ -974,7 +1162,7 @@ fn discover_targets(
             Some(v) => v.as_str()?,
             None => "src/lib.rs",
         };
-        let src = resolve_target_src(pkg_dir, rel_path)?;
+        let src = resolve_target_src_with_entries(pkg_dir, rel_path, Some(dir_entries))?;
         if !is_regular_file_no_symlink(src.as_std_path()) {
             return None;
         }
@@ -1008,25 +1196,38 @@ fn discover_targets(
             required_features,
         });
     } else if autolib {
-        let default_lib = pkg_dir.join("src/lib.rs");
-        match std::fs::symlink_metadata(default_lib.as_std_path()) {
-            Ok(m) if m.file_type().is_file() => {
-                targets.push(Target {
-                    name: pkg_name.replace('-', "_"),
-                    kind: vec!["lib".to_owned()],
-                    test: true,
-                    doctest: true,
-                    required_features: Vec::new(),
-                });
+        match dir_entries.src {
+            None => {}
+            Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => return None,
+            Some(EntryKind::Dir | EntryKind::Unknown) => {
+                let default_lib = pkg_dir.join("src/lib.rs");
+                match std::fs::symlink_metadata(default_lib.as_std_path()) {
+                    Ok(m) if m.file_type().is_file() => {
+                        targets.push(Target {
+                            name: pkg_name.replace('-', "_"),
+                            kind: vec!["lib".to_owned()],
+                            test: true,
+                            doctest: true,
+                            required_features: Vec::new(),
+                        });
+                    }
+                    Ok(_) => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
             }
-            Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
         }
     }
 
     // 2) Binary targets (`[[bin]]`, `src/main.rs`, `src/bin/*`).
-    discover_bin_targets(pkg_dir, pkg_name, tbl.get("bin"), autobins, &mut targets)?;
+    discover_bin_targets(
+        pkg_dir,
+        pkg_name,
+        tbl.get("bin"),
+        autobins,
+        dir_entries,
+        &mut targets,
+    )?;
 
     // 3) Example targets (`[[example]]`, `examples/*`).
     discover_dir_targets(
@@ -1036,6 +1237,7 @@ fn discover_targets(
         "examples",
         "example",
         false,
+        dir_entries.examples,
         &mut targets,
     )?;
 
@@ -1047,6 +1249,7 @@ fn discover_targets(
         "tests",
         "test",
         true,
+        dir_entries.tests,
         &mut targets,
     )?;
 
@@ -1058,6 +1261,7 @@ fn discover_targets(
         "benches",
         "bench",
         false,
+        dir_entries.benches,
         &mut targets,
     )?;
 
@@ -1065,7 +1269,7 @@ fn discover_targets(
     match pkg.get("build") {
         Some(toml::Value::Boolean(false)) => {}
         Some(toml::Value::String(rel)) => {
-            let src = resolve_target_src(pkg_dir, rel)?;
+            let src = resolve_target_src_with_entries(pkg_dir, rel, Some(dir_entries))?;
             if !is_regular_file_no_symlink(src.as_std_path()) {
                 return None;
             }
@@ -1078,23 +1282,36 @@ fn discover_targets(
                 required_features: Vec::new(),
             });
         }
-        None | Some(toml::Value::Boolean(true)) => {
-            let default_build = pkg_dir.join("build.rs");
-            match std::fs::symlink_metadata(default_build.as_std_path()) {
-                Ok(m) if m.file_type().is_file() => {
-                    targets.push(Target {
-                        name: "build-script-build".to_owned(),
-                        kind: vec!["custom-build".to_owned()],
-                        test: false,
-                        doctest: false,
-                        required_features: Vec::new(),
-                    });
-                }
-                Ok(_) => return None,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return None,
+        None | Some(toml::Value::Boolean(true)) => match dir_entries.build_rs {
+            None => {}
+            Some(EntryKind::Regular) => {
+                targets.push(Target {
+                    name: "build-script-build".to_owned(),
+                    kind: vec!["custom-build".to_owned()],
+                    test: false,
+                    doctest: false,
+                    required_features: Vec::new(),
+                });
             }
-        }
+            Some(EntryKind::Dir | EntryKind::OtherOrSymlink) => return None,
+            Some(EntryKind::Unknown) => {
+                let default_build = pkg_dir.join("build.rs");
+                match std::fs::symlink_metadata(default_build.as_std_path()) {
+                    Ok(m) if m.file_type().is_file() => {
+                        targets.push(Target {
+                            name: "build-script-build".to_owned(),
+                            kind: vec!["custom-build".to_owned()],
+                            test: false,
+                            doctest: false,
+                            required_features: Vec::new(),
+                        });
+                    }
+                    Ok(_) => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
+        },
         Some(_) => return None,
     }
 
@@ -1102,6 +1319,14 @@ fn discover_targets(
 }
 
 fn resolve_target_src(pkg_dir: &Utf8Path, rel: &str) -> Option<Utf8PathBuf> {
+    resolve_target_src_with_entries(pkg_dir, rel, None)
+}
+
+fn resolve_target_src_with_entries(
+    pkg_dir: &Utf8Path,
+    rel: &str,
+    dir_entries: Option<&PkgDirEntries>,
+) -> Option<Utf8PathBuf> {
     if !is_safe_rel_pattern(rel) {
         return None;
     }
@@ -1111,9 +1336,20 @@ fn resolve_target_src(pkg_dir: &Utf8Path, rel: &str) -> Option<Utf8PathBuf> {
     }
     if let Some(parent) = abs.parent()
         && parent != pkg_dir
-        && !no_symlinks_under(pkg_dir, parent)
     {
-        return None;
+        let verified_top_dir = dir_entries.is_some_and(|e| {
+            parent.parent() == Some(pkg_dir)
+                && match parent.file_name() {
+                    Some("src") => e.src == Some(EntryKind::Dir),
+                    Some("examples") => e.examples == Some(EntryKind::Dir),
+                    Some("tests") => e.tests == Some(EntryKind::Dir),
+                    Some("benches") => e.benches == Some(EntryKind::Dir),
+                    _ => false,
+                }
+        });
+        if !verified_top_dir && !no_symlinks_under(pkg_dir, parent) {
+            return None;
+        }
     }
     Some(abs)
 }
@@ -1123,6 +1359,7 @@ fn discover_bin_targets(
     pkg_name: &str,
     explicit: Option<&toml::Value>,
     autobins: bool,
+    dir_entries: &PkgDirEntries,
     out: &mut Vec<Target>,
 ) -> Option<()> {
     let mut claimed_paths: BTreeSet<Utf8PathBuf> = BTreeSet::new();
@@ -1137,7 +1374,7 @@ fn discover_bin_targets(
                 return None;
             }
             let src = if let Some(pv) = t.get("path") {
-                let p = resolve_target_src(pkg_dir, pv.as_str()?)?;
+                let p = resolve_target_src_with_entries(pkg_dir, pv.as_str()?, Some(dir_entries))?;
                 if !is_regular_file_no_symlink(p.as_std_path()) {
                     return None;
                 }
@@ -1164,6 +1401,12 @@ fn discover_bin_targets(
         return Some(());
     }
 
+    match dir_entries.src {
+        None => return Some(()),
+        Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => return None,
+        Some(EntryKind::Dir | EntryKind::Unknown) => {}
+    }
+
     let main_rs = pkg_dir.join("src/main.rs");
     match std::fs::symlink_metadata(main_rs.as_std_path()) {
         Ok(m) if m.file_type().is_file() => {
@@ -1184,7 +1427,7 @@ fn discover_bin_targets(
         Err(_) => return None,
     }
 
-    let auto = scan_auto_target_dir(pkg_dir, "src/bin", &claimed_paths, &claimed_names)?;
+    let auto = scan_auto_target_dir(pkg_dir, "src/bin", &claimed_paths, &claimed_names, false)?;
     for name in auto {
         out.push(Target {
             name,
@@ -1221,6 +1464,7 @@ fn infer_bin_path(pkg_dir: &Utf8Path, pkg_name: &str, bin_name: &str) -> Option<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_dir_targets(
     pkg_dir: &Utf8Path,
     explicit: Option<&toml::Value>,
@@ -1228,6 +1472,7 @@ fn discover_dir_targets(
     dir_rel: &str,
     kind_name: &str,
     default_test: bool,
+    dir_hint: Option<EntryKind>,
     out: &mut Vec<Target>,
 ) -> Option<()> {
     let mut claimed_paths: BTreeSet<Utf8PathBuf> = BTreeSet::new();
@@ -1272,7 +1517,20 @@ fn discover_dir_targets(
         return Some(());
     }
 
-    let auto = scan_auto_target_dir(pkg_dir, dir_rel, &claimed_paths, &claimed_names)?;
+    let dir_verified = match dir_hint {
+        None => return Some(()),
+        Some(EntryKind::Dir) => true,
+        Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => return None,
+        Some(EntryKind::Unknown) => false,
+    };
+
+    let auto = scan_auto_target_dir(
+        pkg_dir,
+        dir_rel,
+        &claimed_paths,
+        &claimed_names,
+        dir_verified,
+    )?;
     for name in auto {
         out.push(Target {
             name,
@@ -1311,16 +1569,19 @@ fn scan_auto_target_dir(
     dir_rel: &str,
     claimed_paths: &BTreeSet<Utf8PathBuf>,
     claimed_names: &BTreeSet<String>,
+    dir_verified: bool,
 ) -> Option<Vec<String>> {
     let dir = pkg_dir.join(dir_rel);
-    match std::fs::symlink_metadata(dir.as_std_path()) {
-        Ok(m) if m.file_type().is_dir() => {}
-        Ok(_) => return None,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(_) => return None,
-    }
-    if dir_rel.contains('/') && !no_symlinks_under(pkg_dir, &dir) {
-        return None;
+    if !dir_verified {
+        match std::fs::symlink_metadata(dir.as_std_path()) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(_) => return None,
+        }
+        if dir_rel.contains('/') && !no_symlinks_under(pkg_dir, &dir) {
+            return None;
+        }
     }
 
     let mut names: BTreeSet<String> = BTreeSet::new();
@@ -1722,5 +1983,35 @@ required-features = ["with_core"]
         .unwrap();
         let a_patch = CargoAdapter::new(&ws);
         assert!(try_load_direct_workspace(&a_patch, &env, &a_patch.shared_ctx(&env)).is_none());
+
+        // 8) Symlinked `Cargo.toml`, `src`, or `build.rs` inside a member fails closed.
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\"]\n",
+        )
+        .unwrap();
+        let ext_build = root.join("ext-build.rs");
+        std::fs::write(&ext_build, "fn main() {}\n").unwrap();
+        std::os::unix::fs::symlink(&ext_build, ws.join("a/build.rs")).unwrap();
+        let a_sym_build = CargoAdapter::new(&ws);
+        assert!(
+            try_load_direct_workspace(&a_sym_build, &env, &a_sym_build.shared_ctx(&env)).is_none(),
+            "symlinked build.rs must fail closed"
+        );
+        std::fs::remove_file(ws.join("a/build.rs")).unwrap();
+
+        let ext_toml = root.join("ext-Cargo.toml");
+        std::fs::write(
+            &ext_toml,
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::remove_file(ws.join("a/Cargo.toml")).unwrap();
+        std::os::unix::fs::symlink(&ext_toml, ws.join("a/Cargo.toml")).unwrap();
+        let a_sym_toml = CargoAdapter::new(&ws);
+        assert!(
+            try_load_direct_workspace(&a_sym_toml, &env, &a_sym_toml.shared_ctx(&env)).is_none(),
+            "symlinked member Cargo.toml must fail closed"
+        );
     }
 }

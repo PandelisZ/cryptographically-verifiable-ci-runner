@@ -1190,7 +1190,7 @@ impl ReceiptSharedGuard {
         RECEIPT_SHARED.with(|slot| {
             let borrow = slot.borrow();
             let (pdir, _, ctx) = borrow.as_ref()?;
-            (pdir == dir).then(|| ctx.repo_root.clone())
+            (pdir == dir).then(|| ctx.repo_root().to_owned())
         })
     }
 }
@@ -1770,7 +1770,7 @@ impl CargoAdapter {
             .shared_ctx
             .get_if_present(&SharedCtxKey::Env(EnvKey::from_child_env(env)))
         {
-            return ctx.rustc.clone();
+            return ctx.rustc().to_os_string();
         }
         if let Some(r) = Self::child_var(env, "RUSTC") {
             return r.into();
@@ -1882,7 +1882,7 @@ impl CargoAdapter {
             direct.sysroot.as_std_path(),
             &self.project_dir,
             &self.raw_project_dir,
-            &ctx.repo_root,
+            ctx.repo_root(),
         ) {
             return None;
         }
@@ -2259,7 +2259,7 @@ impl CargoAdapter {
             Some(d) => (&d.cargo_bin, &d.rustc_bin),
             None => {
                 self.warm(env);
-                (&self.cargo, &ctx.rustc)
+                (&self.cargo, ctx.rustc())
             }
         };
         let print_cfg = |flags: &[String]| -> Result<Vec<String>, AdapterError> {
@@ -2636,7 +2636,8 @@ impl CargoAdapter {
         self.lock_bytes
             .get_or_init(|| {
                 let p = self.project_dir.join("Cargo.lock");
-                let bytes = std::fs::read(&p).map_err(|e| format!("reading {p}: {e}"))?;
+                let bytes =
+                    read_file_fast(p.as_std_path()).map_err(|e| format!("reading {p}: {e}"))?;
                 Ok(Arc::new(bytes))
             })
             .clone()
@@ -3032,10 +3033,11 @@ impl CargoAdapter {
             what: "Cargo.lock".into(),
             detail: e,
         })?;
-        let repo_root = if self.project_dir.starts_with(&shared.repo_root) {
-            shared.repo_root.clone()
+        let shared_repo_root = shared.repo_root();
+        let repo_root = if self.project_dir.starts_with(shared_repo_root) {
+            shared_repo_root.to_owned()
         } else {
-            canonical(&shared.repo_root)
+            canonical(shared_repo_root)
         };
         let cfg_files = &shared.cargo_configs(env).files;
         let has_bdir = has_build_dir(env, cfg_files);
@@ -3084,7 +3086,7 @@ impl CargoAdapter {
         let cargo_exe = exec::cargo_exe_with_canon(
             &self.cargo,
             &probe.sysroot,
-            shared.cargo_canon.as_deref(),
+            shared.cargo_canon_if_resolved(),
             &raw,
         );
         let proxy_env = OnceLock::new();
@@ -4767,7 +4769,22 @@ impl CargoBinCache {
             None => (None, None),
         };
         let canonical = (!has_shims_component(&resolved))
-            .then(|| canonicalize_path_cached(&resolved).ok())
+            .then(|| {
+                // When `resolved` is a symlink to a sibling filename in the same
+                // directory (e.g. `cargo -> rustup`), resolve the target path
+                // directly to avoid a duplicate `readlink(resolved)` syscall.
+                if let Some(lt) = link_target.as_deref()
+                    && let Some(parent) = resolved.parent()
+                    && lt.components().count() == 1
+                    && matches!(
+                        lt.components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )
+                {
+                    return canonicalize_path_cached(&parent.join(lt)).ok();
+                }
+                canonicalize_path_cached(&resolved).ok()
+            })
             .flatten();
 
         Some(ResolvedCargoBin {
@@ -5209,7 +5226,143 @@ struct RustupFast {
     settings_bytes: Option<Vec<u8>>,
     settings: SettingsState,
     tc_dir: Option<PathBuf>,
-    installed_names: Vec<String>,
+    installed_names: OnceLock<Option<(bool, Vec<String>)>>,
+}
+
+impl RustupFast {
+    /// Lazily scan `$RUSTUP_HOME/toolchains` (only needed when `RustupCtx`
+    /// hashes the full toolchain directory or when `resolve_direct_toolchain`
+    /// must disambiguate a host triple without `default_host_triple` /
+    /// `default_toolchain`).
+    fn installed_toolchains(&self) -> Option<(bool, &[String])> {
+        let res = self.installed_names.get_or_init(|| {
+            let Some(tc_dir) = self.tc_dir.as_ref() else {
+                return Some((false, Vec::new()));
+            };
+            match std::fs::read_dir(tc_dir) {
+                Ok(rd) => {
+                    let mut names: Vec<String> = Vec::new();
+                    for ent in rd {
+                        let ent = ent.ok()?;
+                        if names.len() >= CARGO_MAX_RUSTUP_TOOLCHAINS {
+                            return None;
+                        }
+                        names.push(ent.file_name().to_str()?.to_owned());
+                    }
+                    names.sort();
+                    Some((true, names))
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Some((false, Vec::new()))
+                }
+                Err(_) => None,
+            }
+        });
+        res.as_ref()
+            .map(|(exists, names)| (*exists, names.as_slice()))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ParsedRustupSettingsRaw {
+    Malformed,
+    Parsed {
+        default_toolchain: Option<String>,
+        default_host_triple: Option<String>,
+        overrides: Vec<(String, String)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RustupSettingsCacheEntry {
+    stat: StatFingerprint,
+    bytes: Vec<u8>,
+    parsed: ParsedRustupSettingsRaw,
+}
+
+const MAX_RUSTUP_SETTINGS_CACHE_ENTRIES: usize = 64;
+
+fn rustup_settings_cache() -> &'static RwLock<HashMap<PathBuf, RustupSettingsCacheEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, RustupSettingsCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn parse_rustup_settings_raw(bytes: &[u8]) -> ParsedRustupSettingsRaw {
+    let Some(mut table) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Table>(s).ok())
+    else {
+        return ParsedRustupSettingsRaw::Malformed;
+    };
+    let default_toolchain = table
+        .get("default_toolchain")
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    let default_host_triple = table
+        .get("default_host_triple")
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    match table.remove("overrides") {
+        None => ParsedRustupSettingsRaw::Parsed {
+            default_toolchain,
+            default_host_triple,
+            overrides: Vec::new(),
+        },
+        Some(toml::Value::Table(ov_table)) => {
+            let mut overrides = Vec::with_capacity(ov_table.len());
+            for (k, v) in ov_table {
+                let Some(val) = v.as_str() else {
+                    return ParsedRustupSettingsRaw::Malformed;
+                };
+                if !Path::new(&k).is_absolute() {
+                    return ParsedRustupSettingsRaw::Malformed;
+                }
+                overrides.push((k, val.to_owned()));
+            }
+            ParsedRustupSettingsRaw::Parsed {
+                default_toolchain,
+                default_host_triple,
+                overrides,
+            }
+        }
+        Some(_) => ParsedRustupSettingsRaw::Malformed,
+    }
+}
+
+fn settings_state_for_project(
+    raw: &ParsedRustupSettingsRaw,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+) -> SettingsState {
+    match raw {
+        ParsedRustupSettingsRaw::Malformed => SettingsState::Malformed,
+        ParsedRustupSettingsRaw::Parsed {
+            default_toolchain,
+            default_host_triple,
+            overrides,
+        } => {
+            let mut matched: Vec<(String, String)> = Vec::new();
+            for (k, val) in overrides {
+                let ov_path = Path::new(k);
+                if path_starts_with_override(project_dir.as_std_path(), ov_path)
+                    || path_starts_with_override(raw_project_dir.as_std_path(), ov_path)
+                {
+                    matched.push((k.clone(), val.clone()));
+                }
+            }
+            matched.sort();
+            SettingsState::Parsed {
+                default_toolchain: default_toolchain.clone(),
+                default_host_triple: default_host_triple.clone(),
+                matched_overrides: matched,
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -5221,7 +5374,43 @@ struct RustupCtx {
 #[derive(Debug)]
 struct CargoConfigsCtx {
     files: Vec<config::ConfigFile>,
-    hash_material: Option<(Vec<u8>, bool)>,
+    hash_buf: Option<Vec<u8>>,
+    base_portable: bool,
+    ch_path: Option<PathBuf>,
+    project_dir: Utf8PathBuf,
+    raw_project_dir: Utf8PathBuf,
+    repo_root: Utf8PathBuf,
+    ch_inside: OnceLock<bool>,
+}
+
+impl CargoConfigsCtx {
+    fn hash_material(&self, known_canon_descendant: Option<&Path>) -> Option<(&[u8], bool)> {
+        let buf = self.hash_buf.as_deref()?;
+        if !self.base_portable {
+            return Some((buf, false));
+        }
+        let ch_inside = *self.ch_inside.get_or_init(|| {
+            let Some(ch_path) = self.ch_path.as_deref() else {
+                return false;
+            };
+            if known_canon_descendant.is_some_and(|c| is_clean_abs_prefix_of_canon(ch_path, c)) {
+                is_canon_inside_clone(
+                    ch_path,
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    &self.repo_root,
+                )
+            } else {
+                is_inside_clone(
+                    ch_path,
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    &self.repo_root,
+                )
+            }
+        });
+        Some((buf, !ch_inside))
+    }
 }
 
 #[derive(Debug)]
@@ -5263,8 +5452,10 @@ struct AncestorDotCargoScan {
     portable: bool,
     hash_ok: bool,
     files: Vec<AncestorDotCargoFile>,
+    absent_or_not_dir_parents: Vec<Utf8PathBuf>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CachedDotCargoStatus {
     Absent,
@@ -5281,6 +5472,7 @@ enum DotCargoDirProbe {
     Error,
 }
 
+#[cfg(test)]
 const MAX_DOT_CARGO_DIR_CACHE_ENTRIES: usize = 1024;
 
 #[cfg(test)]
@@ -5290,6 +5482,7 @@ static DOT_CARGO_CACHE_HITS: std::sync::atomic::AtomicUsize =
 static DOT_CARGO_CACHE_MISSES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DotCargoDirCacheEntry {
     stat: StatFingerprint,
@@ -5310,6 +5503,7 @@ static CARGO_HOME_CONFIG_CACHE_HITS: std::sync::atomic::AtomicUsize =
 static CARGO_HOME_CONFIG_CACHE_MISSES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CargoHomeAbsenceCacheEntry {
     stat: StatFingerprint,
@@ -5317,22 +5511,26 @@ struct CargoHomeAbsenceCacheEntry {
     nlink: u64,
 }
 
+#[cfg(test)]
 fn cargo_home_absence_cache() -> &'static RwLock<HashMap<PathBuf, CargoHomeAbsenceCacheEntry>> {
     static CACHE: OnceLock<RwLock<HashMap<PathBuf, CargoHomeAbsenceCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct DotCargoInFlightState {
     in_flight: Vec<Utf8PathBuf>,
     waiters: usize,
 }
 
+#[cfg(test)]
 struct DotCargoSingleFlight {
     state: Mutex<DotCargoInFlightState>,
     notify: Condvar,
 }
 
+#[cfg(test)]
 fn dot_cargo_single_flight() -> &'static DotCargoSingleFlight {
     static SF: OnceLock<DotCargoSingleFlight> = OnceLock::new();
     SF.get_or_init(|| DotCargoSingleFlight {
@@ -5341,11 +5539,13 @@ fn dot_cargo_single_flight() -> &'static DotCargoSingleFlight {
     })
 }
 
+#[cfg(test)]
 fn dot_cargo_dir_cache() -> &'static RwLock<HashMap<Utf8PathBuf, DotCargoDirCacheEntry>> {
     static CACHE: OnceLock<RwLock<HashMap<Utf8PathBuf, DotCargoDirCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+#[cfg(test)]
 fn check_dot_cargo_dir_cache(dir: &Utf8Path, now: Option<(i64, u32)>) -> Option<DotCargoDirProbe> {
     let cached = dot_cargo_dir_cache()
         .read()
@@ -5385,6 +5585,7 @@ fn check_dot_cargo_dir_cache(dir: &Utf8Path, now: Option<(i64, u32)>) -> Option<
 /// regular `Absent` (ENOENT), `Dir`, and `NotDir` results across adapters and
 /// `CargoConfigsCtx` calls (with single-flight coalescing across concurrent
 /// threads) while failing closed (never caching) on symlinks or I/O errors.
+#[cfg(test)]
 fn probe_dot_cargo_dir_at(dir: &Utf8Path, now: Option<(i64, u32)>) -> DotCargoDirProbe {
     if let Some(hit) = check_dot_cargo_dir_cache(dir, now) {
         return hit;
@@ -5501,6 +5702,7 @@ fn probe_dot_cargo_dir_at(dir: &Utf8Path, now: Option<(i64, u32)>) -> DotCargoDi
 ///   absence keyed on `$CARGO_HOME` and validated against `(stat, nlink)` on
 ///   every subsequent call so creating/modifying a config invalidates
 ///   immediately.
+#[cfg(test)]
 fn probe_cargo_home_configs_at(
     ch_dir: &Path,
     now: Option<(i64, u32)>,
@@ -5591,8 +5793,54 @@ fn probe_cargo_home_configs_at(
     entries
 }
 
-fn probe_dot_cargo_dir(dir: &Utf8Path) -> DotCargoDirProbe {
-    probe_dot_cargo_dir_at(dir, now_unix_timespec())
+/// Direct single-`statx` probe of `<dir>/.cargo` without paying an extra
+/// `statx(<dir>)` on cold single-project runs.
+fn probe_dot_cargo_dir_direct(dir: &Utf8Path) -> DotCargoDirProbe {
+    let dot_cargo = dir.join(".cargo");
+    match std::fs::symlink_metadata(dot_cargo.as_std_path()) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                match std::fs::metadata(dot_cargo.as_std_path()) {
+                    Ok(target_meta) if target_meta.is_dir() => DotCargoDirProbe::SymlinkDir,
+                    Ok(_) => DotCargoDirProbe::NotDir,
+                    Err(_) => DotCargoDirProbe::Error,
+                }
+            } else if meta.is_dir() {
+                DotCargoDirProbe::Dir
+            } else {
+                DotCargoDirProbe::NotDir
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DotCargoDirProbe::Absent,
+        Err(_) => DotCargoDirProbe::Error,
+    }
+}
+
+/// Lean `$CARGO_HOME/config{.toml}` probe used by [`CargoConfigsCtx`]:
+/// reuses `ancestor_scan`'s already-probed absent `<parent>/.cargo` results
+/// with 0 syscalls, and otherwise probes `config.toml` + `config` directly
+/// (2 `statx`, avoiding an extra 3rd `statx($CARGO_HOME)` and lock lookup on
+/// cold single-project runs).
+fn probe_cargo_home_configs_lean(
+    ch_dir: &Path,
+    ancestor_scan: Option<&AncestorDotCargoScan>,
+) -> Vec<(&'static str, PathBuf, std::io::Result<std::fs::Metadata>)> {
+    if ch_dir.file_name().and_then(OsStr::to_str) == Some(".cargo")
+        && let Some(parent) = ch_dir.parent().and_then(Utf8Path::from_path)
+        && ancestor_scan
+            .is_some_and(|scan| scan.absent_or_not_dir_parents.iter().any(|p| p == parent))
+    {
+        return Vec::new();
+    }
+
+    ["config.toml", "config"]
+        .into_iter()
+        .map(|n| {
+            let p = ch_dir.join(n);
+            let meta = std::fs::symlink_metadata(&p);
+            (n, p, meta)
+        })
+        .collect()
 }
 
 impl AncestorDotCargoScan {
@@ -5600,11 +5848,14 @@ impl AncestorDotCargoScan {
         let mut portable = true;
         let mut hash_ok = true;
         let mut files = Vec::new();
-        let now = now_unix_timespec();
+        let mut absent_or_not_dir_parents = Vec::new();
 
         for (depth, d) in project_dir.ancestors().enumerate() {
-            match probe_dot_cargo_dir_at(d, now) {
-                DotCargoDirProbe::Absent | DotCargoDirProbe::NotDir => continue,
+            match probe_dot_cargo_dir_direct(d) {
+                DotCargoDirProbe::Absent | DotCargoDirProbe::NotDir => {
+                    absent_or_not_dir_parents.push(d.to_owned());
+                    continue;
+                }
                 DotCargoDirProbe::Error => {
                     hash_ok = false;
                     continue;
@@ -5635,7 +5886,7 @@ impl AncestorDotCargoScan {
                 } else {
                     meta.is_file()
                 };
-                let bytes_res = std::fs::read(p.as_std_path()).map_err(|e| e.to_string());
+                let bytes_res = read_file_fast(p.as_std_path()).map_err(|e| e.to_string());
                 let parsed_table = match &bytes_res {
                     Ok(bytes) => std::str::from_utf8(bytes)
                         .map_err(|e| e.to_string())
@@ -5661,6 +5912,7 @@ impl AncestorDotCargoScan {
             portable,
             hash_ok,
             files,
+            absent_or_not_dir_parents,
         }
     }
 }
@@ -5787,16 +6039,22 @@ impl AncestorProbeCache {
 type CacheRootEntries = (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>);
 
 #[derive(Debug)]
-struct SharedEnvCtx {
-    project_dir: Utf8PathBuf,
-    raw_project_dir: Utf8PathBuf,
-    repo_root: Utf8PathBuf,
-    ancestors: Arc<AncestorProbeCache>,
+struct SharedBinInfo {
     cargo_path: Option<PathBuf>,
     cargo_canon: Option<PathBuf>,
     rustc: OsString,
     rustc_path: Option<PathBuf>,
     rustc_canon: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct SharedEnvCtx {
+    project_dir: Utf8PathBuf,
+    raw_project_dir: Utf8PathBuf,
+    ancestors: Arc<AncestorProbeCache>,
+    cargo: OsString,
+    env: ChildEnv,
+    bin_info: OnceLock<SharedBinInfo>,
     cargo_id: OnceLock<Option<NativeBinaryIdentity>>,
     rustc_id: OnceLock<Option<NativeBinaryIdentity>>,
     rustup_fast: OnceLock<Option<RustupFast>>,
@@ -5817,10 +6075,10 @@ struct SharedEnvCtx {
 }
 
 impl SharedEnvCtx {
-    /// Stat/canonicalize-only environment context so `load_workspace` and
-    /// `run_probe` can spawn direct-toolchain children at `t=0` without
-    /// blocking on 8 KiB edge-SHA256 reads (`native_binary_identity_at`) of
-    /// the `rustup` binary.
+    /// Zero-syscall lazy environment context so `load_workspace` and
+    /// `run_probe` start in full parallel at `t=0`: workspace loading only
+    /// triggers ancestor/config probes, while toolchain probing resolves
+    /// `cargo`/`rustc` binaries and rustup metadata independently.
     #[cfg(test)]
     fn compute(
         project_dir: &Utf8Path,
@@ -5839,123 +6097,13 @@ impl SharedEnvCtx {
         env: &ChildEnv,
         ancestors: Arc<AncestorProbeCache>,
     ) -> Self {
-        let repo_root = ancestors.repo_root().to_owned();
-        let path_env = CargoAdapter::child_var(env, "PATH");
-        let cargo_str = Utf8PathBuf::from(cargo.to_string_lossy().into_owned());
-        let cargo_cached = if cargo_str.components().count() > 1 {
-            Path::new(cargo)
-                .is_absolute()
-                .then(|| cargo_bin_cache().resolve_with_path(cargo, None, false))
-                .flatten()
-        } else {
-            cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), false)
-        };
-        let (cargo_path_for_sibling, cargo_exec_checked) =
-            if let Some(entry) = cargo_cached.as_ref() {
-                let exec_ok = entry.resolved.is_absolute() && entry.is_executable;
-                (
-                    Utf8PathBuf::from_path_buf(entry.resolved.clone()).ok(),
-                    exec_ok,
-                )
-            } else if cargo_str.components().count() > 1 {
-                (Some(cargo_str), false)
-            } else {
-                (None, false)
-            };
-        let mut rustc_canon_from_cache: Option<Option<PathBuf>> = None;
-        let (rustc, rustc_path): (OsString, Option<PathBuf>) = if let Some(r) =
-            CargoAdapter::child_var(env, "RUSTC")
-        {
-            let r_os: OsString = r.into();
-            let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
-            let rp = entry.as_ref().map(|e| e.resolved.clone());
-            rustc_canon_from_cache = entry.map(|e| e.canonical);
-            (r_os, rp)
-        } else if let Some(c) = cargo_path_for_sibling.as_ref() {
-            let r = c.with_file_name(if c.extension() == Some("exe") {
-                "rustc.exe"
-            } else {
-                "rustc"
-            });
-            if let Ok(meta) = std::fs::metadata(r.as_std_path())
-                && meta.is_file()
-            {
-                let r_os = OsString::from(r.as_str());
-                let rp = if r.as_std_path().is_absolute() && is_executable_meta(&meta) {
-                    Some(r.into_std_path_buf())
-                } else {
-                    resolve_executable_path(&r_os, env)
-                };
-                (r_os, rp)
-            } else {
-                let r_os: OsString = "rustc".into();
-                let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
-                let rp = entry.as_ref().map(|e| e.resolved.clone());
-                rustc_canon_from_cache = entry.map(|e| e.canonical);
-                (r_os, rp)
-            }
-        } else {
-            let r_os: OsString = "rustc".into();
-            let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
-            let rp = entry.as_ref().map(|e| e.resolved.clone());
-            rustc_canon_from_cache = entry.map(|e| e.canonical);
-            (r_os, rp)
-        };
-
-        let (cargo_path, cargo_canon, cargo_link_target) =
-            if cargo_exec_checked && let Some(entry) = cargo_cached {
-                (Some(entry.resolved), entry.canonical, entry.link_target)
-            } else if let Some(cp) = cargo_path_for_sibling.as_ref()
-                && cp.as_std_path().is_absolute()
-                && is_executable_file(cp.as_std_path())
-            {
-                let p = cp.as_std_path().to_path_buf();
-                let canon = (!has_shims_component(&p))
-                    .then(|| canonicalize_path_cached(&p).ok())
-                    .flatten();
-                let link = std::fs::read_link(&p).ok();
-                (Some(p), canon, link)
-            } else if let Some(entry) =
-                cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), true)
-            {
-                (Some(entry.resolved), entry.canonical, entry.link_target)
-            } else {
-                (None, None, None)
-            };
-        let rustc_canon = if let Some(cached_canon) = rustc_canon_from_cache {
-            cached_canon
-        } else {
-            rustc_path.as_deref().and_then(|p| {
-                if has_shims_component(p) {
-                    return None;
-                }
-                // Sibling rustup proxies (`cargo` and `rustc` in the same dir
-                // pointing to the exact same symlink target, e.g. `"rustup"`)
-                // share the same canonical target without re-walking parent dirs.
-                if let (Some(cp), Some(cc), Some(cl)) = (
-                    cargo_path.as_deref(),
-                    cargo_canon.as_ref(),
-                    cargo_link_target.as_ref(),
-                ) && cp.parent() == p.parent()
-                    && let Ok(rl) = std::fs::read_link(p)
-                    && cl == &rl
-                {
-                    return Some(cc.clone());
-                }
-                canonicalize_path_cached(p).ok()
-            })
-        };
-
         Self {
             project_dir: project_dir.to_owned(),
             raw_project_dir: raw_project_dir.to_owned(),
-            repo_root,
             ancestors,
-            cargo_path,
-            cargo_canon,
-            rustc,
-            rustc_path,
-            rustc_canon,
+            cargo: cargo.to_os_string(),
+            env: env.clone(),
+            bin_info: OnceLock::new(),
             cargo_id: OnceLock::new(),
             rustc_id: OnceLock::new(),
             rustup_fast: OnceLock::new(),
@@ -5971,6 +6119,139 @@ impl SharedEnvCtx {
             missing_cache_buckets: Mutex::new(Vec::new()),
             resolved_target_dir: OnceLock::new(),
         }
+    }
+
+    fn repo_root(&self) -> &Utf8Path {
+        self.ancestors.repo_root()
+    }
+
+    fn bin_info(&self) -> &SharedBinInfo {
+        self.bin_info.get_or_init(|| {
+            let cargo = self.cargo.as_os_str();
+            let env = &self.env;
+            let path_env = CargoAdapter::child_var(env, "PATH");
+            let cargo_str = Utf8PathBuf::from(cargo.to_string_lossy().into_owned());
+            let cargo_cached = if cargo_str.components().count() > 1 {
+                Path::new(cargo)
+                    .is_absolute()
+                    .then(|| cargo_bin_cache().resolve_with_path(cargo, None, false))
+                    .flatten()
+            } else {
+                cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), false)
+            };
+            let (cargo_path_for_sibling, cargo_exec_checked) =
+                if let Some(entry) = cargo_cached.as_ref() {
+                    let exec_ok = entry.resolved.is_absolute() && entry.is_executable;
+                    (
+                        Utf8PathBuf::from_path_buf(entry.resolved.clone()).ok(),
+                        exec_ok,
+                    )
+                } else if cargo_str.components().count() > 1 {
+                    (Some(cargo_str), false)
+                } else {
+                    (None, false)
+                };
+            let mut rustc_canon_from_cache: Option<Option<PathBuf>> = None;
+            let (rustc, rustc_path): (OsString, Option<PathBuf>) = if let Some(r) =
+                CargoAdapter::child_var(env, "RUSTC")
+            {
+                let r_os: OsString = r.into();
+                let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
+                let rp = entry.as_ref().map(|e| e.resolved.clone());
+                rustc_canon_from_cache = entry.map(|e| e.canonical);
+                (r_os, rp)
+            } else if let Some(c) = cargo_path_for_sibling.as_ref() {
+                let r = c.with_file_name(if c.extension() == Some("exe") {
+                    "rustc.exe"
+                } else {
+                    "rustc"
+                });
+                if let Ok(meta) = std::fs::metadata(r.as_std_path())
+                    && meta.is_file()
+                {
+                    let r_os = OsString::from(r.as_str());
+                    let rp = if r.as_std_path().is_absolute() && is_executable_meta(&meta) {
+                        Some(r.into_std_path_buf())
+                    } else {
+                        resolve_executable_path(&r_os, env)
+                    };
+                    (r_os, rp)
+                } else {
+                    let r_os: OsString = "rustc".into();
+                    let entry =
+                        cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
+                    let rp = entry.as_ref().map(|e| e.resolved.clone());
+                    rustc_canon_from_cache = entry.map(|e| e.canonical);
+                    (r_os, rp)
+                }
+            } else {
+                let r_os: OsString = "rustc".into();
+                let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
+                let rp = entry.as_ref().map(|e| e.resolved.clone());
+                rustc_canon_from_cache = entry.map(|e| e.canonical);
+                (r_os, rp)
+            };
+
+            let (cargo_path, cargo_canon, cargo_link_target) =
+                if cargo_exec_checked && let Some(entry) = cargo_cached {
+                    (Some(entry.resolved), entry.canonical, entry.link_target)
+                } else if let Some(cp) = cargo_path_for_sibling.as_ref()
+                    && cp.as_std_path().is_absolute()
+                    && is_executable_file(cp.as_std_path())
+                {
+                    let p = cp.as_std_path().to_path_buf();
+                    let canon = (!has_shims_component(&p))
+                        .then(|| canonicalize_path_cached(&p).ok())
+                        .flatten();
+                    let link = std::fs::read_link(&p).ok();
+                    (Some(p), canon, link)
+                } else if let Some(entry) =
+                    cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), true)
+                {
+                    (Some(entry.resolved), entry.canonical, entry.link_target)
+                } else {
+                    (None, None, None)
+                };
+            let rustc_canon = if let Some(cached_canon) = rustc_canon_from_cache {
+                cached_canon
+            } else {
+                rustc_path.as_deref().and_then(|p| {
+                    if has_shims_component(p) {
+                        return None;
+                    }
+                    // Sibling rustup proxies (`cargo` and `rustc` in the same dir
+                    // pointing to the exact same symlink target, e.g. `"rustup"`)
+                    // share the same canonical target without re-walking parent dirs.
+                    if let (Some(cp), Some(cc), Some(cl)) = (
+                        cargo_path.as_deref(),
+                        cargo_canon.as_ref(),
+                        cargo_link_target.as_ref(),
+                    ) && cp.parent() == p.parent()
+                        && let Ok(rl) = std::fs::read_link(p)
+                        && cl == &rl
+                    {
+                        return Some(cc.clone());
+                    }
+                    canonicalize_path_cached(p).ok()
+                })
+            };
+
+            SharedBinInfo {
+                cargo_path,
+                cargo_canon,
+                rustc,
+                rustc_path,
+                rustc_canon,
+            }
+        })
+    }
+
+    fn rustc(&self) -> &OsStr {
+        self.bin_info().rustc.as_os_str()
+    }
+
+    fn cargo_canon_if_resolved(&self) -> Option<&Path> {
+        self.bin_info.get().and_then(|b| b.cargo_canon.as_deref())
     }
 
     pub(super) fn target_dir(&self, env: &ChildEnv) -> Option<&Utf8Path> {
@@ -6040,7 +6321,7 @@ impl SharedEnvCtx {
                         &canon,
                         &self.project_dir,
                         &self.raw_project_dir,
-                        &self.repo_root,
+                        self.repo_root(),
                     ) {
                         return None;
                     }
@@ -6048,6 +6329,69 @@ impl SharedEnvCtx {
                 Some(dir)
             })
             .collect()
+    }
+
+    /// Check a single cache `root`/`bucket` directory, memoizing `ENOENT`
+    /// roots & bucket dirs across read/write checks on the same `SharedEnvCtx`.
+    fn cache_dir_existing_for_root(&self, root: &Utf8Path, bucket: &str) -> Option<Utf8PathBuf> {
+        if lock(&self.cache_root_exists)
+            .iter()
+            .any(|(r, exists)| r == root && !*exists)
+        {
+            return None;
+        }
+        let dir = root.join(bucket);
+        if lock(&self.missing_cache_buckets).iter().any(|d| d == &dir) {
+            return None;
+        }
+        let lmeta = match std::fs::symlink_metadata(dir.as_std_path()) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let root_known = lock(&self.cache_root_exists)
+                    .iter()
+                    .find(|(r, _)| r == root)
+                    .map(|(_, exists)| *exists);
+                let exists = match root_known {
+                    Some(b) => b,
+                    None => {
+                        let b = !matches!(
+                            std::fs::symlink_metadata(root.as_std_path()),
+                            Err(re) if re.kind() == std::io::ErrorKind::NotFound
+                        );
+                        let mut root_state = lock(&self.cache_root_exists);
+                        if !root_state.iter().any(|(r, _)| r == root) {
+                            root_state.push((root.to_owned(), b));
+                        }
+                        b
+                    }
+                };
+                if exists {
+                    let mut missing = lock(&self.missing_cache_buckets);
+                    if !missing.iter().any(|d| d == &dir) {
+                        missing.push(dir);
+                    }
+                }
+                return None;
+            }
+            Err(_) => return None,
+        };
+        if lmeta.file_type().is_symlink() {
+            let canon = canonicalize_path_cached(dir.as_std_path()).ok()?;
+            if is_canon_inside_clone(
+                &canon,
+                &self.project_dir,
+                &self.raw_project_dir,
+                self.repo_root(),
+            ) || !std::fs::metadata(&canon).is_ok_and(|m| m.is_dir())
+            {
+                return None;
+            }
+            Some(dir)
+        } else if lmeta.is_dir() {
+            Some(dir)
+        } else {
+            None
+        }
     }
 
     /// Return only the safe cache directories for `bucket` that already exist
@@ -6061,66 +6405,7 @@ impl SharedEnvCtx {
     ) -> Vec<Utf8PathBuf> {
         self.cache_roots_for(env, portable)
             .iter()
-            .filter_map(|root| {
-                if lock(&self.cache_root_exists)
-                    .iter()
-                    .any(|(r, exists)| r == root && !*exists)
-                {
-                    return None;
-                }
-                let dir = root.join(bucket);
-                if lock(&self.missing_cache_buckets).iter().any(|d| d == &dir) {
-                    return None;
-                }
-                let lmeta = match std::fs::symlink_metadata(dir.as_std_path()) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        let root_known = lock(&self.cache_root_exists)
-                            .iter()
-                            .find(|(r, _)| r == root)
-                            .map(|(_, exists)| *exists);
-                        let exists = match root_known {
-                            Some(b) => b,
-                            None => {
-                                let b = !matches!(
-                                    std::fs::symlink_metadata(root.as_std_path()),
-                                    Err(re) if re.kind() == std::io::ErrorKind::NotFound
-                                );
-                                let mut root_state = lock(&self.cache_root_exists);
-                                if !root_state.iter().any(|(r, _)| r == root) {
-                                    root_state.push((root.clone(), b));
-                                }
-                                b
-                            }
-                        };
-                        if exists {
-                            let mut missing = lock(&self.missing_cache_buckets);
-                            if !missing.iter().any(|d| d == &dir) {
-                                missing.push(dir);
-                            }
-                        }
-                        return None;
-                    }
-                    Err(_) => return None,
-                };
-                if lmeta.file_type().is_symlink() {
-                    let canon = canonicalize_path_cached(dir.as_std_path()).ok()?;
-                    if is_canon_inside_clone(
-                        &canon,
-                        &self.project_dir,
-                        &self.raw_project_dir,
-                        &self.repo_root,
-                    ) || !std::fs::metadata(&canon).is_ok_and(|m| m.is_dir())
-                    {
-                        return None;
-                    }
-                    Some(dir)
-                } else if lmeta.is_dir() {
-                    Some(dir)
-                } else {
-                    None
-                }
-            })
+            .filter_map(|root| self.cache_dir_existing_for_root(root, bucket))
             .collect()
     }
 
@@ -6152,8 +6437,9 @@ impl SharedEnvCtx {
     fn cargo_id(&self) -> Option<&NativeBinaryIdentity> {
         self.cargo_id
             .get_or_init(|| {
-                let path = self.cargo_path.as_deref()?;
-                if let Some(canon) = self.cargo_canon.as_deref() {
+                let bins = self.bin_info();
+                let path = bins.cargo_path.as_deref()?;
+                if let Some(canon) = bins.cargo_canon.as_deref() {
                     return native_binary_identity_from_canonical(path, canon);
                 }
                 native_binary_identity_at(path)
@@ -6164,15 +6450,16 @@ impl SharedEnvCtx {
     fn rustc_id(&self) -> Option<&NativeBinaryIdentity> {
         self.rustc_id
             .get_or_init(|| {
-                let path = self.rustc_path.as_deref()?;
+                let bins = self.bin_info();
+                let path = bins.rustc_path.as_deref()?;
                 if !has_shims_component(path)
-                    && self.rustc_canon.is_some()
-                    && self.rustc_canon == self.cargo_canon
+                    && bins.rustc_canon.is_some()
+                    && bins.rustc_canon == bins.cargo_canon
                     && let Some(cid) = self.cargo_id()
                 {
                     return Some(cid.clone());
                 }
-                if let Some(canon) = self.rustc_canon.as_deref() {
+                if let Some(canon) = bins.rustc_canon.as_deref() {
                     return native_binary_identity_from_canonical(path, canon);
                 }
                 native_binary_identity_at(path)
@@ -6193,7 +6480,7 @@ impl SharedEnvCtx {
                 RustupCtx::compute_with_scan(
                     &self.project_dir,
                     &self.raw_project_dir,
-                    &self.repo_root,
+                    self.repo_root(),
                     fast,
                     Some(self),
                 )
@@ -6206,10 +6493,9 @@ impl SharedEnvCtx {
             CargoConfigsCtx::compute_with_ancestors(
                 &self.project_dir,
                 &self.raw_project_dir,
-                &self.repo_root,
+                self.repo_root(),
                 env,
                 Some(self.ancestors.dot_cargo()),
-                self.cargo_canon.as_deref(),
             )
         })
     }
@@ -6237,8 +6523,9 @@ impl SharedEnvCtx {
         {
             return None;
         }
-        let cargo_canon = self.cargo_canon.as_deref()?;
-        let rustc_canon = self.rustc_canon.as_deref()?;
+        let bins = self.bin_info();
+        let cargo_canon = bins.cargo_canon.as_deref()?;
+        let rustc_canon = bins.rustc_canon.as_deref()?;
         if !is_rustup_proxy_path(cargo_canon) || !is_rustup_proxy_path(rustc_canon) {
             return None;
         }
@@ -6329,7 +6616,6 @@ impl SharedEnvCtx {
             }
         };
 
-        let exact_exists = fast.installed_names.iter().any(|n| n == &spec);
         let host: &str = if let Some(h) = default_host_triple {
             if !is_valid_toolchain_spec(h) {
                 return None;
@@ -6347,35 +6633,58 @@ impl SharedEnvCtx {
             h
         };
         let with_host = format!("{spec}-{host}");
-        let host_exists = fast.installed_names.iter().any(|n| n == &with_host);
+        let exact_path = tc_dir.join(&spec);
+        let exact_meta = match std::fs::symlink_metadata(&exact_path) {
+            Ok(m) => Some(m),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(_) => return None,
+        };
+        let host_path = tc_dir.join(&with_host);
+        let host_meta = match std::fs::symlink_metadata(&host_path) {
+            Ok(m) => Some(m),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(_) => return None,
+        };
+        let exact_exists = exact_meta.is_some();
+        let host_exists = host_meta.is_some();
         if exact_exists && host_exists {
             return None;
         }
         if !exact_exists && host_exists && default_host_triple.is_none() {
             let default_confirms_host =
                 default_toolchain.is_some_and(|d| d.ends_with(&format!("-{host}")));
-            if !default_confirms_host
-                && KNOWN_HOST_TRIPLES.iter().any(|&other| {
+            if !default_confirms_host {
+                let (_, installed_names) = fast.installed_toolchains()?;
+                if KNOWN_HOST_TRIPLES.iter().any(|&other| {
                     other != host
-                        && fast
-                            .installed_names
+                        && installed_names
                             .iter()
                             .any(|n| n == &format!("{spec}-{other}"))
-                })
-            {
-                return None;
+                }) {
+                    return None;
+                }
             }
         }
-        let dir_name = if exact_exists {
-            spec
-        } else if host_exists {
-            with_host
-        } else {
-            return None;
+        let (dir_name, tc_path, tc_lmeta) = match (exact_meta, host_meta) {
+            (Some(m), None) => (spec, exact_path, m),
+            (None, Some(m)) => (with_host, host_path, m),
+            _ => return None,
         };
 
-        let tc_path = tc_dir.join(&dir_name);
-        let tc_lmeta = std::fs::symlink_metadata(&tc_path).ok()?;
         let tc_is_symlink = tc_lmeta.file_type().is_symlink();
         if !tc_is_symlink && !tc_lmeta.file_type().is_dir() {
             return None;
@@ -6440,6 +6749,8 @@ impl SharedEnvCtx {
                 sysroot_stat: stat_fingerprint_from_meta(&tc_lmeta),
                 bin_dir_stat: stat_fingerprint_from_meta(&bin_lmeta),
                 rustlib_dir_stat: stat_fingerprint_from_meta(&rustlib_lmeta),
+                cargo_stat: (!cargo_is_symlink).then(|| stat_fingerprint_from_meta(&cargo_lmeta)),
+                rustc_stat: (!rustc_is_symlink).then(|| stat_fingerprint_from_meta(&rustc_lmeta)),
             }
         });
         Some(DirectToolchain {
@@ -6681,6 +6992,42 @@ fn hash_toml_value(hasher: &mut impl HashSink, val: &toml::Value) {
     hasher.write_bytes(b"\0");
 }
 
+/// Read a regular file using a single 8 KiB stack `read` syscall when the file
+/// is smaller than 8 KiB (eliminating `std::fs::read`'s trailing `read() -> 0`
+/// EOF syscall on small manifests, lockfiles, and config files).
+fn read_file_fast(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_file() {
+            let mut stack_buf = [0u8; 8192];
+            let n = loop {
+                match file.read(&mut stack_buf) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            if n < stack_buf.len() {
+                return Ok(stack_buf[..n].to_vec());
+            }
+            let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+            let mut out = Vec::with_capacity(cap);
+            out.extend_from_slice(&stack_buf[..n]);
+            file.read_to_end(&mut out)?;
+            return Ok(out);
+        }
+        let mut out = Vec::new();
+        file.read_to_end(&mut out)?;
+        Ok(out)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::read(path)
+    }
+}
+
 fn read_optional_for_cache(path: &Path, portable: &mut bool) -> Option<Option<Vec<u8>>> {
     #[cfg(unix)]
     {
@@ -6695,25 +7042,21 @@ fn read_optional_for_cache(path: &Path, portable: &mut bool) -> Option<Option<Ve
                 if !meta.file_type().is_file() {
                     return None;
                 }
-                let len = usize::try_from(meta.len()).unwrap_or(0);
-                // Read directly using `File::read` into a pre-sized buffer
-                // instead of `read_to_end`, avoiding std's extra `fstat` and
-                // `lseek` syscalls on every small file (settings.toml,
-                // rust-toolchain.toml, .cargo/config.toml).
-                let mut bytes = vec![0u8; len.saturating_add(1)];
-                let mut pos = 0usize;
-                loop {
-                    if pos == bytes.len() {
-                        bytes.resize(bytes.len().saturating_mul(2).max(4096), 0);
-                    }
-                    match file.read(&mut bytes[pos..]) {
-                        Ok(0) => break,
-                        Ok(n) => pos += n,
+                let mut stack_buf = [0u8; 8192];
+                let n = loop {
+                    match file.read(&mut stack_buf) {
+                        Ok(n) => break n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => return None,
                     }
+                };
+                if n < stack_buf.len() {
+                    return Some(Some(stack_buf[..n].to_vec()));
                 }
-                bytes.truncate(pos);
+                let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+                let mut bytes = Vec::with_capacity(cap);
+                bytes.extend_from_slice(&stack_buf[..n]);
+                file.read_to_end(&mut bytes).ok()?;
                 Some(Some(bytes))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
@@ -6939,109 +7282,132 @@ impl RustupFast {
                 settings_bytes: None,
                 settings: SettingsState::Absent,
                 tc_dir: None,
-                installed_names: Vec::new(),
+                installed_names: OnceLock::new(),
             });
         };
 
         let settings_path = rh.join("settings.toml");
-        let (settings_bytes, settings) = match std::fs::read(&settings_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, SettingsState::Absent),
-            Err(_) => return None,
-            Ok(bytes) => {
-                let state = match std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|s| toml::from_str::<toml::Table>(s).ok())
-                {
-                    None => SettingsState::Malformed,
-                    Some(mut table) => {
-                        let default_toolchain = table
-                            .get("default_toolchain")
-                            .and_then(toml::Value::as_str)
-                            .map(str::to_owned);
-                        let default_host_triple = table
-                            .get("default_host_triple")
-                            .and_then(toml::Value::as_str)
-                            .map(str::to_owned);
-                        match table.remove("overrides") {
-                            None => SettingsState::Parsed {
-                                default_toolchain,
-                                default_host_triple,
-                                matched_overrides: Vec::new(),
-                            },
-                            Some(toml::Value::Table(ov_table)) => {
-                                let mut matched: Vec<(String, String)> = Vec::new();
-                                let mut malformed = false;
-                                for (k, v) in &ov_table {
-                                    let Some(val) = v.as_str() else {
-                                        malformed = true;
-                                        break;
-                                    };
-                                    let ov_path = Path::new(k);
-                                    if !ov_path.is_absolute() {
-                                        malformed = true;
-                                        break;
-                                    }
-                                    if path_starts_with_override(project_dir.as_std_path(), ov_path)
-                                        || path_starts_with_override(
-                                            raw_project_dir.as_std_path(),
-                                            ov_path,
-                                        )
-                                    {
-                                        matched.push((k.clone(), val.to_owned()));
-                                    }
-                                }
-                                if malformed {
-                                    SettingsState::Malformed
-                                } else {
-                                    matched.sort();
-                                    SettingsState::Parsed {
-                                        default_toolchain,
-                                        default_host_triple,
-                                        matched_overrides: matched,
-                                    }
-                                }
-                            }
-                            Some(_) => SettingsState::Malformed,
-                        }
-                    }
-                };
-                (Some(bytes), state)
-            }
-        };
+        let (settings_bytes, settings) =
+            read_rustup_settings_cached(&settings_path, project_dir, raw_project_dir)?;
 
         let tc_dir = rh.join("toolchains");
-        let (tc_dir_opt, installed_names) = match std::fs::read_dir(&tc_dir) {
-            Ok(rd) => {
-                let mut names: Vec<String> = Vec::new();
-                for ent in rd {
-                    let ent = ent.ok()?;
-                    if names.len() >= CARGO_MAX_RUSTUP_TOOLCHAINS {
-                        return None;
-                    }
-                    names.push(ent.file_name().to_str()?.to_owned());
-                }
-                names.sort();
-                (Some(tc_dir), names)
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                (None, Vec::new())
-            }
-            Err(_) => return None,
-        };
-
         Some(Self {
             rh: Some(rh),
             settings_bytes,
             settings,
-            tc_dir: tc_dir_opt,
-            installed_names,
+            tc_dir: Some(tc_dir),
+            installed_names: OnceLock::new(),
         })
     }
+}
+
+/// Stat-validated process-wide reader for `$RUSTUP_HOME/settings.toml`.
+///
+/// - On a cold process miss, opens with `O_NOFOLLOW | O_NONBLOCK`, verifies a
+///   regular file via `fstat`, and reads into a single 8 KiB stack buffer (zero
+///   extra `statx` and zero trailing `read() -> 0` syscall). Non-racy regular
+///   files are memoized in `rustup_settings_cache()` using the already-fetched
+///   `fstat` fingerprint.
+/// - On subsequent calls within the same process, validates via one `statx`
+///   against `(stat, non-racy)` and reuses the parsed settings + raw bytes.
+fn read_rustup_settings_cached(
+    settings_path: &Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+) -> Option<(Option<Vec<u8>>, SettingsState)> {
+    let now = now_unix_timespec();
+    let cached = rustup_settings_cache()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(settings_path)
+        .cloned();
+    if let (Some(entry), Some(now_ts)) = (cached, now) {
+        if let Ok(lmeta) = std::fs::symlink_metadata(settings_path)
+            && lmeta.file_type().is_file()
+        {
+            let cur_stat = stat_fingerprint_from_meta(&lmeta);
+            if cur_stat == entry.stat && dir_stat_is_non_racy(&cur_stat, now_ts) {
+                let state = settings_state_for_project(&entry.parsed, project_dir, raw_project_dir);
+                return Some((Some(entry.bytes), state));
+            }
+        }
+        rustup_settings_cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(settings_path);
+    }
+
+    #[cfg(unix)]
+    let (bytes_opt, cacheable_stat) = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(settings_path)
+        {
+            Ok(mut file) => {
+                let meta = file.metadata().ok()?;
+                if !meta.file_type().is_file() {
+                    return None;
+                }
+                let mut stack_buf = [0u8; 8192];
+                let n = loop {
+                    match file.read(&mut stack_buf) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return None,
+                    }
+                };
+                let bytes = if n < stack_buf.len() {
+                    stack_buf[..n].to_vec()
+                } else {
+                    let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+                    let mut out = Vec::with_capacity(cap);
+                    out.extend_from_slice(&stack_buf[..n]);
+                    file.read_to_end(&mut out).ok()?;
+                    out
+                };
+                (Some(bytes), Some(stat_fingerprint_from_meta(&meta)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                let bytes = std::fs::read(settings_path).ok()?;
+                (Some(bytes), None)
+            }
+            Err(_) => return None,
+        }
+    };
+    #[cfg(not(unix))]
+    let (bytes_opt, cacheable_stat) = match std::fs::read(settings_path) {
+        Ok(bytes) => (Some(bytes), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(_) => return None,
+    };
+
+    let Some(bytes) = bytes_opt else {
+        return Some((None, SettingsState::Absent));
+    };
+    let parsed = parse_rustup_settings_raw(&bytes);
+    let state = settings_state_for_project(&parsed, project_dir, raw_project_dir);
+    if let (Some(stat), Some(now_ts)) = (cacheable_stat, now)
+        && dir_stat_is_non_racy(&stat, now_ts)
+    {
+        let mut guard = rustup_settings_cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_RUSTUP_SETTINGS_CACHE_ENTRIES && !guard.contains_key(settings_path) {
+            guard.clear();
+        }
+        guard.insert(
+            settings_path.to_path_buf(),
+            RustupSettingsCacheEntry {
+                stat,
+                bytes: bytes.clone(),
+                parsed,
+            },
+        );
+    }
+    Some((Some(bytes), state))
 }
 
 impl RustupCtx {
@@ -7190,9 +7556,10 @@ impl RustupCtx {
             },
         }
 
-        if let Some(tc_dir) = fast.tc_dir.as_ref() {
+        let (tc_dir_exists, installed_names) = fast.installed_toolchains()?;
+        if tc_dir_exists && let Some(tc_dir) = fast.tc_dir.as_ref() {
             hash_buf.write_bytes(b"rustup-toolchains:");
-            for name in &fast.installed_names {
+            for name in installed_names {
                 hash_str(&mut hash_buf, "tc", name);
                 let bin = tc_dir.join(name).join("bin");
                 hash_stat_opt(&mut hash_buf, "tc-cargo", &bin.join(exe_name("cargo")))?;
@@ -7380,7 +7747,7 @@ impl CargoConfigsCtx {
         repo_root: &Utf8Path,
         env: &ChildEnv,
     ) -> Self {
-        Self::compute_with_ancestors(project_dir, raw_project_dir, repo_root, env, None, None)
+        Self::compute_with_ancestors(project_dir, raw_project_dir, repo_root, env, None)
     }
 
     fn compute_with_ancestors(
@@ -7389,26 +7756,11 @@ impl CargoConfigsCtx {
         repo_root: &Utf8Path,
         env: &ChildEnv,
         ancestor_scan: Option<&AncestorDotCargoScan>,
-        known_canon_descendant: Option<&Path>,
     ) -> Self {
-        let mut portable = true;
         let ch = cargo_home(env);
-        if let Some(ref ch_path) = ch {
-            let ch_inside = if known_canon_descendant
-                .is_some_and(|c| is_clean_abs_prefix_of_canon(ch_path, c))
-            {
-                is_canon_inside_clone(ch_path, project_dir, raw_project_dir, repo_root)
-            } else {
-                is_inside_clone(ch_path, project_dir, raw_project_dir, repo_root)
-            };
-            if ch_inside {
-                portable = false;
-            }
-        }
-        let now = now_unix_timespec();
         let ch_entries: Vec<(&'static str, PathBuf, std::io::Result<std::fs::Metadata>)> = ch
             .as_ref()
-            .map(|h| probe_cargo_home_configs_at(h, now))
+            .map(|h| probe_cargo_home_configs_lean(h, ancestor_scan))
             .unwrap_or_default();
         let ch_canon_files: BTreeSet<PathBuf> = ch_entries
             .iter()
@@ -7420,7 +7772,7 @@ impl CargoConfigsCtx {
             .collect();
 
         let mut col = ConfigCollector {
-            portable,
+            portable: true,
             hash_ok: true,
             hash_buf: Vec::with_capacity(256),
             ch_canon_files,
@@ -7438,7 +7790,7 @@ impl CargoConfigsCtx {
             }
         } else {
             for (depth, d) in project_dir.ancestors().enumerate() {
-                match probe_dot_cargo_dir(d) {
+                match probe_dot_cargo_dir_direct(d) {
                     DotCargoDirProbe::Absent | DotCargoDirProbe::NotDir => continue,
                     DotCargoDirProbe::Error => {
                         col.hash_ok = false;
@@ -7457,8 +7809,8 @@ impl CargoConfigsCtx {
                 }
             }
         }
-        if let Some(ch_path) = ch {
-            let ch_utf8 = Utf8PathBuf::from_path_buf(ch_path).ok();
+        if let Some(ref ch_path) = ch {
+            let ch_utf8 = Utf8PathBuf::from_path_buf(ch_path.clone()).ok();
             for (name, p, meta_res) in ch_entries {
                 match meta_res {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -7475,7 +7827,13 @@ impl CargoConfigsCtx {
         col.hash_buf.write_bytes(b"end-cargo-configs\0");
         Self {
             files: col.files,
-            hash_material: col.hash_ok.then_some((col.hash_buf, col.portable)),
+            hash_buf: col.hash_ok.then_some(col.hash_buf),
+            base_portable: col.portable,
+            ch_path: ch,
+            project_dir: project_dir.to_owned(),
+            raw_project_dir: raw_project_dir.to_owned(),
+            repo_root: repo_root.to_owned(),
+            ch_inside: OnceLock::new(),
         }
     }
 }
@@ -7497,14 +7855,16 @@ fn hash_rustup_context(hasher: &mut Sha256, project_dir: &Utf8Path, env: &ChildE
 #[cfg(test)]
 fn hash_cargo_configs(hasher: &mut Sha256, project_dir: &Utf8Path, env: &ChildEnv) -> Option<()> {
     if let Some(shared) = ReceiptSharedGuard::current_for(project_dir, env) {
-        let (bytes, _) = shared.cargo_configs(env).hash_material.as_ref()?;
+        let (bytes, _) = shared
+            .cargo_configs(env)
+            .hash_material(shared.cargo_canon_if_resolved())?;
         hasher.update(bytes);
         return Some(());
     }
     let repo_root = repo_root_of(project_dir);
     let cctx = CargoConfigsCtx::compute(project_dir, project_dir, &repo_root, env);
-    let (bytes, _) = cctx.hash_material?;
-    hasher.update(&bytes);
+    let (bytes, _) = cctx.hash_material(None)?;
+    hasher.update(bytes);
     Some(())
 }
 
@@ -7697,7 +8057,7 @@ impl CargoAdapter {
             direct.sysroot.as_std_path(),
             &self.project_dir,
             &self.raw_project_dir,
-            &ctx.repo_root,
+            ctx.repo_root(),
         ) {
             return false;
         }
@@ -7726,11 +8086,24 @@ impl CargoAdapter {
         if !self.direct_versions_cache_eligible(env, direct, ctx) {
             return None;
         }
-        let dirs = ctx.cache_dirs_existing(env, CARGO_DIRECT_VERSIONS_CACHE_BUCKET, true);
-        if dirs.is_empty() {
-            return None;
+        // Probe candidate cache roots one at a time in priority order (XDG
+        // first, `.git/vci` second) so a warm XDG hit never stats `.git/vci`.
+        let roots = ctx.cache_roots_for(env, true);
+        for root in roots {
+            if let Some(dir) =
+                ctx.cache_dir_existing_for_root(root, CARGO_DIRECT_VERSIONS_CACHE_BUCKET)
+                && let Some(hit) = toolchain::read_direct_versions_cache(
+                    &[dir],
+                    &direct.sysroot,
+                    &direct.toolchain_name,
+                    host,
+                    direct.dir_stats.as_ref(),
+                )
+            {
+                return Some(hit);
+            }
         }
-        toolchain::read_direct_versions_cache(&dirs, &direct.sysroot, &direct.toolchain_name, host)
+        None
     }
 
     fn write_direct_versions_cache(
@@ -7747,18 +8120,18 @@ impl CargoAdapter {
         }
         if entry.versions.plain_cfg.as_deref().is_some_and(|cfgs| {
             cfgs.iter().any(|c| {
-                contains_clone_path(c, &self.project_dir, &self.raw_project_dir, &ctx.repo_root)
+                contains_clone_path(c, &self.project_dir, &self.raw_project_dir, ctx.repo_root())
             })
         }) || contains_clone_path(
             &entry.versions.cargo_vv,
             &self.project_dir,
             &self.raw_project_dir,
-            &ctx.repo_root,
+            ctx.repo_root(),
         ) || contains_clone_path(
             &entry.versions.rustc_vv,
             &self.project_dir,
             &self.raw_project_dir,
-            &ctx.repo_root,
+            ctx.repo_root(),
         ) {
             return false;
         }
@@ -7774,13 +8147,22 @@ impl CargoAdapter {
     fn probe_cache_key(&self, env: &ChildEnv, rustc: &OsStr) -> Option<CargoCacheKey> {
         let mut ctx =
             SharedEnvCtx::compute(&self.project_dir, &self.raw_project_dir, &self.cargo, env);
-        if ctx.rustc.as_os_str() != rustc {
-            ctx.rustc = rustc.to_os_string();
-            ctx.rustc_path = resolve_executable_path(rustc, env);
-            ctx.rustc_canon = ctx.rustc_path.as_deref().and_then(|p| {
+        let bins = ctx.bin_info();
+        if bins.rustc.as_os_str() != rustc {
+            let cargo_path = bins.cargo_path.clone();
+            let cargo_canon = bins.cargo_canon.clone();
+            let rustc_path = resolve_executable_path(rustc, env);
+            let rustc_canon = rustc_path.as_deref().and_then(|p| {
                 (!has_shims_component(p) && is_executable_file(p))
                     .then(|| canonicalize_path_cached(p).ok())
                     .flatten()
+            });
+            ctx.bin_info = OnceLock::from(SharedBinInfo {
+                cargo_path,
+                cargo_canon,
+                rustc: rustc.to_os_string(),
+                rustc_path,
+                rustc_canon,
             });
             ctx.rustc_id = OnceLock::new();
         }
@@ -7797,7 +8179,7 @@ impl CargoAdapter {
         }
         let cargo_id = ctx.cargo_id()?;
         let rustc_id = ctx.rustc_id()?;
-        let repo_root = &ctx.repo_root;
+        let repo_root = ctx.repo_root();
 
         let mut portable = !is_canon_inside_clone(
             Path::new(&cargo_id.canonical_path),
@@ -7825,9 +8207,11 @@ impl CargoAdapter {
             hasher.update(&rctx.hash_bytes);
             portable &= rctx.portable;
         }
-        let (cfg_bytes, cfg_portable) = ctx.cargo_configs(env).hash_material.as_ref()?;
+        let (cfg_bytes, cfg_portable) = ctx
+            .cargo_configs(env)
+            .hash_material(ctx.cargo_canon_if_resolved())?;
         hasher.update(cfg_bytes);
-        portable &= *cfg_portable;
+        portable &= cfg_portable;
         hash_env_matching(&mut hasher, env, cargo_probe_env_relevant);
 
         if portable {
@@ -7913,7 +8297,7 @@ impl CargoAdapter {
         direct: Option<&DirectToolchain>,
     ) {
         if key.portable {
-            let repo_root = &ctx.repo_root;
+            let repo_root = ctx.repo_root();
             let sysroot_inside = if direct.is_some_and(|d| d.sysroot == probe.sysroot) {
                 is_canon_inside_clone(
                     probe.sysroot.as_std_path(),
@@ -8010,7 +8394,7 @@ impl CargoAdapter {
             direct.sysroot.as_std_path(),
             &self.project_dir,
             &self.raw_project_dir,
-            &ctx.repo_root,
+            ctx.repo_root(),
         ) {
             return None;
         }
@@ -8111,17 +8495,17 @@ impl CargoAdapter {
         let (key, sysroot_stat) = self.direct_tc_cache_key(env, direct, ctx)?;
         let (rustc_id, cargo_id) = (direct.rustc_id()?, direct.cargo_id()?);
         if plain_cfg.iter().any(|c| {
-            contains_clone_path(c, &self.project_dir, &self.raw_project_dir, &ctx.repo_root)
+            contains_clone_path(c, &self.project_dir, &self.raw_project_dir, ctx.repo_root())
         }) || contains_clone_path(
             cargo_vv,
             &self.project_dir,
             &self.raw_project_dir,
-            &ctx.repo_root,
+            ctx.repo_root(),
         ) || contains_clone_path(
             rustc_vv,
             &self.project_dir,
             &self.raw_project_dir,
-            &ctx.repo_root,
+            ctx.repo_root(),
         ) {
             return None;
         }
@@ -8206,18 +8590,18 @@ impl CargoAdapter {
                 c,
                 &self.project_dir,
                 &self.raw_project_dir,
-                &ctx.shared_ctx.repo_root,
+                ctx.shared_ctx.repo_root(),
             )
         }) || contains_clone_path(
             &hit.cargo_vv,
             &self.project_dir,
             &self.raw_project_dir,
-            &ctx.shared_ctx.repo_root,
+            ctx.shared_ctx.repo_root(),
         ) || contains_clone_path(
             &hit.rustc_vv,
             &self.project_dir,
             &self.raw_project_dir,
-            &ctx.shared_ctx.repo_root,
+            ctx.shared_ctx.repo_root(),
         ) {
             return;
         }
@@ -8307,7 +8691,7 @@ impl CargoAdapter {
         }
         let cargo_id = ctx.cargo_id()?;
         let sysroot_stat = ctx.sysroot_stat(sysroot)?;
-        let repo_root = &ctx.repo_root;
+        let repo_root = ctx.repo_root();
         let mut portable = !is_inside_clone(
             Path::new(&cargo_id.canonical_path),
             &self.project_dir,
@@ -8421,7 +8805,7 @@ impl CargoAdapter {
         if let Some(ref k) = key
             && let Some(sysroot_stat) = ctx.sysroot_stat(sysroot)
         {
-            let repo_root = &ctx.repo_root;
+            let repo_root = ctx.repo_root();
             let leaks_clone = k.portable
                 && out.iter().any(|(_, v)| {
                     contains_clone_path(v, &self.project_dir, &self.raw_project_dir, repo_root)
@@ -8454,7 +8838,7 @@ impl CargoAdapter {
             return None;
         }
         let cargo_id = ctx.cargo_id()?;
-        let repo_root = &ctx.repo_root;
+        let repo_root = ctx.repo_root();
 
         let mut portable = is_clean_portable_ws_root(&self.project_dir)
             && !is_inside_clone(
@@ -8476,9 +8860,11 @@ impl CargoAdapter {
             hasher.update(&rctx.hash_bytes);
             portable &= rctx.portable;
         }
-        let (cfg_bytes, cfg_portable) = ctx.cargo_configs(env).hash_material.as_ref()?;
+        let (cfg_bytes, cfg_portable) = ctx
+            .cargo_configs(env)
+            .hash_material(ctx.cargo_canon_if_resolved())?;
         hasher.update(cfg_bytes);
-        portable &= *cfg_portable;
+        portable &= cfg_portable;
         hash_env_matching(&mut hasher, env, cargo_probe_env_relevant);
 
         let root_manifest = self.project_dir.join("Cargo.toml");
@@ -8622,7 +9008,7 @@ impl CargoAdapter {
             });
         }
         let entry = if key.portable {
-            let repo_root = &ctx.repo_root;
+            let repo_root = ctx.repo_root();
             let Some((meta, target_dir)) = relativize_metadata(
                 &ws.meta,
                 &self.project_dir,
@@ -11209,7 +11595,10 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         // Verify parity between `CargoConfigsCtx::compute` (unmemoized) and
         // `CargoConfigsCtx::compute_with_ancestors` (memoized).
         let direct_cfg = CargoConfigsCtx::compute(&proj, &proj, &repo, &env2);
-        assert_eq!(fresh_cfg.hash_material, direct_cfg.hash_material);
+        assert_eq!(
+            fresh_cfg.hash_material(None),
+            direct_cfg.hash_material(None)
+        );
         assert_eq!(fresh_cfg.files.len(), direct_cfg.files.len());
 
         // Verify `RustupCtx::compute_with_scan` early-stop parity: adding a
@@ -11249,7 +11638,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
             let sym_adapter = CargoAdapter::new(&proj);
             let sym_ctx = sym_adapter.shared_ctx(&env2);
-            let (_, cfg_portable) = sym_ctx.cargo_configs(&env2).hash_material.as_ref().unwrap();
+            let (_, cfg_portable) = sym_ctx.cargo_configs(&env2).hash_material(None).unwrap();
             assert!(
                 !cfg_portable,
                 "symlinked ancestor .cargo/config.toml must fail closed (portable=false)"
@@ -11737,5 +12126,141 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         assert!(results.iter().all(|r| *r == DotCargoDirProbe::Absent));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_toolchain_skips_toolchains_readdir_and_fails_closed_on_ambiguity() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let rustup_home = root.join("rustup");
+        let bin_dir = root.join("bin");
+        let proj = root.join("repo/app");
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Fake rustup proxy with symlinked `cargo` and `rustc`.
+        let rustup_bin = bin_dir.join("rustup");
+        std::fs::write(&rustup_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&rustup_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("rustup", bin_dir.join("cargo")).unwrap();
+        std::os::unix::fs::symlink("rustup", bin_dir.join("rustc")).unwrap();
+
+        // Install `1.95.0-x86_64-unknown-linux-gnu` plus a second unrelated toolchain.
+        let tc_name = "1.95.0-x86_64-unknown-linux-gnu";
+        let tc_root = rustup_home.join("toolchains").join(tc_name);
+        std::fs::create_dir_all(tc_root.join("bin")).unwrap();
+        std::fs::create_dir_all(tc_root.join("lib/rustlib")).unwrap();
+        for tool in ["cargo", "rustc"] {
+            let p = tc_root.join("bin").join(tool);
+            std::fs::write(&p, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            rustup_home.join("settings.toml"),
+            "version = \"12\"\ndefault_toolchain = \"1.101.0-x86_64-unknown-linux-gnu\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.95.0\"\n",
+        )
+        .unwrap();
+
+        let env: ChildEnv = Some(vec![
+            (OsString::from("PATH"), OsString::from(bin_dir.as_str())),
+            (
+                OsString::from("RUSTUP_HOME"),
+                OsString::from(rustup_home.as_str()),
+            ),
+            (
+                OsString::from("CARGO_HOME"),
+                OsString::from(root.join("cargo-home").as_str()),
+            ),
+        ]);
+        let adapter = CargoAdapter::new(&proj);
+        let ctx = adapter.shared_ctx(&env);
+
+        // 1. Direct toolchain resolves `1.95.0-x86_64-unknown-linux-gnu` WITHOUT
+        // triggering lazy `read_dir(toolchains/)`, and populates `PrecomputedDirStats`
+        // including `cargo_stat` and `rustc_stat`.
+        let direct = ctx
+            .direct_toolchain(&env)
+            .expect("pinned installed channel must resolve directly");
+        assert_eq!(direct.toolchain_name, tc_name);
+        assert!(
+            ctx.rustup_fast(&env)
+                .unwrap()
+                .installed_names
+                .get()
+                .is_none(),
+            "resolving pinned channel with known host must not scan toolchains/"
+        );
+        let stats = direct
+            .dir_stats
+            .as_ref()
+            .expect("direct toolchain must populate PrecomputedDirStats");
+        assert!(stats.cargo_stat.is_some());
+        assert!(stats.rustc_stat.is_some());
+
+        // 2. Ambiguity fail-closed: if BOTH `toolchains/1.95.0` AND
+        // `toolchains/1.95.0-x86_64-unknown-linux-gnu` exist, return `None`.
+        let exact_tc = rustup_home.join("toolchains/1.95.0");
+        std::fs::create_dir_all(exact_tc.join("bin")).unwrap();
+        let adapter2 = CargoAdapter::new(&proj);
+        assert!(
+            adapter2.shared_ctx(&env).direct_toolchain(&env).is_none(),
+            "existence of both exact `1.95.0` and `1.95.0-<host>` must fail closed"
+        );
+        std::fs::remove_dir_all(&exact_tc).unwrap();
+
+        // 3. Malformed `settings.toml` must fail closed immediately (not reuse stale cache).
+        std::fs::write(rustup_home.join("settings.toml"), "[[[invalid toml\n").unwrap();
+        let adapter3 = CargoAdapter::new(&proj);
+        assert!(
+            adapter3.shared_ctx(&env).direct_toolchain(&env).is_none(),
+            "malformed settings.toml must fail closed"
+        );
+    }
+
+    #[test]
+    fn lazy_cargo_configs_hash_material_matches_unmemoized_for_inside_and_outside_cargo_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // Outside clone: portable = true.
+        let ch_out = root.join("cargo-home");
+        std::fs::create_dir_all(&ch_out).unwrap();
+        let env_out: ChildEnv = Some(vec![(
+            OsString::from("CARGO_HOME"),
+            OsString::from(ch_out.as_str()),
+        )]);
+        let adapter_out = CargoAdapter::new(&proj);
+        let ctx_out = adapter_out.shared_ctx(&env_out);
+        let cfg_out = ctx_out.cargo_configs(&env_out);
+        let direct_out = CargoConfigsCtx::compute(&proj, &proj, &repo, &env_out);
+        assert_eq!(cfg_out.hash_material(None), direct_out.hash_material(None));
+        assert!(cfg_out.hash_material(None).unwrap().1);
+
+        // Inside clone: portable = false.
+        let ch_in = repo.join(".cargo-inside");
+        std::fs::create_dir_all(&ch_in).unwrap();
+        let env_in: ChildEnv = Some(vec![(
+            OsString::from("CARGO_HOME"),
+            OsString::from(ch_in.as_str()),
+        )]);
+        let adapter_in = CargoAdapter::new(&proj);
+        let ctx_in = adapter_in.shared_ctx(&env_in);
+        let cfg_in = ctx_in.cargo_configs(&env_in);
+        let direct_in = CargoConfigsCtx::compute(&proj, &proj, &repo, &env_in);
+        assert_eq!(cfg_in.hash_material(None), direct_in.hash_material(None));
+        assert!(!cfg_in.hash_material(None).unwrap().1);
     }
 }
