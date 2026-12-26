@@ -770,18 +770,35 @@ pub(crate) fn cargo_exe(
     sysroot: &Utf8Path,
     var: &dyn Fn(&str) -> Option<String>,
 ) -> (String, bool) {
-    let program = Utf8PathBuf::from(program.to_string_lossy().into_owned());
-    let resolved = if program.components().count() > 1 {
-        Some(program.clone())
+    let program_path = Utf8PathBuf::from(program.to_string_lossy().into_owned());
+    let (resolved, real) = if program_path.components().count() > 1 {
+        if Path::new(program).is_absolute()
+            && let Some(entry) = super::resolve_cargo_bin_for_exec(program, None)
+        {
+            let res = Utf8PathBuf::from_path_buf(entry.resolved)
+                .ok()
+                .unwrap_or_else(|| program_path.clone());
+            let canon = entry
+                .canonical
+                .and_then(|c| Utf8PathBuf::from_path_buf(c).ok())
+                .or_else(|| res.canonicalize_utf8().ok());
+            (Some(res), canon)
+        } else {
+            let real = program_path.canonicalize_utf8().ok();
+            (Some(program_path.clone()), real)
+        }
+    } else if let Some(path) = var("PATH")
+        && let Some(entry) = super::resolve_cargo_bin_for_exec(program, Some(&path))
+    {
+        let res = Utf8PathBuf::from_path_buf(entry.resolved).ok();
+        let canon = entry
+            .canonical
+            .and_then(|c| Utf8PathBuf::from_path_buf(c).ok())
+            .or_else(|| res.as_ref().and_then(|p| p.canonicalize_utf8().ok()));
+        (res, canon)
     } else {
-        var("PATH").and_then(|path| {
-            std::env::split_paths(&path)
-                .filter_map(|d| Utf8PathBuf::from_path_buf(d).ok())
-                .map(|d| d.join(&program))
-                .find(|p| p.is_file())
-        })
+        (None, None)
     };
-    let real = resolved.as_ref().and_then(|p| p.canonicalize_utf8().ok());
     let rustup = real
         .as_ref()
         .and_then(|r| r.file_stem())
@@ -803,7 +820,7 @@ pub(crate) fn cargo_exe(
         resolved
     };
     (
-        shown.map_or_else(|| program.to_string(), Utf8PathBuf::into_string),
+        shown.map_or_else(|| program_path.to_string(), Utf8PathBuf::into_string),
         rustup,
     )
 }
@@ -1208,5 +1225,51 @@ mod tests {
         assert!(!contains_bytes(b"short", b"longer_needle"));
         assert_eq!(find_byte(b"0123456", b'6'), Some(6));
         assert_eq!(find_byte(b"0123456", b'7'), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_exe_uses_cargo_bin_cache_and_tracks_path_and_symlink_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let sysroot = root.join("sysroot");
+        std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+        let sysroot_cargo = sysroot.join("bin/cargo");
+        std::fs::write(&sysroot_cargo, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&sysroot_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir1 = root.join("bin1");
+        let dir2 = root.join("bin2");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+
+        let rustup_bin = root.join("rustup");
+        std::fs::write(&rustup_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&rustup_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let standalone_cargo = dir2.join("cargo");
+        std::fs::write(&standalone_cargo, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&standalone_cargo, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        // 1. Standalone cargo on PATH -> rustup=false.
+        let p2 = dir2.to_string();
+        let (shown, is_rustup) = cargo_exe(&OsString::from("cargo"), &sysroot, &|k| {
+            (k == "PATH").then(|| p2.clone())
+        });
+        assert!(!is_rustup);
+        assert_eq!(shown, standalone_cargo.as_str());
+
+        // 2. Switching PATH to rustup proxy symlink -> rustup=true and sysroot/bin/cargo.
+        let proxy_cargo = dir1.join("cargo");
+        std::os::unix::fs::symlink(&rustup_bin, &proxy_cargo).unwrap();
+        let p12 = format!("{dir1}:{dir2}");
+        let (shown_proxy, is_rustup_proxy) = cargo_exe(&OsString::from("cargo"), &sysroot, &|k| {
+            (k == "PATH").then(|| p12.clone())
+        });
+        assert!(is_rustup_proxy);
+        assert_eq!(shown_proxy, sysroot_cargo.as_str());
     }
 }

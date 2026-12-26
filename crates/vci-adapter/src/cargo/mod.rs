@@ -62,18 +62,20 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::hash::Hash;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::cache_util::{ExternalCacheRoots, GitRepo, find_git_repo};
+use crate::cache_util::{
+    ExternalCacheRoots, GitRepo, find_git_repo, looks_like_shim_path, stat_fingerprint_from_meta,
+};
 use crate::golang::normalise;
 use crate::pytest::{
     NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching, hash_required_file,
@@ -1653,12 +1655,11 @@ impl CargoAdapter {
         let cargo_path = if cargo.components().count() > 1 {
             Some(cargo)
         } else {
-            Self::child_var(env, "PATH").and_then(|path| {
-                std::env::split_paths(&path)
-                    .filter_map(|d| Utf8PathBuf::from_path_buf(d).ok())
-                    .map(|d| d.join(&cargo))
-                    .find(|p| p.is_file())
-            })
+            Self::child_var(env, "PATH")
+                .and_then(|path| {
+                    cargo_bin_cache().resolve_with_path(&self.cargo, Some(&path), false)
+                })
+                .and_then(|entry| Utf8PathBuf::from_path_buf(entry.resolved).ok())
         };
         cargo_path
             .and_then(|c| {
@@ -4236,33 +4237,370 @@ fn has_shims_component(path: &Path) -> bool {
     })
 }
 
-fn resolve_executable_path(program: &OsStr, env: &ChildEnv) -> Option<PathBuf> {
-    let p = Path::new(program);
-    let has_sep = program.to_string_lossy().contains(['/', '\\']);
-    let resolved = if has_sep {
-        if !p.is_absolute() {
-            return None;
+fn now_unix_timespec() -> Option<(i64, u32)> {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos()))
+}
+
+fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) -> bool {
+    let m = (st.mtime_sec, st.mtime_nsec);
+    let c = (st.ctime_sec, st.ctime_nsec);
+    let latest = if m >= c { m } else { c };
+    if latest > now {
+        return false;
+    }
+    if st.mtime_nsec == 0 && st.ctime_nsec == 0 {
+        return now.0.saturating_sub(latest.0) >= 2;
+    }
+    let diff_sec = now.0.saturating_sub(latest.0);
+    if diff_sec >= 1 {
+        return true;
+    }
+    now.1.saturating_sub(latest.1) >= 20_000_000
+}
+
+fn lstat_fingerprint(path: &Path) -> Option<StatFingerprint> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(stat_fingerprint_from_meta(&meta))
+}
+
+fn is_native_binary_magic(head: &[u8]) -> bool {
+    if head.len() >= 4 {
+        let m = &head[..4];
+        if m == b"\x7fELF"
+            || m == [0xfe, 0xed, 0xfa, 0xce]
+            || m == [0xfe, 0xed, 0xfa, 0xcf]
+            || m == [0xce, 0xfa, 0xed, 0xfe]
+            || m == [0xcf, 0xfa, 0xed, 0xfe]
+            || m == [0xca, 0xfe, 0xba, 0xbe]
+            || m == [0xbe, 0xba, 0xfe, 0xca]
+        {
+            return true;
         }
-        p.to_path_buf()
-    } else {
-        let path_env = CargoAdapter::child_var(env, "PATH")?;
-        let mut found = None;
-        for dir in std::env::split_paths(&path_env) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let cand = dir.join(p);
-            if is_executable_file(&cand) {
-                found = Some(cand);
-                break;
-            }
-        }
-        found?
-    };
-    if !is_executable_file(&resolved) {
+    }
+    head.len() >= 2 && &head[..2] == b"MZ"
+}
+
+/// Compute `NativeBinaryIdentity` using an already-canonicalized path so
+/// callers that already resolved symlinks skip redundant `canonicalize()` calls.
+fn native_binary_identity_from_canonical(
+    original: &Path,
+    canonical: &Path,
+) -> Option<NativeBinaryIdentity> {
+    if looks_like_shim_path(original, canonical) {
         return None;
     }
-    Some(resolved)
+    let mut f = std::fs::File::open(canonical).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stat = stat_fingerprint_from_meta(&meta);
+    const EDGE: usize = 4096;
+    let mut head = vec![0u8; EDGE.min(meta.len() as usize)];
+    f.read_exact(&mut head).ok()?;
+    if !is_native_binary_magic(&head) {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(&head);
+    if meta.len() > EDGE as u64 {
+        let mut tail = vec![0u8; EDGE];
+        f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
+        f.read_exact(&mut tail).ok()?;
+        h.update(&tail);
+    }
+    Some(NativeBinaryIdentity {
+        canonical_path: canonical.to_string_lossy().into_owned(),
+        stat,
+        edge_sha256: hex::encode(h.finalize()),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CargoBinCacheKey {
+    program: OsString,
+    path_env: Option<String>,
+    /// Populated only when `$PATH` contains a relative component or `program`
+    /// is relative so `cwd` changes cannot hit a stale entry.
+    cwd: Option<PathBuf>,
+    require_executable: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedCargoBin {
+    pub(super) resolved: PathBuf,
+    pub(super) is_executable: bool,
+    pub(super) canonical: Option<PathBuf>,
+    pub(super) link_target: Option<PathBuf>,
+    target_stat: StatFingerprint,
+    link_stat: Option<StatFingerprint>,
+}
+
+#[derive(Clone)]
+struct CachedCargoBin {
+    key: CargoBinCacheKey,
+    entry: ResolvedCargoBin,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct CargoBinCacheState {
+    entries: Vec<CachedCargoBin>,
+    in_flight: Vec<CargoBinCacheKey>,
+    waiters: usize,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct CargoBinCache {
+    state: Mutex<CargoBinCacheState>,
+    notify: Condvar,
+    #[cfg(test)]
+    miss_count: std::sync::atomic::AtomicUsize,
+}
+
+impl CargoBinCache {
+    const MAX_ENTRIES: usize = 16;
+
+    fn make_key(
+        program: &OsStr,
+        path_env: Option<&str>,
+        require_executable: bool,
+    ) -> CargoBinCacheKey {
+        let has_sep = program.to_string_lossy().contains(['/', '\\']);
+        let path_owned = if has_sep {
+            None
+        } else {
+            path_env.filter(|p| !p.is_empty()).map(str::to_owned)
+        };
+        let needs_cwd = if has_sep {
+            !Path::new(program).is_absolute()
+        } else {
+            path_owned.as_deref().is_some_and(|p| {
+                std::env::split_paths(p).any(|d| d.as_os_str().is_empty() || !d.is_absolute())
+            })
+        };
+        let cwd = if needs_cwd {
+            std::env::current_dir().ok()
+        } else {
+            None
+        };
+        CargoBinCacheKey {
+            program: program.to_os_string(),
+            path_env: path_owned,
+            cwd,
+            require_executable,
+        }
+    }
+
+    fn entry_is_fresh(entry: &ResolvedCargoBin, now_ts: (i64, u32)) -> bool {
+        if !stat_is_stable_for_cache(&entry.target_stat, now_ts) {
+            return false;
+        }
+        if let Some(expected_link) = &entry.link_stat
+            && (!stat_is_stable_for_cache(expected_link, now_ts)
+                || lstat_fingerprint(&entry.resolved).as_ref() != Some(expected_link))
+        {
+            return false;
+        }
+        stat_fingerprint(&entry.resolved).as_ref() == Some(&entry.target_stat)
+    }
+
+    fn probe_uncached(
+        program: &OsStr,
+        path_env: Option<&str>,
+        require_executable: bool,
+    ) -> Option<ResolvedCargoBin> {
+        let p = Path::new(program);
+        let has_sep = program.to_string_lossy().contains(['/', '\\']);
+        let (resolved, meta) = if has_sep {
+            if !p.is_absolute() {
+                return None;
+            }
+            let meta = std::fs::metadata(p).ok()?;
+            if !meta.is_file() || (require_executable && !is_executable_meta(&meta)) {
+                return None;
+            }
+            (p.to_path_buf(), meta)
+        } else {
+            let path_env = path_env.filter(|s| !s.is_empty())?;
+            let mut found = None;
+            for dir in std::env::split_paths(path_env) {
+                if require_executable {
+                    if dir.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let cand = dir.join(p);
+                    if let Ok(meta) = std::fs::metadata(&cand)
+                        && meta.is_file()
+                        && is_executable_meta(&meta)
+                    {
+                        found = Some((cand, meta));
+                        break;
+                    }
+                } else {
+                    let Ok(d) = Utf8PathBuf::from_path_buf(dir) else {
+                        continue;
+                    };
+                    let cand = d
+                        .join(program.to_string_lossy().as_ref())
+                        .into_std_path_buf();
+                    if let Ok(meta) = std::fs::metadata(&cand)
+                        && meta.is_file()
+                    {
+                        found = Some((cand, meta));
+                        break;
+                    }
+                }
+            }
+            found?
+        };
+
+        let is_executable = is_executable_meta(&meta);
+        let target_stat = stat_fingerprint_from_meta(&meta);
+        let lmeta = std::fs::symlink_metadata(&resolved).ok();
+        let (link_stat, link_target) = match lmeta {
+            Some(lm) if lm.file_type().is_symlink() => (
+                Some(stat_fingerprint_from_meta(&lm)),
+                std::fs::read_link(&resolved).ok(),
+            ),
+            _ => (None, None),
+        };
+        let canonical = (!has_shims_component(&resolved))
+            .then(|| std::fs::canonicalize(&resolved).ok())
+            .flatten();
+
+        Some(ResolvedCargoBin {
+            resolved,
+            is_executable,
+            canonical,
+            link_target,
+            target_stat,
+            link_stat,
+        })
+    }
+
+    fn resolve_with_path(
+        &self,
+        program: &OsStr,
+        path_env: Option<&str>,
+        require_executable: bool,
+    ) -> Option<ResolvedCargoBin> {
+        self.resolve_with_now(program, path_env, require_executable, now_unix_timespec())
+    }
+
+    fn resolve_with_now(
+        &self,
+        program: &OsStr,
+        path_env: Option<&str>,
+        require_executable: bool,
+        now: Option<(i64, u32)>,
+    ) -> Option<ResolvedCargoBin> {
+        let key = Self::make_key(program, path_env, require_executable);
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            if guard.in_flight.iter().any(|k| k == &key) {
+                let wait_gen = guard.generation;
+                guard.waiters += 1;
+                guard = match self.notify.wait(guard) {
+                    Ok(mut g) => {
+                        g.waiters = g.waiters.saturating_sub(1);
+                        g
+                    }
+                    Err(_) => return None,
+                };
+                if let Some(hit) = guard
+                    .entries
+                    .iter()
+                    .find(|e| e.key == key && e.generation > wait_gen)
+                {
+                    return Some(hit.entry.clone());
+                }
+                continue;
+            }
+
+            if let Some(now_ts) = now
+                && let Some(hit) = guard.entries.iter().find(|e| e.key == key).cloned()
+            {
+                drop(guard);
+                if Self::entry_is_fresh(&hit.entry, now_ts) {
+                    return Some(hit.entry);
+                }
+                guard = self.state.lock().ok()?;
+                guard.entries.retain(|e| e.key != key);
+                if guard.in_flight.iter().any(|k| k == &key) {
+                    continue;
+                }
+            }
+
+            guard.in_flight.push(key.clone());
+            drop(guard);
+            break;
+        }
+
+        #[cfg(test)]
+        self.miss_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        struct InFlightGuard<'a> {
+            cache: &'a CargoBinCache,
+            key: CargoBinCacheKey,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.cache.state.lock() {
+                    if let Some(pos) = guard.in_flight.iter().position(|k| k == &self.key) {
+                        guard.in_flight.swap_remove(pos);
+                    }
+                    if guard.waiters > 0 {
+                        self.cache.notify.notify_all();
+                    }
+                }
+            }
+        }
+        let _in_flight = InFlightGuard {
+            cache: self,
+            key: key.clone(),
+        };
+
+        let entry = Self::probe_uncached(program, path_env, require_executable)?;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            let generation = guard.generation;
+            guard.entries.retain(|e| e.key != key);
+            if guard.entries.len() >= Self::MAX_ENTRIES {
+                guard.entries.remove(0);
+            }
+            guard.entries.push(CachedCargoBin {
+                key,
+                entry: entry.clone(),
+                generation,
+            });
+        }
+        Some(entry)
+    }
+}
+
+fn cargo_bin_cache() -> &'static CargoBinCache {
+    static CACHE: OnceLock<CargoBinCache> = OnceLock::new();
+    CACHE.get_or_init(CargoBinCache::default)
+}
+
+pub(super) fn resolve_cargo_bin_for_exec(
+    program: &OsStr,
+    path_env: Option<&str>,
+) -> Option<ResolvedCargoBin> {
+    cargo_bin_cache().resolve_with_path(program, path_env, false)
+}
+
+fn resolve_executable_path(program: &OsStr, env: &ChildEnv) -> Option<PathBuf> {
+    let path_env = CargoAdapter::child_var(env, "PATH");
+    cargo_bin_cache()
+        .resolve_with_path(program, path_env.as_deref(), true)
+        .map(|e| e.resolved)
 }
 
 /// Parse combined `rustc --print sysroot --print cfg` stdout:
@@ -4497,13 +4835,19 @@ struct DirectToolchain {
 impl DirectToolchain {
     fn cargo_id(&self) -> Option<&NativeBinaryIdentity> {
         self.cargo_id
-            .get_or_init(|| native_binary_identity_at(Path::new(&self.cargo_bin)))
+            .get_or_init(|| {
+                let p = Path::new(&self.cargo_bin);
+                native_binary_identity_from_canonical(p, p)
+            })
             .as_ref()
     }
 
     fn rustc_id(&self) -> Option<&NativeBinaryIdentity> {
         self.rustc_id
-            .get_or_init(|| native_binary_identity_at(Path::new(&self.rustc_bin)))
+            .get_or_init(|| {
+                let p = Path::new(&self.rustc_bin);
+                native_binary_identity_from_canonical(p, p)
+            })
             .as_ref()
     }
 }
@@ -4705,6 +5049,33 @@ struct AncestorProbeCache {
     toolchain_scan: Mutex<ToolchainFileScan>,
 }
 
+/// Fast path for `find_git_repo` when `canonical_start` is already canonical,
+/// avoiding redundant `canonicalize_utf8` `readlink` chains on every cold probe.
+fn find_git_repo_from_canonical(canonical_start: &Utf8Path) -> Option<GitRepo> {
+    for dir in canonical_start.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(lmeta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if lmeta.file_type().is_dir() {
+            match std::fs::read_to_string(dot_git.join("commondir")) {
+                Ok(s) if !s.trim().is_empty() => return find_git_repo(canonical_start),
+                _ => {
+                    return Some(GitRepo {
+                        root: dir.to_owned(),
+                        raw_root: dir.to_owned(),
+                        common_dir: dot_git,
+                    });
+                }
+            }
+        }
+        if lmeta.file_type().is_file() || lmeta.file_type().is_symlink() {
+            return find_git_repo(canonical_start);
+        }
+    }
+    None
+}
+
 impl AncestorProbeCache {
     fn new(project_dir: &Utf8Path, raw_project_dir: &Utf8Path) -> Self {
         Self {
@@ -4720,7 +5091,7 @@ impl AncestorProbeCache {
 
     fn git_repo(&self) -> Option<&GitRepo> {
         self.git_repo
-            .get_or_init(|| find_git_repo(&self.project_dir))
+            .get_or_init(|| find_git_repo_from_canonical(&self.project_dir))
             .as_ref()
     }
 
@@ -4808,6 +5179,8 @@ impl AncestorProbeCache {
     }
 }
 
+type CacheRootEntries = (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>);
+
 #[derive(Debug)]
 struct SharedEnvCtx {
     project_dir: Utf8PathBuf,
@@ -4829,7 +5202,8 @@ struct SharedEnvCtx {
     sysroot_stat: OnceLock<Option<(Utf8PathBuf, StatFingerprint)>>,
     early_probe_claimed: AtomicBool,
     early_probe: OnceLock<Mutex<Option<SpawnedDirectProbe>>>,
-    cache_roots: OnceLock<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)>,
+    cache_roots: OnceLock<CacheRootEntries>,
+    missing_cache_buckets: Mutex<Vec<Utf8PathBuf>>,
     resolved_target_dir: OnceLock<Option<Utf8PathBuf>>,
 }
 
@@ -4857,91 +5231,111 @@ impl SharedEnvCtx {
         ancestors: Arc<AncestorProbeCache>,
     ) -> Self {
         let repo_root = ancestors.repo_root().to_owned();
+        let path_env = CargoAdapter::child_var(env, "PATH");
         let cargo_str = Utf8PathBuf::from(cargo.to_string_lossy().into_owned());
-        let (cargo_path_for_sibling, cargo_exec_checked) = if cargo_str.components().count() > 1 {
-            (Some(cargo_str), false)
+        let cargo_cached = if cargo_str.components().count() > 1 {
+            Path::new(cargo)
+                .is_absolute()
+                .then(|| cargo_bin_cache().resolve_with_path(cargo, None, false))
+                .flatten()
         } else {
-            let mut found = None;
-            if let Some(path) = CargoAdapter::child_var(env, "PATH") {
-                for d in std::env::split_paths(&path) {
-                    let Ok(d) = Utf8PathBuf::from_path_buf(d) else {
-                        continue;
-                    };
-                    let p = d.join(&cargo_str);
-                    if let Ok(meta) = std::fs::metadata(p.as_std_path())
-                        && meta.is_file()
-                    {
-                        let exec_ok = p.as_std_path().is_absolute() && is_executable_meta(&meta);
-                        found = Some((p, exec_ok));
-                        break;
-                    }
-                }
-            }
-            match found {
-                Some((p, exec_ok)) => (Some(p), exec_ok),
-                None => (None, false),
-            }
+            cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), false)
         };
-        let (rustc, rustc_path): (OsString, Option<PathBuf>) =
-            if let Some(r) = CargoAdapter::child_var(env, "RUSTC") {
-                let r_os: OsString = r.into();
-                let rp = resolve_executable_path(&r_os, env);
+        let (cargo_path_for_sibling, cargo_exec_checked) =
+            if let Some(entry) = cargo_cached.as_ref() {
+                let exec_ok = entry.resolved.is_absolute() && entry.is_executable;
+                (
+                    Utf8PathBuf::from_path_buf(entry.resolved.clone()).ok(),
+                    exec_ok,
+                )
+            } else if cargo_str.components().count() > 1 {
+                (Some(cargo_str), false)
+            } else {
+                (None, false)
+            };
+        let mut rustc_canon_from_cache: Option<Option<PathBuf>> = None;
+        let (rustc, rustc_path): (OsString, Option<PathBuf>) = if let Some(r) =
+            CargoAdapter::child_var(env, "RUSTC")
+        {
+            let r_os: OsString = r.into();
+            let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
+            let rp = entry.as_ref().map(|e| e.resolved.clone());
+            rustc_canon_from_cache = entry.map(|e| e.canonical);
+            (r_os, rp)
+        } else if let Some(c) = cargo_path_for_sibling.as_ref() {
+            let r = c.with_file_name(if c.extension() == Some("exe") {
+                "rustc.exe"
+            } else {
+                "rustc"
+            });
+            if let Ok(meta) = std::fs::metadata(r.as_std_path())
+                && meta.is_file()
+            {
+                let r_os = OsString::from(r.as_str());
+                let rp = if r.as_std_path().is_absolute() && is_executable_meta(&meta) {
+                    Some(r.into_std_path_buf())
+                } else {
+                    resolve_executable_path(&r_os, env)
+                };
                 (r_os, rp)
-            } else if let Some(c) = cargo_path_for_sibling.as_ref() {
-                let r = c.with_file_name(if c.extension() == Some("exe") {
-                    "rustc.exe"
-                } else {
-                    "rustc"
-                });
-                if let Ok(meta) = std::fs::metadata(r.as_std_path())
-                    && meta.is_file()
-                {
-                    let r_os = OsString::from(r.as_str());
-                    let rp = if r.as_std_path().is_absolute() && is_executable_meta(&meta) {
-                        Some(r.into_std_path_buf())
-                    } else {
-                        resolve_executable_path(&r_os, env)
-                    };
-                    (r_os, rp)
-                } else {
-                    let r_os: OsString = "rustc".into();
-                    let rp = resolve_executable_path(&r_os, env);
-                    (r_os, rp)
-                }
             } else {
                 let r_os: OsString = "rustc".into();
-                let rp = resolve_executable_path(&r_os, env);
+                let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
+                let rp = entry.as_ref().map(|e| e.resolved.clone());
+                rustc_canon_from_cache = entry.map(|e| e.canonical);
                 (r_os, rp)
-            };
-
-        let cargo_path = match cargo_path_for_sibling.as_ref() {
-            Some(cp) if cargo_exec_checked => Some(cp.as_std_path().to_path_buf()),
-            Some(cp) if cp.as_std_path().is_absolute() && is_executable_file(cp.as_std_path()) => {
-                Some(cp.as_std_path().to_path_buf())
             }
-            _ => resolve_executable_path(cargo, env),
+        } else {
+            let r_os: OsString = "rustc".into();
+            let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
+            let rp = entry.as_ref().map(|e| e.resolved.clone());
+            rustc_canon_from_cache = entry.map(|e| e.canonical);
+            (r_os, rp)
         };
-        let cargo_canon = cargo_path.as_deref().and_then(|p| {
-            (!has_shims_component(p))
-                .then(|| std::fs::canonicalize(p).ok())
-                .flatten()
-        });
-        let rustc_canon = rustc_path.as_deref().and_then(|p| {
-            if has_shims_component(p) {
-                return None;
-            }
-            // Sibling rustup proxies (`cargo` and `rustc` in the same dir
-            // pointing to the exact same symlink target, e.g. `"rustup"`)
-            // share the same canonical target without re-walking parent dirs.
-            if let (Some(cp), Some(cc)) = (cargo_path.as_deref(), cargo_canon.as_ref())
-                && cp.parent() == p.parent()
-                && let (Ok(cl), Ok(rl)) = (std::fs::read_link(cp), std::fs::read_link(p))
-                && cl == rl
+
+        let (cargo_path, cargo_canon, cargo_link_target) =
+            if cargo_exec_checked && let Some(entry) = cargo_cached {
+                (Some(entry.resolved), entry.canonical, entry.link_target)
+            } else if let Some(cp) = cargo_path_for_sibling.as_ref()
+                && cp.as_std_path().is_absolute()
+                && is_executable_file(cp.as_std_path())
             {
-                return Some(cc.clone());
-            }
-            std::fs::canonicalize(p).ok()
-        });
+                let p = cp.as_std_path().to_path_buf();
+                let canon = (!has_shims_component(&p))
+                    .then(|| std::fs::canonicalize(&p).ok())
+                    .flatten();
+                let link = std::fs::read_link(&p).ok();
+                (Some(p), canon, link)
+            } else if let Some(entry) =
+                cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), true)
+            {
+                (Some(entry.resolved), entry.canonical, entry.link_target)
+            } else {
+                (None, None, None)
+            };
+        let rustc_canon = if let Some(cached_canon) = rustc_canon_from_cache {
+            cached_canon
+        } else {
+            rustc_path.as_deref().and_then(|p| {
+                if has_shims_component(p) {
+                    return None;
+                }
+                // Sibling rustup proxies (`cargo` and `rustc` in the same dir
+                // pointing to the exact same symlink target, e.g. `"rustup"`)
+                // share the same canonical target without re-walking parent dirs.
+                if let (Some(cp), Some(cc), Some(cl)) = (
+                    cargo_path.as_deref(),
+                    cargo_canon.as_ref(),
+                    cargo_link_target.as_ref(),
+                ) && cp.parent() == p.parent()
+                    && let Ok(rl) = std::fs::read_link(p)
+                    && cl == &rl
+                {
+                    return Some(cc.clone());
+                }
+                std::fs::canonicalize(p).ok()
+            })
+        };
 
         Self {
             project_dir: project_dir.to_owned(),
@@ -4964,6 +5358,7 @@ impl SharedEnvCtx {
             early_probe_claimed: AtomicBool::new(false),
             early_probe: OnceLock::new(),
             cache_roots: OnceLock::new(),
+            missing_cache_buckets: Mutex::new(Vec::new()),
             resolved_target_dir: OnceLock::new(),
         }
     }
@@ -4995,11 +5390,26 @@ impl SharedEnvCtx {
     }
 
     fn cache_dirs(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
-        self.cache_roots_for(env, portable)
+        let roots = self.cache_roots_for(env, portable);
+        roots
             .iter()
             .filter_map(|root| {
                 let dir = root.join(bucket);
-                if let Ok(lmeta) = std::fs::symlink_metadata(dir.as_std_path())
+                // If an earlier read on this same `SharedEnvCtx` already
+                // observed `ENOENT` for `dir`, it cannot be a symlink pointing
+                // inside the clone; clear it from `missing_cache_buckets`
+                // because the caller is about to create/write into it.
+                let was_missing = {
+                    let mut missing = lock(&self.missing_cache_buckets);
+                    if let Some(pos) = missing.iter().position(|d| d == &dir) {
+                        missing.swap_remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !was_missing
+                    && let Ok(lmeta) = std::fs::symlink_metadata(dir.as_std_path())
                     && lmeta.file_type().is_symlink()
                 {
                     let canon = std::fs::canonicalize(dir.as_std_path()).ok()?;
@@ -5018,8 +5428,8 @@ impl SharedEnvCtx {
     }
 
     /// Return only the safe cache directories for `bucket` that already exist
-    /// as directories on disk, performing one `symlink_metadata` per root
-    /// instead of `symlink_metadata` + `is_dir()`.
+    /// as directories on disk, memoizing `ENOENT` bucket dirs across read/write
+    /// checks on the same `SharedEnvCtx`.
     fn cache_dirs_existing(
         &self,
         env: &ChildEnv,
@@ -5030,7 +5440,20 @@ impl SharedEnvCtx {
             .iter()
             .filter_map(|root| {
                 let dir = root.join(bucket);
-                let lmeta = std::fs::symlink_metadata(dir.as_std_path()).ok()?;
+                if lock(&self.missing_cache_buckets).iter().any(|d| d == &dir) {
+                    return None;
+                }
+                let lmeta = match std::fs::symlink_metadata(dir.as_std_path()) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let mut missing = lock(&self.missing_cache_buckets);
+                        if !missing.iter().any(|d| d == &dir) {
+                            missing.push(dir);
+                        }
+                        return None;
+                    }
+                    Err(_) => return None,
+                };
                 if lmeta.file_type().is_symlink() {
                     let canon = std::fs::canonicalize(dir.as_std_path()).ok()?;
                     if is_canon_inside_clone(
@@ -5073,7 +5496,13 @@ impl SharedEnvCtx {
 
     fn cargo_id(&self) -> Option<&NativeBinaryIdentity> {
         self.cargo_id
-            .get_or_init(|| native_binary_identity_at(self.cargo_path.as_deref()?))
+            .get_or_init(|| {
+                let path = self.cargo_path.as_deref()?;
+                if let Some(canon) = self.cargo_canon.as_deref() {
+                    return native_binary_identity_from_canonical(path, canon);
+                }
+                native_binary_identity_at(path)
+            })
             .as_ref()
     }
 
@@ -5087,6 +5516,9 @@ impl SharedEnvCtx {
                     && let Some(cid) = self.cargo_id()
                 {
                     return Some(cid.clone());
+                }
+                if let Some(canon) = self.rustc_canon.as_deref() {
+                    return native_binary_identity_from_canonical(path, canon);
                 }
                 native_binary_identity_at(path)
             })
@@ -5291,16 +5723,28 @@ impl SharedEnvCtx {
         let bin_dir = tc_path.join("bin");
         let cargo_path = bin_dir.join(exe_name("cargo"));
         let rustc_path = bin_dir.join(exe_name("rustc"));
-        if !is_executable_file(&cargo_path) || !is_executable_file(&rustc_path) {
+        let cargo_lmeta = std::fs::symlink_metadata(&cargo_path).ok()?;
+        let cargo_is_symlink = cargo_lmeta.file_type().is_symlink();
+        if cargo_is_symlink {
+            if !is_executable_file(&cargo_path) {
+                return None;
+            }
+        } else if !cargo_lmeta.file_type().is_file() || !is_executable_meta(&cargo_lmeta) {
+            return None;
+        }
+        let rustc_lmeta = std::fs::symlink_metadata(&rustc_path).ok()?;
+        let rustc_is_symlink = rustc_lmeta.file_type().is_symlink();
+        if rustc_is_symlink {
+            if !is_executable_file(&rustc_path) {
+                return None;
+            }
+        } else if !rustc_lmeta.file_type().is_file() || !is_executable_meta(&rustc_lmeta) {
             return None;
         }
         let sysroot = Utf8PathBuf::from_path_buf(std::fs::canonicalize(&tc_path).ok()?).ok()?;
         let bin_non_symlink = std::fs::symlink_metadata(&bin_dir)
             .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink());
-        let cargo_canon = if bin_non_symlink
-            && std::fs::symlink_metadata(&cargo_path)
-                .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
-        {
+        let cargo_canon = if bin_non_symlink && !cargo_is_symlink {
             sysroot
                 .join("bin")
                 .join(exe_name("cargo"))
@@ -5308,10 +5752,7 @@ impl SharedEnvCtx {
         } else {
             std::fs::canonicalize(&cargo_path).ok()?
         };
-        let rustc_canon = if bin_non_symlink
-            && std::fs::symlink_metadata(&rustc_path)
-                .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
-        {
+        let rustc_canon = if bin_non_symlink && !rustc_is_symlink {
             sysroot
                 .join("bin")
                 .join(exe_name("rustc"))
@@ -5548,16 +5989,45 @@ fn hash_toml_value(hasher: &mut impl HashSink, val: &toml::Value) {
 }
 
 fn read_optional_for_cache(path: &Path, portable: &mut bool) -> Option<Option<Vec<u8>>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                *portable = false;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(mut file) => {
+                let meta = file.metadata().ok()?;
+                if !meta.file_type().is_file() {
+                    return None;
+                }
+                let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+                file.read_to_end(&mut bytes).ok()?;
+                Some(Some(bytes))
             }
-            let bytes = std::fs::read(path).ok()?;
-            Some(Some(bytes))
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                *portable = false;
+                let bytes = std::fs::read(path).ok()?;
+                Some(Some(bytes))
+            }
+            Err(_) => None,
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    *portable = false;
+                }
+                let bytes = std::fs::read(path).ok()?;
+                Some(Some(bytes))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        }
     }
 }
 
@@ -6484,14 +6954,6 @@ fn member_auto_targets_digest(dir: &Path) -> Option<String> {
 }
 
 impl CargoAdapter {
-    fn cache_dirs_for(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
-        if portable {
-            cargo_xdg_cache_dirs(&self.project_dir, &self.raw_project_dir, env, bucket)
-        } else {
-            probe_cache_dirs(&self.project_dir, &self.raw_project_dir, env, bucket)
-        }
-    }
-
     fn cache_bucket_has_dir_with_ctx(
         &self,
         env: &ChildEnv,
@@ -7354,7 +7816,8 @@ impl CargoAdapter {
         if !self.project_dir.join("Cargo.lock").is_file() {
             return None;
         }
-        let dirs = self.cache_dirs_for(env, CARGO_WORKSPACE_CACHE_BUCKET, key.portable);
+        let ctx = self.shared_ctx(env);
+        let dirs = ctx.cache_dirs_existing(env, CARGO_WORKSPACE_CACHE_BUCKET, key.portable);
         let entry = read_checked_cache::<CargoWorkspaceCacheEntry>(&dirs, &key.key)?;
         let meta = if key.portable {
             if entry.fixed_root.is_some() || !is_clean_portable_ws_root(&self.project_dir) {
@@ -7458,7 +7921,8 @@ impl CargoAdapter {
                 member_checks,
             }
         };
-        let dirs = self.cache_dirs_for(env, CARGO_WORKSPACE_CACHE_BUCKET, key.portable);
+        let ctx = self.shared_ctx(env);
+        let dirs = ctx.cache_dirs(env, CARGO_WORKSPACE_CACHE_BUCKET, key.portable);
         write_checked_cache(&dirs, &key.key, &entry);
     }
 }
@@ -10014,5 +10478,219 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "RustupCtx must stay fail-closed (portable=false) on symlinked toolchain file"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_bin_cache_singleflight_and_stat_invalidation() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Barrier;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let missing = root.join("missing");
+        let dir_a = root.join("dir-a");
+        let dir_b = root.join("dir-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let bin_b = dir_b.join("cargo");
+        std::fs::write(&bin_b, b"#!/bin/sh\necho b\n").unwrap();
+        std::fs::set_permissions(&bin_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Non-executable file in `dir_a` verifies `require_executable=false` vs `true`.
+        let non_exec_a = dir_a.join("cargo");
+        std::fs::write(&non_exec_a, b"not-executable").unwrap();
+        std::fs::set_permissions(&non_exec_a, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cache = CargoBinCache::default();
+        let path_ab = format!("{missing}:{dir_a}:{dir_b}");
+        let stable_now = Some((i64::MAX / 2, 0));
+
+        // 1. Concurrent singleflight on cold cache triggers only 1 `$PATH` scan.
+        let barrier = Arc::new(Barrier::new(6));
+        let cache = Arc::new(cache);
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let b = Arc::clone(&barrier);
+            let c = Arc::clone(&cache);
+            let p = path_ab.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                c.resolve_with_now(OsStr::new("cargo"), Some(&p), true, stable_now)
+                    .unwrap()
+                    .resolved
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), bin_b.as_std_path());
+        }
+        assert_eq!(
+            cache.miss_count.load(Ordering::Relaxed),
+            1,
+            "concurrent cold lookups must coalesce into a single $PATH scan"
+        );
+
+        // 2. Subsequent hit with stable timestamp reuses cached entry with 0 misses.
+        let hit = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(&path_ab), true, stable_now)
+            .unwrap();
+        assert_eq!(hit.resolved, bin_b.as_std_path());
+        assert_eq!(cache.miss_count.load(Ordering::Relaxed), 1);
+
+        // 3. `require_executable=false` keeps its own key and finds `dir_a/cargo`.
+        let hit_non_exec = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(&path_ab), false, stable_now)
+            .unwrap();
+        assert_eq!(hit_non_exec.resolved, non_exec_a.as_std_path());
+        assert!(!hit_non_exec.is_executable);
+        assert_eq!(cache.miss_count.load(Ordering::Relaxed), 2);
+
+        // 4. Racy timestamp (`now == target_stat.mtime`) refuses stale cache hit.
+        let racy_now = Some((hit.target_stat.mtime_sec, hit.target_stat.mtime_nsec));
+        let racy = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(&path_ab), true, racy_now)
+            .unwrap();
+        assert_eq!(racy.resolved, bin_b.as_std_path());
+        assert_eq!(cache.miss_count.load(Ordering::Relaxed), 3);
+
+        // 5. Mutating `$PATH` immediately misses and picks up the new directory.
+        let dir_c = root.join("dir-c");
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let bin_c = dir_c.join("cargo");
+        std::fs::write(&bin_c, b"#!/bin/sh\necho c\n").unwrap();
+        std::fs::set_permissions(&bin_c, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_cab = format!("{dir_c}:{path_ab}");
+        let hit_c = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(&path_cab), true, stable_now)
+            .unwrap();
+        assert_eq!(hit_c.resolved, bin_c.as_std_path());
+        assert_eq!(cache.miss_count.load(Ordering::Relaxed), 4);
+
+        // 6. Modifying binary size/mode (`chmod -x`) or deleting it invalidates immediately.
+        std::fs::set_permissions(&bin_c, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let after_chmod = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(&path_cab), true, stable_now)
+            .unwrap();
+        assert_eq!(
+            after_chmod.resolved,
+            bin_b.as_std_path(),
+            "chmod -x on cached binary must fall through to next executable on $PATH"
+        );
+        assert_eq!(cache.miss_count.load(Ordering::Relaxed), 5);
+
+        // 7. Symlink retargeting invalidates cached canonical target & link_target.
+        let dir_sym = root.join("dir-sym");
+        std::fs::create_dir_all(&dir_sym).unwrap();
+        let target1 = root.join("rustup-v1");
+        let target2 = root.join("rustup-v2");
+        std::fs::write(&target1, b"#!/bin/sh\necho 1\n").unwrap();
+        std::fs::write(&target2, b"#!/bin/sh\necho 2\n").unwrap();
+        std::fs::set_permissions(&target1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&target2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sym_cargo = dir_sym.join("cargo");
+        std::os::unix::fs::symlink(&target1, &sym_cargo).unwrap();
+        let sym_path = dir_sym.as_str();
+        let s1 = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(sym_path), true, stable_now)
+            .unwrap();
+        assert_eq!(s1.canonical.as_deref(), Some(target1.as_std_path()));
+        assert_eq!(s1.link_target.as_deref(), Some(target1.as_std_path()));
+
+        std::fs::remove_file(&sym_cargo).unwrap();
+        std::os::unix::fs::symlink(&target2, &sym_cargo).unwrap();
+        let s2 = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(sym_path), true, stable_now)
+            .unwrap();
+        assert_eq!(s2.canonical.as_deref(), Some(target2.as_std_path()));
+        assert_eq!(s2.link_target.as_deref(), Some(target2.as_std_path()));
+    }
+
+    #[test]
+    fn config_and_ancestor_dedup_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("crates/app");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // 1. `find_git_repo_from_canonical` matches `find_git_repo` on regular repo and non-git dir.
+        let fast_git = find_git_repo_from_canonical(&proj).unwrap();
+        let full_git = find_git_repo(&proj).unwrap();
+        assert_eq!(fast_git.root, full_git.root);
+        assert_eq!(fast_git.raw_root, full_git.raw_root);
+        assert_eq!(fast_git.common_dir, full_git.common_dir);
+
+        let non_git = root.join("outside");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert_eq!(
+            find_git_repo_from_canonical(&non_git).is_some(),
+            find_git_repo(&non_git).is_some()
+        );
+
+        // 2. `read_optional_for_cache` parity: regular, missing, directory, symlink.
+        let reg = proj.join("rust-toolchain.toml");
+        std::fs::write(&reg, "[toolchain]\nchannel = \"1.95.0\"\n").unwrap();
+        let mut portable = true;
+        assert_eq!(
+            read_optional_for_cache(reg.as_std_path(), &mut portable),
+            Some(Some(b"[toolchain]\nchannel = \"1.95.0\"\n".to_vec()))
+        );
+        assert!(portable);
+        assert_eq!(
+            read_optional_for_cache(proj.join("rust-toolchain").as_std_path(), &mut portable),
+            Some(None)
+        );
+        assert!(portable);
+        let dir_as_file = proj.join("dir-entry");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+        assert_eq!(
+            read_optional_for_cache(dir_as_file.as_std_path(), &mut portable),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let sym = proj.join("rust-toolchain-sym");
+            std::os::unix::fs::symlink(&reg, &sym).unwrap();
+            let mut sym_portable = true;
+            assert_eq!(
+                read_optional_for_cache(sym.as_std_path(), &mut sym_portable),
+                Some(Some(b"[toolchain]\nchannel = \"1.95.0\"\n".to_vec()))
+            );
+            assert!(!sym_portable);
+        }
+
+        // 3. `native_binary_identity_from_canonical` matches `native_binary_identity_at`.
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(canon) = std::fs::canonicalize(&exe)
+        {
+            assert_eq!(
+                native_binary_identity_from_canonical(&exe, &canon),
+                native_binary_identity_at(&exe)
+            );
+        }
+
+        // 4. `SharedEnvCtx` cache-root gating skips missing roots on read and
+        // discovers newly written buckets after `cache_dirs` marks roots written.
+        let env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ("HOME".into(), root.as_str().into()),
+        ]);
+        let adapter = CargoAdapter::new(&proj);
+        let ctx = adapter.shared_ctx(&env);
+        assert!(
+            ctx.cache_dirs_existing(&env, CARGO_PROBE_CACHE_BUCKET, true)
+                .is_empty()
+        );
+        let write_dirs = ctx.cache_dirs(&env, CARGO_PROBE_CACHE_BUCKET, true);
+        assert!(!write_dirs.is_empty());
+        std::fs::create_dir_all(&write_dirs[0]).unwrap();
+        assert_eq!(
+            ctx.cache_dirs_existing(&env, CARGO_PROBE_CACHE_BUCKET, true),
+            vec![write_dirs[0].clone()]
+        );
     }
 }
