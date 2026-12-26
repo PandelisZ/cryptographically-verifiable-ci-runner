@@ -245,6 +245,8 @@ struct IsolatedCacheEntry {
     config_path: std::path::PathBuf,
     repo: Option<gix::Repository>,
     odb: Option<gix::OdbHandleArc>,
+    local_odb: Option<gix::OdbHandle>,
+    odb_alternates_stamp: Option<FileStamp>,
     odb_dirty: bool,
     config_repo: Option<CachedConfigRepo>,
 }
@@ -257,6 +259,9 @@ struct SharedRepoEntry {
     bare: bool,
     pack_dir: std::path::PathBuf,
     pack_stamp: Option<FileStamp>,
+    odb: Option<gix::OdbHandleArc>,
+    odb_pack_stamp: Option<FileStamp>,
+    odb_alternates_stamp: Option<FileStamp>,
     odb_dirty: bool,
 }
 
@@ -290,6 +295,7 @@ struct GitDirProbeEntry {
     has_shallow: Option<bool>,
     has_remotes: Option<bool>,
     has_branches: Option<bool>,
+    has_alternates: Option<bool>,
     head: Option<(FileStamp, String)>,
     packed_refs: Option<(FileStamp, std::sync::Arc<ParsedPackedRefs>)>,
     local_config: Option<(FileStamp, std::sync::Arc<Vec<u8>>)>,
@@ -305,6 +311,7 @@ impl GitDirProbeEntry {
             has_shallow: None,
             has_remotes: None,
             has_branches: None,
+            has_alternates: None,
             head: None,
             packed_refs: None,
             local_config: None,
@@ -319,6 +326,7 @@ impl GitDirProbeEntry {
             self.has_shallow = None;
             self.has_remotes = None;
             self.has_branches = None;
+            self.has_alternates = None;
         }
     }
 }
@@ -599,11 +607,89 @@ fn has_loose_replace_refs_cached(dir: &Path) -> bool {
 }
 
 fn has_alternates_cached(common_dir: &Path) -> bool {
-    common_dir
-        .join("objects")
-        .join("info")
-        .join("alternates")
-        .exists()
+    let info_dir = common_dir.join("objects").join("info");
+    let Some(raw_stamp) = file_stamp(&info_dir) else {
+        return false;
+    };
+    let stamp = stamp_is_settled(raw_stamp).then_some(raw_stamp);
+    dir_entry_exists_with_stamp(
+        &info_dir,
+        stamp,
+        "alternates",
+        |e| e.has_alternates,
+        |e, v| e.has_alternates = Some(v),
+    )
+}
+
+fn alternates_stamp_for_common_dir(common_dir: &Path) -> Option<FileStamp> {
+    if !has_alternates_cached(common_dir) {
+        return None;
+    }
+    file_stamp(&common_dir.join("objects").join("info").join("alternates"))
+}
+
+fn common_dir_is_sha1(common_dir: &Path) -> bool {
+    let Some((_, cfg_bytes)) = read_local_config_bytes_cached(common_dir) else {
+        return false;
+    };
+    let Ok(cfg_str) = std::str::from_utf8(cfg_bytes.as_slice()) else {
+        return false;
+    };
+    for line in cfg_str.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with(';') || l.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=')
+            && k.trim().eq_ignore_ascii_case("objectformat")
+            && !v.trim().trim_matches('"').eq_ignore_ascii_case("sha1")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn open_odb_store_at_common_dir(common_dir: &Path) -> Option<gix::odb::Store> {
+    if !common_dir_is_sha1(common_dir) {
+        return None;
+    }
+    let objects_dir = common_dir.join("objects");
+    let opts = gix::odb::store::init::Options {
+        slots: gix::odb::store::init::Slots::Given(ODB_DEFAULT_SLOTS),
+        use_multi_pack_index: true,
+        current_dir: Some(common_dir.to_path_buf()),
+        ..Default::default()
+    };
+    gix::odb::Store::at_opts(
+        objects_dir,
+        gix::hash::Kind::Sha1,
+        &mut std::iter::empty(),
+        opts,
+    )
+    .ok()
+}
+
+fn odb_arc_from_store(store: std::sync::Arc<gix::odb::Store>) -> gix::OdbHandleArc {
+    let mut odb = gix::odb::memory::Proxy::new(
+        gix::odb::HandleArc::from(store.to_handle_arc()),
+        gix::hash::Kind::Sha1,
+    );
+    odb.refresh_never();
+    odb
+}
+
+fn open_odb_arc_at_common_dir(common_dir: &Path) -> Option<gix::OdbHandleArc> {
+    let store = open_odb_store_at_common_dir(common_dir)?;
+    Some(odb_arc_from_store(std::sync::Arc::new(store)))
+}
+
+fn open_odb_local_at_common_dir(common_dir: &Path) -> Option<gix::OdbHandle> {
+    let store = open_odb_store_at_common_dir(common_dir)?;
+    let mut odb: gix::OdbHandle =
+        gix::odb::Handle::from(std::rc::Rc::new(store).to_handle()).into();
+    odb.refresh_never();
+    Some(odb)
 }
 
 /// Stat-validated cached read of `<common_dir>/config`. Skips pre-open `statx`
@@ -769,6 +855,11 @@ fn odb_cache_get_tree(
         .and_then(|e| e.trees.get(&tree_id).cloned())
 }
 
+fn odb_cache_clear_common_dir(common_dir: &Path) {
+    let mut cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| e.common_dir != common_dir);
+}
+
 fn odb_cache_put_tree(
     common_dir: &Path,
     tree_id: gix::ObjectId,
@@ -889,10 +980,11 @@ fn clear_odb_and_packed_caches_for_common_dir(common_dir: &Path) {
         cache.retain(|e| e.objects_dir != objects_dir);
     }
     {
+        let info_dir = common_dir.join("objects").join("info");
         let mut cache = GIT_DIR_PROBE_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.retain(|e| e.dir != common_dir);
+        cache.retain(|e| e.dir != common_dir && e.dir != info_dir);
     }
     FAST_CONFIG_CACHE.with(|cell| {
         cell.borrow_mut().retain(|e| e.common_dir != common_dir);
@@ -935,7 +1027,12 @@ fn clear_odb_cache_for_root(target: &Path) {
             let mut cache = GIT_DIR_PROBE_CACHE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.retain(|e| !dirs.contains(&e.dir));
+            cache.retain(|e| {
+                !dirs.contains(&e.dir)
+                    && !dirs
+                        .iter()
+                        .any(|cd| cd.join("objects").join("info") == e.dir)
+            });
         }
         FAST_CONFIG_CACHE.with(|cell| {
             cell.borrow_mut().retain(|e| !dirs.contains(&e.common_dir));
@@ -1198,6 +1295,8 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
         for entry in cache.iter_mut().filter(|e| e.root == target) {
             entry.repo = None;
             entry.odb = None;
+            entry.local_odb = None;
+            entry.odb_alternates_stamp = None;
             entry.odb_dirty = false;
             entry.pack_stamp = None;
         }
@@ -1219,26 +1318,45 @@ pub(crate) fn notify_pack_added(root: &Utf8Path, sample_oid: Option<gix::ObjectI
     REPO_SCOPE.with(|cell| {
         let mut scopes = cell.borrow_mut();
         if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
-            entry.odb = None;
-            if entry
+            let loaded = entry
                 .repo
                 .as_ref()
                 .is_some_and(|r| r.objects.store_ref().metrics().num_refreshes > 0)
-            {
+                || entry
+                    .odb
+                    .as_ref()
+                    .is_some_and(|o| o.store_ref().metrics().num_refreshes > 0);
+            if loaded {
                 entry.odb_dirty = true;
                 needs_refresh = true;
             }
         }
     });
+    let mut known_pack_stamp: Option<(std::path::PathBuf, Option<FileStamp>)> = None;
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         for entry in cache.iter_mut().filter(|e| e.root == target) {
-            entry.pack_stamp = file_stamp(&entry.pack_dir);
-            entry.odb = None;
+            let cur_stamp = match &known_pack_stamp {
+                Some((p, s)) if *p == entry.pack_dir => *s,
+                _ => {
+                    let s = file_stamp(&entry.pack_dir);
+                    known_pack_stamp = Some((entry.pack_dir.clone(), s));
+                    s
+                }
+            };
+            entry.pack_stamp = cur_stamp;
             let loaded = entry
                 .repo
                 .as_ref()
-                .is_some_and(|r| r.objects.store_ref().metrics().num_refreshes > 0);
+                .is_some_and(|r| r.objects.store_ref().metrics().num_refreshes > 0)
+                || entry
+                    .odb
+                    .as_ref()
+                    .is_some_and(|o| o.store_ref().metrics().num_refreshes > 0)
+                || entry
+                    .local_odb
+                    .as_ref()
+                    .is_some_and(|o| o.store_ref().metrics().num_refreshes > 0);
             if loaded || needs_refresh {
                 entry.odb_dirty = true;
                 needs_refresh = true;
@@ -1247,9 +1365,32 @@ pub(crate) fn notify_pack_added(root: &Utf8Path, sample_oid: Option<gix::ObjectI
     });
     {
         let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in shared.iter_mut().filter(|e| e.root == target) {
-            entry.pack_stamp = file_stamp(&entry.pack_dir);
-            entry.odb_dirty = true;
+        let known_common = shared
+            .iter()
+            .rev()
+            .find(|e| e.root == target)
+            .map(|e| e.common_dir.clone());
+        for entry in shared.iter_mut().filter(|e| {
+            e.root == target || known_common.as_deref().is_some_and(|c| e.common_dir == c)
+        }) {
+            let cur_stamp = match &known_pack_stamp {
+                Some((p, s)) if *p == entry.pack_dir => *s,
+                _ => {
+                    let s = file_stamp(&entry.pack_dir);
+                    known_pack_stamp = Some((entry.pack_dir.clone(), s));
+                    s
+                }
+            };
+            entry.pack_stamp = cur_stamp;
+            entry.odb_pack_stamp = cur_stamp;
+            let loaded = entry
+                .odb
+                .as_ref()
+                .is_some_and(|o| o.store_ref().metrics().num_refreshes > 0);
+            if loaded || needs_refresh {
+                entry.odb_dirty = true;
+                needs_refresh = true;
+            }
         }
     }
     if needs_refresh && let Some(oid) = sample_oid {
@@ -1282,13 +1423,23 @@ fn is_odb_dirty(root: &Path) -> bool {
     if scoped {
         return true;
     }
-    ISOLATED_REPO_CACHE.with(|cell| {
+    let tls_dirty = ISOLATED_REPO_CACHE.with(|cell| {
         cell.borrow()
             .iter()
             .rev()
             .find(|e| e.root == root)
             .is_some_and(|e| e.odb_dirty)
-    })
+    });
+    if tls_dirty {
+        return true;
+    }
+    LIVE_SHARED_REPOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|e| e.root == root)
+        .is_some_and(|e| e.odb_dirty)
 }
 
 fn clear_odb_dirty(root: &Path) {
@@ -1304,14 +1455,63 @@ fn clear_odb_dirty(root: &Path) {
             entry.odb_dirty = false;
         }
     });
+    {
+        let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in shared.iter_mut().filter(|e| e.root == root) {
+            entry.odb_dirty = false;
+        }
+    }
     let _ = take_odb_dirty_probe(root);
 }
 
 fn refresh_odb_in_place(root: &Path, repo: &gix::Repository, probe: &gix::hash::oid) {
     let known_probe = take_odb_dirty_probe(root);
-    let effective = known_probe.as_deref().unwrap_or(probe);
     let h = repo.objects.clone();
-    let _ = h.try_header(effective);
+    if probe.is_null() {
+        if let Some(kp) = known_probe.as_deref() {
+            if h.try_header(kp).ok().flatten().is_some() {
+                let _ = h.try_header(probe);
+            }
+        } else {
+            let _ = h.try_header(probe);
+        }
+    } else {
+        let _ = h.try_header(probe);
+    }
+    clear_odb_dirty(root);
+}
+
+fn refresh_odb_arc_in_place(root: &Path, odb: &gix::OdbHandleArc, probe: &gix::hash::oid) {
+    let known_probe = take_odb_dirty_probe(root);
+    let h = odb.store().to_handle_arc();
+    if probe.is_null() {
+        if let Some(kp) = known_probe.as_deref() {
+            if h.try_header(kp).ok().flatten().is_some() {
+                let _ = h.try_header(probe);
+            }
+        } else {
+            let _ = h.try_header(probe);
+        }
+    } else {
+        let _ = h.try_header(probe);
+    }
+    clear_odb_dirty(root);
+}
+
+fn refresh_odb_local_in_place(root: &Path, odb: &gix::OdbHandle, probe: &gix::hash::oid) {
+    let known_probe = take_odb_dirty_probe(root);
+    let h = odb.store().to_handle();
+    if probe.is_null() {
+        if let Some(kp) = known_probe.as_deref() {
+            if h.try_header(kp).ok().flatten().is_some() {
+                let _ = h.try_header(probe);
+            }
+        } else {
+            let _ = h.try_header(probe);
+        }
+    } else {
+        let _ = h.try_header(probe);
+    }
     clear_odb_dirty(root);
 }
 
@@ -1321,14 +1521,14 @@ fn refresh_odb_in_place(root: &Path, repo: &gix::Repository, probe: &gix::hash::
 /// in previously loaded `.idx` slots hit without scanning `objects/pack`.
 struct LazyLocalOdb {
     root: std::path::PathBuf,
-    repo: gix::Repository,
-    odb: std::cell::RefCell<gix::OdbHandle>,
+    store: std::sync::Arc<gix::odb::Store>,
+    odb: std::cell::RefCell<gix::OdbHandleArc>,
     dirty: std::cell::Cell<bool>,
 }
 
 impl LazyLocalOdb {
     fn store_ref(&self) -> &gix::odb::Store {
-        self.repo.objects.store_ref()
+        &self.store
     }
 
     fn known_packs_if_loaded(&self) -> Option<usize> {
@@ -1338,9 +1538,9 @@ impl LazyLocalOdb {
 
     fn refresh_once(&self, probe: &gix::hash::oid) {
         self.dirty.set(false);
-        refresh_odb_in_place(&self.root, &self.repo, probe);
-        let mut fresh = self.repo.objects.clone();
-        fresh.refresh_never();
+        let cur = self.odb.borrow().clone();
+        refresh_odb_arc_in_place(&self.root, &cur, probe);
+        let fresh = odb_arc_from_store(std::sync::Arc::clone(&self.store));
         *self.odb.borrow_mut() = fresh;
     }
 }
@@ -1415,13 +1615,13 @@ impl gix::objs::Find for LazyLocalOdb {
 }
 
 fn open_lazy_local_odb(root: &Path) -> Option<LazyLocalOdb> {
-    let repo = open_isolated(root)?;
     let dirty = is_odb_dirty(root);
-    let mut odb = repo.objects.clone();
+    let mut odb = open_isolated_odb_inner(root, false)?;
     odb.refresh_never();
+    let store = odb.store();
     Some(LazyLocalOdb {
         root: root.to_path_buf(),
-        repo,
+        store,
         odb: std::cell::RefCell::new(odb),
         dirty: std::cell::Cell::new(dirty),
     })
@@ -1447,8 +1647,53 @@ pub(crate) fn refresh_config_scope(root: &Utf8Path) {
 }
 
 pub(crate) fn open_isolated_local_odb(root: &Path) -> Option<gix::OdbHandle> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let dirty = is_odb_dirty(root);
+    let from_tls = ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let entry = cache.iter_mut().rev().find(|e| e.root == root)?;
+        let cur_pack = file_stamp(&entry.pack_dir);
+        let cur_alt = alternates_stamp_for_common_dir(&entry.common_dir);
+        if cur_pack != entry.pack_stamp || cur_alt != entry.odb_alternates_stamp {
+            if cur_alt != entry.odb_alternates_stamp {
+                odb_cache_clear_common_dir(&entry.common_dir);
+            }
+            entry.repo = None;
+            entry.odb = None;
+            entry.local_odb = None;
+            entry.odb_alternates_stamp = None;
+            entry.odb_dirty = false;
+            entry.pack_stamp = cur_pack;
+            return None;
+        }
+        entry.local_odb.clone()
+    });
+    if let Some(mut odb) = from_tls {
+        if dirty {
+            refresh_odb_local_in_place(root, &odb, &gix::ObjectId::null(gix::hash::Kind::Sha1));
+            odb = gix::odb::Handle::from(odb.store().to_handle()).into();
+            odb.refresh_never();
+        }
+        return Some(odb);
+    }
+    if let Some((common_dir, pack_dir)) = lookup_known_common_dir_for_root(root) {
+        let cur_pack = file_stamp(&pack_dir);
+        let cur_alt = alternates_stamp_for_common_dir(&common_dir);
+        let odb = open_odb_local_at_common_dir(&common_dir)?;
+        ISOLATED_REPO_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(entry) = cache.iter_mut().rev().find(|e| e.root == root) {
+                entry.pack_stamp = cur_pack;
+                entry.odb_alternates_stamp = cur_alt;
+                entry.local_odb = Some(odb.clone());
+            }
+        });
+        return Some(odb);
+    }
     let repo = open_isolated(root)?;
-    if is_odb_dirty(root) {
+    if dirty {
         refresh_odb_in_place(root, &repo, &gix::ObjectId::null(gix::hash::Kind::Sha1));
     }
     let mut odb = repo.objects.clone();
@@ -1514,12 +1759,28 @@ pub(crate) fn cache_isolated_repo(
             config_path,
             repo,
             odb: None,
+            local_odb: None,
+            odb_alternates_stamp: None,
             odb_dirty: inherited,
             config_repo,
         });
         inherited
     });
     let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+    let (inherited_odb, inherited_odb_pack_stamp, inherited_odb_alt_stamp, inherited_shared_dirty) =
+        shared
+            .iter()
+            .rev()
+            .find(|e| e.common_dir == common_dir_buf && e.odb.is_some())
+            .map(|e| {
+                (
+                    e.odb.clone(),
+                    e.odb_pack_stamp,
+                    e.odb_alternates_stamp,
+                    e.odb_dirty,
+                )
+            })
+            .unwrap_or((None, None, None, false));
     if let Some(pos) = shared.iter().position(|e| e.cache_id == cache_id) {
         shared.remove(pos);
     } else if shared.len() >= 32 {
@@ -1533,7 +1794,10 @@ pub(crate) fn cache_isolated_repo(
         bare,
         pack_dir,
         pack_stamp,
-        odb_dirty: inherited_odb_dirty,
+        odb: inherited_odb,
+        odb_pack_stamp: inherited_odb_pack_stamp,
+        odb_alternates_stamp: inherited_odb_alt_stamp,
+        odb_dirty: inherited_odb_dirty || inherited_shared_dirty,
     });
 }
 
@@ -1599,11 +1863,18 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
         }
         let entry = cache.last_mut()?;
         let repo = entry.repo.as_ref()?;
-        if file_stamp(&entry.pack_dir) == entry.pack_stamp {
+        let cur_pack = file_stamp(&entry.pack_dir);
+        let cur_alt = alternates_stamp_for_common_dir(&entry.common_dir);
+        if cur_pack == entry.pack_stamp && cur_alt == entry.odb_alternates_stamp {
             Some(repo.clone())
         } else {
+            if cur_alt != entry.odb_alternates_stamp {
+                odb_cache_clear_common_dir(&entry.common_dir);
+            }
             entry.repo = None;
             entry.odb = None;
+            entry.local_odb = None;
+            entry.odb_alternates_stamp = None;
             entry.odb_dirty = false;
             entry.pack_stamp = None;
             None
@@ -1620,6 +1891,7 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
     let bare = opened.is_bare();
     let pack_dir = common_dir.join("objects").join("pack");
     let pack_stamp = file_stamp(&pack_dir);
+    let alt_stamp = alternates_stamp_for_common_dir(&common_dir);
     let config_path = common_dir.join("config");
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -1632,6 +1904,8 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
             entry.config_path = config_path;
             entry.repo = Some(opened.clone());
             entry.odb = None;
+            entry.local_odb = None;
+            entry.odb_alternates_stamp = alt_stamp;
             entry.odb_dirty = false;
         } else {
             if cache.len() >= THREAD_REPO_CACHE_MAX {
@@ -1648,6 +1922,8 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
                 config_path,
                 repo: Some(opened.clone()),
                 odb: None,
+                local_odb: None,
+                odb_alternates_stamp: alt_stamp,
                 odb_dirty: false,
                 config_repo: None,
             });
@@ -1825,11 +2101,18 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
         let mut cache = cell.borrow_mut();
         let entry = cache.iter_mut().rev().find(|e| e.root == root)?;
         let repo = entry.repo.as_ref()?;
-        if file_stamp(&entry.pack_dir) == entry.pack_stamp {
+        let cur_pack = file_stamp(&entry.pack_dir);
+        let cur_alt = alternates_stamp_for_common_dir(&entry.common_dir);
+        if cur_pack == entry.pack_stamp && cur_alt == entry.odb_alternates_stamp {
             Some((repo.clone(), entry.odb_dirty))
         } else {
+            if cur_alt != entry.odb_alternates_stamp {
+                odb_cache_clear_common_dir(&entry.common_dir);
+            }
             entry.repo = None;
             entry.odb = None;
+            entry.local_odb = None;
+            entry.odb_alternates_stamp = None;
             entry.odb_dirty = false;
             entry.pack_stamp = None;
             None
@@ -1862,6 +2145,7 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
     }
     let opened_pack_dir = repo.common_dir().join("objects").join("pack");
     let opened_pack_stamp = file_stamp(&opened_pack_dir);
+    let opened_alt_stamp = alternates_stamp_for_common_dir(repo.common_dir());
     let shared_meta = {
         let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
         shared.iter().rev().find(|e| e.root == root).map(|e| {
@@ -1881,6 +2165,8 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
             entry.pack_dir = opened_pack_dir;
             entry.repo = Some(repo.clone());
             entry.odb = None;
+            entry.local_odb = None;
+            entry.odb_alternates_stamp = opened_alt_stamp;
             entry.odb_dirty = false;
         } else if let Some((cache_id, git_dir, common_dir, bare, pack_dir)) = shared_meta {
             if cache.len() >= THREAD_REPO_CACHE_MAX {
@@ -1898,6 +2184,8 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
                 config_path,
                 repo: Some(repo.clone()),
                 odb: None,
+                local_odb: None,
+                odb_alternates_stamp: opened_alt_stamp,
                 odb_dirty: false,
                 config_repo: None,
             });
@@ -1911,7 +2199,35 @@ pub(crate) fn open_isolated_sync(root: &Path) -> Option<gix::ThreadSafeRepositor
     open_isolated(root).map(gix::Repository::into_sync)
 }
 
-pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
+fn lookup_known_git_and_common_dir_for_root(
+    root: &Path,
+) -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    let from_tls = ISOLATED_REPO_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .rev()
+            .find(|e| e.root == root)
+            .map(|e| (e.git_dir.clone(), e.common_dir.clone(), e.pack_dir.clone()))
+    });
+    if from_tls.is_some() {
+        return from_tls;
+    }
+    LIVE_SHARED_REPOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|e| e.root == root)
+        .map(|e| (e.git_dir.clone(), e.common_dir.clone(), e.pack_dir.clone()))
+}
+
+fn lookup_known_common_dir_for_root(
+    root: &Path,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    lookup_known_git_and_common_dir_for_root(root).map(|(_, c, p)| (c, p))
+}
+
+fn open_isolated_odb_inner(root: &Path, refresh_if_dirty: bool) -> Option<gix::OdbHandleArc> {
     if has_scrubbed_git_env() {
         return None;
     }
@@ -1920,7 +2236,7 @@ pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
         let scopes = cell.borrow();
         if let Some(entry) = scopes.iter().find(|e| e.root == root) {
             in_scope = true;
-            if entry.odb_dirty {
+            if refresh_if_dirty && entry.odb_dirty {
                 None
             } else {
                 entry.odb.clone()
@@ -1932,25 +2248,35 @@ pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
     if let Some(odb) = cached {
         return Some(odb);
     }
+    let mut precomputed_stamps: Option<(std::path::PathBuf, Option<FileStamp>, Option<FileStamp>)> =
+        None;
     let from_repo_cache = ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let entry = cache.iter_mut().rev().find(|e| e.root == root)?;
-        if entry.odb_dirty {
-            entry.odb = None;
-            return None;
-        }
-        let odb = entry.odb.as_ref()?;
-        if file_stamp(&entry.pack_dir) == entry.pack_stamp {
-            Some(odb.clone())
-        } else {
+        let cur_pack = file_stamp(&entry.pack_dir);
+        let cur_alt = alternates_stamp_for_common_dir(&entry.common_dir);
+        precomputed_stamps = Some((entry.common_dir.clone(), cur_pack, cur_alt));
+        if cur_pack != entry.pack_stamp || cur_alt != entry.odb_alternates_stamp {
+            if cur_alt != entry.odb_alternates_stamp {
+                odb_cache_clear_common_dir(&entry.common_dir);
+            }
             entry.repo = None;
             entry.odb = None;
+            entry.local_odb = None;
+            entry.odb_alternates_stamp = None;
             entry.odb_dirty = false;
-            entry.pack_stamp = None;
-            None
+            entry.pack_stamp = cur_pack;
+            return None;
         }
+        let odb = entry.odb.as_ref()?.clone();
+        let dirty = entry.odb_dirty;
+        Some((odb, dirty))
     });
-    if let Some(odb) = from_repo_cache {
+    if let Some((mut odb, dirty)) = from_repo_cache {
+        if dirty && refresh_if_dirty {
+            refresh_odb_arc_in_place(root, &odb, &gix::ObjectId::null(gix::hash::Kind::Sha1));
+            odb = odb_arc_from_store(odb.store());
+        }
         if in_scope {
             REPO_SCOPE.with(|cell| {
                 let mut scopes = cell.borrow_mut();
@@ -1961,10 +2287,91 @@ pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
         }
         return Some(odb);
     }
+
+    let shared_lookup = if let Some((common_dir, cur_pack, cur_alt)) = precomputed_stamps {
+        Some((common_dir, cur_pack, cur_alt))
+    } else {
+        lookup_known_common_dir_for_root(root).map(|(common_dir, pack_dir)| {
+            let cur_pack = file_stamp(&pack_dir);
+            let cur_alt = alternates_stamp_for_common_dir(&common_dir);
+            (common_dir, cur_pack, cur_alt)
+        })
+    };
+    if let Some((common_dir, cur_pack, cur_alt)) = shared_lookup {
+        let from_shared = {
+            let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hit = None;
+            for entry in shared.iter_mut().rev() {
+                if entry.common_dir != common_dir {
+                    continue;
+                }
+                if entry.odb.is_some()
+                    && entry.odb_pack_stamp == cur_pack
+                    && entry.odb_alternates_stamp == cur_alt
+                {
+                    hit = entry.odb.clone().map(|o| (o, entry.odb_dirty));
+                    break;
+                }
+                if entry.odb_pack_stamp != cur_pack || entry.odb_alternates_stamp != cur_alt {
+                    entry.odb = None;
+                    entry.odb_pack_stamp = cur_pack;
+                    entry.odb_alternates_stamp = cur_alt;
+                    entry.odb_dirty = false;
+                }
+            }
+            hit
+        };
+        let (mut odb, still_dirty) = if let Some((mut existing, dirty)) = from_shared {
+            if dirty && refresh_if_dirty {
+                refresh_odb_arc_in_place(
+                    root,
+                    &existing,
+                    &gix::ObjectId::null(gix::hash::Kind::Sha1),
+                );
+                existing = odb_arc_from_store(existing.store());
+                (existing, false)
+            } else {
+                (existing, dirty)
+            }
+        } else {
+            let opened = open_odb_arc_at_common_dir(&common_dir)?;
+            let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in shared.iter_mut().filter(|e| e.common_dir == common_dir) {
+                entry.pack_stamp = cur_pack;
+                entry.odb = Some(opened.clone());
+                entry.odb_pack_stamp = cur_pack;
+                entry.odb_alternates_stamp = cur_alt;
+                entry.odb_dirty = false;
+            }
+            (opened, false)
+        };
+        odb.refresh_never();
+        if in_scope {
+            REPO_SCOPE.with(|cell| {
+                let mut scopes = cell.borrow_mut();
+                if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+                    entry.odb = Some(odb.clone());
+                    entry.odb_dirty = still_dirty;
+                }
+            });
+        }
+        ISOLATED_REPO_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(entry) = cache.iter_mut().rev().find(|e| e.root == root) {
+                entry.pack_stamp = cur_pack;
+                entry.odb_alternates_stamp = cur_alt;
+                entry.odb = Some(odb.clone());
+                entry.odb_dirty = still_dirty;
+            }
+        });
+        return Some(odb);
+    }
+
     let repo = open_isolated(root)?;
-    if is_odb_dirty(root) {
+    if refresh_if_dirty && is_odb_dirty(root) {
         refresh_odb_in_place(root, &repo, &gix::ObjectId::null(gix::hash::Kind::Sha1));
     }
+    let common_dir = repo.common_dir().to_path_buf();
     let mut odb = repo.objects.into_arc().ok()?;
     odb.refresh_never();
     if in_scope {
@@ -1975,13 +2382,19 @@ pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
             }
         });
     }
+    let alt_stamp = alternates_stamp_for_common_dir(&common_dir);
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(entry) = cache.iter_mut().rev().find(|e| e.root == root) {
             entry.odb = Some(odb.clone());
+            entry.odb_alternates_stamp = alt_stamp;
         }
     });
     Some(odb)
+}
+
+pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
+    open_isolated_odb_inner(root, true)
 }
 
 /// Sizes of every OID in `oids` that exists locally as a blob, using the
@@ -2140,6 +2553,8 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         if current_pack_stamp != entry.pack_stamp {
             entry.repo = None;
             entry.odb = None;
+            entry.local_odb = None;
+            entry.odb_alternates_stamp = None;
             entry.odb_dirty = false;
             entry.pack_stamp = None;
             return None;
@@ -2433,6 +2848,8 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             if file_stamp(&entry.pack_dir) != entry.pack_stamp {
                 entry.repo = None;
                 entry.odb = None;
+                entry.local_odb = None;
+                entry.odb_alternates_stamp = None;
                 entry.odb_dirty = false;
                 entry.pack_stamp = None;
                 return None;
@@ -2548,7 +2965,7 @@ pub(crate) fn has_commit_object_direct(common_dir: &Path, oid_hex: &str) -> Opti
         return Some(true);
     }
     let objects_dir = common_dir.join("objects");
-    if objects_dir.join("info/alternates").exists() {
+    if has_alternates_cached(common_dir) {
         return None;
     }
     if let Some(packs) = open_cached_packs(&objects_dir)
@@ -2964,6 +3381,11 @@ pub(crate) fn remotes_config(root: &Utf8Path) -> Option<Vec<(String, String, boo
 /// Whether `extensions.objectformat` is SHA-1 (returns `Some("sha1")` when
 /// confirmed, `None` for SHA-256 or unreadable repo so `git` handles it).
 pub(crate) fn sha1_object_format(root: &Utf8Path) -> Option<&'static str> {
+    if !has_scrubbed_git_env()
+        && let Some((common_dir, _)) = lookup_known_common_dir_for_root(root.as_std_path())
+    {
+        return common_dir_is_sha1(&common_dir).then_some("sha1");
+    }
     let _repo = open_isolated(root.as_std_path())?;
     Some("sha1")
 }
@@ -3118,8 +3540,32 @@ fn peel_to_commit_in_odb<O: gix::objs::Find + gix::objs::FindHeader>(
     Some(None)
 }
 
+fn is_direct_full_refname(git_dir: &Path, common_dir: &Path, refname: &str) -> bool {
+    refname.starts_with("refs/")
+        && (git_dir == common_dir
+            || (!refname.starts_with("refs/bisect/")
+                && !refname.starts_with("refs/worktree/")
+                && !refname.starts_with("refs/rewritten/")))
+}
+
 /// Equivalent of `git rev-parse --verify --quiet <refname>^{commit}`.
 pub(crate) fn read_ref_commit(root: &Utf8Path, refname: &str) -> Option<Option<String>> {
+    if !has_scrubbed_git_env()
+        && let Some((git_dir, common_dir, _)) =
+            lookup_known_git_and_common_dir_for_root(root.as_std_path())
+        && is_direct_full_refname(&git_dir, &common_dir, refname)
+        && let Some(resolved) = resolve_simple_ref_direct(&git_dir, &common_dir, refname)
+    {
+        let Ok(target) = resolved else {
+            return Some(None);
+        };
+        let odb = open_lazy_local_odb(root.as_std_path())?;
+        let mut buf = Vec::new();
+        return match peel_to_commit_in_odb(&odb, target, &mut buf)? {
+            Some(commit_id) => Some(Some(commit_id.to_hex().to_string())),
+            None => Some(None),
+        };
+    }
     let repo = open_isolated(root.as_std_path())?;
     let odb = open_lazy_local_odb(root.as_std_path())?;
     let r = match repo.try_find_reference(refname) {
@@ -3139,6 +3585,46 @@ pub(crate) fn read_ref_commit(root: &Utf8Path, refname: &str) -> Option<Option<S
 
 /// Resolve multiple refs to commit OIDs in a single isolated `gix` open.
 pub(crate) fn read_refs_commits(root: &Utf8Path, refnames: &[&str]) -> Option<Vec<Option<String>>> {
+    if !has_scrubbed_git_env()
+        && let Some((git_dir, common_dir, _)) =
+            lookup_known_git_and_common_dir_for_root(root.as_std_path())
+        && refnames
+            .iter()
+            .all(|r| is_direct_full_refname(&git_dir, &common_dir, r))
+    {
+        let mut targets = Vec::with_capacity(refnames.len());
+        let mut all_direct = true;
+        for &refname in refnames {
+            match resolve_simple_ref_direct(&git_dir, &common_dir, refname) {
+                Some(Ok(id)) => targets.push(Some(id)),
+                Some(Err(())) => targets.push(None),
+                None => {
+                    all_direct = false;
+                    break;
+                }
+            }
+        }
+        if all_direct {
+            let mut odb: Option<LazyLocalOdb> = None;
+            let mut buf = Vec::new();
+            let mut out = Vec::with_capacity(targets.len());
+            for target in targets {
+                let Some(id) = target else {
+                    out.push(None);
+                    continue;
+                };
+                if odb.is_none() {
+                    odb = Some(open_lazy_local_odb(root.as_std_path())?);
+                }
+                match peel_to_commit_in_odb(odb.as_ref().expect("just initialized"), id, &mut buf)?
+                {
+                    Some(commit_id) => out.push(Some(commit_id.to_hex().to_string())),
+                    None => out.push(None),
+                }
+            }
+            return Some(out);
+        }
+    }
     let repo = open_isolated(root.as_std_path())?;
     let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
@@ -3168,6 +3654,40 @@ pub(crate) fn read_refs_commits(root: &Utf8Path, refnames: &[&str]) -> Option<Ve
 /// ref that exists and points to an OID that is missing or not peelable to a
 /// commit (matching `AttestStore::drop_unreadable_refs`).
 pub(crate) fn unreadable_refs(root: &Utf8Path, refnames: &[&str]) -> Option<Vec<(String, String)>> {
+    if !has_scrubbed_git_env()
+        && let Some((git_dir, common_dir, _)) =
+            lookup_known_git_and_common_dir_for_root(root.as_std_path())
+        && refnames
+            .iter()
+            .all(|r| is_direct_full_refname(&git_dir, &common_dir, r))
+    {
+        let mut targets = Vec::with_capacity(refnames.len());
+        let mut all_direct = true;
+        for &refname in refnames {
+            match resolve_simple_ref_direct(&git_dir, &common_dir, refname) {
+                Some(Ok(id)) => targets.push((refname, id)),
+                Some(Err(())) => {}
+                None => {
+                    all_direct = false;
+                    break;
+                }
+            }
+        }
+        if all_direct {
+            if targets.is_empty() {
+                return Some(Vec::new());
+            }
+            let odb = open_lazy_local_odb(root.as_std_path())?;
+            let mut buf = Vec::new();
+            let mut bad = Vec::new();
+            for (refname, target) in targets {
+                if peel_to_commit_in_odb(&odb, target, &mut buf)?.is_none() {
+                    bad.push((refname.to_owned(), target.to_hex().to_string()));
+                }
+            }
+            return Some(bad);
+        }
+    }
     let repo = open_isolated(root.as_std_path())?;
     let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
@@ -3609,7 +4129,7 @@ pub(crate) fn pack_dir_signature_and_count_for_common_dir(
         return None;
     }
     let objects_dir = common_dir.join("objects");
-    if objects_dir.join("info").join("alternates").exists() {
+    if has_alternates_cached(common_dir) {
         return None;
     }
     let pack_dir = objects_dir.join("pack");
@@ -3678,7 +4198,11 @@ pub(crate) fn all_objects_in_packs(root: &Utf8Path, oids: &BTreeSet<String>) -> 
     }
     let odb = open_lazy_local_odb(root.as_std_path())?;
     let objects_dir = odb.store_ref().path();
-    if objects_dir.join("info").join("alternates").exists() {
+    let has_alt = objects_dir.parent().map_or_else(
+        || objects_dir.join("info").join("alternates").exists(),
+        has_alternates_cached,
+    );
+    if has_alt {
         return Some(false);
     }
     for hex in oids {
@@ -8831,8 +9355,13 @@ pub(crate) fn config_set_entries(
     if has_scrubbed_git_env() || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
         return None;
     }
-    let repo = open_isolated(root.as_std_path())?;
-    let config_path = repo.common_dir().join("config");
+    let common_dir = match lookup_known_common_dir_for_root(root.as_std_path()) {
+        Some((c, _)) => c,
+        None => open_isolated(root.as_std_path())?
+            .common_dir()
+            .to_path_buf(),
+    };
+    let config_path = common_dir.join("config");
 
     // Fast path: check whether all requested keys already hold exact values
     // before acquiring any lock. Prefer the already-parsed cached config repo
@@ -9022,7 +9551,7 @@ fn default_vci_signature(when_secs: i64) -> gix::actor::Signature {
 /// `core.logAllRefUpdates=always`, reftable repos, or scrubbed git env vars.
 fn try_update_existing_loose_ref(
     root: &Utf8Path,
-    repo: &gix::Repository,
+    common_dir: &Path,
     refname: &str,
     new_oid: &str,
     expected_old: Option<&str>,
@@ -9039,7 +9568,6 @@ fn try_update_existing_loose_ref(
     {
         return None;
     }
-    let common_dir = repo.common_dir();
     if has_reftable_cached(common_dir) {
         return None;
     }
@@ -9097,8 +9625,16 @@ fn try_update_existing_loose_ref(
 /// `git update-ref`).
 pub(crate) fn update_ref(root: &Utf8Path, refname: &str, new_oid: &str, why: &str) -> Option<()> {
     use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
+    if let Some((common_dir, _)) = lookup_known_common_dir_for_root(root.as_std_path())
+        && let Some(Ok(())) =
+            try_update_existing_loose_ref(root, &common_dir, refname, new_oid, None)
+    {
+        return Some(());
+    }
     let repo = open_isolated(root.as_std_path())?;
-    if let Some(Ok(())) = try_update_existing_loose_ref(root, &repo, refname, new_oid, None) {
+    if let Some(Ok(())) =
+        try_update_existing_loose_ref(root, repo.common_dir(), refname, new_oid, None)
+    {
         return Some(());
     }
     let name = gix::refs::FullName::try_from(refname).ok()?;
@@ -9157,11 +9693,20 @@ pub(crate) fn cas_ref(
     why: &str,
 ) -> Option<Result<(), String>> {
     use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
+    if let Some(n) = new
+        && !old.is_empty()
+        && old != ZERO_OID
+        && let Some((common_dir, _)) = lookup_known_common_dir_for_root(root.as_std_path())
+        && let Some(res) = try_update_existing_loose_ref(root, &common_dir, refname, n, Some(old))
+    {
+        return Some(res);
+    }
     let repo = open_isolated(root.as_std_path())?;
     if let Some(n) = new
         && !old.is_empty()
         && old != ZERO_OID
-        && let Some(res) = try_update_existing_loose_ref(root, &repo, refname, n, Some(old))
+        && let Some(res) =
+            try_update_existing_loose_ref(root, repo.common_dir(), refname, n, Some(old))
     {
         return Some(res);
     }
@@ -10939,12 +11484,7 @@ pub(crate) fn direct_local_fetch_pack(
         return None;
     }
     if remote_repo.common_dir().join("shallow").exists()
-        || remote_repo
-            .common_dir()
-            .join("objects")
-            .join("info")
-            .join("alternates")
-            .exists()
+        || has_alternates_cached(remote_repo.common_dir())
     {
         return None;
     }
@@ -12184,9 +12724,14 @@ pub(crate) fn persist_preindexed_pack(
     promisor: bool,
     sync: bool,
 ) -> Option<()> {
-    let repo = open_isolated(root.as_std_path())?;
+    let common_dir = match lookup_known_common_dir_for_root(root.as_std_path()) {
+        Some((c, _)) => c,
+        None => open_isolated(root.as_std_path())?
+            .common_dir()
+            .to_path_buf(),
+    };
     persist_preindexed_pack_in_common_dir(
-        repo.common_dir(),
+        &common_dir,
         pack,
         idx_entries,
         pack_checksum,
