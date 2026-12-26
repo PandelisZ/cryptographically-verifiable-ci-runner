@@ -56,8 +56,9 @@ use crate::pytest::{
 };
 use crate::rails_probe::{
     DirectProbeData, PreparedDirectInputs, RelocatablePath, RelocatableRoots,
-    RelocatableTrackedFile, collect_relocatable_tracked_file_at,
+    RelocatableTrackedFile, SqliteTrackedWitness, collect_relocatable_tracked_file_at,
     collect_relocatable_tracked_files_blake3_with_roots_hint,
+    collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses,
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
@@ -1828,8 +1829,8 @@ impl RailsAdapter {
             Raw(String),
         }
 
-        let (mut p, write_payload, direct_deps, raw_deps, pending_base_cache) = if let Some(direct) =
-            crate::rails_probe::try_direct_ruby_light_probe_with_preloaded(
+        let (mut p, write_payload, direct_deps, raw_deps, pending_base_cache, pending_sqlite_cache) =
+            if let Some(direct) = crate::rails_probe::try_direct_ruby_light_probe_with_preloaded(
                 &crate::rails_probe::DirectProbeInput {
                     ruby: &self.ruby,
                     project_dir: &self.project_dir,
@@ -1841,27 +1842,32 @@ impl RailsAdapter {
                     env,
                 },
                 preloaded_inputs,
-            )
-            && let Ok(probe) = probe_from_direct(&direct.data, &gemfile, rails_app)
-        {
-            (
-                probe,
-                LightWritePayload::Direct(Box::new(direct.data)),
-                Some(direct.deps),
-                None,
-                direct.pending_base_cache,
-            )
-        } else {
-            let (probe, raw_line, raw_deps, _) =
-                self.run_probe_script_with_raw(env, &light_script(rails_app), rails_app, &loaded)?;
-            (
-                probe,
-                LightWritePayload::Raw(raw_line),
-                None,
-                raw_deps,
-                None,
-            )
-        };
+            ) && let Ok(probe) = probe_from_direct(&direct.data, &gemfile, rails_app)
+            {
+                (
+                    probe,
+                    LightWritePayload::Direct(Box::new(direct.data)),
+                    Some(direct.deps),
+                    None,
+                    direct.pending_base_cache,
+                    direct.pending_sqlite_cache,
+                )
+            } else {
+                let (probe, raw_line, raw_deps, _) = self.run_probe_script_with_raw(
+                    env,
+                    &light_script(rails_app),
+                    rails_app,
+                    &loaded,
+                )?;
+                (
+                    probe,
+                    LightWritePayload::Raw(raw_line),
+                    None,
+                    raw_deps,
+                    None,
+                    None,
+                )
+            };
         let light_write_task = if p.db_error.is_none()
             && p.natives.is_empty()
             && let Some(key) = cache_key
@@ -1899,10 +1905,16 @@ impl RailsAdapter {
         } else {
             None
         };
-        if pending_base_cache.is_some() || light_write_task.is_some() {
+        if pending_base_cache.is_some()
+            || pending_sqlite_cache.is_some()
+            || light_write_task.is_some()
+        {
             self.spawn_cache_write(move || {
                 if let Some(base_cache) = pending_base_cache {
                     base_cache.write();
+                }
+                if let Some(sqlite_cache) = pending_sqlite_cache {
+                    sqlite_cache.write();
                 }
                 if let Some((
                     dirs,
@@ -4260,6 +4272,8 @@ pub(crate) struct RailsLightDeps {
     #[serde(skip)]
     pub(crate) precomputed_blake3s: BTreeMap<String, String>,
     #[serde(skip)]
+    pub(crate) precomputed_elf_witnesses: BTreeMap<String, SqliteTrackedWitness>,
+    #[serde(skip)]
     pub(crate) precomputed_stats: BTreeMap<String, StatFingerprint>,
     #[serde(skip)]
     pub(crate) ext_files_canonical: bool,
@@ -4575,13 +4589,18 @@ fn write_rails_light_cache(
                 )
             })
             .collect();
-        let Some(ext_files) = collect_relocatable_tracked_files_blake3_with_roots_hint(
-            &ext_items,
-            &roots,
-            written_at_sec,
-            precomputed_stats,
-            deps.ext_files_canonical,
-        ) else {
+        let precomputed_witnesses =
+            (!deps.precomputed_elf_witnesses.is_empty()).then_some(&deps.precomputed_elf_witnesses);
+        let Some(ext_files) =
+            collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses(
+                &ext_items,
+                &roots,
+                written_at_sec,
+                precomputed_stats,
+                precomputed_witnesses,
+                deps.ext_files_canonical,
+            )
+        else {
             return;
         };
         let extra_items: Vec<(&Path, bool, Option<&str>)> = deps
