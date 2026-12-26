@@ -302,6 +302,35 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
         stamp.push(0);
         if fm.id.is_none() {
             stamp.push(0);
+        } else if idx == 0 {
+            match crate::gix_read::read_local_config_bytes_cached(common.as_std_path()) {
+                Some((_, bytes)) => {
+                    if config_has_include(bytes.as_slice()) {
+                        CONFIG_STAMP_CACHE.with(|cell| {
+                            *cell.borrow_mut() = Some(CachedConfigStamp {
+                                git_dir,
+                                common,
+                                has_worktree_config: false,
+                                files,
+                                env_suffix,
+                                stamp: None,
+                            });
+                        });
+                        return None;
+                    }
+                    if crate::gix_read::config_mentions_worktree_config(bytes.as_slice()) {
+                        has_worktree_config = true;
+                    }
+                    stamp.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    stamp.extend_from_slice(bytes.as_slice());
+                }
+                None => {
+                    if path.as_std_path().exists() {
+                        return None;
+                    }
+                    stamp.push(0);
+                }
+            }
         } else {
             match std::fs::read(path.as_std_path()) {
                 Ok(bytes) => {
@@ -318,9 +347,6 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
                             });
                         });
                         return None;
-                    }
-                    if idx == 0 && crate::gix_read::config_mentions_worktree_config(&bytes) {
-                        has_worktree_config = true;
                     }
                     stamp.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
                     stamp.extend_from_slice(&bytes);
@@ -1066,6 +1092,12 @@ struct BatchConns {
     /// Whether `src` is still `ATTACH`ed on `db` and must be `DETACH`ed after
     /// `COMMIT` (outside the transaction).
     src_attached: bool,
+    /// Deferred secondary index / trigger / `user_version = 6` DDL from
+    /// `try_staged_live_row_remove_batch`, executed once right before the
+    /// staged batch's single final `COMMIT` (or before any mid-batch operation
+    /// that relies on secondary indexes/triggers) so all bulk `INSERT`s and
+    /// removals complete before secondary B-trees are constructed.
+    deferred_staged_indexes: Option<Vec<String>>,
     /// Deferred `vci_gc_clean` stamp recorded while this batch was active with
     /// zero mutations (`!open`): folded into the immediately following push
     /// transaction when ended via `finish_without_checkpoint()`, or flushed
@@ -1079,6 +1111,21 @@ struct DeferredSrcLog {
     src_count: usize,
     max_ts: i64,
     cutoff: Option<i64>,
+}
+
+fn flush_deferred_staged_indexes_on_db(
+    db: &rusqlite::Connection,
+    deferred: &mut Option<Vec<String>>,
+) -> Result<(), GitError> {
+    let Some(extra_ddl) = deferred.take() else {
+        return Ok(());
+    };
+    db.execute_batch(GIT_META_SCHEMA_V6_INDEXES_SQL)
+        .map_err(write_err)?;
+    for ddl in &extra_ddl {
+        db.execute_batch(ddl).map_err(write_err)?;
+    }
+    Ok(())
 }
 
 fn flush_deferred_src_log_on_db(
@@ -1131,6 +1178,7 @@ struct BatchSession<'a, 'r> {
     cover_trigger_dropped: &'a mut bool,
     pending_rm_logs: &'a mut Vec<(String, String, String)>,
     deferred_src_log: &'a mut Option<DeferredSrcLog>,
+    deferred_staged_indexes: &'a mut Option<Vec<String>>,
     is_staged: bool,
 }
 
@@ -1148,6 +1196,10 @@ impl BatchSession<'_, '_> {
 
     fn flush_deferred_src_log(&mut self, db: &rusqlite::Connection) -> Result<(), GitError> {
         flush_deferred_src_log_on_db(db, self.deferred_src_log)
+    }
+
+    fn flush_deferred_staged_indexes(&mut self, db: &rusqlite::Connection) -> Result<(), GitError> {
+        flush_deferred_staged_indexes_on_db(db, self.deferred_staged_indexes)
     }
 
     fn flush_pending_rm_logs(
@@ -2121,6 +2173,7 @@ pub(crate) fn clear_thread_sqlite_caches_for_root(root: &Utf8Path) {
 /// `Repo` handle for `root` across all threads has dropped.
 pub(crate) fn clear_global_sqlite_caches_for_root(root: &Utf8Path) {
     evict_global_ro_pool_for_root(root);
+    evict_memo_cache_for_root(root);
 }
 
 fn sqlite_ro_tables(c: &rusqlite::Connection) -> rusqlite::Result<(bool, bool)> {
@@ -2518,6 +2571,7 @@ impl BatchGuard {
             pending_rm_logs,
             mut deferred_src_log,
             src_attached,
+            mut deferred_staged_indexes,
             pending_gc_clean,
             broken,
             ..
@@ -2557,7 +2611,10 @@ impl BatchGuard {
             op = "batch_finish",
             stamps = stamps.len() + pending_rm_logs.len()
         );
-        if cover_trigger_dropped && let Err(e) = recreate_cover_gone_rows_trigger(&db) {
+        if cover_trigger_dropped
+            && deferred_staged_indexes.is_none()
+            && let Err(e) = recreate_cover_gone_rows_trigger(&db)
+        {
             let _ = db.execute_batch("ROLLBACK");
             return Err(e);
         }
@@ -2589,6 +2646,10 @@ impl BatchGuard {
                 pending.removed_count,
                 pending.stamp,
             );
+        }
+        if let Err(e) = flush_deferred_staged_indexes_on_db(&db, &mut deferred_staged_indexes) {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(e);
         }
         if let Err(e) = db.execute_batch("COMMIT") {
             let _ = db.execute_batch("ROLLBACK");
@@ -2807,6 +2868,7 @@ impl BatchGuard {
             pending_rm_logs,
             mut deferred_src_log,
             src_attached,
+            mut deferred_staged_indexes,
             pending_gc_clean,
             broken,
             ..
@@ -2857,7 +2919,10 @@ impl BatchGuard {
             op = "batch_finish",
             stamps = stamps.len() + pending_rm_logs.len()
         );
-        if cover_trigger_dropped && let Err(e) = recreate_cover_gone_rows_trigger(&db) {
+        if cover_trigger_dropped
+            && deferred_staged_indexes.is_none()
+            && let Err(e) = recreate_cover_gone_rows_trigger(&db)
+        {
             let _ = db.execute_batch("ROLLBACK");
             return Err(e);
         }
@@ -2889,6 +2954,10 @@ impl BatchGuard {
                 pending.removed_count,
                 pending.stamp,
             );
+        }
+        if let Err(e) = flush_deferred_staged_indexes_on_db(&db, &mut deferred_staged_indexes) {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(e);
         }
         if let Err(e) = db.execute_batch("COMMIT") {
             let _ = db.execute_batch("ROLLBACK");
@@ -3239,7 +3308,10 @@ fn remove_keys_batch(
         return Ok(out);
     }
 
-    if items.len() >= 16 && !*session.cover_trigger_dropped {
+    if items.len() >= 16
+        && !*session.cover_trigger_dropped
+        && session.deferred_staged_indexes.is_none()
+    {
         let has_trigger = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'vci_cover_gone_rows')",
@@ -7593,9 +7665,139 @@ const MEMO_MAGIC: &[u8; 8] = b"VCIMM1\0\0";
 const MAX_MEMO_ENTRIES: usize = 100_000;
 const MEMO_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const MEMO_REFRESH_MS: i64 = 24 * 60 * 60 * 1000;
+const MEMO_CACHE_MAX_PATHS: usize = 64;
 static MEMO_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 type MemoEntries = BTreeMap<(String, String), (String, i64)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemoFileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    size: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    mtime: Option<std::time::SystemTime>,
+}
+
+fn memo_file_stamp(meta: &std::fs::Metadata) -> MemoFileStamp {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        MemoFileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        MemoFileStamp {
+            size: meta.len(),
+            mtime: meta.modified().ok(),
+        }
+    }
+}
+
+struct MemoCacheEntry {
+    stamp: MemoFileStamp,
+    /// `Some(Arc<MemoEntries>)` when the file at `stamp` parsed cleanly;
+    /// `None` when the file at `stamp` failed magic/checksum/format validation.
+    entries: Option<std::sync::Arc<MemoEntries>>,
+}
+
+static MEMO_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<Utf8PathBuf, MemoCacheEntry>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+enum MemoRead {
+    Hit(Option<std::sync::Arc<MemoEntries>>),
+    Missing,
+    IoError,
+}
+
+fn evict_memo_cache_path(path: &Utf8Path) {
+    let mut cache = MEMO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.remove(path);
+}
+
+fn evict_memo_cache_for_root(root: &Utf8Path) {
+    let mut cache = MEMO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|p, _| !p.starts_with(root));
+}
+
+fn store_memo_cache(
+    path: &Utf8Path,
+    stamp: MemoFileStamp,
+    entries: Option<std::sync::Arc<MemoEntries>>,
+) {
+    let mut cache = MEMO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.contains_key(path) && cache.len() >= MEMO_CACHE_MAX_PATHS {
+        cache.clear();
+    }
+    cache.insert(path.to_owned(), MemoCacheEntry { stamp, entries });
+}
+
+fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
+    let cached = {
+        let cache = MEMO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(path)
+            .map(|entry| (entry.stamp, entry.entries.clone()))
+    };
+    if let Some((cached_stamp, cached_entries)) = cached {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                evict_memo_cache_path(path);
+                return MemoRead::Missing;
+            }
+            Err(_) => {
+                evict_memo_cache_path(path);
+                return MemoRead::IoError;
+            }
+        };
+        if cached_stamp == memo_file_stamp(&meta) {
+            return MemoRead::Hit(cached_entries);
+        }
+    }
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            evict_memo_cache_path(path);
+            return MemoRead::Missing;
+        }
+        Err(_) => {
+            evict_memo_cache_path(path);
+            return MemoRead::IoError;
+        }
+    };
+    let Ok(fd_meta) = f.metadata() else {
+        evict_memo_cache_path(path);
+        return MemoRead::IoError;
+    };
+    let fd_stamp = memo_file_stamp(&fd_meta);
+    let mut data = Vec::with_capacity(fd_meta.len().min(4 * 1024 * 1024) as usize);
+    if std::io::Read::read_to_end(&mut f, &mut data).is_err() {
+        evict_memo_cache_path(path);
+        return MemoRead::IoError;
+    }
+    let parsed = parse_memo_cache(&data).map(std::sync::Arc::new);
+    store_memo_cache(path, fd_stamp, parsed.clone());
+    MemoRead::Hit(parsed)
+}
 
 fn parse_memo_cache(data: &[u8]) -> Option<MemoEntries> {
     if data.len() < 20 || &data[..8] != MEMO_MAGIC {
@@ -7750,6 +7952,7 @@ impl<'a> AttestStore<'a> {
                 pending_rm_logs: Vec::new(),
                 deferred_src_log: None,
                 src_attached: false,
+                deferred_staged_indexes: None,
                 pending_gc_clean: None,
                 broken: None,
             })
@@ -7819,6 +8022,7 @@ impl<'a> AttestStore<'a> {
                 cover_trigger_dropped,
                 pending_rm_logs,
                 deferred_src_log,
+                deferred_staged_indexes,
                 broken,
                 ..
             } = c;
@@ -7920,6 +8124,7 @@ impl<'a> AttestStore<'a> {
             let prev_cover_dropped = *cover_trigger_dropped;
             if !keep_deferred_src_log
                 && let Err(e) = flush_deferred_src_log_on_db(db, deferred_src_log)
+                    .and_then(|()| flush_deferred_staged_indexes_on_db(db, deferred_staged_indexes))
             {
                 if is_staged {
                     let _ = db.execute_batch("ROLLBACK");
@@ -7937,6 +8142,7 @@ impl<'a> AttestStore<'a> {
                 cover_trigger_dropped,
                 pending_rm_logs,
                 deferred_src_log,
+                deferred_staged_indexes,
                 is_staged,
             };
             let mut out = f(db, *tables, &mut ctx, &mut written);
@@ -8737,6 +8943,21 @@ impl<'a> AttestStore<'a> {
 
     /// Delete these envelopes (one session; git-meta tombstones, published
     /// by `push`). Returns the ones that existed.
+    /// True when no write batch is active on this thread and the local store
+    /// file is already an initialized database, so single-call removals
+    /// (`prune_state_objects` with 1 stale link, `remove_manifest`,
+    /// `remove_envelopes`) can open an internal batch and reuse any parked RW
+    /// SQLite handle instead of tearing down `-shm` and opening a fresh
+    /// `git-meta` `Session`.
+    fn can_auto_batch_remove(&self) -> bool {
+        BATCH.with(|b| b.borrow().is_none())
+            && self
+                .db_path()
+                .ok()
+                .and_then(|p| std::fs::metadata(&p).ok())
+                .is_some_and(|m| m.len() > 8192)
+    }
+
     pub fn remove_envelopes(
         &self,
         doomed: Vec<StoredEnvelope>,
@@ -8749,6 +8970,12 @@ impl<'a> AttestStore<'a> {
         );
         if doomed.is_empty() {
             return Ok(doomed);
+        }
+        if self.can_auto_batch_remove() {
+            let guard = self.batch()?;
+            let removed = self.remove_envelopes(doomed)?;
+            guard.finish()?;
+            return Ok(removed);
         }
         let bulk_hint = doomed.len();
         let can_live_rebuild = bulk_hint >= STAGED_WARM_BATCH_MIN_ITEMS
@@ -8947,6 +9174,12 @@ impl<'a> AttestStore<'a> {
     /// `push` publishes). Returns whether it existed.
     pub fn remove_manifest(&self, root: &str) -> Result<bool, GitError> {
         validate::hex_id("input root", root)?;
+        if self.can_auto_batch_remove() {
+            let guard = self.batch()?;
+            let removed = self.remove_manifest(root)?;
+            guard.finish()?;
+            return Ok(removed);
+        }
         let key = manifest_key(root);
         if let Some(r) = self.in_batch(|db, tables, session, written| {
             let project = Target::project();
@@ -8995,6 +9228,12 @@ impl<'a> AttestStore<'a> {
     fn remove_project_keys(&self, keys: Vec<String>) -> Result<usize, GitError> {
         if keys.is_empty() {
             return Ok(0);
+        }
+        if self.can_auto_batch_remove() {
+            let guard = self.batch()?;
+            let removed = self.remove_project_keys(keys)?;
+            guard.finish()?;
+            return Ok(removed);
         }
         let bulk_hint = keys.len();
         let can_live_rebuild = bulk_hint >= STAGED_WARM_BATCH_MIN_ITEMS
@@ -9217,7 +9456,7 @@ impl<'a> AttestStore<'a> {
         let guard = self.batch()?;
         let mut out = (0, 0);
         for chunk in keys.chunks(REMOVE_CHUNK) {
-            let r = self.in_batch(|db, tables, session, written| {
+            let r = self.in_batch_with_hint(0, |db, tables, session, written| {
                 let project = Target::project();
                 let now = now_ms();
                 let (mut n, mut touched) = (0, 0);
@@ -12414,52 +12653,25 @@ impl<'a> AttestStore<'a> {
                     db.execute_batch(&format!("INSERT INTO main.{tbl} SELECT * FROM src.{tbl};"))
                         .ok()?;
                 }
-
-                db.execute_batch(GIT_META_SCHEMA_V6_INDEXES_SQL).ok()?;
-                for ddl in &optional_index_ddl {
-                    db.execute_batch(ddl).ok()?;
-                }
+                // Secondary indexes, triggers, and `user_version = 6` are
+                // deferred until `BatchGuard::finish_and_compact` / `end`
+                // (or an earlier non-removal batch op) so subsequent batch
+                // removals, `flush_deferred_src_log_on_db`, and
+                // `insert_rm_metadata_logs_bulk` all land before every
+                // secondary B-tree is constructed once in sorted order and
+                // flushed in a single `COMMIT`.
                 Some(())
             })();
 
-            match in_tx {
-                Some(()) => {
-                    if db.execute_batch("COMMIT").is_err() {
-                        let _ = db.execute_batch("ROLLBACK");
-                        return None;
-                    }
-                    Some(())
-                }
-                None => {
-                    let _ = db.execute_batch("ROLLBACK");
-                    None
-                }
+            if in_tx.is_none() {
+                let _ = db.execute_batch("ROLLBACK");
+                return None;
             }
+            Some(())
         })();
 
-        if rebuild_ok.is_none() || !defer_log {
+        if rebuild_ok.is_none() {
             let _ = db.execute_batch("DETACH DATABASE src;");
-        }
-        rebuild_ok?;
-
-        // Re-verify live DB was untouched during the read-only rebuild.
-        if read_live_db_stamp(&path) != Some(pre_stamp)
-            || std::path::Path::new(&wal_path).exists()
-            || std::path::Path::new(&shm_path).exists()
-        {
-            if defer_log {
-                let _ = db.execute_batch("DETACH DATABASE src;");
-            }
-            return None;
-        }
-        // Open the batch's `BEGIN IMMEDIATE` transaction so any subsequent
-        // calls (`remove_manifests`, `remove_object_keys`, `compact_log_in_batch`,
-        // `drop_deletion_records_in_batch`) execute normally on this already
-        // compact staged DB before `BatchGuard::finish_and_compact` publishes it.
-        if db.execute_batch("BEGIN IMMEDIATE").is_err() {
-            if defer_log {
-                let _ = db.execute_batch("DETACH DATABASE src;");
-            }
             return None;
         }
 
@@ -12480,13 +12692,14 @@ impl<'a> AttestStore<'a> {
                 c.open = true;
                 c.sync_deferred = false;
                 c.tables = BatchTables::default();
+                c.src_attached = true;
+                c.deferred_staged_indexes = Some(optional_index_ddl);
                 if defer_log {
                     c.deferred_src_log = Some(DeferredSrcLog {
                         src_count: src_log_count,
                         max_ts: src_log_max_ts,
                         cutoff: None,
                     });
-                    c.src_attached = true;
                     c.pending_rm_logs.extend(rm_logs);
                 }
             }
@@ -13150,22 +13363,24 @@ impl<'a> AttestStore<'a> {
     pub fn passing_on(&self, tree16: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         if let Some(path) = self.memo_cache_path() {
-            match std::fs::read(&path) {
-                Ok(data) => {
+            match read_memo_cache_cached(&path) {
+                MemoRead::Hit(parsed) => {
                     if !self.has_store_file() {
                         return out;
                     }
-                    if let Some(entries) = parse_memo_cache(&data) {
-                        for ((t, tk), (key, _)) in entries {
-                            if t == tree16 {
-                                out.insert(tk, key);
+                    if let Some(entries) = parsed {
+                        let start = (tree16.to_owned(), String::new());
+                        for ((t, tk), (key, _)) in entries.range(start..) {
+                            if t != tree16 {
+                                break;
                             }
+                            out.insert(tk.clone(), key.clone());
                         }
                     }
                     return out;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return out,
+                MemoRead::Missing => {}
+                MemoRead::IoError => return out,
             }
         }
         // Fallback for stores cached by earlier vci versions that populated
@@ -13204,12 +13419,40 @@ impl<'a> AttestStore<'a> {
         let cutoff = now.saturating_sub(MEMO_TTL_MS);
         let refresh_before = now.saturating_sub(MEMO_REFRESH_MS);
 
-        let (mut entries, had_valid_file) = match std::fs::read(&path) {
-            Ok(data) => match parse_memo_cache(&data) {
-                Some(e) => (e, true),
-                None => (BTreeMap::new(), false),
-            },
-            Err(_) => (BTreeMap::new(), false),
+        let existing = match read_memo_cache_cached(&path) {
+            MemoRead::Hit(Some(entries)) => Some(entries),
+            MemoRead::Hit(None) | MemoRead::Missing | MemoRead::IoError => None,
+        };
+        // Fast zero-clone check when a valid sidecar already holds every item
+        // with a fresh timestamp and has no expired rows to evict.
+        if let Some(ref arc_entries) = existing {
+            let has_expired = arc_entries.values().any(|(_, at)| *at < cutoff);
+            if !has_expired {
+                let mut needs_write = false;
+                let mut probe_key = (tree16.to_owned(), String::new());
+                for (tk, key) in items {
+                    if tk.len() > u16::MAX as usize || key.len() > u32::MAX as usize {
+                        continue;
+                    }
+                    probe_key.1.clear();
+                    probe_key.1.push_str(tk);
+                    match arc_entries.get(&probe_key) {
+                        Some((old_key, old_at)) if old_key == key && *old_at >= refresh_before => {}
+                        _ => {
+                            needs_write = true;
+                            break;
+                        }
+                    }
+                }
+                if !needs_write {
+                    return;
+                }
+            }
+        }
+
+        let (mut entries, had_valid_file) = match existing {
+            Some(arc) => (arc.as_ref().clone(), true),
+            None => (BTreeMap::new(), false),
         };
         // A week of trees is plenty: a base older than that is rare.
         let before_len = entries.len();
@@ -13261,9 +13504,56 @@ impl<'a> AttestStore<'a> {
         buf.extend_from_slice(&hash.to_le_bytes());
         let seq = MEMO_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!(".vci-memo.tmp.{}.{seq}", std::process::id()));
-        if std::fs::write(&tmp, &buf).is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let write_tmp = || -> std::io::Result<Option<(u64, u64)>> {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&buf)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let m = f.metadata()?;
+                Ok(Some((m.dev(), m.ino())))
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(None)
+            }
+        };
+        let written_id = match write_tmp() {
+            Ok(id) => id,
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                evict_memo_cache_path(&path);
+                return;
+            }
+        };
+        if std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
+            evict_memo_cache_path(&path);
+            return;
         }
+        // Refresh the in-process cache only when the renamed file still holds
+        // our exact inode and byte length (so a concurrent writer that won the
+        // rename race is never shadowed by our stale entries).
+        if let Ok(post_meta) = std::fs::metadata(&path) {
+            let same_inode = match written_id {
+                #[cfg(unix)]
+                Some((dev, ino)) => {
+                    use std::os::unix::fs::MetadataExt as _;
+                    post_meta.dev() == dev && post_meta.ino() == ino
+                }
+                _ => true,
+            };
+            if same_inode && post_meta.len() == buf.len() as u64 {
+                store_memo_cache(
+                    &path,
+                    memo_file_stamp(&post_meta),
+                    Some(std::sync::Arc::new(entries)),
+                );
+                return;
+            }
+        }
+        evict_memo_cache_path(&path);
     }
 
     /// Whether `name` was flagged in this store (see [`AttestStore::set_flag`]).
@@ -21757,7 +22047,7 @@ impl<'a> AttestStore<'a> {
         // cleanly when `gix_read::write_tree_and_commit` returns `None`.
         const FALLBACK_SENTINEL: &str = "__vci_drop_deletion_records_fallback__";
 
-        let res = self.in_batch_with_hint(total, |db, _, _, _| {
+        let res = self.in_batch_with_hint(total, |db, _, session, _| {
             let mut out = DeletionRecords {
                 window_secs: window_ms / 1000,
                 total,
@@ -21784,6 +22074,7 @@ impl<'a> AttestStore<'a> {
             if old.is_empty() {
                 return Ok((out, None));
             }
+            session.flush_deferred_staged_indexes(db)?;
             let _ = Self::cover_schema(db);
             // Check coverage inside the open write transaction. Earlier
             // removals in the same batch wrote tombstones alongside every
