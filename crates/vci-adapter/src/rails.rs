@@ -49,6 +49,9 @@ use sha2::{Digest as _, Sha256};
 
 #[cfg(test)]
 use crate::cache_util::stat_fingerprint_from_meta;
+use crate::cache_util::{
+    canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo_with_raw_root,
+};
 use crate::pytest::{
     OneRun, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
     hash_required_file, per_file_jobs, probe_cache_disabled, read_checked_cache, stat_fingerprint,
@@ -62,8 +65,8 @@ use crate::rails_probe::{
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
-    rails_xdg_cache_dirs_with_parent_status_for, read_probe_file_cached_with_version,
-    read_regular_file_with_stat, read_shared_optional_file_cached, resolve_ruby_native_executable,
+    rails_xdg_cache_roots_for, read_probe_file_cached_with_version, read_regular_file_with_stat,
+    read_shared_optional_file_cached, resolve_ruby_native_executable,
     ruby_native_executable_is_in_flight, verify_paths_exist_batched,
     verify_relocatable_tracked_files_parallel,
 };
@@ -893,9 +896,8 @@ fn resolve_explicit_collector_dir(
             cv.notify_all();
             return Err(AdapterError::NotFound(missing_err()));
         }
-        let canon = p
-            .canonicalize_utf8()
-            .map_err(|e| AdapterError::NotFound(canon_err(e)))?;
+        let canon =
+            canonicalize_utf8_cached(&p).map_err(|e| AdapterError::NotFound(canon_err(e)))?;
         let (lock, cv) = &*slot;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         *st = ExplicitCollectorFlight::Ready(canon.clone());
@@ -917,9 +919,7 @@ fn resolve_explicit_collector_dir(
         if !collector_ok(&p) {
             return Err(AdapterError::NotFound(missing_err()));
         }
-        return p
-            .canonicalize_utf8()
-            .map_err(|e| AdapterError::NotFound(canon_err(e)));
+        return canonicalize_utf8_cached(&p).map_err(|e| AdapterError::NotFound(canon_err(e)));
     }
 
     let guard = ExplicitCollectorGuard { slot, done: false };
@@ -928,9 +928,7 @@ fn resolve_explicit_collector_dir(
         guard.complete(None);
         return Err(AdapterError::NotFound(missing_err()));
     }
-    let canon = p
-        .canonicalize_utf8()
-        .map_err(|e| AdapterError::NotFound(canon_err(e)))?;
+    let canon = canonicalize_utf8_cached(&p).map_err(|e| AdapterError::NotFound(canon_err(e)))?;
     guard.complete(Some(canon.clone()));
     Ok(canon)
 }
@@ -1056,7 +1054,7 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
             let mut found = None;
             for c in global_candidates {
                 if collector_ok(&c)
-                    && let Ok(canon) = c.canonicalize_utf8()
+                    && let Ok(canon) = canonicalize_utf8_cached(&c)
                 {
                     found = Some(canon);
                     break;
@@ -1079,7 +1077,7 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
     for d in project_dir.ancestors() {
         let c = d.join("ruby/vci-collector");
         if collector_ok(&c) {
-            return Ok(c.canonicalize_utf8()?);
+            return Ok(canonicalize_utf8_cached(&c)?);
         }
     }
     Err(AdapterError::NotFound(format!(
@@ -1150,7 +1148,8 @@ impl RailsAdapter {
                 .and_then(|d| Utf8PathBuf::from_path_buf(d).ok())
                 .map_or_else(|| project_dir.to_owned(), |d| d.join(project_dir))
         };
-        let (project_dir, project_dir_canonical) = match raw_project_dir.canonicalize_utf8() {
+        let (project_dir, project_dir_canonical) = match canonicalize_utf8_cached(&raw_project_dir)
+        {
             Ok(c) => (c, true),
             Err(_) => (raw_project_dir.clone(), false),
         };
@@ -1351,9 +1350,14 @@ impl RailsAdapter {
             Some(RailsRunner::Minitest) => Mode::Minitest,
             Some(RailsRunner::Rspec) => Mode::Rspec,
             None => {
-                if !self.rspec_set_up() {
+                let entries = self.project_dir_entries();
+                if !self.rspec_set_up_with_entries(entries.as_deref()) {
                     Mode::Minitest
-                } else if list_minitest(&self.project_dir).is_ok_and(|f| f.is_empty()) {
+                } else if entries
+                    .as_ref()
+                    .is_some_and(|e| !e.contains(OsStr::new("test")))
+                    || list_minitest(&self.project_dir).is_ok_and(|f| f.is_empty())
+                {
                     Mode::Rspec
                 } else {
                     Mode::Both
@@ -1364,18 +1368,18 @@ impl RailsAdapter {
 
     /// RSpec is set up: `rspec-core` is in the lockfile and there is a
     /// `spec/` directory or a `.rspec`.
-    fn rspec_set_up(&self) -> bool {
-        let entries = self.project_dir_entries();
-        if let Some(ref entries) = entries
-            && !entries.contains(OsStr::new("spec"))
-            && !entries.contains(OsStr::new(".rspec"))
-        {
+    fn rspec_set_up_with_entries(&self, entries: Option<&HashSet<OsString>>) -> bool {
+        let may_have_spec = entries.is_none_or(|e| e.contains(OsStr::new("spec")));
+        let may_have_dot_rspec = entries.is_none_or(|e| e.contains(OsStr::new(".rspec")));
+        if !may_have_spec && !may_have_dot_rspec {
             return false;
         }
-        if !(self.project_dir.join("spec").is_dir() || self.project_dir.join(".rspec").is_file()) {
+        let has_marker = (may_have_spec && self.project_dir.join("spec").is_dir())
+            || (may_have_dot_rspec && self.project_dir.join(".rspec").is_file());
+        if !has_marker {
             return false;
         }
-        self.rspec_in_project_lockfile_with_entries(entries.as_deref())
+        self.rspec_in_project_lockfile_with_entries(entries)
     }
 
     /// Stat-validated adapter-local lockfile reader shared between `detect_mode`
@@ -1472,18 +1476,21 @@ impl RailsAdapter {
     fn repo_root_with_entries(&self, project_entries: Option<&HashSet<OsString>>) -> Utf8PathBuf {
         self.repo_root_cache
             .get_or_init(|| {
-                let mut ancestors = self.project_dir.ancestors();
-                if let Some(entries) = project_entries {
+                let start: &Utf8Path = if let Some(entries) = project_entries {
                     if entries.contains(OsStr::new(".git")) {
                         return self.project_dir.clone();
                     }
-                    // Skip `self.project_dir` since `.git` was already absent from its entries.
-                    let _ = ancestors.next();
-                }
-                ancestors
-                    .find(|d| d.join(".git").exists())
-                    .unwrap_or(&self.project_dir)
-                    .to_owned()
+                    // `.git` is already known absent in `self.project_dir`: start at parent.
+                    match self.project_dir.parent() {
+                        Some(p) => p,
+                        None => return self.project_dir.clone(),
+                    }
+                } else {
+                    &self.project_dir
+                };
+                find_git_repo_with_raw_root(start)
+                    .1
+                    .unwrap_or_else(|| self.project_dir.clone())
             })
             .clone()
     }
@@ -1792,21 +1799,24 @@ impl RailsAdapter {
             project_entries.as_deref(),
             preloaded_files,
         );
-        let (cache_dirs, existing_cache_dirs, parent_exists) = if prepared.is_some() {
-            rails_xdg_cache_dirs_with_parent_status_for(
+        let (cache_dirs, existing_cache_dirs, parent_exists, cache_roots) = if prepared.is_some() {
+            let roots = rails_xdg_cache_roots_for(
                 &self.project_dir,
                 &self.raw_project_dir,
                 &repo_root,
                 self.project_dir_canonical,
                 env,
-                RAILS_LIGHT_CACHE_BUCKET,
-            )
+            );
+            let (dirs, existing, parents) =
+                roots.xdg_first_dirs_with_existing_and_parent_status(RAILS_LIGHT_CACHE_BUCKET);
+            (dirs, existing, parents, Some(roots))
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new(), None)
         };
         if let Some((_, pre)) = prepared.as_mut() {
             pre.light_cache_dirs = cache_dirs.clone();
             pre.light_cache_parent_exists = parent_exists;
+            pre.light_cache_roots = cache_roots;
         }
         let cache_key = prepared.as_ref().map(|(k, _)| k.as_str());
         let preloaded_inputs = prepared.as_ref().map(|(_, p)| p);
@@ -2268,6 +2278,7 @@ impl RailsAdapter {
             project_dir_canonical: self.project_dir_canonical,
             light_cache_dirs: Vec::new(),
             light_cache_parent_exists: Vec::new(),
+            light_cache_roots: None,
         })
     }
 
@@ -5194,11 +5205,11 @@ fn write_boot_check_cache(
     let Some((dir_snapshots, mut file_paths)) = walk_boot_check_trees(project_dir) else {
         return;
     };
-    let collector_canon = collector.and_then(|c| std::fs::canonicalize(c.as_std_path()).ok());
+    let collector_canon = collector.and_then(|c| canonicalize_path_cached(c.as_std_path()).ok());
     for p in &deps.loaded_files {
         let pb = PathBuf::from(p);
         if let Some(cc) = collector_canon.as_deref()
-            && (pb.as_path() == cc || std::fs::canonicalize(&pb).ok().as_deref() == Some(cc))
+            && (pb.as_path() == cc || canonicalize_path_cached(&pb).ok().as_deref() == Some(cc))
         {
             continue;
         }
@@ -5423,32 +5434,46 @@ fn list_minitest(project_dir: &Utf8Path) -> Result<Vec<ListedFile>, AdapterError
 /// `spec` falls back, because the walk and RSpec's glob can disagree
 /// there. `SPEC_OPTS` falls back: it can change the same options as
 /// `.rspec`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn default_rspec_files(project_dir: &Utf8Path, env: &ChildEnv) -> Option<Vec<ListedFile>> {
+    default_rspec_files_with_entries(project_dir, env, None)
+}
+
+fn default_rspec_files_with_entries(
+    project_dir: &Utf8Path,
+    env: &ChildEnv,
+    project_entries: Option<&HashSet<OsString>>,
+) -> Option<Vec<ListedFile>> {
     if child_env_set(env, "SPEC_OPTS") {
         return None;
     }
-    let options = project_dir.join(".rspec");
     let mut requires_helper = false;
-    match std::fs::read_to_string(&options) {
-        Ok(text) => {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
+    if project_entries.is_none_or(|e| e.contains(OsStr::new(".rspec"))) {
+        let options = project_dir.join(".rspec");
+        match std::fs::read_to_string(&options) {
+            Ok(text) => {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    if line == "--require spec_helper" || line == "-r spec_helper" {
+                        requires_helper = true;
+                        continue;
+                    }
+                    return None;
                 }
-                if line == "--require spec_helper" || line == "-r spec_helper" {
-                    requires_helper = true;
-                    continue;
-                }
-                return None;
             }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+                ) => {}
+            Err(_) => return None,
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
-            ) => {}
-        Err(_) => return None,
+    }
+    if project_entries.is_some_and(|e| !e.contains(OsStr::new("spec"))) {
+        return None;
     }
     if requires_helper {
         let helper = project_dir.join("spec/spec_helper.rb");
@@ -5607,7 +5632,10 @@ impl RailsAdapter {
     /// prints, without starting Ruby beside the blob fetch. Anything else
     /// still asks RSpec.
     fn list_rspec(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
-        if let Some(files) = default_rspec_files(&self.project_dir, env) {
+        let entries = self.project_dir_entries();
+        if let Some(files) =
+            default_rspec_files_with_entries(&self.project_dir, env, entries.as_deref())
+        {
             return Ok(files);
         }
         let collector = self.collector_file()?;
@@ -5689,7 +5717,7 @@ fn parse_rspec_list(line: &str, project_dir: &Utf8Path) -> Result<Vec<ListedFile
             .as_str()
             .ok_or_else(|| bad(format!("bad file entry {f}")))?;
         let abs = Utf8PathBuf::from(p);
-        let abs = abs.canonicalize_utf8().unwrap_or(abs);
+        let abs = canonicalize_utf8_cached(&abs).unwrap_or(abs);
         if !abs.is_absolute() || !abs.starts_with(project_dir) {
             return Err(bad(format!(
                 "RSpec lists {p}, outside the project dir {project_dir} (check pattern and default_path in .rspec)"
@@ -8230,6 +8258,45 @@ end
         assert_eq!(
             unpre.as_ref().map(|(k, _)| k.as_str()),
             pre.as_ref().map(|(k, _)| k.as_str())
+        );
+    }
+
+    #[test]
+    fn repo_root_uses_cache_util_and_rspec_entries_fast_paths_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let root = canonicalize_utf8_cached(&root).unwrap_or(root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let proj = root.join("demo/rspec-app");
+        std::fs::create_dir_all(proj.join("spec/models")).unwrap();
+        std::fs::write(
+            proj.join("Gemfile.lock"),
+            "GEM\n  specs:\n    rspec-core (3.13.0)\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("spec/models/a_spec.rb"), "RSpec.describe {}\n").unwrap();
+
+        let adapter = RailsAdapter::new(&proj);
+        let entries = adapter.project_dir_entries();
+        assert_eq!(adapter.repo_root_with_entries(entries.as_deref()), root);
+        assert_eq!(adapter.detect_mode(), Mode::Rspec);
+        assert!(adapter.rspec_set_up_with_entries(entries.as_deref()));
+
+        let with_entries =
+            default_rspec_files_with_entries(&adapter.project_dir, &None, entries.as_deref())
+                .expect("default rspec walk with entries");
+        let without_entries =
+            default_rspec_files(&adapter.project_dir, &None).expect("default rspec walk");
+        assert_eq!(
+            with_entries.iter().map(|f| &f.abs).collect::<Vec<_>>(),
+            without_entries.iter().map(|f| &f.abs).collect::<Vec<_>>()
+        );
+
+        // Missing `spec` entry in snapshot fails closed (returns None) without opening `spec`.
+        let empty_entries: HashSet<OsString> = HashSet::new();
+        assert!(
+            default_rspec_files_with_entries(&adapter.project_dir, &None, Some(&empty_entries))
+                .is_none()
         );
     }
 }
