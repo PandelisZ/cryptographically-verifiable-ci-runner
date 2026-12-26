@@ -1613,6 +1613,12 @@ fn invalidate_hydrate_cache(path: Option<&Utf8Path>) {
     }
 }
 
+fn has_hydrate_cache_entry(path: &Utf8Path) -> bool {
+    HYDRATE_STATE_CACHE
+        .lock()
+        .is_ok_and(|cache| cache.entries.contains_key(path))
+}
+
 fn lookup_hydrate_state(
     path: &Utf8Path,
     stamp: &HydrateStamp,
@@ -1730,20 +1736,83 @@ enum SharedRoSlotState {
     Evicted,
 }
 
+/// Process-wide active read-scope counts per SQLite DB path so worker threads
+/// (e.g. `GitMetaStore::with_reader` rayon pool and background hydrate threads)
+/// and main-thread `passing_on`/`db_ro` calls reuse a live `GLOBAL_RO_SHARED`
+/// WAL handle without redundant `statx("git-meta.sqlite")` probes while any
+/// validated `Reader`/`ro_scope` is alive. Every in-process write evicts the
+/// path from `GLOBAL_RO_SHARED`, and dropping the last `Reader`/`ro_scope`
+/// returns the count to `0` so the next opener re-stats for external atomic
+/// inode replacement or deletion.
+static GLOBAL_RO_SCOPES: std::sync::Mutex<Vec<(Utf8PathBuf, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn global_ro_scope_active(path: &Utf8Path) -> bool {
+    let scopes = GLOBAL_RO_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
+    scopes.iter().any(|(p, n)| *n > 0 && p == path)
+}
+
+fn increment_global_ro_scope(path: &Utf8Path) {
+    let mut scopes = GLOBAL_RO_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, n)) = scopes.iter_mut().find(|(p, _)| p == path) {
+        *n += 1;
+    } else {
+        scopes.push((path.to_owned(), 1));
+    }
+}
+
+fn decrement_global_ro_scope(path: &Utf8Path) {
+    let mut scopes = GLOBAL_RO_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(idx) = scopes.iter().position(|(p, _)| p == path) {
+        if scopes[idx].1 > 1 {
+            scopes[idx].1 -= 1;
+        } else {
+            scopes.swap_remove(idx);
+        }
+    }
+}
+
+struct RoScopeShared {
+    path: Utf8PathBuf,
+    depth: std::sync::atomic::AtomicUsize,
+    global_registered: std::sync::atomic::AtomicBool,
+}
+
+impl RoScopeShared {
+    fn activate_global(&self) {
+        if !self
+            .global_registered
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            increment_global_ro_scope(&self.path);
+        }
+    }
+
+    fn deactivate_global(&self) {
+        if self
+            .global_registered
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            decrement_global_ro_scope(&self.path);
+        }
+    }
+}
+
 struct RoScopeState {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
     has_all_four: bool,
     from_rw: bool,
+    missing: bool,
     conn: Option<rusqlite::Connection>,
     shared_slot: Option<std::sync::Arc<SharedRoSlot>>,
-    depth: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    shared: std::sync::Arc<RoScopeShared>,
 }
 
 fn ro_scope_live(slot: &mut Option<RoScopeState>) -> Option<&mut RoScopeState> {
     if slot
         .as_ref()
-        .is_some_and(|st| st.depth.load(std::sync::atomic::Ordering::Acquire) == 0)
+        .is_some_and(|st| st.shared.depth.load(std::sync::atomic::Ordering::Acquire) == 0)
     {
         *slot = None;
     }
@@ -1751,22 +1820,25 @@ fn ro_scope_live(slot: &mut Option<RoScopeState>) -> Option<&mut RoScopeState> {
 }
 
 struct RoScopeGuard {
-    depth: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    shared: Option<std::sync::Arc<RoScopeShared>>,
 }
 
 impl Drop for RoScopeGuard {
     fn drop(&mut self) {
-        let Some(depth) = self.depth.take() else {
+        let Some(shared) = self.shared.take() else {
             return;
         };
-        let prev = depth.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let prev = shared
+            .depth
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         if prev > 1 {
             return;
         }
+        shared.deactivate_global();
         let leftover = RO_SCOPE.with(|s| {
             let mut s = s.borrow_mut();
             if s.as_ref()
-                .is_some_and(|st| std::sync::Arc::ptr_eq(&st.depth, &depth))
+                .is_some_and(|st| std::sync::Arc::ptr_eq(&st.shared, &shared))
             {
                 s.take()
             } else {
@@ -1846,7 +1918,9 @@ impl Drop for PooledRo {
                     state.file_id = self.file_id;
                     state.has_all_four = self.has_all_four;
                     state.from_rw = self.from_rw;
+                    state.missing = false;
                     state.shared_slot = Some(std::sync::Arc::clone(&slot));
+                    state.shared.activate_global();
                 }
             });
             return_global_ro_slot(
@@ -1870,7 +1944,9 @@ impl Drop for PooledRo {
                 state.file_id = self.file_id;
                 state.has_all_four = self.has_all_four;
                 state.from_rw = self.from_rw;
+                state.missing = false;
                 state.conn = Some(conn);
+                state.shared.activate_global();
                 None
             } else {
                 Some(conn)
@@ -1974,6 +2050,21 @@ fn take_global_ro_slot(
         evict_slot(s, false);
     }
     hit.and_then(checkout_slot)
+}
+
+fn take_global_ro_slot_any_file_id(
+    path: &Utf8Path,
+) -> Option<(std::sync::Arc<SharedRoSlot>, CachedRoConn)> {
+    let hit = {
+        let pool = GLOBAL_RO_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter().rev().find(|s| s.path == path).cloned()
+    };
+    hit.and_then(checkout_slot)
+}
+
+fn has_live_global_ro_slot(path: &Utf8Path) -> bool {
+    let pool = GLOBAL_RO_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    pool.iter().any(|s| s.path == path)
 }
 
 fn register_global_ro_slot(
@@ -2225,6 +2316,18 @@ thread_local! {
     static LAST_RW_FILE_ID: std::cell::RefCell<Option<LastRwFileId>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Outcome of attempting a staged live-row rebuild for a bulk removal batch.
+enum LiveRowBatchOutcome {
+    /// Rebuild succeeded (or failed with an error after committing/mutating).
+    Handled(Result<Vec<(usize, Option<i64>)>, GitError>),
+    /// Live-row rebuild was skipped; fall back to normal `in_batch_with_hint`.
+    FallbackNormal,
+    /// Live-row rebuild was skipped, but >=25% of DB bytes are being evicted
+    /// so the fallback batch should open a staged copy without the per-item
+    /// byte cap (`try_open_staged_warm_copy`) to avoid an in-place WAL VACUUM.
+    FallbackPreferStaged,
+}
+
 /// Row indices and previous timestamps matched by a staged live-row removal.
 #[cfg(unix)]
 type LiveRowRemoveHits = Vec<(usize, Option<i64>)>;
@@ -2315,9 +2418,14 @@ fn open_shared_ro_from_slot(
 
 fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<PooledRo>, GitError> {
     let borrow_depth = SHARED_RO_BORROW_DEPTH.with(|d| d.get());
+    let mut scope_missing = false;
     let from_scope = RO_SCOPE.with(|s| {
         let mut s = s.borrow_mut();
         let state = ro_scope_live(&mut s).filter(|st| st.path == path)?;
+        if state.missing {
+            scope_missing = true;
+            return None;
+        }
         if let Some(conn) = state.conn.take() {
             return Some((
                 state.file_id,
@@ -2340,6 +2448,9 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         }
         None
     });
+    if scope_missing {
+        return Ok(None);
+    }
     if let Some((file_id, mut has_all_four, from_rw, scope_slot, scope_conn)) = from_scope {
         if let Some(conn) = scope_conn {
             if require_all_four && !has_all_four {
@@ -2397,6 +2508,44 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
             }
         });
     }
+    // Cross-thread read-scope reuse: while any validated `Reader` or `ro_scope`
+    // is alive in this process for `path`, worker threads and main-thread
+    // helpers reuse the non-evicted `GLOBAL_RO_SHARED` WAL handle directly
+    // without issuing a redundant `statx("git-meta.sqlite")` per borrow.
+    // Any in-process write evicts the slot (falling through to `metadata`), and
+    // once all guards drop the count hits 0 so external inode replacement is
+    // detected immediately on the next open.
+    if borrow_depth == 0
+        && global_ro_scope_active(path)
+        && let Some((slot, mut cached)) = take_global_ro_slot_any_file_id(path)
+    {
+        SHARED_RO_BORROW_DEPTH.with(|d| d.set(d.get() + 1));
+        if require_all_four && !cached.has_all_four {
+            match sqlite_ro_tables(&cached.conn) {
+                Ok((_, all_four)) => {
+                    cached.has_all_four = all_four;
+                    if !cached.has_all_four {
+                        return_global_ro_slot(slot, cached);
+                        SHARED_RO_BORROW_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                        return Ok(None);
+                    }
+                }
+                Err(e) => {
+                    return_global_ro_slot(slot, cached);
+                    SHARED_RO_BORROW_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                    return Err(sql_err(path, e));
+                }
+            }
+        }
+        return Ok(Some(PooledRo {
+            path: cached.path,
+            file_id: cached.file_id,
+            has_all_four: cached.has_all_four,
+            from_rw: cached.from_rw,
+            shared_slot: Some(slot),
+            conn: Some(cached.conn),
+        }));
+    }
     let meta = match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             SHARED_RO.with(|cell| {
@@ -2412,6 +2561,17 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
                 }
             });
             evict_global_ro_pool(Some(path), false);
+            RO_SCOPE.with(|s| {
+                let mut s = s.borrow_mut();
+                if let Some(state) = ro_scope_live(&mut s)
+                    && state.path == path
+                {
+                    state.conn = None;
+                    state.shared_slot = None;
+                    state.missing = true;
+                    state.shared.deactivate_global();
+                }
+            });
             return Ok(None);
         }
         Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
@@ -3421,7 +3581,7 @@ fn remove_keys_batch(
     if tables.has_list_values
         || tables.has_set_values
         || tables.has_list_tombstones
-        || items.len() <= 2
+        || (items.len() <= 2 && session.deferred_src_log.is_none())
     {
         session.flush_deferred_src_log(db)?;
         let mut out = Vec::with_capacity(items.len());
@@ -4198,10 +4358,10 @@ struct KeyStringRow {
 
 impl Reader {
     fn open(root: &Utf8Path, db_path: Utf8PathBuf) -> Result<Self, GitError> {
-        let ro_scope = ro_scope_for_path(db_path.clone());
         let initial = open_shared_ro(&db_path, false)?;
         let has_store = initial.is_some();
         let ro_slot = initial.as_ref().and_then(|ro| ro.shared_slot.clone());
+        let ro_scope = has_store.then(|| ro_scope_for_path_active(db_path.clone()));
         drop(initial);
         Ok(Reader {
             db_path: has_store.then_some(db_path),
@@ -4212,7 +4372,7 @@ impl Reader {
             present: RefCell::new(None),
             promised_present: RefCell::new(None),
             ro_slot: RefCell::new(ro_slot),
-            _ro_scope: has_store.then_some(ro_scope),
+            _ro_scope: ro_scope,
         })
     }
 
@@ -6481,7 +6641,10 @@ fn sqlite_vacuum_plan(db: &rusqlite::Connection) -> rusqlite::Result<Option<(u64
     Ok(Some((pages * page, pragma("auto_vacuum")? == 2)))
 }
 
-pub(crate) fn compact_sqlite(db: &rusqlite::Connection) -> rusqlite::Result<Option<(u64, u64)>> {
+fn compact_sqlite_inner(
+    db: &rusqlite::Connection,
+    run_checkpoint: bool,
+) -> rusqlite::Result<Option<(u64, u64)>> {
     let Some((before, incremental)) = sqlite_vacuum_plan(db)? else {
         return Ok(None);
     };
@@ -6493,7 +6656,9 @@ pub(crate) fn compact_sqlite(db: &rusqlite::Connection) -> rusqlite::Result<Opti
     } else {
         db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
     }
-    let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    if run_checkpoint {
+        let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
     let page = db
         .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))?
         .max(0) as u64;
@@ -8080,32 +8245,89 @@ fn parse_memo_cache(data: &[u8]) -> Option<MemoEntries> {
 }
 
 fn ro_scope_for_path(path: Utf8PathBuf) -> RoScopeGuard {
-    let depth = RO_SCOPE.with(|s| {
+    let shared = RO_SCOPE.with(|s| {
         let mut s = s.borrow_mut();
         match ro_scope_live(&mut s) {
             Some(state) if state.path == path => {
                 state
+                    .shared
                     .depth
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                Some(std::sync::Arc::clone(&state.depth))
+                Some(std::sync::Arc::clone(&state.shared))
             }
             Some(_) => None,
             None => {
-                let d = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+                let sh = std::sync::Arc::new(RoScopeShared {
+                    path: path.clone(),
+                    depth: std::sync::atomic::AtomicUsize::new(1),
+                    global_registered: std::sync::atomic::AtomicBool::new(false),
+                });
                 *s = Some(RoScopeState {
                     path,
                     file_id: None,
                     has_all_four: false,
                     from_rw: false,
+                    missing: false,
                     conn: None,
                     shared_slot: None,
-                    depth: std::sync::Arc::clone(&d),
+                    shared: std::sync::Arc::clone(&sh),
                 });
-                Some(d)
+                Some(sh)
             }
         }
     });
-    RoScopeGuard { depth }
+    RoScopeGuard { shared }
+}
+
+/// Create or extend a validated `RoScopeGuard` after `open_shared_ro` already
+/// confirmed `path` exists, activating cross-thread `GLOBAL_RO_SCOPES` reuse
+/// even when this thread's TLS `RO_SCOPE` is occupied by a different repo.
+fn ro_scope_for_path_active(path: Utf8PathBuf) -> RoScopeGuard {
+    let shared = RO_SCOPE.with(|s| {
+        let mut s = s.borrow_mut();
+        match ro_scope_live(&mut s) {
+            Some(state) if state.path == path => {
+                state.missing = false;
+                state
+                    .shared
+                    .depth
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                state.shared.activate_global();
+                std::sync::Arc::clone(&state.shared)
+            }
+            Some(_) => {
+                let sh = std::sync::Arc::new(RoScopeShared {
+                    path: path.clone(),
+                    depth: std::sync::atomic::AtomicUsize::new(1),
+                    global_registered: std::sync::atomic::AtomicBool::new(false),
+                });
+                sh.activate_global();
+                sh
+            }
+            None => {
+                let sh = std::sync::Arc::new(RoScopeShared {
+                    path: path.clone(),
+                    depth: std::sync::atomic::AtomicUsize::new(1),
+                    global_registered: std::sync::atomic::AtomicBool::new(false),
+                });
+                sh.activate_global();
+                *s = Some(RoScopeState {
+                    path,
+                    file_id: None,
+                    has_all_four: false,
+                    from_rw: false,
+                    missing: false,
+                    conn: None,
+                    shared_slot: None,
+                    shared: std::sync::Arc::clone(&sh),
+                });
+                sh
+            }
+        }
+    });
+    RoScopeGuard {
+        shared: Some(shared),
+    }
 }
 
 impl<'a> AttestStore<'a> {
@@ -8198,7 +8420,7 @@ impl<'a> AttestStore<'a> {
             &mut Vec<BatchStamp>,
         ) -> Result<T, GitError>,
     ) -> Option<Result<T, GitError>> {
-        self.in_batch_inner(0, false, f)
+        self.in_batch_inner(0, false, false, f)
     }
 
     fn in_batch_with_hint<T>(
@@ -8211,13 +8433,28 @@ impl<'a> AttestStore<'a> {
             &mut Vec<BatchStamp>,
         ) -> Result<T, GitError>,
     ) -> Option<Result<T, GitError>> {
-        self.in_batch_inner(bulk_rm_items, true, f)
+        self.in_batch_inner(bulk_rm_items, true, false, f)
+    }
+
+    fn in_batch_with_hint_staged<T>(
+        &self,
+        bulk_rm_items: usize,
+        prefer_staged_copy: bool,
+        f: impl FnOnce(
+            &rusqlite::Connection,
+            BatchTables,
+            &mut BatchSession<'_, '_>,
+            &mut Vec<BatchStamp>,
+        ) -> Result<T, GitError>,
+    ) -> Option<Result<T, GitError>> {
+        self.in_batch_inner(bulk_rm_items, true, prefer_staged_copy, f)
     }
 
     fn in_batch_inner<T>(
         &self,
         bulk_rm_items: usize,
         keep_deferred_src_log: bool,
+        prefer_staged_copy: bool,
         f: impl FnOnce(
             &rusqlite::Connection,
             BatchTables,
@@ -8252,11 +8489,18 @@ impl<'a> AttestStore<'a> {
             }
             if db.is_none() && *lazy_init {
                 *lazy_init = false;
-                if bulk_rm_items >= STAGED_WARM_BATCH_MIN_ITEMS
+                let staged_opened = if bulk_rm_items >= STAGED_WARM_BATCH_MIN_ITEMS
                     && session.is_none()
-                    && let Some((path, conn, tmp, pre_stamp, lock)) =
-                        self.try_open_staged_warm_batch(bulk_rm_items)
                 {
+                    if prefer_staged_copy {
+                        self.try_open_staged_warm_copy(STAGED_WARM_BATCH_MAX_DB_BYTES, None)
+                    } else {
+                        self.try_open_staged_warm_batch(bulk_rm_items)
+                    }
+                } else {
+                    None
+                };
+                if let Some((path, conn, tmp, pre_stamp, lock)) = staged_opened {
                     *db = Some((path, conn));
                     *needs_schema_init = false;
                     *session_lock = Some(lock);
@@ -9209,6 +9453,7 @@ impl<'a> AttestStore<'a> {
                         && c.broken.is_none()
                 })
             });
+        let mut prefer_staged = false;
         if can_live_rebuild {
             let now = now_ms();
             let mut targets = Vec::with_capacity(doomed.len());
@@ -9220,51 +9465,60 @@ impl<'a> AttestStore<'a> {
                 .zip(&doomed)
                 .map(|(t, e)| (t, e.key.as_str()))
                 .collect();
-            if let Some(res) = self.try_staged_live_row_remove_batch(&items, now) {
-                let hits = res?;
-                let mut slots: Vec<Option<StoredEnvelope>> = doomed.into_iter().map(Some).collect();
-                let mut removed = Vec::with_capacity(hits.len());
-                for (idx, _) in hits {
-                    if let Some(e) = slots[idx].take() {
-                        removed.push(e);
+            match self.try_staged_live_row_remove_batch(&items, now) {
+                LiveRowBatchOutcome::Handled(res) => {
+                    let hits = res?;
+                    let mut slots: Vec<Option<StoredEnvelope>> =
+                        doomed.into_iter().map(Some).collect();
+                    let mut removed = Vec::with_capacity(hits.len());
+                    for (idx, _) in hits {
+                        if let Some(e) = slots[idx].take() {
+                            removed.push(e);
+                        }
                     }
+                    return Ok(removed);
                 }
-                return Ok(removed);
+                LiveRowBatchOutcome::FallbackPreferStaged => prefer_staged = true,
+                LiveRowBatchOutcome::FallbackNormal => {}
             }
         }
         let mut doomed = Some(doomed);
-        let batched = self.in_batch_with_hint(bulk_hint, |db, tables, session, written| {
-            let now = now_ms();
-            let batch_doomed = doomed.take().unwrap_or_default();
-            let mut targets = Vec::with_capacity(batch_doomed.len());
-            for e in &batch_doomed {
-                targets.push(Target::parse(&e.target).map_err(meta_err)?);
-            }
-            let items: Vec<(&Target, &str)> = targets
-                .iter()
-                .zip(&batch_doomed)
-                .map(|(t, e)| (t, e.key.as_str()))
-                .collect();
-            let hits = remove_keys_batch(db, tables, session, &items, now)?;
-            let mut slots: Vec<Option<StoredEnvelope>> =
-                batch_doomed.into_iter().map(Some).collect();
-            let mut target_slots: Vec<Option<Target>> = targets.into_iter().map(Some).collect();
-            let mut removed = Vec::with_capacity(hits.len());
-            for (idx, rowid) in hits {
-                if let (Some(e), Some(target)) = (slots[idx].take(), target_slots[idx].take()) {
-                    if let Some(rowid) = rowid {
-                        written.push(BatchStamp {
-                            target,
-                            key: e.key.clone(),
-                            log_rowid: Some(rowid),
-                            log_ts: Some(now),
-                        });
-                    }
-                    removed.push(e);
+        let batched = self.in_batch_with_hint_staged(
+            bulk_hint,
+            prefer_staged,
+            |db, tables, session, written| {
+                let now = now_ms();
+                let batch_doomed = doomed.take().unwrap_or_default();
+                let mut targets = Vec::with_capacity(batch_doomed.len());
+                for e in &batch_doomed {
+                    targets.push(Target::parse(&e.target).map_err(meta_err)?);
                 }
-            }
-            Ok(removed)
-        });
+                let items: Vec<(&Target, &str)> = targets
+                    .iter()
+                    .zip(&batch_doomed)
+                    .map(|(t, e)| (t, e.key.as_str()))
+                    .collect();
+                let hits = remove_keys_batch(db, tables, session, &items, now)?;
+                let mut slots: Vec<Option<StoredEnvelope>> =
+                    batch_doomed.into_iter().map(Some).collect();
+                let mut target_slots: Vec<Option<Target>> = targets.into_iter().map(Some).collect();
+                let mut removed = Vec::with_capacity(hits.len());
+                for (idx, rowid) in hits {
+                    if let (Some(e), Some(target)) = (slots[idx].take(), target_slots[idx].take()) {
+                        if let Some(rowid) = rowid {
+                            written.push(BatchStamp {
+                                target,
+                                key: e.key.clone(),
+                                log_rowid: Some(rowid),
+                                log_ts: Some(now),
+                            });
+                        }
+                        removed.push(e);
+                    }
+                }
+                Ok(removed)
+            },
+        );
         if let Some(r) = batched {
             return r;
         }
@@ -9467,31 +9721,39 @@ impl<'a> AttestStore<'a> {
                         && c.broken.is_none()
                 })
             });
+        let mut prefer_staged = false;
         if can_live_rebuild {
             let project = Target::project();
             let now = now_ms();
             let items: Vec<(&Target, &str)> = keys.iter().map(|k| (&project, k.as_str())).collect();
-            if let Some(res) = self.try_staged_live_row_remove_batch(&items, now) {
-                return Ok(res?.len());
+            match self.try_staged_live_row_remove_batch(&items, now) {
+                LiveRowBatchOutcome::Handled(res) => return Ok(res?.len()),
+                LiveRowBatchOutcome::FallbackPreferStaged => prefer_staged = true,
+                LiveRowBatchOutcome::FallbackNormal => {}
             }
         }
-        let batched = self.in_batch_with_hint(bulk_hint, |db, tables, session, written| {
-            let project = Target::project();
-            let now = now_ms();
-            let items: Vec<(&Target, &str)> = keys.iter().map(|k| (&project, k.as_str())).collect();
-            let hits = remove_keys_batch(db, tables, session, &items, now)?;
-            for &(idx, rowid) in &hits {
-                if let Some(rowid) = rowid {
-                    written.push(BatchStamp {
-                        target: project.clone(),
-                        key: keys[idx].clone(),
-                        log_rowid: Some(rowid),
-                        log_ts: Some(now),
-                    });
+        let batched = self.in_batch_with_hint_staged(
+            bulk_hint,
+            prefer_staged,
+            |db, tables, session, written| {
+                let project = Target::project();
+                let now = now_ms();
+                let items: Vec<(&Target, &str)> =
+                    keys.iter().map(|k| (&project, k.as_str())).collect();
+                let hits = remove_keys_batch(db, tables, session, &items, now)?;
+                for &(idx, rowid) in &hits {
+                    if let Some(rowid) = rowid {
+                        written.push(BatchStamp {
+                            target: project.clone(),
+                            key: keys[idx].clone(),
+                            log_rowid: Some(rowid),
+                            log_ts: Some(now),
+                        });
+                    }
                 }
-            }
-            Ok(hits.len())
-        });
+                Ok(hits.len())
+            },
+        );
         if let Some(r) = batched {
             return r;
         }
@@ -10614,9 +10876,18 @@ impl<'a> AttestStore<'a> {
         // promised, hydration is a guaranteed no-op (warm `vci plan` case where
         // only unchosen older attestations remain `is_promised = 1`).
         let reader = self.reader()?;
-        let pre_info = reader.borrow_db()?.and_then(|(path, db)| {
-            hydrate_stamp_for_ro(&db).map(|(s, ep)| (path.to_owned(), s, ep))
-        });
+        let pre_info = if self
+            .db_path()
+            .ok()
+            .as_deref()
+            .is_some_and(has_hydrate_cache_entry)
+        {
+            reader.borrow_db()?.and_then(|(path, db)| {
+                hydrate_stamp_for_ro(&db).map(|(s, ep)| (path.to_owned(), s, ep))
+            })
+        } else {
+            None
+        };
         let cached_state = pre_info
             .as_ref()
             .and_then(|(path, stamp, _)| lookup_hydrate_state(path, stamp));
@@ -10634,6 +10905,13 @@ impl<'a> AttestStore<'a> {
         let promised_arc: std::sync::Arc<BTreeSet<Key>> = match cached_state.as_ref() {
             Some(c) => std::sync::Arc::clone(&c.promised),
             None => std::sync::Arc::new(reader.promised_keys_ro()?),
+        };
+        let pre_info = if pre_info.is_none() && !promised_arc.is_empty() {
+            reader.borrow_db()?.and_then(|(path, db)| {
+                hydrate_stamp_for_ro(&db).map(|(s, ep)| (path.to_owned(), s, ep))
+            })
+        } else {
+            pre_info
         };
         let cache_noop = |roots_memo: BTreeMap<(String, String, String), Option<String>>,
                           bases_memo: BTreeMap<String, Option<String>>,
@@ -11328,6 +11606,7 @@ impl<'a> AttestStore<'a> {
         }
         let reader = self.reader()?;
         if let Some((path, db)) = reader.borrow_db()?
+            && has_hydrate_cache_entry(path)
             && let Some((stamp, _)) = hydrate_stamp_for_ro(&db)
             && let Some(cached) = lookup_hydrate_state(path, &stamp)
             && !cached.manifests_promised
@@ -11365,6 +11644,7 @@ impl<'a> AttestStore<'a> {
         }
         let reader = self.reader()?;
         if let Some((path, db)) = reader.borrow_db()?
+            && has_hydrate_cache_entry(path)
             && let Some((stamp, _)) = hydrate_stamp_for_ro(&db)
             && let Some(cached) = lookup_hydrate_state(path, &stamp)
             && !ids.iter().any(|id| cached.promised_objects.contains(*id))
@@ -11962,7 +12242,7 @@ impl<'a> AttestStore<'a> {
     /// never blocked by a cached reader.
     fn ro_scope(&self) -> RoScopeGuard {
         let Ok(path) = self.db_path() else {
-            return RoScopeGuard { depth: None };
+            return RoScopeGuard { shared: None };
         };
         ro_scope_for_path(path)
     }
@@ -11972,6 +12252,8 @@ impl<'a> AttestStore<'a> {
             if let Some(state) = s.borrow_mut().as_mut() {
                 state.conn = None;
                 state.shared_slot = None;
+                state.missing = false;
+                state.shared.deactivate_global();
             }
         });
         SHARED_RO.with(|cell| {
@@ -12020,8 +12302,10 @@ impl<'a> AttestStore<'a> {
                     state.file_id = file_id;
                     state.has_all_four = true;
                     state.from_rw = true;
+                    state.missing = false;
                     state.conn = None;
                     state.shared_slot = Some(parked);
+                    state.shared.activate_global();
                 }
             });
         } else {
@@ -12227,6 +12511,8 @@ impl<'a> AttestStore<'a> {
         RO_SCOPE.with(|s| {
             if let Some(state) = s.borrow_mut().as_mut() {
                 state.shared_slot = None;
+                state.missing = false;
+                state.shared.deactivate_global();
                 if let Some(conn) = state.conn.take() {
                     let _ = conn.set_db_config(
                         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -12343,6 +12629,21 @@ impl<'a> AttestStore<'a> {
         &self,
         items: &[(&Target, &str)],
         timestamp: i64,
+    ) -> LiveRowBatchOutcome {
+        let mut prefer_staged = false;
+        match self.try_staged_live_row_remove_batch_inner(items, timestamp, &mut prefer_staged) {
+            Some(res) => LiveRowBatchOutcome::Handled(res),
+            None if prefer_staged => LiveRowBatchOutcome::FallbackPreferStaged,
+            None => LiveRowBatchOutcome::FallbackNormal,
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_staged_live_row_remove_batch_inner(
+        &self,
+        items: &[(&Target, &str)],
+        timestamp: i64,
+        prefer_staged: &mut bool,
     ) -> Option<Result<LiveRowRemoveHits, GitError>> {
         use rusqlite::OpenFlags;
         use std::fmt::Write as _;
@@ -12381,6 +12682,8 @@ impl<'a> AttestStore<'a> {
         RO_SCOPE.with(|s| {
             if let Some(state) = s.borrow_mut().as_mut() {
                 state.shared_slot = None;
+                state.missing = false;
+                state.shared.deactivate_global();
                 if let Some(conn) = state.conn.take() {
                     let _ = conn.set_db_config(
                         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -12515,6 +12818,8 @@ impl<'a> AttestStore<'a> {
                 "vci_gc_clean_upd",
                 "vci_gc_clean_ins",
             ];
+            const OPTIONAL_TRIGGERS: &[&str] =
+                &["vci_prefetch_stamp_ins", "vci_prefetch_stamp_upd"];
 
             let mut src_tables: BTreeSet<String> = BTreeSet::new();
             let mut optional_table_ddl: Vec<(String, String)> = Vec::new();
@@ -12560,7 +12865,13 @@ impl<'a> AttestStore<'a> {
                             }
                         }
                         "trigger" => {
-                            if !KNOWN_TRIGGERS.contains(&name.as_str()) {
+                            if KNOWN_TRIGGERS.contains(&name.as_str()) {
+                                // Recreated by `GIT_META_SCHEMA_V6_INDEXES_SQL`.
+                            } else if OPTIONAL_TRIGGERS.contains(&name.as_str()) {
+                                if let Some(ddl) = sql {
+                                    optional_index_ddl.push(ddl);
+                                }
+                            } else {
                                 return None;
                             }
                         }
@@ -12623,6 +12934,7 @@ impl<'a> AttestStore<'a> {
             let mut total_meta: usize = 0;
             let mut hits: Vec<(usize, String, String, String)> =
                 Vec::with_capacity(items.len().min(1024));
+            let mut hit_rowids: Vec<i64> = Vec::with_capacity(items.len().min(1024));
             let mut surviving_rowids: Vec<i64> = Vec::new();
             {
                 let mut stmt = src_ro.prepare(scan_sql).ok()?;
@@ -12635,18 +12947,48 @@ impl<'a> AttestStore<'a> {
                     let key = r.get_ref(3).ok()?.as_str().ok()?;
                     if let Some(&orig_idx) = rm_map.get(&(ty, tv, key)) {
                         hits.push((orig_idx, ty.to_owned(), tv.to_owned(), key.to_owned()));
+                        hit_rowids.push(rowid);
                     } else {
                         surviving_rowids.push(rowid);
                     }
                 }
             }
-            if total_meta == 0 || hits.len().saturating_mul(2) < total_meta {
+            if total_meta == 0 || hits.is_empty() {
                 return None;
+            }
+            if hits.len().saturating_mul(2) < total_meta {
+                // Even when fewer than half of rows are evicted, large inline
+                // payloads can account for >=1/3 of DB bytes (live-row rebuild)
+                // or >=1/4 of DB bytes (will trigger VACUUM, where staged copy
+                // avoids in-place WAL multi-fsync double-writes).
+                let mut evicted_meta_bytes: u64 = 0;
+                for chunk in hit_rowids.chunks(ROWID_CHUNK) {
+                    let mut sql = String::from(
+                        "SELECT COALESCE(SUM(octet_length(value)), 0) FROM metadata WHERE rowid IN (",
+                    );
+                    for (i, _) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        let _ = write!(sql, "?{}", i + 1);
+                    }
+                    sql.push(')');
+                    let bytes: i64 = src_ro
+                        .query_row(&sql, rusqlite::params_from_iter(chunk.iter()), |r| r.get(0))
+                        .ok()?;
+                    evicted_meta_bytes = evicted_meta_bytes.saturating_add(bytes.max(0) as u64);
+                }
+                if evicted_meta_bytes.saturating_mul(4) < db_len {
+                    return None;
+                }
+                if evicted_meta_bytes.saturating_mul(3) < db_len {
+                    *prefer_staged = true;
+                    return None;
+                }
             }
             hits.sort_unstable_by_key(|h| h.0);
 
-            // Measure live bytes on the small surviving `metadata` set (e.g. 51
-            // rows instead of scanning 549 evicted rows) plus surviving
+            // Measure live bytes on the surviving `metadata` set plus surviving
             // `metadata_log` bytes after `compact_log_in_batch`'s cutoff.
             let mut kept_meta_bytes: u64 = 0;
             for chunk in surviving_rowids.chunks(ROWID_CHUNK) {
@@ -12725,6 +13067,9 @@ impl<'a> AttestStore<'a> {
             if rebuilt_live_bytes.saturating_mul(3) > db_len.saturating_mul(2)
                 && !(high_row_eviction && kept_log_bytes.saturating_mul(3) < db_len)
             {
+                if db_len.saturating_sub(rebuilt_live_bytes).saturating_mul(4) >= db_len {
+                    *prefer_staged = true;
+                }
                 return None;
             }
 
@@ -12951,7 +13296,12 @@ impl<'a> AttestStore<'a> {
                 c.live_rebuilt_from_bytes = Some(db_len);
                 c.open = true;
                 c.sync_deferred = false;
-                c.tables = BatchTables::default();
+                c.tables = BatchTables {
+                    has_list_values: false,
+                    has_set_values: false,
+                    has_list_tombstones: false,
+                    has_set_tombstones: false,
+                };
                 c.src_attached = true;
                 c.deferred_staged_indexes = Some(optional_index_ddl);
                 if defer_log {
@@ -12972,8 +13322,8 @@ impl<'a> AttestStore<'a> {
         &self,
         _items: &[(&Target, &str)],
         _timestamp: i64,
-    ) -> Option<Result<Vec<(usize, Option<i64>)>, GitError>> {
-        None
+    ) -> LiveRowBatchOutcome {
+        LiveRowBatchOutcome::FallbackNormal
     }
 
     #[cfg(not(unix))]
@@ -13399,6 +13749,8 @@ impl<'a> AttestStore<'a> {
             let mut s = s.borrow_mut();
             let state = s.as_mut()?;
             state.shared_slot = None;
+            state.missing = false;
+            state.shared.deactivate_global();
             if state.from_rw {
                 state
                     .conn
@@ -13702,17 +14054,39 @@ impl<'a> AttestStore<'a> {
         let Ok(path) = self.db_path() else {
             return false;
         };
-        let in_scope = RO_SCOPE.with(|s| {
+        let scope_result = RO_SCOPE.with(|s| {
             let mut s = s.borrow_mut();
-            ro_scope_live(&mut s).is_some_and(|st| {
-                st.path == path
-                    && (st.conn.is_some() || st.shared_slot.is_some() || st.file_id.is_some())
+            ro_scope_live(&mut s).and_then(|st| {
+                if st.path != path {
+                    return None;
+                }
+                if st.missing {
+                    return Some(false);
+                }
+                if st.conn.is_some() || st.shared_slot.is_some() || st.file_id.is_some() {
+                    return Some(true);
+                }
+                None
             })
         });
-        if in_scope {
+        if let Some(exists) = scope_result {
+            return exists;
+        }
+        if global_ro_scope_active(&path) && has_live_global_ro_slot(&path) {
             return true;
         }
-        std::fs::metadata(&path).is_ok_and(|m| m.len() > 0)
+        let exists = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+        if !exists {
+            RO_SCOPE.with(|s| {
+                let mut s = s.borrow_mut();
+                if let Some(st) = ro_scope_live(&mut s)
+                    && st.path == path
+                {
+                    st.missing = true;
+                }
+            });
+        }
+        exists
     }
 
     fn memo_cache_path(&self) -> Option<Utf8PathBuf> {
@@ -22988,23 +23362,78 @@ impl<'a> AttestStore<'a> {
         if !has_old_log && !needs_vacuum && wal_empty {
             return Ok(out);
         }
+        #[cfg(unix)]
+        if needs_vacuum
+            && wal_empty
+            && std::fs::metadata(&path).is_ok_and(|m| {
+                (2 * 1024 * 1024..=STAGED_WARM_BATCH_MAX_DB_BYTES).contains(&m.len())
+            })
+            && let Some((staged_path, mut staged_db, tmp, pre_stamp, _lock)) =
+                self.try_open_staged_warm_copy(STAGED_WARM_BATCH_MAX_DB_BYTES, None)
+        {
+            let e_staged = |err| sql_err(&staged_path, err);
+            if has_old_log {
+                let tx = staged_db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(e_staged)?;
+                if let Some(m) = Self::compact_log_floor(&staged_path, &tx)? {
+                    let cutoff = m.min(now_ms() - 24 * 60 * 60 * 1000);
+                    out.log_rows = tx
+                        .execute("DELETE FROM metadata_log WHERE timestamp < ?1", [cutoff])
+                        .map_err(e_staged)?;
+                }
+                tx.commit().map_err(e_staged)?;
+            }
+            out.vacuumed = compact_sqlite_inner(&staged_db, false).map_err(e_staged)?;
+            AttestStore::publish_staged_warm_batch(
+                staged_db,
+                tmp,
+                &staged_path,
+                pre_stamp,
+                store_sync_mode() != "OFF",
+            )?;
+            invalidate_hydrate_cache(Some(&staged_path));
+            return Ok(out);
+        }
         let Some((path, mut db)) = self.db_rw()? else {
             return Ok(out);
         };
         let e = |err| sql_err(&path, err);
-        if has_old_log {
-            let tx = db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(e)?;
-            if let Some(m) = Self::compact_log_floor(&path, &tx)? {
-                let cutoff = m.min(now_ms() - 24 * 60 * 60 * 1000);
-                out.log_rows = tx
-                    .execute("DELETE FROM metadata_log WHERE timestamp < ?1", [cutoff])
-                    .map_err(e)?;
-            }
-            tx.commit().map_err(e)?;
+        let defer_sync = store_sync_mode() == "NORMAL";
+        if defer_sync {
+            let _ = db.pragma_update(None, "synchronous", "OFF");
         }
-        out.vacuumed = compact_sqlite(&db).map_err(e)?;
+        let _ = db.pragma_update(None, "wal_autocheckpoint", 0);
+        let work_res: Result<(), GitError> = (|| {
+            if has_old_log {
+                let tx = db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(e)?;
+                if let Some(m) = Self::compact_log_floor(&path, &tx)? {
+                    let cutoff = m.min(now_ms() - 24 * 60 * 60 * 1000);
+                    out.log_rows = tx
+                        .execute("DELETE FROM metadata_log WHERE timestamp < ?1", [cutoff])
+                        .map_err(e)?;
+                }
+                tx.commit().map_err(e)?;
+            }
+            out.vacuumed = compact_sqlite_inner(&db, false).map_err(e)?;
+            Ok(())
+        })();
+        if let Err(err) = work_res {
+            if defer_sync {
+                let _ = db.pragma_update(None, "synchronous", "NORMAL");
+            }
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            return Err(err);
+        }
+        Self::checkpoint_wal_durable(&path, &db, defer_sync);
+        let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+        let _ = db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+        Self::stash_rw(path, db);
         Ok(out)
     }
 
