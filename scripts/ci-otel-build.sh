@@ -42,11 +42,7 @@ def hash_files(paths):
         h.update(rel.encode())
         h.update(b"\0")
         with open(rel, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
+            h.update(f.read())
         h.update(b"\0")
     return h.hexdigest()[:16]
 
@@ -174,11 +170,7 @@ def hash_files(paths):
         h.update(rel.encode())
         h.update(b"\0")
         with open(rel, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
+            h.update(f.read())
         h.update(b"\0")
     return h.hexdigest()[:16]
 
@@ -306,15 +298,13 @@ restored = 0
 changed = 0
 deleted = 0
 
+file_digest = getattr(hashlib, "file_digest", None)
 for rel in current_files:
-    h = hashlib.sha256()
     with open(rel, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    digest = h.hexdigest()
+        if file_digest is not None:
+            digest = file_digest(f, "sha256").hexdigest()
+        else:
+            digest = hashlib.sha256(f.read()).hexdigest()
     prev = saved_src.get(rel)
     if prev is not None and prev[0] == digest:
         os.utime(rel, ns=(prev[1], prev[1]))
@@ -417,17 +407,16 @@ for dep_path in sorted(dep_files):
             continue
         src_files.add(rel)
 
+file_digest = getattr(hashlib, "file_digest", None)
 lines = []
 for rel in sorted(p for p in src_files if os.path.isfile(p)):
     st = os.stat(rel)
-    h = hashlib.sha256()
     with open(rel, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    lines.append(f"SRC\t{h.hexdigest()}\t{st.st_mtime_ns}\t{rel}\n")
+        if file_digest is not None:
+            digest = file_digest(f, "sha256").hexdigest()
+        else:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    lines.append(f"SRC\t{digest}\t{st.st_mtime_ns}\t{rel}\n")
 
 art_paths = set()
 for pat in (
@@ -520,11 +509,11 @@ wait_file() {
   local file=$1
   local label=$2
   local i
-  for i in $(seq 1 9000); do
+  for i in $(seq 1 18000); do
     if [ -f "$file" ]; then
       return 0
     fi
-    sleep 0.1
+    sleep 0.05
   done
   echo "ci-otel-build: timed out waiting for $label" >&2
   return 1
@@ -554,7 +543,36 @@ wait_done() {
   fi
 }
 
+write_otelcol_config() {
+  local out=$1
+  cat > "$out/config.yaml" <<YAML
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  file:
+    path: $out/vci-traces.jsonl
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [file]
+YAML
+}
+
 pre_smoke() {
+  local otelcol_dir=${1:-}
+  if [ -n "$otelcol_dir" ] && [ -x "$otelcol_dir/otelcol-contrib" ]; then
+    local out="${RUNNER_TEMP:-/tmp}/otel"
+    mkdir -p "$out"
+    rm -f "$out/vci-plan.txt" "$out/vci-plan.status" "$out/vci-traces.jsonl" "$dir/otelcol.pid"
+    write_otelcol_config "$out"
+    nohup "$otelcol_dir/otelcol-contrib" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 </dev/null &
+    echo $! >"$dir/otelcol.pid"
+    disown || true
+  fi
   renice -n 19 -p $$ >/dev/null 2>&1 || true
   ionice -c 3 -p $$ >/dev/null 2>&1 || true
   activate_demo
@@ -607,28 +625,29 @@ smoke() {
 
   local out="${RUNNER_TEMP:-/tmp}/otel"
   mkdir -p "$out"
-  rm -f "$out/vci-plan.txt" "$out/vci-plan.status" "$out/vci-traces.jsonl"
+  rm -f "$out/vci-plan.txt" "$out/vci-plan.status"
 
   local otelcol_bin="$otelcol_dir/otelcol-contrib"
   local otelcol_pid=""
-  if [ -x "$otelcol_bin" ]; then
-    cat > "$out/config.yaml" <<YAML
-receivers:
-  otlp:
-    protocols:
-      grpc:
-        endpoint: 127.0.0.1:4317
-exporters:
-  file:
-    path: $out/vci-traces.jsonl
-service:
-  pipelines:
-    traces:
-      receivers: [otlp]
-      exporters: [file]
-YAML
-    "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
-    otelcol_pid=$!
+  local reused_otelcol=0
+  if [ -f "$dir/otelcol.pid" ]; then
+    local pre_pid
+    pre_pid=$(cat "$dir/otelcol.pid" 2>/dev/null || true)
+    if [ -n "$pre_pid" ] && kill -0 "$pre_pid" 2>/dev/null; then
+      otelcol_pid=$pre_pid
+      reused_otelcol=1
+      sudo -n renice -n -14 -p "$otelcol_pid" >/dev/null 2>&1 || true
+      ionice -c 2 -n 0 -p "$otelcol_pid" >/dev/null 2>&1 || true
+    fi
+    rm -f "$dir/otelcol.pid"
+  fi
+  if [ "$reused_otelcol" -eq 0 ]; then
+    rm -f "$out/vci-traces.jsonl"
+    if [ -x "$otelcol_bin" ]; then
+      write_otelcol_config "$out"
+      "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
+      otelcol_pid=$!
+    fi
   fi
 
   # Wait for the background read-only refs/meta/main pre-fetch (started right
@@ -656,7 +675,9 @@ YAML
   if [ "$fail" -ne 0 ]; then
     if [ -n "$otelcol_pid" ]; then
       kill -TERM "$otelcol_pid" 2>/dev/null || true
-      wait "$otelcol_pid" 2>/dev/null || true
+      if [ "$reused_otelcol" -eq 0 ]; then
+        wait "$otelcol_pid" 2>/dev/null || true
+      fi
     fi
     exit "$fail"
   fi
@@ -666,46 +687,41 @@ YAML
   fi
 
   if [ -z "$otelcol_pid" ] && [ -x "$otelcol_bin" ]; then
-    cat > "$out/config.yaml" <<YAML
-receivers:
-  otlp:
-    protocols:
-      grpc:
-        endpoint: 127.0.0.1:4317
-exporters:
-  file:
-    path: $out/vci-traces.jsonl
-service:
-  pipelines:
-    traces:
-      receivers: [otlp]
-      exporters: [file]
-YAML
+    write_otelcol_config "$out"
     "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
     otelcol_pid=$!
   fi
 
   if [ -n "$otelcol_pid" ]; then
     local i
-    for i in $(seq 50); do
+    for i in $(seq 100); do
       if bash -c 'echo >/dev/tcp/127.0.0.1/4317' 2>/dev/null; then
         break
       fi
-      sleep 0.05
+      sleep 0.02
     done
     set +e
     OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 OTEL_SERVICE_NAME=vci-ci \
       target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt"
     echo "${PIPESTATUS[0]}" > "$out/vci-plan.status"
     set -e
-    for i in $(seq 20); do
+    for i in $(seq 100); do
       if [ -s "$out/vci-traces.jsonl" ]; then
         break
       fi
-      sleep 0.1
+      sleep 0.02
     done
     kill -TERM "$otelcol_pid" 2>/dev/null || true
-    wait "$otelcol_pid" 2>/dev/null || true
+    if [ "$reused_otelcol" -eq 0 ]; then
+      wait "$otelcol_pid" 2>/dev/null || true
+    else
+      for i in $(seq 50); do
+        if ! kill -0 "$otelcol_pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.02
+      done
+    fi
     tail -n 20 "$out/otelcol.log" || true
     ls -l "$out"
   fi
@@ -728,7 +744,7 @@ case "$cmd" in
   start) start ;;
   wait) wait_done ;;
   save-manifest) save_manifest ;;
-  pre-smoke) pre_smoke ;;
+  pre-smoke) shift; pre_smoke "$@" ;;
   smoke) shift; smoke "$@" ;;
   *)
     echo "usage: scripts/ci-otel-build.sh bins-key|demo-key|prepare-cache|clean-ws|prune-deps|start|wait|save-manifest|pre-smoke|smoke" >&2
