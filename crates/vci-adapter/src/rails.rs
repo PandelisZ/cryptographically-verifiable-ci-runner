@@ -58,14 +58,15 @@ use crate::pytest::{
 };
 use crate::rails_probe::{
     DirectProbeData, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
-    RAILS_PROBE_SCRIPT_CACHE_BUCKET, RelocatablePath, RelocatableRoots, RelocatableTrackedFile,
+    RailsExternalCacheRoots, RelocatablePath, RelocatableRoots, RelocatableTrackedFile,
     SqliteTrackedWitness, any_base_ruby_flight_in_flight, collect_relocatable_tracked_file_at,
     collect_relocatable_tracked_files_blake3_with_roots_hint,
     collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses,
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
-    rails_xdg_cache_roots_for_git_repo, read_probe_script_meta_cached, read_regular_file_with_stat,
+    rails_xdg_cache_roots_for_git_repo, read_probe_script_meta_cached,
+    read_probe_script_meta_cached_with_roots, read_regular_file_with_stat,
     read_regular_file_with_stat_or_missing, read_shared_optional_file_cached,
     resolve_ruby_native_executable, ruby_native_executable_is_in_flight,
     verify_paths_exist_batched, verify_relocatable_tracked_files_parallel,
@@ -1189,23 +1190,35 @@ impl RailsAdapter {
     /// listing and toolchain-probe threads share one `getdents64` pass.
     fn project_dir_entries(&self) -> Option<Arc<HashSet<OsString>>> {
         let now = current_unix_secs();
-        let dir_stat = stat_fingerprint(self.project_dir.as_std_path())?;
         let mut guard = self
             .project_dir_entries_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !is_stat_racy(&dir_stat, now)
-            && let Some((cached_st, names)) = guard.as_ref()
-            && cached_st == &dir_stat
-        {
-            return Some(Arc::clone(names));
+        if let Some((cached_st, names)) = guard.as_ref() {
+            let dir_stat = stat_fingerprint(self.project_dir.as_std_path())?;
+            if !is_stat_racy(&dir_stat, now) && cached_st == &dir_stat {
+                return Some(Arc::clone(names));
+            }
         }
-        let rd = std::fs::read_dir(self.project_dir.as_std_path()).ok()?;
-        let mut names = HashSet::new();
-        for ent in rd {
-            let ent = ent.ok()?;
-            names.insert(ent.file_name());
-        }
+        #[cfg(unix)]
+        let (dir_stat, names) = match open_dir_and_read(self.project_dir.as_std_path(), false) {
+            OpenedDir::Ok { stat, entries } => {
+                let set: HashSet<OsString> = entries.into_iter().map(|(n, _)| n).collect();
+                (stat, set)
+            }
+            _ => return None,
+        };
+        #[cfg(not(unix))]
+        let (dir_stat, names) = {
+            let dir_stat = stat_fingerprint(self.project_dir.as_std_path())?;
+            let rd = std::fs::read_dir(self.project_dir.as_std_path()).ok()?;
+            let mut names = HashSet::new();
+            for ent in rd {
+                let ent = ent.ok()?;
+                names.insert(ent.file_name());
+            }
+            (dir_stat, names)
+        };
         let arc = Arc::new(names);
         if !is_stat_racy(&dir_stat, now) {
             *guard = Some((dir_stat, Arc::clone(&arc)));
@@ -1339,23 +1352,37 @@ impl RailsAdapter {
     /// Which runners the project uses: the setting, else detected from the
     /// checkout (see the module docs).
     fn mode(&self) -> Result<Mode, AdapterError> {
+        self.mode_with_entries(None)
+    }
+
+    fn mode_with_entries(&self, entries: Option<&HashSet<OsString>>) -> Result<Mode, AdapterError> {
         self.mode
-            .get_or_init(|| Ok(self.detect_mode()))
+            .get_or_init(|| Ok(self.detect_mode_with_entries(entries)))
             .clone()
             .map_err(AdapterError::NotFound)
     }
 
+    #[cfg(test)]
     fn detect_mode(&self) -> Mode {
+        self.detect_mode_with_entries(None)
+    }
+
+    fn detect_mode_with_entries(&self, preloaded_entries: Option<&HashSet<OsString>>) -> Mode {
         match self.runner {
             Some(RailsRunner::Minitest) => Mode::Minitest,
             Some(RailsRunner::Rspec) => Mode::Rspec,
             None => {
-                let entries = self.project_dir_entries();
-                if !self.rspec_set_up_with_entries(entries.as_deref()) {
+                let owned;
+                let entries = match preloaded_entries {
+                    Some(e) => Some(e),
+                    None => {
+                        owned = self.project_dir_entries();
+                        owned.as_deref()
+                    }
+                };
+                if !self.rspec_set_up_with_entries(entries) {
                     Mode::Minitest
-                } else if entries
-                    .as_ref()
-                    .is_some_and(|e| !e.contains(OsStr::new("test")))
+                } else if entries.is_some_and(|e| !e.contains(OsStr::new("test")))
                     || list_minitest(&self.project_dir).is_ok_and(|f| f.is_empty())
                 {
                     Mode::Rspec
@@ -1491,7 +1518,7 @@ impl RailsAdapter {
             } else {
                 &self.project_dir
             };
-            let (git_repo, raw_root) = find_git_repo_with_raw_root(start);
+            let (git_repo, raw_root) = find_git_repo_with_raw_root_shared(start);
             let root = raw_root.unwrap_or_else(|| self.project_dir.clone());
             (root, git_repo)
         })
@@ -1724,8 +1751,7 @@ impl RailsAdapter {
     /// hits) and any deferred background XDG cache write.
     fn light_probe_file_with_cached_meta(
         &self,
-        existing_xdg_dirs: &[Utf8PathBuf],
-        write_xdg_dirs: &[Utf8PathBuf],
+        cache_roots: Option<&RailsExternalCacheRoots>,
     ) -> Result<
         (
             Utf8PathBuf,
@@ -1737,7 +1763,7 @@ impl RailsAdapter {
         let collector = self.collector_file()?;
         let helper = collector.with_file_name(RUBY_PROBE_FILE);
         if let Some((meta, pending)) =
-            read_probe_script_meta_cached(helper.as_std_path(), existing_xdg_dirs, write_xdg_dirs)
+            read_probe_script_meta_cached_with_roots(helper.as_std_path(), cache_roots)
         {
             Ok((helper, Some(meta), pending))
         } else {
@@ -1749,7 +1775,7 @@ impl RailsAdapter {
     fn light_probe_file_with_cached(
         &self,
     ) -> Result<(Utf8PathBuf, Option<PreloadedProbeFile>), AdapterError> {
-        let (path, meta, _) = self.light_probe_file_with_cached_meta(&[], &[])?;
+        let (path, meta, _) = self.light_probe_file_with_cached_meta(None)?;
         Ok((path, meta))
     }
 
@@ -1784,7 +1810,6 @@ impl RailsAdapter {
     }
 
     fn run_light(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
-        let rails_app = !self.plain_ruby();
         let cache_disabled = probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE");
 
         // Resolve purely project-local directory/repo/Gemfile paths and XDG
@@ -1792,6 +1817,7 @@ impl RailsAdapter {
         // executable, or base-Ruby ELF) so sibling projects (`rspec`) never
         // stall before completing their own independent preparation.
         let project_entries = self.project_dir_entries();
+        let rails_app = !self.plain_ruby_with_entries(project_entries.as_deref());
         let (repo_root, known_git_repo) =
             self.repo_root_and_git_repo_with_entries(project_entries.as_deref());
         let repo_root = repo_root.clone();
@@ -1806,17 +1832,13 @@ impl RailsAdapter {
                 env,
             )
         });
-        let (probe_script_dirs, existing_probe_script_dirs) = match cache_roots.as_ref() {
-            Some(roots) => roots.xdg_first_dirs_with_existing(RAILS_PROBE_SCRIPT_CACHE_BUCKET),
-            None => (Vec::new(), Vec::new()),
-        };
 
         let preloaded_files = (!cache_disabled
             && (default_collector_is_in_flight() || any_base_ruby_flight_in_flight()))
         .then(|| self.read_project_light_files(&gemfile))
         .flatten();
-        let (loaded, preloaded_probe, pending_probe_script_cache) = self
-            .light_probe_file_with_cached_meta(&existing_probe_script_dirs, &probe_script_dirs)?;
+        let (loaded, preloaded_probe, pending_probe_script_cache) =
+            self.light_probe_file_with_cached_meta(cache_roots.as_deref())?;
 
         let mut prepared = self.light_probe_cache_key_with_inputs_for(
             env,
@@ -1828,32 +1850,34 @@ impl RailsAdapter {
             project_entries.as_deref(),
             preloaded_files,
         );
-        let (cache_dirs, existing_cache_dirs, parent_exists, cache_roots) = if prepared.is_some()
+        let (cache_dirs, cache_roots) = if prepared.is_some()
             && let Some(roots) = cache_roots
         {
-            let (dirs, existing, parents) =
-                roots.xdg_first_dirs_with_existing_and_parent_status(RAILS_LIGHT_CACHE_BUCKET);
-            (dirs, existing, parents, Some(roots))
+            let dirs = roots.write_dirs(RAILS_LIGHT_CACHE_BUCKET);
+            (dirs, Some(roots))
         } else {
-            (Vec::new(), Vec::new(), Vec::new(), None)
+            (Vec::new(), None)
         };
         if let Some((_, pre)) = prepared.as_mut() {
             pre.light_cache_dirs = cache_dirs.clone();
-            pre.light_cache_parent_exists = parent_exists;
-            pre.light_cache_roots = cache_roots;
+            pre.light_cache_parent_exists = Vec::new();
+            pre.light_cache_roots = cache_roots.clone();
         }
         let cache_key = prepared.as_ref().map(|(k, _)| k.as_str());
         let preloaded_inputs = prepared.as_ref().map(|(_, p)| p);
         if let Some(key) = cache_key
-            && !existing_cache_dirs.is_empty()
-            && let Some(p) = read_rails_light_cache(
-                &existing_cache_dirs,
-                key,
-                &self.project_dir,
-                &repo_root,
-                &gemfile,
-                rails_app,
-            )
+            && let Some(roots) = cache_roots.as_ref()
+            && let Some(p) =
+                roots.read_bucket_with_lazy_fallback(RAILS_LIGHT_CACHE_BUCKET, |dirs| {
+                    read_rails_light_cache(
+                        dirs,
+                        key,
+                        &self.project_dir,
+                        &repo_root,
+                        &gemfile,
+                        rails_app,
+                    )
+                })
         {
             if let Some(probe_cache) = pending_probe_script_cache {
                 self.spawn_cache_write(move || {
@@ -2557,14 +2581,19 @@ impl RailsAdapter {
     /// An RSpec project without Rails (no `config/environment.rb`): a gem
     /// or plain Ruby code with a Gemfile.
     fn plain_ruby(&self) -> bool {
+        self.plain_ruby_with_entries(None)
+    }
+
+    fn plain_ruby_with_entries(&self, entries: Option<&HashSet<OsString>>) -> bool {
         if matches!(self.runner, Some(RailsRunner::Minitest)) {
             return false;
         }
         // Check `config/environment.rb` before `self.mode()` so Rails apps
         // never serialize `resolve_toolchain` behind `list_test_files`'s
         // `detect_mode()` lock initialization.
-        !self.project_dir.join("config/environment.rb").is_file()
-            && matches!(self.mode(), Ok(Mode::Rspec))
+        let has_config = entries.is_none_or(|e| e.contains(OsStr::new("config")));
+        let has_env_rb = has_config && self.project_dir.join("config/environment.rb").is_file();
+        !has_env_rb && matches!(self.mode_with_entries(entries), Ok(Mode::Rspec))
     }
 
     /// The command running test files (none: the whole suite) with
@@ -5451,6 +5480,180 @@ fn minitest_walk_cache() -> &'static std::sync::Mutex<HashMap<Utf8PathBuf, Cache
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Coalesce concurrent `find_git_repo_with_raw_root` calls for the same parent
+/// directory (e.g. sibling `demo/rails-app` and `demo/rspec-app` both starting
+/// at `demo/`) without caching across non-concurrent calls so sequential
+/// `.git` mutations in tests always observe fresh disk state.
+fn find_git_repo_with_raw_root_shared(start: &Utf8Path) -> (Option<GitRepo>, Option<Utf8PathBuf>) {
+    type GitRootResult = (Option<GitRepo>, Option<Utf8PathBuf>);
+    type FlightSlot = Arc<(std::sync::Mutex<Option<GitRootResult>>, std::sync::Condvar)>;
+    static INFLIGHT: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, FlightSlot>>> = OnceLock::new();
+
+    struct Cleanup {
+        key: Utf8PathBuf,
+        slot: FlightSlot,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(map) = INFLIGHT.get() {
+                let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                    g.remove(&self.key);
+                }
+            }
+            let (lock, cv) = &*self.slot;
+            let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if res.is_none() {
+                *res = Some((None, None));
+            }
+            cv.notify_all();
+        }
+    }
+
+    let key = start.to_owned();
+    let (slot, is_owner) = {
+        let mut map = INFLIGHT
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            (Arc::clone(existing), false)
+        } else {
+            let fresh = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+            map.insert(key.clone(), Arc::clone(&fresh));
+            (fresh, true)
+        }
+    };
+
+    if !is_owner {
+        let (lock, cv) = &*slot;
+        let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while res.is_none() {
+            res = cv.wait(res).unwrap_or_else(|e| e.into_inner());
+        }
+        return res.clone().unwrap_or((None, None));
+    }
+
+    let cleanup = Cleanup {
+        key,
+        slot: Arc::clone(&slot),
+    };
+    let computed = find_git_repo_with_raw_root(start);
+    {
+        let (lock, cv) = &*slot;
+        let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *res = Some(computed.clone());
+        cv.notify_all();
+    }
+    drop(cleanup);
+    computed
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirentKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+    Unknown,
+}
+
+#[cfg(unix)]
+enum OpenedDir {
+    Ok {
+        stat: StatFingerprint,
+        entries: Vec<(OsString, DirentKind)>,
+    },
+    Symlink,
+    NotFound,
+    NotADirectory,
+    Err(std::io::Error),
+}
+
+/// Single-open TOCTOU-free directory reader using `open(O_DIRECTORY | O_CLOEXEC | [O_NOFOLLOW])`,
+/// `fstat(fd)`, and `fdopendir(fd)`, avoiding the extra path-lookup `statx` before
+/// `read_dir` on every directory in `list_minitest`, `default_rspec_files`, and
+/// cold `project_dir_entries`.
+#[cfg(unix)]
+fn open_dir_and_read(path: &Path, nofollow: bool) -> OpenedDir {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{FromRawFd as _, IntoRawFd as _};
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+    }
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return OpenedDir::Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        ));
+    };
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return OpenedDir::NotFound;
+        }
+        if nofollow && err.raw_os_error() == Some(libc::ELOOP) {
+            return OpenedDir::Symlink;
+        }
+        if err.raw_os_error() == Some(libc::ENOTDIR) {
+            return OpenedDir::NotADirectory;
+        }
+        return OpenedDir::Err(err);
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => return OpenedDir::Err(e),
+    };
+    let stat = stat_fingerprint_from_meta(&meta);
+    let raw_fd = file.into_raw_fd();
+    let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
+    if dir_ptr.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(raw_fd);
+        }
+        return OpenedDir::Err(err);
+    }
+    let _guard = DirGuard(dir_ptr);
+    let mut entries = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dir_ptr) };
+        if ent.is_null() {
+            break;
+        }
+        let name_bytes = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let kind = match unsafe { (*ent).d_type } {
+            libc::DT_DIR => DirentKind::Dir,
+            libc::DT_REG => DirentKind::File,
+            libc::DT_LNK => DirentKind::Symlink,
+            libc::DT_UNKNOWN => DirentKind::Unknown,
+            _ => DirentKind::Other,
+        };
+        entries.push((OsStr::from_bytes(name_bytes).to_os_string(), kind));
+    }
+    OpenedDir::Ok { stat, entries }
+}
+
 fn verify_walk_dir_stats(dir_stats: &[(Utf8PathBuf, StatFingerprint)], now: i64) -> bool {
     for (dir, expected) in dir_stats {
         let Ok(lmeta) = std::fs::symlink_metadata(dir.as_std_path()) else {
@@ -5497,72 +5700,163 @@ fn list_minitest(project_dir: &Utf8Path) -> Result<Vec<ListedFile>, AdapterError
     let mut out = Vec::new();
     let mut dir_stats: Vec<(Utf8PathBuf, StatFingerprint)> = Vec::new();
     let mut cacheable = true;
-    match std::fs::symlink_metadata(test.as_std_path()) {
-        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
-            let st = stat_fingerprint_from_meta(&m);
-            if st.ino == 0 || is_stat_racy(&st, now) {
-                cacheable = false;
-            } else {
-                dir_stats.push((test.clone(), st));
-            }
-        }
-        _ => cacheable = false,
-    }
-    let first_rd = match test.read_dir_utf8() {
-        Ok(rd) => rd,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(out);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let mut stack: Vec<(Utf8PathBuf, Option<camino::ReadDirUtf8>)> =
-        vec![(test.clone(), Some(first_rd))];
-    while let Some((d, pre_rd)) = stack.pop() {
-        let rd = match pre_rd {
-            Some(r) => r,
-            None => {
-                if cacheable {
-                    match std::fs::symlink_metadata(d.as_std_path()) {
-                        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
-                            let st = stat_fingerprint_from_meta(&m);
-                            if st.ino == 0 || is_stat_racy(&st, now) {
-                                cacheable = false;
-                            } else {
-                                dir_stats.push((d.clone(), st));
-                            }
+    #[cfg(unix)]
+    {
+        let mut stack: Vec<Utf8PathBuf> = vec![test.clone()];
+        while let Some(d) = stack.pop() {
+            let entries = match open_dir_and_read(d.as_std_path(), true) {
+                OpenedDir::Ok { stat, entries } => {
+                    if cacheable {
+                        if stat.ino == 0 || is_stat_racy(&stat, now) {
+                            cacheable = false;
+                        } else {
+                            dir_stats.push((d.clone(), stat));
                         }
-                        _ => cacheable = false,
+                    }
+                    entries
+                }
+                OpenedDir::NotFound | OpenedDir::NotADirectory if d == test => {
+                    return Ok(out);
+                }
+                OpenedDir::Symlink => {
+                    cacheable = false;
+                    match open_dir_and_read(d.as_std_path(), false) {
+                        OpenedDir::Ok { entries, .. } => entries,
+                        OpenedDir::NotFound | OpenedDir::NotADirectory if d == test => {
+                            return Ok(out);
+                        }
+                        OpenedDir::Err(e) => return Err(e.into()),
+                        _ => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("unable to read directory {d}"),
+                            )
+                            .into());
+                        }
                     }
                 }
-                d.read_dir_utf8()?
-            }
-        };
-        for ent in rd {
-            let ent = ent?;
-            let name = ent.file_name();
-            let ft = ent.file_type()?;
-            if name.starts_with('.') {
-                continue;
-            }
-            if ft.is_dir() {
-                let rel = ent.path().strip_prefix(&test).map(|r| r.as_str());
-                if d == test && matches!(rel, Ok("system" | "dummy" | "fixtures")) {
+                OpenedDir::Err(e) => return Err(e.into()),
+                OpenedDir::NotFound => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+                }
+                OpenedDir::NotADirectory => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory).into());
+                }
+            };
+            for (raw_name, raw_kind) in entries {
+                let Ok(name) = raw_name.into_string() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "non-UTF-8 entry in test directory",
+                    )
+                    .into());
+                };
+                if name.starts_with('.') {
                     continue;
                 }
-                stack.push((ent.path().to_owned(), None));
-            } else if name.ends_with("_test.rb") && (ft.is_file() || ent.path().is_file()) {
-                if ft.is_symlink() {
-                    cacheable = false;
+                let child = d.join(&name);
+                let kind = if raw_kind == DirentKind::Unknown {
+                    let ft = std::fs::symlink_metadata(child.as_std_path())?.file_type();
+                    if ft.is_symlink() {
+                        DirentKind::Symlink
+                    } else if ft.is_dir() {
+                        DirentKind::Dir
+                    } else if ft.is_file() {
+                        DirentKind::File
+                    } else {
+                        DirentKind::Other
+                    }
+                } else {
+                    raw_kind
+                };
+                if kind == DirentKind::Dir {
+                    if d == test && matches!(name.as_str(), "system" | "dummy" | "fixtures") {
+                        continue;
+                    }
+                    stack.push(child);
+                } else if name.ends_with("_test.rb")
+                    && (kind == DirentKind::File || child.is_file())
+                {
+                    if kind == DirentKind::Symlink {
+                        cacheable = false;
+                    }
+                    out.push(ListedFile {
+                        abs: child,
+                        project: String::new(),
+                    });
                 }
-                out.push(ListedFile {
-                    abs: ent.path().to_owned(),
-                    project: String::new(),
-                });
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(test.as_std_path()) {
+            Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
+                let st = stat_fingerprint_from_meta(&m);
+                if st.ino == 0 || is_stat_racy(&st, now) {
+                    cacheable = false;
+                } else {
+                    dir_stats.push((test.clone(), st));
+                }
+            }
+            _ => cacheable = false,
+        }
+        let first_rd = match test.read_dir_utf8() {
+            Ok(rd) => rd,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(out);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut stack: Vec<(Utf8PathBuf, Option<camino::ReadDirUtf8>)> =
+            vec![(test.clone(), Some(first_rd))];
+        while let Some((d, pre_rd)) = stack.pop() {
+            let rd = match pre_rd {
+                Some(r) => r,
+                None => {
+                    if cacheable {
+                        match std::fs::symlink_metadata(d.as_std_path()) {
+                            Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
+                                let st = stat_fingerprint_from_meta(&m);
+                                if st.ino == 0 || is_stat_racy(&st, now) {
+                                    cacheable = false;
+                                } else {
+                                    dir_stats.push((d.clone(), st));
+                                }
+                            }
+                            _ => cacheable = false,
+                        }
+                    }
+                    d.read_dir_utf8()?
+                }
+            };
+            for ent in rd {
+                let ent = ent?;
+                let name = ent.file_name();
+                let ft = ent.file_type()?;
+                if name.starts_with('.') {
+                    continue;
+                }
+                if ft.is_dir() {
+                    let rel = ent.path().strip_prefix(&test).map(|r| r.as_str());
+                    if d == test && matches!(rel, Ok("system" | "dummy" | "fixtures")) {
+                        continue;
+                    }
+                    stack.push((ent.path().to_owned(), None));
+                } else if name.ends_with("_test.rb") && (ft.is_file() || ent.path().is_file()) {
+                    if ft.is_symlink() {
+                        cacheable = false;
+                    }
+                    out.push(ListedFile {
+                        abs: ent.path().to_owned(),
+                        project: String::new(),
+                    });
+                }
             }
         }
     }
@@ -5738,57 +6032,129 @@ fn default_rspec_files_with_entries(
     }
     let spec = project_dir.join("spec");
     let mut dir_stats: Vec<(Utf8PathBuf, StatFingerprint)> = Vec::new();
-    match std::fs::symlink_metadata(spec.as_std_path()) {
-        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
-            let st = stat_fingerprint_from_meta(&m);
-            if st.ino == 0 || is_stat_racy(&st, now) {
-                cacheable = false;
-            } else {
-                dir_stats.push((spec.clone(), st));
-            }
-        }
-        _ => cacheable = false,
-    }
-    let first_rd = spec.read_dir_utf8().ok()?;
     let mut out = Vec::new();
-    let mut stack: Vec<(Utf8PathBuf, Option<camino::ReadDirUtf8>)> = vec![(spec, Some(first_rd))];
-    while let Some((dir, pre_rd)) = stack.pop() {
-        let rd = match pre_rd {
-            Some(r) => r,
-            None => {
-                if cacheable {
-                    match std::fs::symlink_metadata(dir.as_std_path()) {
-                        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
-                            let st = stat_fingerprint_from_meta(&m);
-                            if st.ino == 0 || is_stat_racy(&st, now) {
-                                cacheable = false;
-                            } else {
-                                dir_stats.push((dir.clone(), st));
-                            }
+    #[cfg(unix)]
+    {
+        let mut stack: Vec<Utf8PathBuf> = vec![spec.clone()];
+        while let Some(dir) = stack.pop() {
+            let entries = match open_dir_and_read(dir.as_std_path(), true) {
+                OpenedDir::Ok { stat, entries } => {
+                    if cacheable {
+                        if stat.ino == 0 || is_stat_racy(&stat, now) {
+                            cacheable = false;
+                        } else {
+                            dir_stats.push((dir.clone(), stat));
                         }
-                        _ => cacheable = false,
+                    }
+                    entries
+                }
+                OpenedDir::Symlink => {
+                    // For `spec` itself being a symlink, preserve exact fallback
+                    // semantics (`default_rspec_files` walks symlinks only when
+                    // `spec` itself is a symlink? No — `spec` symlink sets
+                    // `cacheable = false` if readable, or returns `None` for any
+                    // child symlink). Keep exact parity with the non-Unix path:
+                    if dir != spec {
+                        return None;
+                    }
+                    cacheable = false;
+                    match open_dir_and_read(dir.as_std_path(), false) {
+                        OpenedDir::Ok { entries, .. } => entries,
+                        _ => return None,
                     }
                 }
-                dir.read_dir_utf8().ok()?
+                _ => return None,
+            };
+            for (raw_name, raw_kind) in entries {
+                let name = raw_name.into_string().ok()?;
+                if name.starts_with('.') {
+                    return None;
+                }
+                let child = dir.join(&name);
+                let kind = if raw_kind == DirentKind::Unknown {
+                    let ft = std::fs::symlink_metadata(child.as_std_path())
+                        .ok()?
+                        .file_type();
+                    if ft.is_symlink() {
+                        DirentKind::Symlink
+                    } else if ft.is_dir() {
+                        DirentKind::Dir
+                    } else if ft.is_file() {
+                        DirentKind::File
+                    } else {
+                        DirentKind::Other
+                    }
+                } else {
+                    raw_kind
+                };
+                if kind == DirentKind::Symlink {
+                    return None;
+                }
+                if kind == DirentKind::Dir {
+                    stack.push(child);
+                } else if kind == DirentKind::File && name.ends_with("_spec.rb") {
+                    out.push(ListedFile {
+                        abs: child,
+                        project: String::new(),
+                    });
+                }
             }
-        };
-        for ent in rd {
-            let ent = ent.ok()?;
-            let name = ent.file_name();
-            if name.starts_with('.') {
-                return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(spec.as_std_path()) {
+            Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
+                let st = stat_fingerprint_from_meta(&m);
+                if st.ino == 0 || is_stat_racy(&st, now) {
+                    cacheable = false;
+                } else {
+                    dir_stats.push((spec.clone(), st));
+                }
             }
-            let ft = ent.file_type().ok()?;
-            if ft.is_symlink() {
-                return None;
-            }
-            if ft.is_dir() {
-                stack.push((ent.path().to_owned(), None));
-            } else if ft.is_file() && name.ends_with("_spec.rb") {
-                out.push(ListedFile {
-                    abs: ent.path().to_owned(),
-                    project: String::new(),
-                });
+            _ => cacheable = false,
+        }
+        let first_rd = spec.read_dir_utf8().ok()?;
+        let mut stack: Vec<(Utf8PathBuf, Option<camino::ReadDirUtf8>)> =
+            vec![(spec, Some(first_rd))];
+        while let Some((dir, pre_rd)) = stack.pop() {
+            let rd = match pre_rd {
+                Some(r) => r,
+                None => {
+                    if cacheable {
+                        match std::fs::symlink_metadata(dir.as_std_path()) {
+                            Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
+                                let st = stat_fingerprint_from_meta(&m);
+                                if st.ino == 0 || is_stat_racy(&st, now) {
+                                    cacheable = false;
+                                } else {
+                                    dir_stats.push((dir.clone(), st));
+                                }
+                            }
+                            _ => cacheable = false,
+                        }
+                    }
+                    dir.read_dir_utf8().ok()?
+                }
+            };
+            for ent in rd {
+                let ent = ent.ok()?;
+                let name = ent.file_name();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let ft = ent.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                if ft.is_dir() {
+                    stack.push((ent.path().to_owned(), None));
+                } else if ft.is_file() && name.ends_with("_spec.rb") {
+                    out.push(ListedFile {
+                        abs: ent.path().to_owned(),
+                        project: String::new(),
+                    });
+                }
             }
         }
     }
@@ -5884,7 +6250,16 @@ impl RailsAdapter {
     /// instead of running no test); beside Minitest files they are reported
     /// and left to the user.
     fn check_rspec(&self, minitest_files: usize) -> Result<Option<String>, AdapterError> {
-        if let Some(entries) = self.project_dir_entries()
+        let entries = self.project_dir_entries();
+        self.check_rspec_with_entries(minitest_files, entries.as_deref())
+    }
+
+    fn check_rspec_with_entries(
+        &self,
+        minitest_files: usize,
+        entries: Option<&HashSet<OsString>>,
+    ) -> Result<Option<String>, AdapterError> {
+        if let Some(entries) = entries
             && !entries.contains(OsStr::new("spec"))
         {
             return Ok(None);
@@ -5907,8 +6282,12 @@ impl RailsAdapter {
         Ok(Some(msg))
     }
 
-    fn require_bin_rails(&self) -> Result<(), AdapterError> {
-        if !self.project_dir.join("bin/rails").is_file() {
+    fn require_bin_rails_with_entries(
+        &self,
+        entries: Option<&HashSet<OsString>>,
+    ) -> Result<(), AdapterError> {
+        let has_bin = entries.is_none_or(|e| e.contains(OsStr::new("bin")));
+        if !has_bin || !self.project_dir.join("bin/rails").is_file() {
             return Err(AdapterError::NotFound(format!(
                 "{} has no bin/rails: the rails adapter's project dir must be the Rails application root",
                 self.project_dir
@@ -5929,9 +6308,15 @@ impl RailsAdapter {
     /// still asks RSpec.
     fn list_rspec(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
         let entries = self.project_dir_entries();
-        if let Some(files) =
-            default_rspec_files_with_entries(&self.project_dir, env, entries.as_deref())
-        {
+        self.list_rspec_with_entries(env, entries.as_deref())
+    }
+
+    fn list_rspec_with_entries(
+        &self,
+        env: &ChildEnv,
+        entries: Option<&HashSet<OsString>>,
+    ) -> Result<Vec<ListedFile>, AdapterError> {
+        if let Some(files) = default_rspec_files_with_entries(&self.project_dir, env, entries) {
             return Ok(files);
         }
         let collector = self.collector_file()?;
@@ -6039,16 +6424,17 @@ impl Adapter for RailsAdapter {
     }
 
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
-        match self.mode()? {
+        let entries = self.project_dir_entries();
+        match self.mode_with_entries(entries.as_deref())? {
             Mode::Minitest => {
-                self.require_bin_rails()?;
+                self.require_bin_rails_with_entries(entries.as_deref())?;
                 let files = list_minitest(&self.project_dir)?;
-                self.check_rspec(files.len())?;
+                self.check_rspec_with_entries(files.len(), entries.as_deref())?;
                 Ok(files)
             }
-            Mode::Rspec => self.list_rspec(env),
+            Mode::Rspec => self.list_rspec_with_entries(env, entries.as_deref()),
             Mode::Both => {
-                self.require_bin_rails()?;
+                self.require_bin_rails_with_entries(entries.as_deref())?;
                 self.list_both(env)
             }
         }
@@ -8671,5 +9057,44 @@ end
         let m3 = list_minitest(&proj).expect("re-walk after adding test");
         assert_eq!(m3.len(), 2);
         assert_eq!(minitest_walk_disk_count(&proj), m_before + 2);
+    }
+
+    #[test]
+    fn shared_git_root_coalesces_concurrent_siblings_and_reflects_sequential_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let demo = root.join("demo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&demo).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|s| {
+            (0..4)
+                .map(|_| {
+                    let b = Arc::clone(&barrier);
+                    let d = &demo;
+                    s.spawn(move || {
+                        b.wait();
+                        find_git_repo_with_raw_root_shared(d)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        for (repo, raw) in &results {
+            assert_eq!(raw.as_deref(), Some(root.as_path()));
+            assert_eq!(
+                repo.as_ref().map(|r| r.root.as_path()),
+                Some(root.as_path())
+            );
+        }
+
+        // Sequential removal of `.git` must be observed immediately (no stale cache).
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        let (after_repo, after_raw) = find_git_repo_with_raw_root_shared(&demo);
+        assert!(after_repo.is_none());
+        assert!(after_raw.is_none());
     }
 }
