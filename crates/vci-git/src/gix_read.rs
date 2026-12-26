@@ -73,26 +73,30 @@ pub(crate) struct FileStamp {
     ctime: (i64, i64),
 }
 
-pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
+pub(crate) fn file_stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        Some(FileStamp {
+        FileStamp {
             dev: meta.dev(),
             ino: meta.ino(),
             len: meta.len(),
             mtime: meta.modified().ok(),
             ctime: (meta.ctime(), meta.ctime_nsec()),
-        })
+        }
     }
     #[cfg(not(unix))]
     {
-        Some(FileStamp {
+        FileStamp {
             len: meta.len(),
             mtime: meta.modified().ok(),
-        })
+        }
     }
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(file_stamp_from_meta(&meta))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,22 +260,73 @@ struct SharedRepoEntry {
     odb_dirty: bool,
 }
 
-struct HeadCacheEntry {
-    git_dir: std::path::PathBuf,
-    stamp: FileStamp,
-    raw: String,
-}
-
 struct ParsedPackedRefs {
     has_replace: bool,
     refs: HashMap<String, gix::ObjectId>,
 }
 
-struct PackedRefsCacheEntry {
+struct CachedFastConfig {
     common_dir: std::path::PathBuf,
-    stamp: Option<FileStamp>,
-    parsed: std::sync::Arc<ParsedPackedRefs>,
+    env: ConfigEnvKey,
+    stamps: Vec<(std::path::PathBuf, Option<FileStamp>)>,
+    parsed: Option<std::rc::Rc<gix::config::File>>,
 }
+
+/// Stat-validated fail-closed probe cache for a git directory (`git_dir` or
+/// `common_dir`):
+/// - Multi-entry directory presence flags (`reftable`, `shallow`, `remotes`,
+///   `branches`) are cached ONLY when `<dir>`'s `FileStamp` is settled past the
+///   coarse filesystem timestamp tick (`DIR_STAMP_SETTLE_WINDOW`) and shared
+///   across multi-flag callers (`direct_dag_safe`, `repo_id_fast_cache_hit`,
+///   `branch_namesakes`) so one `statx(dir)` replaces 2-3 `statx(dir/<entry>)`.
+/// - File-content caches (`HEAD`, `packed-refs`, local `config`) skip pre-open
+///   `statx` on cold first access and validate against each file's own
+///   `FileStamp` on subsequent calls so edits/renames invalidate immediately.
+struct GitDirProbeEntry {
+    dir: std::path::PathBuf,
+    dir_stamp: Option<FileStamp>,
+    has_reftable: Option<bool>,
+    has_shallow: Option<bool>,
+    has_remotes: Option<bool>,
+    has_branches: Option<bool>,
+    head: Option<(FileStamp, String)>,
+    packed_refs: Option<(FileStamp, std::sync::Arc<ParsedPackedRefs>)>,
+    local_config: Option<(FileStamp, std::sync::Arc<Vec<u8>>)>,
+}
+
+impl GitDirProbeEntry {
+    fn new(dir: std::path::PathBuf, dir_stamp: Option<FileStamp>) -> Self {
+        Self {
+            dir,
+            dir_stamp,
+            has_reftable: None,
+            has_shallow: None,
+            has_remotes: None,
+            has_branches: None,
+            head: None,
+            packed_refs: None,
+            local_config: None,
+        }
+    }
+
+    fn sync_dir_stamp(&mut self, stamp: FileStamp) {
+        if self.dir_stamp != Some(stamp) {
+            self.dir_stamp = Some(stamp);
+            self.has_reftable = None;
+            self.has_shallow = None;
+            self.has_remotes = None;
+            self.has_branches = None;
+        }
+    }
+}
+
+static EMPTY_PACKED_REFS: std::sync::LazyLock<std::sync::Arc<ParsedPackedRefs>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(ParsedPackedRefs {
+            has_replace: false,
+            refs: HashMap::new(),
+        })
+    });
 
 const ODB_OBJ_CACHE_MAX_REPOS: usize = 16;
 const ODB_OBJ_CACHE_MAX_COMMITS: usize = 128;
@@ -284,141 +339,322 @@ struct OdbObjCacheEntry {
     trees: HashMap<gix::ObjectId, std::sync::Arc<Vec<OwnedEntry>>>,
 }
 
-struct CommondirCacheEntry {
-    git_dir: std::path::PathBuf,
-    git_dir_stamp: FileStamp,
-    has_commondir: bool,
-}
-
 static LIVE_SHARED_REPOS: std::sync::Mutex<Vec<SharedRepoEntry>> =
     std::sync::Mutex::new(Vec::new());
-static HEAD_CACHE: std::sync::Mutex<Vec<HeadCacheEntry>> = std::sync::Mutex::new(Vec::new());
-static PACKED_REFS_CACHE: std::sync::Mutex<Vec<PackedRefsCacheEntry>> =
+static GIT_DIR_PROBE_CACHE: std::sync::Mutex<Vec<GitDirProbeEntry>> =
     std::sync::Mutex::new(Vec::new());
 static ODB_OBJ_CACHE: std::sync::Mutex<Vec<OdbObjCacheEntry>> = std::sync::Mutex::new(Vec::new());
-static COMMONDIR_CACHE: std::sync::Mutex<Vec<CommondirCacheEntry>> =
-    std::sync::Mutex::new(Vec::new());
 
-/// Stat-stamped check for `<git_dir>/commondir` (caches both presence and
-/// absence keyed by `<git_dir>`'s directory `FileStamp` so adding/removing
-/// `commondir` invalidates immediately).
-fn has_commondir_cached(git_dir: &Path) -> bool {
-    let Some(stamp) = file_stamp(git_dir) else {
-        return git_dir.join("commondir").exists();
+thread_local! {
+    static FAST_CONFIG_CACHE: std::cell::RefCell<Vec<CachedFastConfig>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_probe_entry_mut<R>(dir: &Path, f: impl FnOnce(&mut GitDirProbeEntry) -> R) -> R {
+    let mut cache = GIT_DIR_PROBE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = if let Some(pos) = cache.iter().position(|e| e.dir == dir) {
+        let last = cache.len() - 1;
+        if pos != last {
+            let e = cache.remove(pos);
+            cache.push(e);
+        }
+        cache.last_mut().expect("non-empty cache")
+    } else {
+        if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+            cache.remove(0);
+        }
+        cache.push(GitDirProbeEntry::new(dir.to_path_buf(), None));
+        cache.last_mut().expect("just pushed")
+    };
+    f(entry)
+}
+
+/// Minimum age for a directory `FileStamp` before caching directory-entry
+/// presence against it. Linux coarse filesystem timestamps advance on 1-10 ms
+/// ticks and adding/removing a file inside an allocated directory block leaves
+/// `ino` and `len` unchanged; requiring the directory stamp to be strictly
+/// older than this window guarantees any subsequent create/unlink advances
+/// `mtime`/`ctime` and invalidates the cache.
+const DIR_STAMP_SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn stamp_is_settled(stamp: FileStamp) -> bool {
+    let now = std::time::SystemTime::now();
+    let Some(mtime) = stamp.mtime else {
+        return false;
+    };
+    let Ok(age) = now.duration_since(mtime) else {
+        return false;
+    };
+    if age < DIR_STAMP_SETTLE_WINDOW {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if stamp.ctime.0 < 0 || stamp.ctime.1 < 0 {
+            return false;
+        }
+        let ctime = std::time::UNIX_EPOCH
+            + std::time::Duration::new(stamp.ctime.0 as u64, stamp.ctime.1 as u32);
+        let Ok(c_age) = now.duration_since(ctime) else {
+            return false;
+        };
+        if c_age < DIR_STAMP_SETTLE_WINDOW {
+            return false;
+        }
+    }
+    true
+}
+
+fn settled_dir_stamp(dir: &Path) -> Option<FileStamp> {
+    let stamp = file_stamp(dir)?;
+    stamp_is_settled(stamp).then_some(stamp)
+}
+
+fn dir_entry_exists_with_stamp(
+    dir: &Path,
+    settled_stamp: Option<FileStamp>,
+    name: &str,
+    get: impl Fn(&GitDirProbeEntry) -> Option<bool>,
+    set: impl FnOnce(&mut GitDirProbeEntry, bool),
+) -> bool {
+    let Some(stamp) = settled_stamp else {
+        return dir.join(name).exists();
     };
     {
-        let cache = COMMONDIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = GIT_DIR_PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache
             .iter()
             .rev()
-            .find(|e| e.git_dir == git_dir && e.git_dir_stamp == stamp)
+            .find(|e| e.dir == dir && e.dir_stamp == Some(stamp))
+            && let Some(val) = get(entry)
         {
-            return entry.has_commondir;
+            return val;
         }
     }
-    let has_commondir = git_dir.join("commondir").exists();
-    let mut cache = COMMONDIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pos) = cache.iter().position(|e| e.git_dir == git_dir) {
-        cache.remove(pos);
-    } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
-        cache.remove(0);
-    }
-    cache.push(CommondirCacheEntry {
-        git_dir: git_dir.to_path_buf(),
-        git_dir_stamp: stamp,
-        has_commondir,
+    let exists = dir.join(name).exists();
+    with_probe_entry_mut(dir, |entry| {
+        entry.sync_dir_stamp(stamp);
+        set(entry, exists);
     });
-    has_commondir
+    exists
+}
+
+fn has_commondir_cached(git_dir: &Path) -> bool {
+    git_dir.join("commondir").exists()
+}
+
+pub(crate) fn has_reftable_cached(common_dir: &Path) -> bool {
+    common_dir.join("reftable").exists()
+}
+
+pub(crate) fn has_shallow_file_cached(common_dir: &Path) -> bool {
+    common_dir.join("shallow").exists()
+}
+
+fn has_non_empty_shallow_cached(common_dir: &Path) -> Option<bool> {
+    match std::fs::metadata(common_dir.join("shallow")) {
+        Ok(m) => Some(m.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn has_reftable_or_non_empty_shallow(common_dir: &Path) -> Option<bool> {
+    let stamp = settled_dir_stamp(common_dir);
+    if dir_entry_exists_with_stamp(
+        common_dir,
+        stamp,
+        "reftable",
+        |e| e.has_reftable,
+        |e, v| e.has_reftable = Some(v),
+    ) {
+        return Some(true);
+    }
+    if !dir_entry_exists_with_stamp(
+        common_dir,
+        stamp,
+        "shallow",
+        |e| e.has_shallow,
+        |e, v| e.has_shallow = Some(v),
+    ) {
+        return Some(false);
+    }
+    has_non_empty_shallow_cached(common_dir)
+}
+
+fn has_remotes_dir_cached(common_dir: &Path) -> bool {
+    common_dir.join("remotes").exists()
+}
+
+fn has_branches_dir_cached(common_dir: &Path) -> bool {
+    common_dir.join("branches").exists()
+}
+
+fn has_namesake_legacy_dirs(common_dir: &Path) -> (bool, bool, bool) {
+    let stamp = settled_dir_stamp(common_dir);
+    if dir_entry_exists_with_stamp(
+        common_dir,
+        stamp,
+        "reftable",
+        |e| e.has_reftable,
+        |e, v| e.has_reftable = Some(v),
+    ) {
+        return (true, false, false);
+    }
+    let has_remotes = dir_entry_exists_with_stamp(
+        common_dir,
+        stamp,
+        "remotes",
+        |e| e.has_remotes,
+        |e, v| e.has_remotes = Some(v),
+    );
+    let has_branches = dir_entry_exists_with_stamp(
+        common_dir,
+        stamp,
+        "branches",
+        |e| e.has_branches,
+        |e, v| e.has_branches = Some(v),
+    );
+    (false, has_remotes, has_branches)
+}
+
+fn has_info_grafts_cached(common_dir: &Path) -> bool {
+    common_dir.join("info").join("grafts").exists()
+}
+
+fn has_loose_replace_refs_cached(dir: &Path) -> bool {
+    dir_is_non_empty(&dir.join("refs").join("replace"))
+}
+
+fn has_alternates_cached(common_dir: &Path) -> bool {
+    common_dir
+        .join("objects")
+        .join("info")
+        .join("alternates")
+        .exists()
+}
+
+/// Stat-validated cached read of `<common_dir>/config`. Skips pre-open `statx`
+/// on cold first access; subsequent calls validate via one `statx` and share
+/// raw bytes across `discover`, `load_config_fast`, and `meta::config_stamp`.
+pub(crate) fn read_local_config_bytes_cached(
+    common_dir: &Path,
+) -> Option<(FileStamp, std::sync::Arc<Vec<u8>>)> {
+    let cfg_path = common_dir.join("config");
+    let cached = {
+        let cache = GIT_DIR_PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .rev()
+            .find(|e| e.dir == common_dir)
+            .and_then(|e| e.local_config.clone())
+    };
+    if let Some((cached_stamp, bytes)) = cached {
+        let stamp = file_stamp(&cfg_path)?;
+        if cached_stamp == stamp {
+            return Some((stamp, bytes));
+        }
+    }
+    let mut f = std::fs::File::open(&cfg_path).ok()?;
+    let fd_stamp = file_stamp_from_meta(&f.metadata().ok()?);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut buf).ok()?;
+    let bytes = std::sync::Arc::new(buf);
+    with_probe_entry_mut(common_dir, |entry| {
+        entry.local_config = Some((fd_stamp, std::sync::Arc::clone(&bytes)));
+    });
+    Some((fd_stamp, bytes))
 }
 
 fn read_head_raw_cached(git_dir: &Path) -> Option<String> {
     let head_path = git_dir.join("HEAD");
-    let stamp = file_stamp(&head_path)?;
-    {
-        let cache = HEAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = cache
+    let cached = {
+        let cache = GIT_DIR_PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
             .iter()
             .rev()
-            .find(|e| e.git_dir == git_dir && e.stamp == stamp)
-        {
-            return Some(entry.raw.clone());
+            .find(|e| e.dir == git_dir)
+            .and_then(|e| e.head.clone())
+    };
+    if let Some((cached_stamp, raw)) = cached {
+        let stamp = file_stamp(&head_path)?;
+        if cached_stamp == stamp {
+            return Some(raw);
         }
     }
-    let raw = std::fs::read_to_string(&head_path).ok()?;
-    let mut cache = HEAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pos) = cache.iter().position(|e| e.git_dir == git_dir) {
-        cache.remove(pos);
-    } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
-        cache.remove(0);
-    }
-    cache.push(HeadCacheEntry {
-        git_dir: git_dir.to_path_buf(),
-        stamp,
-        raw: raw.clone(),
+    let mut f = std::fs::File::open(&head_path).ok()?;
+    let fd_stamp = file_stamp_from_meta(&f.metadata().ok()?);
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut f, &mut raw).ok()?;
+    with_probe_entry_mut(git_dir, |entry| {
+        entry.head = Some((fd_stamp, raw.clone()));
     });
     Some(raw)
 }
 
 fn read_packed_refs_cached(common_dir: &Path) -> Option<std::sync::Arc<ParsedPackedRefs>> {
     let packed_path = common_dir.join("packed-refs");
-    let stamp = file_stamp(&packed_path);
-    {
-        let cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = cache
+    let cached = {
+        let cache = GIT_DIR_PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
             .iter()
             .rev()
-            .find(|e| e.common_dir == common_dir && e.stamp == stamp)
-        {
-            return Some(std::sync::Arc::clone(&entry.parsed));
-        }
-    }
-    let parsed = match stamp {
-        None => std::sync::Arc::new(ParsedPackedRefs {
-            has_replace: false,
-            refs: HashMap::new(),
-        }),
-        Some(_) => {
-            let bytes = match std::fs::read(&packed_path) {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Some(std::sync::Arc::new(ParsedPackedRefs {
-                        has_replace: false,
-                        refs: HashMap::new(),
-                    }));
-                }
-                Err(_) => return None,
-            };
-            let text = std::str::from_utf8(&bytes).ok()?;
-            let mut has_replace = false;
-            let mut refs = HashMap::new();
-            for line in text.lines() {
-                if line.starts_with('#') || line.starts_with('^') || line.is_empty() {
-                    continue;
-                }
-                if let Some((oid, refname)) = line.split_once(' ') {
-                    if refname.starts_with("refs/replace/") {
-                        has_replace = true;
-                    }
-                    if oid.len() == 40
-                        && let Ok(id) = gix::ObjectId::from_hex(oid.as_bytes())
-                    {
-                        refs.insert(refname.to_owned(), id);
-                    }
-                }
-            }
-            std::sync::Arc::new(ParsedPackedRefs { has_replace, refs })
-        }
+            .find(|e| e.dir == common_dir)
+            .and_then(|e| e.packed_refs.clone())
     };
-    let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pos) = cache.iter().position(|e| e.common_dir == common_dir) {
-        cache.remove(pos);
-    } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
-        cache.remove(0);
+    if let Some((cached_st, parsed)) = cached {
+        match file_stamp(&packed_path) {
+            None => {
+                with_probe_entry_mut(common_dir, |entry| {
+                    entry.packed_refs = None;
+                });
+                return Some(std::sync::Arc::clone(&EMPTY_PACKED_REFS));
+            }
+            Some(st) if st == cached_st => return Some(parsed),
+            Some(_) => {}
+        }
     }
-    cache.push(PackedRefsCacheEntry {
-        common_dir: common_dir.to_path_buf(),
-        stamp,
-        parsed: std::sync::Arc::clone(&parsed),
+    let mut f = match std::fs::File::open(&packed_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(std::sync::Arc::clone(&EMPTY_PACKED_REFS));
+        }
+        Err(_) => return None,
+    };
+    let fd_stamp = file_stamp_from_meta(&f.metadata().ok()?);
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut bytes).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut has_replace = false;
+    let mut refs = HashMap::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.starts_with('^') || line.is_empty() {
+            continue;
+        }
+        if let Some((oid, refname)) = line.split_once(' ') {
+            if refname.starts_with("refs/replace/") {
+                has_replace = true;
+            }
+            if oid.len() == 40
+                && let Ok(id) = gix::ObjectId::from_hex(oid.as_bytes())
+            {
+                refs.insert(refname.to_owned(), id);
+            }
+        }
+    }
+    let parsed = std::sync::Arc::new(ParsedPackedRefs { has_replace, refs });
+    with_probe_entry_mut(common_dir, |entry| {
+        entry.packed_refs = Some((fd_stamp, std::sync::Arc::clone(&parsed)));
     });
     Some(parsed)
 }
@@ -580,54 +816,62 @@ fn clear_odb_and_packed_caches_for_common_dir(common_dir: &Path) {
         cache.retain(|e| e.common_dir != common_dir);
     }
     {
-        let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache.retain(|e| e.common_dir != common_dir);
-    }
-    {
         let objects_dir = common_dir.join("objects");
         let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|e| e.objects_dir != objects_dir);
     }
     {
-        let mut cache = COMMONDIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache.retain(|e| e.git_dir != common_dir);
+        let mut cache = GIT_DIR_PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|e| e.dir != common_dir);
     }
+    FAST_CONFIG_CACHE.with(|cell| {
+        cell.borrow_mut().retain(|e| e.common_dir != common_dir);
+    });
 }
 
 fn clear_odb_cache_for_root(target: &Path) {
-    let mut common_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     {
         let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
         for e in shared.iter().filter(|e| e.root == target) {
-            if !common_dirs.contains(&e.common_dir) {
-                common_dirs.push(e.common_dir.clone());
+            if !dirs.contains(&e.common_dir) {
+                dirs.push(e.common_dir.clone());
+            }
+            if !dirs.contains(&e.git_dir) {
+                dirs.push(e.git_dir.clone());
             }
         }
     }
     ISOLATED_REPO_CACHE.with(|cell| {
         for e in cell.borrow().iter().filter(|e| e.root == target) {
-            if !common_dirs.contains(&e.common_dir) {
-                common_dirs.push(e.common_dir.clone());
+            if !dirs.contains(&e.common_dir) {
+                dirs.push(e.common_dir.clone());
+            }
+            if !dirs.contains(&e.git_dir) {
+                dirs.push(e.git_dir.clone());
             }
         }
     });
-    if !common_dirs.is_empty() {
+    if !dirs.is_empty() {
         {
             let mut cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache.retain(|e| !common_dirs.contains(&e.common_dir));
+            cache.retain(|e| !dirs.contains(&e.common_dir));
         }
         {
             let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache.retain(|e| {
-                !common_dirs
-                    .iter()
-                    .any(|cd| cd.join("objects") == e.objects_dir)
-            });
+            cache.retain(|e| !dirs.iter().any(|cd| cd.join("objects") == e.objects_dir));
         }
         {
-            let mut cache = COMMONDIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache.retain(|e| !common_dirs.contains(&e.git_dir));
+            let mut cache = GIT_DIR_PROBE_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.retain(|e| !dirs.contains(&e.dir));
         }
+        FAST_CONFIG_CACHE.with(|cell| {
+            cell.borrow_mut().retain(|e| !dirs.contains(&e.common_dir));
+        });
     }
 }
 
@@ -1921,8 +2165,8 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         if dot_git.join("HEAD").is_file()
             && dot_git.join("objects").is_dir()
             && dot_git.join("refs").is_dir()
-            && let Ok(cfg_bytes) = std::fs::read(dot_git.join("config"))
-            && let Ok(cfg_str) = std::str::from_utf8(&cfg_bytes)
+            && let Some((_, cfg_bytes)) = read_local_config_bytes_cached(&dot_git)
+            && let Ok(cfg_str) = std::str::from_utf8(cfg_bytes.as_slice())
         {
             let mut plain = true;
             for line in cfg_str.lines() {
@@ -2234,13 +2478,13 @@ fn env_is_truthy(name: &str) -> bool {
     )
 }
 
-fn resolve_common_dir_fast(root: &Path) -> Option<std::path::PathBuf> {
+fn resolve_git_dirs_fast(root: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let from_tls = ISOLATED_REPO_CACHE.with(|cell| {
         cell.borrow()
             .iter()
             .rev()
             .find(|e| e.root == root)
-            .map(|e| e.common_dir.clone())
+            .map(|e| (e.git_dir.clone(), e.common_dir.clone()))
     });
     if from_tls.is_some() {
         return from_tls;
@@ -2248,13 +2492,17 @@ fn resolve_common_dir_fast(root: &Path) -> Option<std::path::PathBuf> {
     if let Ok(shared) = LIVE_SHARED_REPOS.lock()
         && let Some(e) = shared.iter().rev().find(|e| e.root == root)
     {
-        return Some(e.common_dir.clone());
+        return Some((e.git_dir.clone(), e.common_dir.clone()));
     }
     let dot_git = root.join(".git");
     if dot_git.is_dir() && !has_commondir_cached(&dot_git) {
-        return Some(dot_git);
+        return Some((dot_git.clone(), dot_git));
     }
     None
+}
+
+fn resolve_common_dir_fast(root: &Path) -> Option<std::path::PathBuf> {
+    resolve_git_dirs_fast(root).map(|(_, common)| common)
 }
 
 /// Format `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_i` / `GIT_CONFIG_VALUE_i` env
@@ -2343,91 +2591,123 @@ fn parse_git_config_env_overrides_from(
 /// (avoids `HEAD`, `commondir`, and `packed-refs` I/O). Falls back to
 /// `open_with_config` whenever config env overrides, includes, or
 /// `extensions.worktreeConfig` are present.
-fn load_config_fast(root: &Path) -> Option<gix::config::File> {
+fn load_config_fast(root: &Path) -> Option<std::rc::Rc<gix::config::File>> {
     if has_scrubbed_git_env()
         || std::env::var_os("GIT_CONFIG").is_some()
         || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
     {
         return None;
     }
-    let env_overrides = parse_git_config_env_overrides()?;
     let common_dir = resolve_common_dir_fast(root)?;
-    let local_path = common_dir.join("config");
-    let local_bytes = std::fs::read(&local_path).ok()?;
-    if config_bytes_need_full_gix(&local_bytes) {
-        return None;
+    let env_key = config_env_key();
+    let hit = FAST_CONFIG_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        let cached = cache.iter().rev().find(|e| e.common_dir == common_dir)?;
+        if cached.env == env_key && cached.stamps.iter().all(|(p, s)| file_stamp(p) == *s) {
+            Some(cached.parsed.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(parsed) = hit {
+        return parsed;
     }
 
-    let mut files: Vec<Vec<u8>> = Vec::with_capacity(5);
+    let env_overrides = parse_git_config_env_overrides()?;
+    let local_path = common_dir.join("config");
+    let (local_stamp, local_bytes) = read_local_config_bytes_cached(&common_dir)?;
+    let mut stamps: Vec<(std::path::PathBuf, Option<FileStamp>)> = Vec::with_capacity(4);
+    stamps.push((local_path, Some(local_stamp)));
+
+    let mut extra_paths: Vec<std::path::PathBuf> = Vec::with_capacity(3);
     if !env_is_truthy("GIT_CONFIG_NOSYSTEM") {
         let sys_path = std::env::var_os("GIT_CONFIG_SYSTEM")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("/etc/gitconfig"));
-        if let Ok(bytes) = std::fs::read(&sys_path)
-            && !bytes.is_empty()
-        {
-            if config_bytes_need_full_gix(&bytes) {
-                return None;
-            }
-            files.push(bytes);
-        }
+        extra_paths.push(sys_path);
     }
     if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        if !global.is_empty()
-            && let Ok(bytes) = std::fs::read(global)
-            && !bytes.is_empty()
-        {
-            if config_bytes_need_full_gix(&bytes) {
-                return None;
-            }
-            files.push(bytes);
+        if !global.is_empty() {
+            extra_paths.push(std::path::PathBuf::from(global));
         }
     } else {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            if let Ok(bytes) = std::fs::read(std::path::PathBuf::from(xdg).join("git/config"))
-                && !bytes.is_empty()
-            {
-                if config_bytes_need_full_gix(&bytes) {
-                    return None;
-                }
-                files.push(bytes);
-            }
-        } else if let Some(home) = std::env::var_os("HOME")
-            && let Ok(bytes) =
-                std::fs::read(std::path::PathBuf::from(home).join(".config/git/config"))
-            && !bytes.is_empty()
-        {
-            if config_bytes_need_full_gix(&bytes) {
-                return None;
-            }
-            files.push(bytes);
+            extra_paths.push(std::path::PathBuf::from(xdg).join("git/config"));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            extra_paths.push(std::path::PathBuf::from(home).join(".config/git/config"));
         }
-        if let Some(home) = std::env::var_os("HOME")
-            && let Ok(bytes) = std::fs::read(std::path::PathBuf::from(home).join(".gitconfig"))
-            && !bytes.is_empty()
-        {
-            if config_bytes_need_full_gix(&bytes) {
-                return None;
-            }
-            files.push(bytes);
+        if let Some(home) = std::env::var_os("HOME") {
+            extra_paths.push(std::path::PathBuf::from(home).join(".gitconfig"));
         }
-    }
-    files.push(local_bytes);
-    if let Some(overrides) = env_overrides {
-        files.push(overrides);
     }
 
-    let mut merged = gix::config::File::new(gix::config::file::Metadata::api());
-    for bytes in &files {
-        let parsed = gix::config::File::from_bytes_no_includes(
-            bytes,
-            gix::config::file::Metadata::api(),
-            gix::config::file::init::Options::default(),
-        )
-        .ok()?;
-        merged.append(parsed).ok()?;
+    let mut extra_buffers: Vec<Vec<u8>> = Vec::with_capacity(extra_paths.len());
+    let mut needs_full = config_bytes_need_full_gix(local_bytes.as_slice());
+    for p in extra_paths {
+        let st = file_stamp(&p);
+        if !needs_full
+            && st.is_some_and(|s| s.len > 0)
+            && let Ok(bytes) = std::fs::read(&p)
+            && !bytes.is_empty()
+        {
+            if config_bytes_need_full_gix(&bytes) {
+                needs_full = true;
+            } else {
+                extra_buffers.push(bytes);
+            }
+        }
+        stamps.push((p, st));
     }
-    Some(merged)
+
+    let parsed = if needs_full {
+        None
+    } else {
+        (|| -> Option<std::rc::Rc<gix::config::File>> {
+            let mut merged = gix::config::File::new(gix::config::file::Metadata::api());
+            for bytes in &extra_buffers {
+                let parsed = gix::config::File::from_bytes_no_includes(
+                    bytes,
+                    gix::config::file::Metadata::api(),
+                    gix::config::file::init::Options::default(),
+                )
+                .ok()?;
+                merged.append(parsed).ok()?;
+            }
+            let local_parsed = gix::config::File::from_bytes_no_includes(
+                local_bytes.as_slice(),
+                gix::config::file::Metadata::api(),
+                gix::config::file::init::Options::default(),
+            )
+            .ok()?;
+            merged.append(local_parsed).ok()?;
+            if let Some(overrides) = &env_overrides {
+                let ov_parsed = gix::config::File::from_bytes_no_includes(
+                    overrides,
+                    gix::config::file::Metadata::api(),
+                    gix::config::file::init::Options::default(),
+                )
+                .ok()?;
+                merged.append(ov_parsed).ok()?;
+            }
+            Some(std::rc::Rc::new(merged))
+        })()
+    };
+
+    FAST_CONFIG_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|e| e.common_dir == common_dir) {
+            cache.remove(pos);
+        } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+            cache.remove(0);
+        }
+        cache.push(CachedFastConfig {
+            common_dir,
+            env: env_key,
+            stamps,
+            parsed: parsed.clone(),
+        });
+    });
+    parsed
 }
 
 pub(crate) fn config_get(root: &Utf8Path, key: &str) -> Option<Option<String>> {
@@ -3694,12 +3974,12 @@ pub(crate) fn is_ancestor(root: &Utf8Path, a: &str, b: &str) -> Option<bool> {
 }
 
 fn has_shallow_or_grafts(repo: &gix::Repository) -> bool {
-    repo.is_shallow() || repo.common_dir().join("info/grafts").exists()
+    repo.is_shallow() || has_info_grafts_cached(repo.common_dir())
 }
 
 fn has_replace_refs(repo: &gix::Repository) -> bool {
     let common_dir = repo.common_dir();
-    if common_dir.join("reftable").exists() {
+    if has_reftable_cached(common_dir) {
         let Ok(platform) = repo.references() else {
             return true;
         };
@@ -3708,13 +3988,8 @@ fn has_replace_refs(repo: &gix::Repository) -> bool {
         };
         return iter.next().is_some();
     }
-    let dir_non_empty = |p: std::path::PathBuf| match std::fs::read_dir(p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Ok(mut it) => it.next().is_some(),
-        Err(_) => true,
-    };
-    if dir_non_empty(common_dir.join("refs/replace"))
-        || (repo.git_dir() != common_dir && dir_non_empty(repo.git_dir().join("refs/replace")))
+    if has_loose_replace_refs_cached(common_dir)
+        || (repo.git_dir() != common_dir && has_loose_replace_refs_cached(repo.git_dir()))
     {
         return true;
     }
@@ -3786,24 +4061,18 @@ fn dir_is_non_empty(path: &Path) -> bool {
 }
 
 fn direct_dag_safe(git_dir: &Path, common_dir: &Path) -> Option<()> {
-    if has_scrubbed_git_env() || common_dir.join("reftable").exists() {
+    if has_scrubbed_git_env() || has_reftable_or_non_empty_shallow(common_dir)? {
         return None;
     }
-    match std::fs::metadata(common_dir.join("shallow")) {
-        Ok(m) if m.len() > 0 => return None,
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-    if common_dir.join("info/grafts").exists() {
+    if has_info_grafts_cached(common_dir) {
         return None;
     }
-    if dir_is_non_empty(&common_dir.join("refs/replace"))
-        || (git_dir != common_dir && dir_is_non_empty(&git_dir.join("refs/replace")))
+    if has_loose_replace_refs_cached(common_dir)
+        || (git_dir != common_dir && has_loose_replace_refs_cached(git_dir))
     {
         return None;
     }
-    if common_dir.join("objects/info/alternates").exists() {
+    if has_alternates_cached(common_dir) {
         return None;
     }
     let packed = read_packed_refs_cached(common_dir)?;
@@ -5222,25 +5491,14 @@ fn repo_id_fast_cache_hit_with_xdg(
     if !has_mem && !xdg_present && !local_present {
         return None;
     }
-    if common_dir.join("reftable").exists() {
+    if has_reftable_or_non_empty_shallow(common_dir)? {
         return None;
     }
-    match std::fs::metadata(common_dir.join("shallow")) {
-        Ok(m) if m.len() > 0 => return None,
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-    if common_dir.join("info/grafts").exists() {
+    if has_info_grafts_cached(common_dir) {
         return None;
     }
-    let dir_non_empty = |p: std::path::PathBuf| match std::fs::read_dir(p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Ok(mut it) => it.next().is_some(),
-        Err(_) => true,
-    };
-    if dir_non_empty(common_dir.join("refs/replace"))
-        || (git_dir != common_dir && dir_non_empty(git_dir.join("refs/replace")))
+    if has_loose_replace_refs_cached(common_dir)
+        || (git_dir != common_dir && has_loose_replace_refs_cached(git_dir))
     {
         return None;
     }
@@ -5287,7 +5545,7 @@ pub(crate) fn head_symbolic_ref_direct(
     git_dir: &Path,
     common_dir: &Path,
 ) -> Option<Option<String>> {
-    if has_scrubbed_git_env() || common_dir.join("reftable").exists() {
+    if has_scrubbed_git_env() || has_reftable_cached(common_dir) {
         return None;
     }
     let raw = read_head_raw_cached(git_dir)?;
@@ -5310,10 +5568,10 @@ fn read_commit_tree_direct(common_dir: &Path, id: gix::ObjectId) -> Option<gix::
     if let Some(tree_id) = odb_cache_get_commit_tree(common_dir, id) {
         return Some(tree_id);
     }
-    let objects_dir = common_dir.join("objects");
-    if objects_dir.join("info/alternates").exists() {
+    if has_alternates_cached(common_dir) {
         return None;
     }
+    let objects_dir = common_dir.join("objects");
     let mut parents = Vec::with_capacity(4);
     if let Some(mut r) = PackCommitHeaderReader::open(&objects_dir)
         && let Some(Some(tree_id)) = r.read_commit_parents(id, &mut parents)
@@ -5690,32 +5948,24 @@ pub(crate) fn repo_id_from_paths_cached(
     if let Some(hit) = repo_id_fast_cache_hit(git_dir, common_dir, mem_cache) {
         return Some(Ok(hit));
     }
-    if has_scrubbed_git_env() || common_dir.join("reftable").exists() {
+    if has_scrubbed_git_env() || has_reftable_cached(common_dir) {
         return None;
     }
-    match std::fs::metadata(common_dir.join("shallow")) {
-        Ok(m) if m.len() > 0 => return None,
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-    if common_dir.join("info/grafts").exists() {
+    if has_non_empty_shallow_cached(common_dir)? {
         return None;
     }
-    let dir_non_empty = |p: std::path::PathBuf| match std::fs::read_dir(p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Ok(mut it) => it.next().is_some(),
-        Err(_) => true,
-    };
-    if dir_non_empty(common_dir.join("refs/replace"))
-        || (git_dir != common_dir && dir_non_empty(git_dir.join("refs/replace")))
+    if has_info_grafts_cached(common_dir) {
+        return None;
+    }
+    if has_loose_replace_refs_cached(common_dir)
+        || (git_dir != common_dir && has_loose_replace_refs_cached(git_dir))
     {
         return None;
     }
     let objects_dir = common_dir.join("objects");
-    if objects_dir.join("info/commit-graph").exists()
+    if has_alternates_cached(common_dir)
+        || objects_dir.join("info/commit-graph").exists()
         || objects_dir.join("info/commit-graphs").exists()
-        || objects_dir.join("info/alternates").exists()
     {
         return None;
     }
@@ -5863,7 +6113,7 @@ fn resolve_simple_ref_direct(
     if (4..=40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    if common_dir.join("reftable").exists() {
+    if has_reftable_cached(common_dir) {
         return None;
     }
     enum LooseRef {
@@ -6042,7 +6292,7 @@ fn is_definitely_absent_simple_ref(repo: &gix::Repository, rev: &str) -> bool {
 /// (including unborn branches), `Some(None)` when `HEAD` is detached, or
 /// `None` to fall back to `git`.
 pub(crate) fn head_symbolic_ref_in_repo(repo: &gix::Repository) -> Option<Option<String>> {
-    if !repo.common_dir().join("reftable").exists()
+    if !has_reftable_cached(repo.common_dir())
         && let Some(raw) = read_head_raw_cached(repo.git_dir())
     {
         let trimmed = raw.trim_end_matches(['\r', '\n']);
@@ -6436,6 +6686,46 @@ pub(crate) fn show_files(
 /// `refs/remotes/<remote>/<branch>` for every configured remote when `HEAD` is
 /// on a branch (`refs/heads/<branch>`), or empty when detached.
 pub(crate) fn branch_namesakes(root: &Utf8Path) -> Option<Vec<String>> {
+    if !has_scrubbed_git_env()
+        && let Some((git_dir, common_dir)) = resolve_git_dirs_fast(root.as_std_path())
+    {
+        let (has_reftable, has_remotes, has_branches) = has_namesake_legacy_dirs(&common_dir);
+        if !has_reftable
+            && let Some(raw_head) = read_head_raw_cached(&git_dir)
+            && let Some(cfg) = load_config_fast(root.as_std_path())
+        {
+            let trimmed = raw_head.trim_end_matches(['\r', '\n']);
+            if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(Vec::new());
+            }
+            if let Some(rest) = trimmed.strip_prefix("ref:")
+                && let Some(branch) = rest.trim().strip_prefix("refs/heads/")
+            {
+                if has_remotes && dir_is_non_empty(&common_dir.join("remotes")) {
+                    return None;
+                }
+                if has_branches && dir_is_non_empty(&common_dir.join("branches")) {
+                    return None;
+                }
+                let mut names = std::collections::BTreeSet::new();
+                if let Some(sections) = cfg.sections_by_name("remote") {
+                    for sec in sections {
+                        if let Some(sub) = sec.header().subsection_name() {
+                            let name = sub.to_str().ok()?.trim();
+                            if !name.is_empty() {
+                                names.insert(name.to_owned());
+                            }
+                        }
+                    }
+                }
+                let mut out = Vec::with_capacity(names.len());
+                for name in names {
+                    out.push(format!("refs/remotes/{name}/{branch}"));
+                }
+                return Some(out);
+            }
+        }
+    }
     let repo = open_with_config(root.as_std_path())?;
     let head = match repo.try_find_reference("HEAD") {
         Ok(Some(r)) => r,
@@ -6449,11 +6739,15 @@ pub(crate) fn branch_namesakes(root: &Utf8Path) -> Option<Vec<String>> {
         }
     };
     // Fall back if legacy `.git/remotes` or `.git/branches` files exist.
-    for legacy in ["remotes", "branches"] {
-        let dir = repo.common_dir().join(legacy);
-        if dir.is_dir() && std::fs::read_dir(&dir).ok()?.next().is_some() {
-            return None;
-        }
+    if has_remotes_dir_cached(repo.common_dir())
+        && dir_is_non_empty(&repo.common_dir().join("remotes"))
+    {
+        return None;
+    }
+    if has_branches_dir_cached(repo.common_dir())
+        && dir_is_non_empty(&repo.common_dir().join("branches"))
+    {
+        return None;
     }
     let names = repo.remote_names();
     let mut out = Vec::with_capacity(names.len());
@@ -8534,7 +8828,7 @@ fn try_update_existing_loose_ref(
         return None;
     }
     let common_dir = repo.common_dir();
-    if common_dir.join("reftable").exists() {
+    if has_reftable_cached(common_dir) {
         return None;
     }
     let loose_path = common_dir.join(refname);
@@ -10711,13 +11005,9 @@ pub(crate) fn direct_local_push_pack(
         return None;
     }
     let remote_common = remote_repo.common_dir();
-    if remote_common.join("reftable").exists()
-        || remote_common.join("shallow").exists()
-        || remote_common
-            .join("objects")
-            .join("info")
-            .join("alternates")
-            .exists()
+    if has_reftable_cached(remote_common)
+        || has_shallow_file_cached(remote_common)
+        || has_alternates_cached(remote_common)
         || remote_common
             .join("objects")
             .join("info")

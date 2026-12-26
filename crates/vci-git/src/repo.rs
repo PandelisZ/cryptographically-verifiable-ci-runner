@@ -1159,7 +1159,7 @@ impl Repo {
             && let Some(linked) = self.linked_common.get()
         {
             let common = linked.as_deref().unwrap_or(git_dir);
-            if !common.as_std_path().join("shallow").exists() {
+            if !gix_read::has_shallow_file_cached(common.as_std_path()) {
                 return Ok(false);
             }
         }
