@@ -15,8 +15,11 @@ use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::hash::{self, ABSENT_HASH, ChildType, Enc, INPUT_ROOT_DOMAIN, blake3_hex};
-use crate::objects::ShapeEntry;
+use crate::hash::{
+    self, ABSENT_HASH, ChildType, ENV_ROOT_DOMAIN, EXTERNALS_ROOT_DOMAIN, Enc, INPUT_ROOT_DOMAIN,
+    INPUT_ROOT_V2_DOMAIN, LAYER_ROOT_DOMAIN, blake3_hex,
+};
+use crate::objects::{ShapeEntry, is_layer_safe_kind};
 use crate::path::{PathError, RepoPath, strip_root};
 
 /// Maximum symlink hops followed from one observed path.
@@ -1500,6 +1503,73 @@ impl InputManifest {
         e.finish()
     }
 
+    /// Deterministic BLAKE3 root for a single layer's entries (or a unit's
+    /// `own` entries) in Predicate v3 composable input layers.
+    ///
+    /// Encoding: domain tag [`LAYER_ROOT_DOMAIN`] followed by the `"entries"`
+    /// section encoded identically to [`Self::root`]. Independent of entry
+    /// order.
+    pub fn layer_root_of(entries: Vec<&InputEntry>) -> String {
+        let _s = crate::span!(debug, "vci.manifest.layer_root_of", entries = entries.len());
+        let mut e = Enc::new(LAYER_ROOT_DOMAIN);
+        encode_entries(&mut e, entries);
+        e.finish()
+    }
+
+    /// Deterministic BLAKE3 root for a sorted list of external dependencies.
+    pub fn externals_root_of(externals: &[External]) -> String {
+        let mut externals: Vec<&External> = externals.iter().collect();
+        externals.sort();
+        let mut e = Enc::new(EXTERNALS_ROOT_DOMAIN);
+        e.str("externals").u64(externals.len() as u64);
+        for x in externals {
+            e.str(&x.name).str(&x.version);
+        }
+        e.finish()
+    }
+
+    /// Deterministic BLAKE3 root for a sorted list of environment entries.
+    pub fn env_root_of(env: &[EnvEntry]) -> String {
+        let mut env: Vec<&EnvEntry> = env.iter().collect();
+        env.sort();
+        let mut e = Enc::new(ENV_ROOT_DOMAIN);
+        e.str("env").u64(env.len() as u64);
+        for x in env {
+            e.str(&x.key).str(&x.hash);
+        }
+        e.finish()
+    }
+
+    /// Deterministic BLAKE3 composite input root for Predicate v3
+    /// (`vci/input-root/v2`), folding each referenced `(layer_shape_id,
+    /// layer_root)` pair, the unit's `own_root`, its externals root, and its
+    /// env root.
+    ///
+    /// Because each layer's `(shape_id, layer_root)` is bound directly under a
+    /// distinct domain tag, substituting, reordering, omitting, or tampering
+    /// with any layer changes this root.
+    pub fn layered_root(
+        layers: &[(&str, &str)],
+        own_root: &str,
+        externals: &[External],
+        env: &[EnvEntry],
+    ) -> String {
+        let mut sorted_layers: Vec<(&str, &str)> = layers.to_vec();
+        sorted_layers.sort_unstable();
+        let ext_root = Self::externals_root_of(externals);
+        let env_root = Self::env_root_of(env);
+
+        let mut e = Enc::new(INPUT_ROOT_V2_DOMAIN);
+        e.str("layers").u64(sorted_layers.len() as u64);
+        for (shape_id, root) in sorted_layers {
+            e.str(shape_id).str(root);
+        }
+        e.str("own").str(own_root);
+        e.str("externals").str(&ext_root);
+        e.str("env").str(&env_root);
+        e.finish()
+    }
+
     /// The signed `entriesRoot` of a format-3 statement (store format 3,
     /// `docs/design/STORE-V2.md` section 1.1): lowercase hex BLAKE3 of the domain
     /// tag [`ENTRIES_ROOT_DOMAIN`] followed by the entries section exactly
@@ -1511,6 +1581,74 @@ impl InputManifest {
         let mut e = Enc::new(ENTRIES_ROOT_DOMAIN);
         encode_entries(&mut e, self.entries.iter().collect());
         e.finish()
+    }
+
+    /// Observe a standalone [`crate::LayerShape`]'s entries at the checkout
+    /// `cache` observes. Every entry MUST be set-independent (`File`,
+    /// `Symlink`, `Absent`, or `Dir`); any context-dependent entry
+    /// (`DirListing`, `Excluded`, `AutoloadMiss`, `AutoloadDir`) is rejected
+    /// with [`ManifestError::Observed`] so a layer's root never depends on
+    /// exclusions or autoload dirs outside the layer.
+    pub fn observe_layer(
+        entries: &[ShapeEntry],
+        cache: &CheckoutCache,
+    ) -> Result<Vec<InputEntry>, ManifestError> {
+        for exp in entries {
+            if !is_layer_safe_kind(exp.kind) {
+                return Err(ManifestError::Observed(format!(
+                    "context-dependent entry kind {:?} at {} cannot be observed in a shared layer",
+                    exp.kind, exp.path
+                )));
+            }
+        }
+        let src = Source::Cache(cache);
+        let tctx = crate::trace::capture();
+        entries
+            .par_iter()
+            .map_init(
+                || tctx.enter(),
+                |_, exp| src.observe(&exp.path, exp.kind == EntryKind::Dir, None),
+            )
+            .collect()
+    }
+
+    /// Observe a unit's own [`ShapeEntry`] references (which may include
+    /// `DirListing`, `Excluded`, `AutoloadMiss`, and `AutoloadDir`) at the
+    /// checkout `cache` observes, honoring both the unit's own `Excluded`
+    /// entries and `extra_excluded`.
+    pub fn observe_own(
+        entries: &[&ShapeEntry],
+        cache: &CheckoutCache,
+        extra_excluded: &[RepoPath],
+    ) -> Result<Vec<InputEntry>, ManifestError> {
+        let src = Source::Cache(cache);
+        let mut excl = exclusions(
+            entries
+                .iter()
+                .filter(|e| e.kind == EntryKind::Excluded)
+                .map(|e| &e.path),
+        );
+        for (parent, names) in exclusions(extra_excluded.iter()) {
+            excl.entry(parent).or_default().extend(names);
+        }
+        let autoload_dirs: Vec<RepoPath> = entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::AutoloadDir)
+            .map(|e| e.path.clone())
+            .collect();
+        let autoload_idx = if autoload_dirs.is_empty() {
+            AutoloadIndex::new()
+        } else {
+            src.autoload_index(&autoload_dirs)?
+        };
+        let tctx = crate::trace::capture();
+        entries
+            .par_iter()
+            .map_init(
+                || tctx.enter(),
+                |_, exp| observe_one(src, exp, &excl, &autoload_idx),
+            )
+            .collect()
     }
 
     /// Observes an attested `(path, kind, exec)` set (a descriptor resolved
@@ -2029,94 +2167,17 @@ impl InputManifest {
     /// find none the base's own check did not.
     pub fn prefixes_collide_with(&self, from: usize, index: &CasePrefixIndex) -> bool {
         let slice = &self.entries[from.min(self.entries.len())..];
-        let mut own: HashMap<(u32, String), (&str, u32)> =
-            HashMap::with_capacity(slice.len() + slice.len() / 8);
-        let mut own_next_id: u32 = 1;
-        let mut prev = "";
-        let mut has_prev = false;
-        let mut stack_ends: Vec<usize> = Vec::with_capacity(16);
-        let mut stack_own: Vec<u32> = Vec::with_capacity(16);
-        let mut stack_idx: Vec<Option<u32>> = Vec::with_capacity(16);
+        prefixes_collide_with_paths(slice.len(), slice.iter().map(|e| e.path.as_str()), index)
+    }
 
-        for e in slice {
-            let p = e.path.as_str();
-            if has_prev && p == prev {
-                continue;
-            }
-            let mut keep = 0;
-            for (idx, &end) in stack_ends.iter().enumerate() {
-                if p.len() > end
-                    && p.as_bytes()[end] == b'/'
-                    && p.as_bytes()[..end] == prev.as_bytes()[..end]
-                {
-                    keep = idx + 1;
-                } else {
-                    break;
-                }
-            }
-            stack_ends.truncate(keep);
-            stack_own.truncate(keep);
-            stack_idx.truncate(keep);
-
-            let mut own_node = if keep == 0 { 0 } else { stack_own[keep - 1] };
-            let mut idx_node = if keep == 0 {
-                Some(0)
-            } else {
-                stack_idx[keep - 1]
-            };
-            let start = if keep == 0 { 0 } else { stack_ends[keep - 1] + 1 };
-            let mut offset = start;
-            for seg in p[start..].split('/') {
-                let end = offset + seg.len();
-                let is_leaf = end == p.len();
-                let fseg = fold(seg);
-                if let Some(in_node) = idx_node {
-                    match index.edges.get(&(in_node, fseg.clone())) {
-                        Some((raw, cid, amb)) => {
-                            if *amb || raw != seg {
-                                return true;
-                            }
-                            idx_node = if *cid == 0 { None } else { Some(*cid) };
-                        }
-                        None => idx_node = None,
-                    }
-                }
-                use std::collections::hash_map::Entry;
-                match own.entry((own_node, fseg)) {
-                    Entry::Occupied(mut ent) => {
-                        let (raw, cid) = ent.get_mut();
-                        if *raw != seg {
-                            return true;
-                        }
-                        if !is_leaf && *cid == 0 {
-                            *cid = own_next_id;
-                            own_next_id += 1;
-                        }
-                        own_node = *cid;
-                    }
-                    Entry::Vacant(ent) => {
-                        let cid = if is_leaf {
-                            0
-                        } else {
-                            let id = own_next_id;
-                            own_next_id += 1;
-                            id
-                        };
-                        ent.insert((seg, cid));
-                        own_node = cid;
-                    }
-                }
-                if !is_leaf {
-                    stack_ends.push(end);
-                    stack_own.push(own_node);
-                    stack_idx.push(idx_node);
-                }
-                offset = end + 1;
-            }
-            prev = p;
-            has_prev = true;
-        }
-        false
+    /// [`Self::prefixes_collide_with`] over a slice of [`ShapeEntry`]
+    /// references without cloning them into an [`InputManifest`].
+    pub fn prefixes_collide_with_of(entries: &[&ShapeEntry], index: &CasePrefixIndex) -> bool {
+        prefixes_collide_with_paths(
+            entries.len(),
+            entries.iter().map(|e| e.path.as_str()),
+            index,
+        )
     }
 
     /// Err if two distinct paths (or directory prefixes of paths) are equal
@@ -2195,7 +2256,11 @@ fn case_prefix_index_from_paths<'a>(
         stack_nodes.truncate(keep);
 
         let mut node = if keep == 0 { 0 } else { stack_nodes[keep - 1] };
-        let start = if keep == 0 { 0 } else { stack_ends[keep - 1] + 1 };
+        let start = if keep == 0 {
+            0
+        } else {
+            stack_ends[keep - 1] + 1
+        };
         let mut offset = start;
         for seg in p[start..].split('/') {
             let end = offset + seg.len();
@@ -2239,6 +2304,104 @@ fn case_prefix_index_from_paths<'a>(
     (CasePrefixIndex { edges }, any_ambiguous)
 }
 
+fn prefixes_collide_with_paths<'a>(
+    len_hint: usize,
+    paths: impl Iterator<Item = &'a str>,
+    index: &CasePrefixIndex,
+) -> bool {
+    let mut own: HashMap<(u32, String), (&str, u32)> =
+        HashMap::with_capacity(len_hint + len_hint / 8);
+    let mut own_next_id: u32 = 1;
+    let mut prev = "";
+    let mut has_prev = false;
+    let mut stack_ends: Vec<usize> = Vec::with_capacity(16);
+    let mut stack_own: Vec<u32> = Vec::with_capacity(16);
+    let mut stack_idx: Vec<Option<u32>> = Vec::with_capacity(16);
+
+    for p in paths {
+        if has_prev && p == prev {
+            continue;
+        }
+        let mut keep = 0;
+        for (idx, &end) in stack_ends.iter().enumerate() {
+            if p.len() > end
+                && p.as_bytes()[end] == b'/'
+                && p.as_bytes()[..end] == prev.as_bytes()[..end]
+            {
+                keep = idx + 1;
+            } else {
+                break;
+            }
+        }
+        stack_ends.truncate(keep);
+        stack_own.truncate(keep);
+        stack_idx.truncate(keep);
+
+        let mut own_node = if keep == 0 { 0 } else { stack_own[keep - 1] };
+        let mut idx_node = if keep == 0 {
+            Some(0)
+        } else {
+            stack_idx[keep - 1]
+        };
+        let start = if keep == 0 {
+            0
+        } else {
+            stack_ends[keep - 1] + 1
+        };
+        let mut offset = start;
+        for seg in p[start..].split('/') {
+            let end = offset + seg.len();
+            let is_leaf = end == p.len();
+            let fseg = fold(seg);
+            if let Some(in_node) = idx_node {
+                match index.edges.get(&(in_node, fseg.clone())) {
+                    Some((raw, cid, amb)) => {
+                        if *amb || raw != seg {
+                            return true;
+                        }
+                        idx_node = if *cid == 0 { None } else { Some(*cid) };
+                    }
+                    None => idx_node = None,
+                }
+            }
+            use std::collections::hash_map::Entry;
+            match own.entry((own_node, fseg)) {
+                Entry::Occupied(mut ent) => {
+                    let (raw, cid) = ent.get_mut();
+                    if *raw != seg {
+                        return true;
+                    }
+                    if !is_leaf && *cid == 0 {
+                        *cid = own_next_id;
+                        own_next_id += 1;
+                    }
+                    own_node = *cid;
+                }
+                Entry::Vacant(ent) => {
+                    let cid = if is_leaf {
+                        0
+                    } else {
+                        let id = own_next_id;
+                        own_next_id += 1;
+                        id
+                    };
+                    ent.insert((seg, cid));
+                    own_node = cid;
+                }
+            }
+            if !is_leaf {
+                stack_ends.push(end);
+                stack_own.push(own_node);
+                stack_idx.push(idx_node);
+            }
+            offset = end + 1;
+        }
+        prev = p;
+        has_prev = true;
+    }
+    false
+}
+
 fn check_case_collisions_sorted(
     paths: &[&str],
     all_absent: impl Fn(&str) -> bool,
@@ -2270,7 +2433,11 @@ fn check_case_collisions_sorted(
         stack_nodes.truncate(keep);
 
         let mut node = if keep == 0 { 0 } else { stack_nodes[keep - 1] };
-        let start = if keep == 0 { 0 } else { stack_ends[keep - 1] + 1 };
+        let start = if keep == 0 {
+            0
+        } else {
+            stack_ends[keep - 1] + 1
+        };
         let mut offset = start;
         for seg in p[start..].split('/') {
             let end = offset + seg.len();
@@ -2281,9 +2448,7 @@ fn check_case_collisions_sorted(
             match edges.entry((node, fseg)) {
                 Entry::Occupied(mut ent) => {
                     let (prev_prefix, cid) = ent.get_mut();
-                    if *prev_prefix != prefix
-                        && !(all_absent(prev_prefix) && all_absent(prefix))
-                    {
+                    if *prev_prefix != prefix && !(all_absent(prev_prefix) && all_absent(prefix)) {
                         return Err(ManifestError::CaseCollision {
                             a: (*prev_prefix).to_owned(),
                             b: prefix.to_owned(),

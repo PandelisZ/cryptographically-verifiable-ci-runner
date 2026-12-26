@@ -14,13 +14,18 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{InputEntry, InputManifest};
-use crate::objects::{DecodeError, Hdr, ObjectId, Tables, hex32, object_id, parse_hex32};
+use crate::objects::{
+    DecodeError, ExternalsLayer, Hdr, MAX_LAYERS, ObjectId, Tables, hex32, object_id, parse_hex32,
+};
 
 /// in-toto `predicateType` for vci test attestations.
 pub const PREDICATE_TYPE: &str = "https://vci.dev/test-attestation/v1";
 
 /// in-toto `predicateType` of a format-3 statement ([`VciPredicateV2`]).
 pub const PREDICATE_TYPE_V2: &str = "https://vci.dev/test-attestation/v2";
+
+/// in-toto `predicateType` of a composable-layers statement ([`VciPredicateV3`]).
+pub const PREDICATE_TYPE_V3: &str = "https://vci.dev/test-attestation/v3";
 
 /// Tool versions an attestation was made with.
 ///
@@ -443,6 +448,80 @@ pub struct VciPredicateV2 {
     pub waived: Vec<u16>,
 }
 
+/// One signed composable layer reference inside [`VciPredicateV3`].
+///
+/// Both `shape` (the [`crate::LayerShape`] content id) and `root`
+/// ([`InputManifest::layer_root_of`] over the layer's entries) are 64 lowercase
+/// hex digits and are also folded into the signed `inputRoot` (`vci/input-root/v2`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerRef {
+    /// BLAKE3(`vci/layer-root/v1` || sorted layer entries), 64 lowercase hex digits.
+    pub root: String,
+    /// Content-addressed [`crate::LayerShape`] id, 64 lowercase hex digits.
+    pub shape: String,
+}
+
+/// The v3 predicate (composable orthogonal input layers): extends v2 with an
+/// optional standalone [`ExternalsLayer`] id (`extLayer`) and a sorted list of
+/// signed per-layer references (`layers`), while the statement's subject digest
+/// carries the composite `vci/input-root/v2` digest (`InputManifest::layered_root`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VciPredicateV3 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arch_specific: Vec<String>,
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cfg_predicates: Vec<String>,
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_inputs: Vec<String>,
+    /// [`InputManifest::entries_root`] over the unit's full entries (layers ∪ own),
+    /// identical to v2 so supersession works seamlessly across v2 and v3.
+    pub entries_root: String,
+    pub expires_at: String,
+    /// Optional content-addressed [`ExternalsLayer`] id, 64 lowercase hex digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext_layer: Option<String>,
+    pub hdr: String,
+    pub issued_at: String,
+    /// Sorted strictly increasing by `shape`; at most [`MAX_LAYERS`] entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<LayerRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platform_specific: Vec<String>,
+    pub result: TestResult,
+    pub tables: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tainted: Vec<String>,
+    pub test_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    pub tree_dirty: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<u16>,
+}
+
+impl VciPredicateV3 {
+    /// The predicate as compact JSON with sorted keys ([`sorted_compact_json`]).
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        let _s = crate::span!(debug, "vci.predicate.to_json", version = 3u8);
+        sorted_compact_json(self)
+    }
+
+    /// The predicate of a v3 statement's `predicate` member.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, PredicateError> {
+        let _s = crate::span!(
+            debug,
+            "vci.predicate.from_json",
+            version = 3u8,
+            bytes = bytes.len()
+        );
+        serde_json::from_slice(bytes).map_err(|e| PredicateError::Json(e.to_string()))
+    }
+}
+
 /// `value` as compact JSON with the keys of every object sorted: the one
 /// spelling a format-3 statement is signed in (the whole statement, not
 /// only its predicate, is written this way).
@@ -509,6 +588,14 @@ pub enum PredicateError {
     },
     #[error("predicate JSON: {0}")]
     Json(String),
+    #[error("{count} layers (at most {max})")]
+    TooManyLayers { count: usize, max: usize },
+    #[error("layers are not strictly increasing by shape id")]
+    LayersUnsorted,
+    #[error("tables object has non-empty externals while extLayer is set")]
+    TablesExternalsNotEmpty,
+    #[error("extLayer bytes missing while predicate names extLayer {0}")]
+    MissingExtLayer(String),
 }
 
 /// The context of a v2 predicate: what its `hdr` and `tables` objects decode
@@ -554,6 +641,64 @@ impl Context {
     }
 }
 
+/// The context of a v3 predicate: its `hdr`, `tables`, and optional
+/// standalone [`ExternalsLayer`], checked against the statement's ids.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContextV3 {
+    pub hdr: Hdr,
+    pub tables: Tables,
+    pub externals: Option<ExternalsLayer>,
+}
+
+impl ContextV3 {
+    /// Decodes the bytes returned by the store for a v3 predicate's `hdr`,
+    /// `tables`, and optional `ext_layer`.
+    pub fn decode(
+        p: &VciPredicateV3,
+        hdr_bytes: &[u8],
+        tables_bytes: &[u8],
+        ext_bytes: Option<&[u8]>,
+    ) -> Result<Self, PredicateError> {
+        let _s = crate::span!(debug, "vci.predicate.decode", version = 3u8);
+        check_id("hdr", &p.hdr, hdr_bytes)?;
+        check_id("tables", &p.tables, tables_bytes)?;
+        let hdr = Hdr::decode(hdr_bytes).map_err(|source| PredicateError::Object {
+            what: "hdr",
+            source,
+        })?;
+        let tables = Tables::decode(tables_bytes).map_err(|source| PredicateError::Object {
+            what: "tables",
+            source,
+        })?;
+        let externals = match (&p.ext_layer, ext_bytes) {
+            (Some(ext_id), Some(bytes)) => {
+                check_id("extLayer", ext_id, bytes)?;
+                Some(
+                    ExternalsLayer::decode(bytes).map_err(|source| PredicateError::Object {
+                        what: "extLayer",
+                        source,
+                    })?,
+                )
+            }
+            (Some(ext_id), None) => return Err(PredicateError::MissingExtLayer(ext_id.clone())),
+            (None, _) => None,
+        };
+        Ok(ContextV3 {
+            hdr,
+            tables,
+            externals,
+        })
+    }
+
+    pub fn resolve<'a>(
+        &'a self,
+        p: &'a VciPredicateV3,
+        input_root: &'a str,
+    ) -> Result<ResolvedPredicate<'a>, PredicateError> {
+        ResolvedPredicate::v3(p, input_root, &self.hdr, &self.tables)
+    }
+}
+
 fn check_id(what: &'static str, expected: &str, bytes: &[u8]) -> Result<(), PredicateError> {
     let found = hex32(&object_id(bytes));
     if found != expected {
@@ -577,13 +722,14 @@ fn check_waived_ids(ids: &[u16], len: usize) -> Result<(), PredicateError> {
     Ok(())
 }
 
-/// A predicate of either version read as the v1 fields: the plan's checks
+/// A predicate of any version read as the v1 fields: the plan's checks
 /// and the storage key take every value from here (decoded values, never
-/// bytes), so a v1 and a v2 record of the same facts are checked alike.
+/// bytes), so a v1, v2, or v3 record of the same facts is checked alike.
 #[derive(Debug, Clone, Copy)]
 pub enum ResolvedPredicate<'a> {
     V1(&'a VciPredicate),
     V2(V2View<'a>),
+    V3(V3View<'a>),
 }
 
 /// A v2 statement with the decoded objects it names, made only by
@@ -601,6 +747,17 @@ pub enum ResolvedPredicate<'a> {
 pub struct V2View<'a> {
     statement: &'a VciPredicateV2,
     /// The subject's digest (v2 carries the input root nowhere else).
+    input_root: &'a str,
+    hdr: &'a Hdr,
+    tables: &'a Tables,
+}
+
+/// A v3 statement with the decoded objects it names, made only by
+/// [`ResolvedPredicate::v3`] (the fields are private), validating waived ids,
+/// layer bounds/ordering/hex digests, and `extLayer` invariants.
+#[derive(Debug, Clone, Copy)]
+pub struct V3View<'a> {
+    statement: &'a VciPredicateV3,
     input_root: &'a str,
     hdr: &'a Hdr,
     tables: &'a Tables,
@@ -629,11 +786,48 @@ impl<'a> ResolvedPredicate<'a> {
         }))
     }
 
-    /// 1 or 2.
+    /// The view of a v3 predicate over its decoded objects, checking waived
+    /// ids, `layers` count/ordering/hex digests, and `extLayer` consistency.
+    pub fn v3(
+        statement: &'a VciPredicateV3,
+        input_root: &'a str,
+        hdr: &'a Hdr,
+        tables: &'a Tables,
+    ) -> Result<Self, PredicateError> {
+        check_waived_ids(&statement.waived, tables.waivers.len())?;
+        if statement.layers.len() > MAX_LAYERS {
+            return Err(PredicateError::TooManyLayers {
+                count: statement.layers.len(),
+                max: MAX_LAYERS,
+            });
+        }
+        for (i, l) in statement.layers.iter().enumerate() {
+            hex_field("layers.shape", &l.shape)?;
+            hex_field("layers.root", &l.root)?;
+            if i > 0 && statement.layers[i - 1].shape >= l.shape {
+                return Err(PredicateError::LayersUnsorted);
+            }
+        }
+        if let Some(ext_id) = &statement.ext_layer {
+            hex_field("extLayer", ext_id)?;
+            if !tables.externals.is_empty() {
+                return Err(PredicateError::TablesExternalsNotEmpty);
+            }
+        }
+        Ok(ResolvedPredicate::V3(V3View {
+            statement,
+            input_root,
+            hdr,
+            tables,
+        }))
+    }
+
+    /// 1, 2, or 3.
     pub fn version(&self) -> u8 {
         match self {
             ResolvedPredicate::V1(_) => 1,
             ResolvedPredicate::V2(_) => 2,
+            ResolvedPredicate::V3(_) => 3,
         }
     }
 
@@ -641,6 +835,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.tool_version,
             ResolvedPredicate::V2(v) => &v.hdr.tool_version,
+            ResolvedPredicate::V3(v) => &v.hdr.tool_version,
         }
     }
 
@@ -648,6 +843,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.adapter,
             ResolvedPredicate::V2(v) => &v.hdr.adapter,
+            ResolvedPredicate::V3(v) => &v.hdr.adapter,
         }
     }
 
@@ -655,6 +851,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.test_id,
             ResolvedPredicate::V2(v) => &v.statement.test_id,
+            ResolvedPredicate::V3(v) => &v.statement.test_id,
         }
     }
 
@@ -662,6 +859,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.argv,
             ResolvedPredicate::V2(v) => &v.statement.argv,
+            ResolvedPredicate::V3(v) => &v.statement.argv,
         }
     }
 
@@ -669,6 +867,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.repo_id,
             ResolvedPredicate::V2(v) => &v.hdr.repo_id,
+            ResolvedPredicate::V3(v) => &v.hdr.repo_id,
         }
     }
 
@@ -676,6 +875,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.commit,
             ResolvedPredicate::V2(v) => &v.statement.commit,
+            ResolvedPredicate::V3(v) => &v.statement.commit,
         }
     }
 
@@ -683,6 +883,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => p.core.tree_dirty,
             ResolvedPredicate::V2(v) => v.statement.tree_dirty,
+            ResolvedPredicate::V3(v) => v.statement.tree_dirty,
         }
     }
 
@@ -690,6 +891,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => p.core.tree.as_deref(),
             ResolvedPredicate::V2(v) => v.statement.tree.as_deref(),
+            ResolvedPredicate::V3(v) => v.statement.tree.as_deref(),
         }
     }
 
@@ -697,6 +899,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.toolchain,
             ResolvedPredicate::V2(v) => &v.hdr.toolchain,
+            ResolvedPredicate::V3(v) => &v.hdr.toolchain,
         }
     }
 
@@ -705,6 +908,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => Cow::Borrowed(&p.core.global_input_root),
             ResolvedPredicate::V2(v) => Cow::Owned(hex32(&v.hdr.global_input_root)),
+            ResolvedPredicate::V3(v) => Cow::Owned(hex32(&v.hdr.global_input_root)),
         }
     }
 
@@ -713,6 +917,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.input_root,
             ResolvedPredicate::V2(v) => v.input_root,
+            ResolvedPredicate::V3(v) => v.input_root,
         }
     }
 
@@ -722,6 +927,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => Cow::Borrowed(&p.core.global_manifest),
             ResolvedPredicate::V2(v) => Cow::Owned(v.hdr.global_manifest()),
+            ResolvedPredicate::V3(v) => Cow::Owned(v.hdr.global_manifest()),
         }
     }
 
@@ -729,6 +935,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.result,
             ResolvedPredicate::V2(v) => &v.statement.result,
+            ResolvedPredicate::V3(v) => &v.statement.result,
         }
     }
 
@@ -736,6 +943,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.tainted,
             ResolvedPredicate::V2(v) => &v.statement.tainted,
+            ResolvedPredicate::V3(v) => &v.statement.tainted,
         }
     }
 
@@ -743,6 +951,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.issued_at,
             ResolvedPredicate::V2(v) => &v.statement.issued_at,
+            ResolvedPredicate::V3(v) => &v.statement.issued_at,
         }
     }
 
@@ -750,6 +959,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.core.expires_at,
             ResolvedPredicate::V2(v) => &v.statement.expires_at,
+            ResolvedPredicate::V3(v) => &v.statement.expires_at,
         }
     }
 
@@ -758,6 +968,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => Cow::Borrowed(&p.env_config_digest),
             ResolvedPredicate::V2(v) => Cow::Owned(hex32(&v.hdr.env_config_digest)),
+            ResolvedPredicate::V3(v) => Cow::Owned(hex32(&v.hdr.env_config_digest)),
         }
     }
 
@@ -765,6 +976,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.project_dir,
             ResolvedPredicate::V2(v) => &v.hdr.project_dir,
+            ResolvedPredicate::V3(v) => &v.hdr.project_dir,
         }
     }
 
@@ -772,6 +984,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.runner_project,
             ResolvedPredicate::V2(v) => &v.hdr.runner_project,
+            ResolvedPredicate::V3(v) => &v.hdr.runner_project,
         }
     }
 
@@ -779,6 +992,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.project_name,
             ResolvedPredicate::V2(v) => &v.hdr.project_name,
+            ResolvedPredicate::V3(v) => &v.hdr.project_name,
         }
     }
 
@@ -786,6 +1000,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.platform_specific,
             ResolvedPredicate::V2(v) => &v.statement.platform_specific,
+            ResolvedPredicate::V3(v) => &v.statement.platform_specific,
         }
     }
 
@@ -793,10 +1008,11 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.arch_specific,
             ResolvedPredicate::V2(v) => &v.statement.arch_specific,
+            ResolvedPredicate::V3(v) => &v.statement.arch_specific,
         }
     }
 
-    /// The waived taint strings: v1's list as signed; v2's ids resolved
+    /// The waived taint strings: v1's list as signed; v2/v3's ids resolved
     /// through the waiver table (sorted and distinct by construction).
     pub fn waived(&self) -> Vec<&'a str> {
         match self {
@@ -807,13 +1023,19 @@ impl<'a> ResolvedPredicate<'a> {
                 .iter()
                 .map(|&i| v.tables.waivers[usize::from(i)].as_str())
                 .collect(),
+            ResolvedPredicate::V3(v) => v
+                .statement
+                .waived
+                .iter()
+                .map(|&i| v.tables.waivers[usize::from(i)].as_str())
+                .collect(),
         }
     }
 
-    /// The waived strings sorted and distinct: the form a v2 statement
+    /// The waived strings sorted and distinct: the form a v2/v3 statement
     /// carries (its ids are sorted and distinct, so a v1 list's repeats and
     /// order are not in it) and the one the storage key is computed over
-    /// for both versions (STORE-V2 section 1.1), so that a v1 and a v2
+    /// for all versions (STORE-V2 section 1.1), so that a v1 and a v2
     /// record of the same facts key the same slot. A v1 list that repeats
     /// a string or is unsorted (most of the Rails sample) has another 2.8
     /// key, which section 5.1 says.
@@ -828,6 +1050,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.cfg_predicates,
             ResolvedPredicate::V2(v) => &v.statement.cfg_predicates,
+            ResolvedPredicate::V3(v) => &v.statement.cfg_predicates,
         }
     }
 
@@ -835,6 +1058,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.declared_inputs,
             ResolvedPredicate::V2(v) => &v.statement.declared_inputs,
+            ResolvedPredicate::V3(v) => &v.statement.declared_inputs,
         }
     }
 
@@ -842,6 +1066,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.env_set,
             ResolvedPredicate::V2(v) => &v.hdr.env_set,
+            ResolvedPredicate::V3(v) => &v.hdr.env_set,
         }
     }
 
@@ -849,6 +1074,7 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.rails_inputs,
             ResolvedPredicate::V2(v) => &v.hdr.rails_inputs,
+            ResolvedPredicate::V3(v) => &v.hdr.rails_inputs,
         }
     }
 
@@ -856,30 +1082,50 @@ impl<'a> ResolvedPredicate<'a> {
         match self {
             ResolvedPredicate::V1(p) => &p.ignored_inputs,
             ResolvedPredicate::V2(v) => &v.hdr.ignored_inputs,
+            ResolvedPredicate::V3(v) => &v.hdr.ignored_inputs,
         }
     }
 
-    /// The hdr object's id (v2 only), lowercase hex.
+    /// The hdr object's id (v2/v3 only), lowercase hex.
     pub fn hdr_id(&self) -> Option<&'a str> {
         match self {
             ResolvedPredicate::V1(_) => None,
             ResolvedPredicate::V2(v) => Some(&v.statement.hdr),
+            ResolvedPredicate::V3(v) => Some(&v.statement.hdr),
         }
     }
 
-    /// The tables object's id (v2 only), lowercase hex.
+    /// The tables object's id (v2/v3 only), lowercase hex.
     pub fn tables_id(&self) -> Option<&'a str> {
         match self {
             ResolvedPredicate::V1(_) => None,
             ResolvedPredicate::V2(v) => Some(&v.statement.tables),
+            ResolvedPredicate::V3(v) => Some(&v.statement.tables),
         }
     }
 
-    /// The signed entries root (v2 only), lowercase hex.
+    /// The signed entries root (v2/v3 only), lowercase hex.
     pub fn entries_root(&self) -> Option<&'a str> {
         match self {
             ResolvedPredicate::V1(_) => None,
             ResolvedPredicate::V2(v) => Some(&v.statement.entries_root),
+            ResolvedPredicate::V3(v) => Some(&v.statement.entries_root),
+        }
+    }
+
+    /// The standalone [`ExternalsLayer`] id (v3 only), lowercase hex.
+    pub fn ext_layer_id(&self) -> Option<&'a str> {
+        match self {
+            ResolvedPredicate::V1(_) | ResolvedPredicate::V2(_) => None,
+            ResolvedPredicate::V3(v) => v.statement.ext_layer.as_deref(),
+        }
+    }
+
+    /// The signed composable layer references (v3 only; empty for v1/v2).
+    pub fn layers(&self) -> &'a [LayerRef] {
+        match self {
+            ResolvedPredicate::V1(_) | ResolvedPredicate::V2(_) => &[],
+            ResolvedPredicate::V3(v) => &v.statement.layers,
         }
     }
 }
@@ -964,6 +1210,70 @@ impl VciPredicate {
             expires_at: self.core.expires_at.clone(),
             hdr: hex32(hdr),
             issued_at: self.core.issued_at.clone(),
+            platform_specific: self.platform_specific.clone(),
+            result: self.core.result.clone(),
+            tables: hex32(tables_id),
+            tainted: self.core.tainted.clone(),
+            test_id: self.core.test_id.clone(),
+            tree: self.core.tree.clone(),
+            tree_dirty: self.core.tree_dirty,
+            waived,
+        })
+    }
+
+    /// The v3 predicate (composable orthogonal input layers) of the same facts.
+    pub fn to_v3(
+        &self,
+        hdr: &ObjectId,
+        tables_id: &ObjectId,
+        tables: &Tables,
+        ext_layer: Option<&ObjectId>,
+        layers: &[(ObjectId, String)],
+        entries_root: &str,
+    ) -> Result<VciPredicateV3, PredicateError> {
+        let mut waived: Vec<u16> = Vec::with_capacity(self.waived.len());
+        for w in &self.waived {
+            let i = tables
+                .waivers
+                .binary_search(w)
+                .map_err(|_| PredicateError::Waiver(w.clone()))?;
+            waived.push(u16::try_from(i).map_err(|_| PredicateError::WaivedId {
+                id: u16::MAX,
+                len: tables.waivers.len(),
+            })?);
+        }
+        waived.sort_unstable();
+        waived.dedup();
+        if layers.len() > MAX_LAYERS {
+            return Err(PredicateError::TooManyLayers {
+                count: layers.len(),
+                max: MAX_LAYERS,
+            });
+        }
+        let mut layer_refs: Vec<LayerRef> = Vec::with_capacity(layers.len());
+        for (i, (shape_id, root)) in layers.iter().enumerate() {
+            let shape = hex32(shape_id);
+            hex_field("layers.root", root)?;
+            if i > 0 && layer_refs[i - 1].shape >= shape {
+                return Err(PredicateError::LayersUnsorted);
+            }
+            layer_refs.push(LayerRef {
+                root: root.clone(),
+                shape,
+            });
+        }
+        Ok(VciPredicateV3 {
+            arch_specific: self.arch_specific.clone(),
+            argv: self.core.argv.clone(),
+            cfg_predicates: self.cfg_predicates.clone(),
+            commit: self.core.commit.clone(),
+            declared_inputs: self.declared_inputs.clone(),
+            entries_root: entries_root.to_owned(),
+            expires_at: self.core.expires_at.clone(),
+            ext_layer: ext_layer.map(hex32),
+            hdr: hex32(hdr),
+            issued_at: self.core.issued_at.clone(),
+            layers: layer_refs,
             platform_specific: self.platform_specific.clone(),
             result: self.core.result.clone(),
             tables: hex32(tables_id),
