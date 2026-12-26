@@ -38,7 +38,7 @@ pub(crate) struct DiscoveredRepo {
     pub git_dir: Utf8PathBuf,
     pub linked_common: Option<Utf8PathBuf>,
     pub bare: bool,
-    pub gix_repo: gix::Repository,
+    pub gix_repo: Option<gix::Repository>,
     pub has_full_config: bool,
 }
 
@@ -233,6 +233,8 @@ struct IsolatedCacheEntry {
     cache_id: u64,
     root: std::path::PathBuf,
     git_dir: std::path::PathBuf,
+    common_dir: std::path::PathBuf,
+    bare: bool,
     pack_dir: std::path::PathBuf,
     pack_stamp: Option<FileStamp>,
     config_path: std::path::PathBuf,
@@ -240,6 +242,309 @@ struct IsolatedCacheEntry {
     odb: Option<gix::OdbHandleArc>,
     odb_dirty: bool,
     config_repo: Option<CachedConfigRepo>,
+}
+
+struct SharedRepoEntry {
+    cache_id: u64,
+    root: std::path::PathBuf,
+    git_dir: std::path::PathBuf,
+    common_dir: std::path::PathBuf,
+    bare: bool,
+    pack_dir: std::path::PathBuf,
+    pack_stamp: Option<FileStamp>,
+    odb_dirty: bool,
+}
+
+struct ParsedPackedRefs {
+    has_replace: bool,
+    refs: HashMap<String, gix::ObjectId>,
+}
+
+struct PackedRefsCacheEntry {
+    common_dir: std::path::PathBuf,
+    stamp: Option<FileStamp>,
+    parsed: std::sync::Arc<ParsedPackedRefs>,
+}
+
+const ODB_OBJ_CACHE_MAX_REPOS: usize = 16;
+const ODB_OBJ_CACHE_MAX_COMMITS: usize = 128;
+const ODB_OBJ_CACHE_MAX_TREES: usize = 64;
+const ODB_OBJ_CACHE_MAX_TREE_BYTES: usize = 64 * 1024;
+
+struct OdbObjCacheEntry {
+    common_dir: std::path::PathBuf,
+    commits: HashMap<gix::ObjectId, gix::ObjectId>,
+    trees: HashMap<gix::ObjectId, std::sync::Arc<Vec<OwnedEntry>>>,
+}
+
+static LIVE_SHARED_REPOS: std::sync::Mutex<Vec<SharedRepoEntry>> =
+    std::sync::Mutex::new(Vec::new());
+static PACKED_REFS_CACHE: std::sync::Mutex<Vec<PackedRefsCacheEntry>> =
+    std::sync::Mutex::new(Vec::new());
+static ODB_OBJ_CACHE: std::sync::Mutex<Vec<OdbObjCacheEntry>> = std::sync::Mutex::new(Vec::new());
+
+fn read_packed_refs_cached(common_dir: &Path) -> Option<std::sync::Arc<ParsedPackedRefs>> {
+    let packed_path = common_dir.join("packed-refs");
+    let stamp = file_stamp(&packed_path);
+    {
+        let cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache
+            .iter()
+            .rev()
+            .find(|e| e.common_dir == common_dir && e.stamp == stamp)
+        {
+            return Some(std::sync::Arc::clone(&entry.parsed));
+        }
+    }
+    let parsed = match stamp {
+        None => std::sync::Arc::new(ParsedPackedRefs {
+            has_replace: false,
+            refs: HashMap::new(),
+        }),
+        Some(_) => {
+            let bytes = match std::fs::read(&packed_path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(std::sync::Arc::new(ParsedPackedRefs {
+                        has_replace: false,
+                        refs: HashMap::new(),
+                    }));
+                }
+                Err(_) => return None,
+            };
+            let text = std::str::from_utf8(&bytes).ok()?;
+            let mut has_replace = false;
+            let mut refs = HashMap::new();
+            for line in text.lines() {
+                if line.starts_with('#') || line.starts_with('^') || line.is_empty() {
+                    continue;
+                }
+                if let Some((oid, refname)) = line.split_once(' ') {
+                    if refname.starts_with("refs/replace/") {
+                        has_replace = true;
+                    }
+                    if oid.len() == 40
+                        && let Ok(id) = gix::ObjectId::from_hex(oid.as_bytes())
+                    {
+                        refs.insert(refname.to_owned(), id);
+                    }
+                }
+            }
+            std::sync::Arc::new(ParsedPackedRefs { has_replace, refs })
+        }
+    };
+    let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|e| e.common_dir == common_dir) {
+        cache.remove(pos);
+    } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+        cache.remove(0);
+    }
+    cache.push(PackedRefsCacheEntry {
+        common_dir: common_dir.to_path_buf(),
+        stamp,
+        parsed: std::sync::Arc::clone(&parsed),
+    });
+    Some(parsed)
+}
+
+fn odb_cache_get_commit_tree(common_dir: &Path, commit_id: gix::ObjectId) -> Option<gix::ObjectId> {
+    let cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .iter()
+        .rev()
+        .find(|e| e.common_dir == common_dir)
+        .and_then(|e| e.commits.get(&commit_id).copied())
+}
+
+fn odb_cache_put_commit_tree(common_dir: &Path, commit_id: gix::ObjectId, tree_id: gix::ObjectId) {
+    let mut cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.iter_mut().rev().find(|e| e.common_dir == common_dir) {
+        if entry.commits.len() >= ODB_OBJ_CACHE_MAX_COMMITS {
+            entry.commits.clear();
+        }
+        entry.commits.insert(commit_id, tree_id);
+        return;
+    }
+    if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+        cache.remove(0);
+    }
+    let mut commits = HashMap::new();
+    commits.insert(commit_id, tree_id);
+    cache.push(OdbObjCacheEntry {
+        common_dir: common_dir.to_path_buf(),
+        commits,
+        trees: HashMap::new(),
+    });
+}
+
+fn odb_cache_get_tree(
+    common_dir: &Path,
+    tree_id: gix::ObjectId,
+) -> Option<std::sync::Arc<Vec<OwnedEntry>>> {
+    let cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .iter()
+        .rev()
+        .find(|e| e.common_dir == common_dir)
+        .and_then(|e| e.trees.get(&tree_id).cloned())
+}
+
+fn odb_cache_put_tree(
+    common_dir: &Path,
+    tree_id: gix::ObjectId,
+    entries: std::sync::Arc<Vec<OwnedEntry>>,
+) {
+    let mut cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.iter_mut().rev().find(|e| e.common_dir == common_dir) {
+        if entry.trees.len() >= ODB_OBJ_CACHE_MAX_TREES {
+            entry.trees.clear();
+        }
+        entry.trees.insert(tree_id, entries);
+        return;
+    }
+    if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+        cache.remove(0);
+    }
+    let mut trees = HashMap::new();
+    trees.insert(tree_id, entries);
+    cache.push(OdbObjCacheEntry {
+        common_dir: common_dir.to_path_buf(),
+        commits: HashMap::new(),
+        trees,
+    });
+}
+
+struct CachedPackSlot {
+    idx: gix::odb::pack::index::File,
+    pack_path: std::path::PathBuf,
+    pack: std::sync::OnceLock<Option<gix::odb::pack::data::File<gix::odb::pack::MMap>>>,
+}
+
+impl CachedPackSlot {
+    fn pack(&self) -> Option<&gix::odb::pack::data::File<gix::odb::pack::MMap>> {
+        self.pack
+            .get_or_init(|| {
+                gix::odb::pack::data::File::at(&self.pack_path, gix::hash::Kind::Sha1).ok()
+            })
+            .as_ref()
+    }
+}
+
+struct CachedPacks {
+    packs: Vec<CachedPackSlot>,
+}
+
+struct PackCacheEntry {
+    objects_dir: std::path::PathBuf,
+    pack_dir_stamp: Option<FileStamp>,
+    packs: std::sync::Arc<CachedPacks>,
+}
+
+static PACK_CACHE: std::sync::Mutex<Vec<PackCacheEntry>> = std::sync::Mutex::new(Vec::new());
+
+fn open_cached_packs(objects_dir: &Path) -> Option<std::sync::Arc<CachedPacks>> {
+    const MAX_PACKS: usize = 32;
+    let pack_dir = objects_dir.join("pack");
+    let stamp = file_stamp(&pack_dir);
+    {
+        let cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache
+            .iter()
+            .rev()
+            .find(|e| e.objects_dir == objects_dir && e.pack_dir_stamp == stamp)
+        {
+            return Some(std::sync::Arc::clone(&entry.packs));
+        }
+    }
+    let entries = std::fs::read_dir(&pack_dir).ok()?;
+    let mut packs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("idx") {
+            continue;
+        }
+        let pack_path = path.with_extension("pack");
+        if !pack_path.is_file() {
+            continue;
+        }
+        let Ok(idx) = gix::odb::pack::index::File::at(&path, gix::hash::Kind::Sha1) else {
+            continue;
+        };
+        packs.push(CachedPackSlot {
+            idx,
+            pack_path,
+            pack: std::sync::OnceLock::new(),
+        });
+        if packs.len() >= MAX_PACKS {
+            break;
+        }
+    }
+    if packs.is_empty() {
+        return None;
+    }
+    packs.sort_unstable_by_key(|a| std::cmp::Reverse(a.idx.num_objects()));
+    let arc = std::sync::Arc::new(CachedPacks { packs });
+    let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|e| e.objects_dir == objects_dir) {
+        cache.remove(pos);
+    } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+        cache.remove(0);
+    }
+    cache.push(PackCacheEntry {
+        objects_dir: objects_dir.to_path_buf(),
+        pack_dir_stamp: stamp,
+        packs: std::sync::Arc::clone(&arc),
+    });
+    Some(arc)
+}
+
+fn clear_odb_and_packed_caches_for_common_dir(common_dir: &Path) {
+    {
+        let mut cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|e| e.common_dir != common_dir);
+    }
+    {
+        let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|e| e.common_dir != common_dir);
+    }
+    {
+        let objects_dir = common_dir.join("objects");
+        let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|e| e.objects_dir != objects_dir);
+    }
+}
+
+fn clear_odb_cache_for_root(target: &Path) {
+    let mut common_dirs: Vec<std::path::PathBuf> = Vec::new();
+    {
+        let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+        for e in shared.iter().filter(|e| e.root == target) {
+            if !common_dirs.contains(&e.common_dir) {
+                common_dirs.push(e.common_dir.clone());
+            }
+        }
+    }
+    ISOLATED_REPO_CACHE.with(|cell| {
+        for e in cell.borrow().iter().filter(|e| e.root == target) {
+            if !common_dirs.contains(&e.common_dir) {
+                common_dirs.push(e.common_dir.clone());
+            }
+        }
+    });
+    if !common_dirs.is_empty() {
+        {
+            let mut cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|e| !common_dirs.contains(&e.common_dir));
+        }
+        {
+            let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|e| {
+                !common_dirs
+                    .iter()
+                    .any(|cd| cd.join("objects") == e.objects_dir)
+            });
+        }
+    }
 }
 
 struct RecentSerializedPack {
@@ -369,6 +674,7 @@ fn with_matching_recent_pack<R>(
 /// `gix_read` call picks up newly written packs or repository mutations.
 pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
     let target = root.as_std_path();
+    clear_odb_cache_for_root(target);
     REPO_SCOPE.with(|cell| {
         let mut scopes = cell.borrow_mut();
         if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
@@ -387,6 +693,10 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
             entry.pack_stamp = None;
         }
     });
+    {
+        let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+        shared.retain(|e| e.root != target);
+    }
     let _ = take_odb_dirty_probe(target);
 }
 
@@ -426,6 +736,13 @@ pub(crate) fn notify_pack_added(root: &Utf8Path, sample_oid: Option<gix::ObjectI
             }
         }
     });
+    {
+        let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in shared.iter_mut().filter(|e| e.root == target) {
+            entry.pack_stamp = file_stamp(&entry.pack_dir);
+            entry.odb_dirty = true;
+        }
+    }
     if needs_refresh && let Some(oid) = sample_oid {
         ODB_DIRTY_PROBE.with(|cell| {
             let mut probes = cell.borrow_mut();
@@ -631,30 +948,33 @@ pub(crate) fn open_isolated_local_odb(root: &Path) -> Option<gix::OdbHandle> {
 }
 
 /// Insert an already-opened `gix::Repository` into the current thread's cache
-/// for `cache_id` (populated by `Repo::discover`). When `has_full_config` is
-/// true, the same handle also seeds `config_repo` so `open_with_config` needs
-/// zero additional `.git/config` opens.
+/// and the process-wide live repo cache for `cache_id` (populated by
+/// `Repo::discover`). When `has_full_config` is true, the same handle also
+/// seeds `config_repo` so `open_with_config` needs zero additional `.git/config`
+/// opens.
 pub(crate) fn cache_isolated_repo(
     cache_id: u64,
     root: &Utf8Path,
-    repo: gix::Repository,
+    git_dir: &Utf8Path,
+    common_dir: &Utf8Path,
+    bare: bool,
+    repo: Option<gix::Repository>,
     has_full_config: bool,
 ) {
-    let common_dir = repo.common_dir().to_path_buf();
-    let git_dir =
-        std::fs::canonicalize(repo.git_dir()).unwrap_or_else(|_| repo.git_dir().to_path_buf());
-    let pack_dir = common_dir.join("objects").join("pack");
+    let git_dir_buf = git_dir.as_std_path().to_path_buf();
+    let common_dir_buf = common_dir.as_std_path().to_path_buf();
+    let pack_dir = common_dir_buf.join("objects").join("pack");
     let pack_stamp = file_stamp(&pack_dir);
-    let config_path = common_dir.join("config");
-    let config_repo = if has_full_config {
-        Some(build_cached_config_repo(repo.clone(), config_env_key()))
+    let config_path = common_dir_buf.join("config");
+    let config_repo = if has_full_config && let Some(r) = repo.as_ref() {
+        Some(build_cached_config_repo(r.clone(), config_env_key()))
     } else {
         None
     };
     let root_buf = root.as_std_path().to_path_buf();
-    ISOLATED_REPO_CACHE.with(|cell| {
+    let inherited_odb_dirty = ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        let inherited_odb_dirty = cache
+        let inherited = cache
             .iter()
             .rev()
             .find(|e| e.root == root_buf)
@@ -666,36 +986,74 @@ pub(crate) fn cache_isolated_repo(
         }
         cache.push(IsolatedCacheEntry {
             cache_id,
-            root: root_buf,
-            git_dir,
-            pack_dir,
+            root: root_buf.clone(),
+            git_dir: git_dir_buf.clone(),
+            common_dir: common_dir_buf.clone(),
+            bare,
+            pack_dir: pack_dir.clone(),
             pack_stamp,
             config_path,
-            repo: Some(repo),
+            repo,
             odb: None,
-            odb_dirty: inherited_odb_dirty,
+            odb_dirty: inherited,
             config_repo,
         });
+        inherited
+    });
+    let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = shared.iter().position(|e| e.cache_id == cache_id) {
+        shared.remove(pos);
+    } else if shared.len() >= 32 {
+        shared.remove(0);
+    }
+    shared.push(SharedRepoEntry {
+        cache_id,
+        root: root_buf,
+        git_dir: git_dir_buf,
+        common_dir: common_dir_buf,
+        bare,
+        pack_dir,
+        pack_stamp,
+        odb_dirty: inherited_odb_dirty,
     });
 }
 
-/// Evict `cache_id` from the current thread's cache (called when the last
-/// clone of a `Repo` is dropped). Returns `true` when no other cached `Repo`
-/// handle or active `REPO_SCOPE` for `root` remains on this thread, signaling
-/// that thread-local SQLite caches for `root` should be closed.
+/// Evict `cache_id` from the current thread's cache and the process-wide live
+/// cache (called when the last clone of a `Repo` is dropped). Returns `true`
+/// when no other cached `Repo` handle or active `REPO_SCOPE` for `root` remains
+/// on this thread, signaling that thread-local SQLite caches for `root` should
+/// be closed.
 pub(crate) fn evict_isolated_repo(cache_id: u64, root: &Utf8Path) -> bool {
     let target = root.as_std_path();
+    let mut evicted_common_dir: Option<std::path::PathBuf> = None;
+    let remaining_in_shared = {
+        let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = shared.iter().position(|e| e.cache_id == cache_id) {
+            evicted_common_dir = Some(shared.remove(pos).common_dir);
+        }
+        shared.iter().any(|e| e.root == target)
+    };
     let remaining_in_cache = ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(pos) = cache.iter().position(|e| e.cache_id == cache_id) {
-            cache.remove(pos);
+            let removed = cache.remove(pos);
+            if evicted_common_dir.is_none() {
+                evicted_common_dir = Some(removed.common_dir);
+            }
         }
         cache.iter().any(|e| e.root == target)
     });
+    let active_scope = REPO_SCOPE.with(|cell| cell.borrow().iter().any(|e| e.root == target));
+    if !remaining_in_shared
+        && !remaining_in_cache
+        && !active_scope
+        && let Some(cd) = evicted_common_dir.as_deref()
+    {
+        clear_odb_and_packed_caches_for_common_dir(cd);
+    }
     if remaining_in_cache {
         return false;
     }
-    let active_scope = REPO_SCOPE.with(|cell| cell.borrow().iter().any(|e| e.root == target));
     if !active_scope {
         let _ = take_odb_dirty_probe(target);
         true
@@ -705,7 +1063,8 @@ pub(crate) fn evict_isolated_repo(cache_id: u64, root: &Utf8Path) -> bool {
 }
 
 /// Return a thread-local `gix::Repository` for `(cache_id, root)`, reusing the
-/// thread's cached `gix::Repository` when available.
+/// thread's cached `gix::Repository` or the process-wide live
+/// `ThreadSafeRepository` when available.
 pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Repository> {
     if has_scrubbed_git_env() {
         return None;
@@ -734,9 +1093,11 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
         return Some(repo);
     }
     let opened = open_isolated(root)?;
-    let common_dir = opened.common_dir();
+    let common_dir = std::fs::canonicalize(opened.common_dir())
+        .unwrap_or_else(|_| opened.common_dir().to_path_buf());
     let git_dir =
         std::fs::canonicalize(opened.git_dir()).unwrap_or_else(|_| opened.git_dir().to_path_buf());
+    let bare = opened.is_bare();
     let pack_dir = common_dir.join("objects").join("pack");
     let pack_stamp = file_stamp(&pack_dir);
     let config_path = common_dir.join("config");
@@ -744,6 +1105,8 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
         let mut cache = cell.borrow_mut();
         if let Some(entry) = cache.iter_mut().find(|e| e.cache_id == cache_id) {
             entry.git_dir = git_dir;
+            entry.common_dir = common_dir;
+            entry.bare = bare;
             entry.pack_dir = pack_dir;
             entry.pack_stamp = pack_stamp;
             entry.config_path = config_path;
@@ -758,6 +1121,8 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
                 cache_id,
                 root: root.to_path_buf(),
                 git_dir,
+                common_dir,
+                bare,
                 pack_dir,
                 pack_stamp,
                 config_path,
@@ -975,6 +1340,18 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
             }
         });
     }
+    let shared_meta = {
+        let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+        shared.iter().rev().find(|e| e.root == root).map(|e| {
+            (
+                e.cache_id,
+                e.git_dir.clone(),
+                e.common_dir.clone(),
+                e.bare,
+                e.pack_dir.clone(),
+            )
+        })
+    };
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(entry) = cache.iter_mut().rev().find(|e| e.root == root) {
@@ -984,6 +1361,26 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
             entry.repo = Some(repo.clone());
             entry.odb = None;
             entry.odb_dirty = false;
+        } else if let Some((cache_id, git_dir, common_dir, bare, pack_dir)) = shared_meta {
+            if cache.len() >= THREAD_REPO_CACHE_MAX {
+                cache.remove(0);
+            }
+            let pack_stamp = file_stamp(&pack_dir);
+            let config_path = common_dir.join("config");
+            cache.push(IsolatedCacheEntry {
+                cache_id,
+                root: root.to_path_buf(),
+                git_dir,
+                common_dir,
+                bare,
+                pack_dir,
+                pack_stamp,
+                config_path,
+                repo: Some(repo.clone()),
+                odb: None,
+                odb_dirty: false,
+                config_repo: None,
+            });
         }
     });
     Some(repo)
@@ -1231,23 +1628,93 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                 .config_repo
                 .as_ref()
                 .is_some_and(|c| cached_config_valid(&entry.config_path, c, &env_key));
-        Some((repo.clone(), has_full_config))
+        Some((
+            repo.clone(),
+            has_full_config,
+            entry.root.clone(),
+            entry.git_dir.clone(),
+            entry.common_dir.clone(),
+            entry.bare,
+        ))
     });
-    if let Some((repo, has_full_config)) = cached_root {
-        let bare = repo.is_bare();
-        let git_dir_path = std::fs::canonicalize(repo.git_dir()).ok()?;
-        if !bare && canon_dir.starts_with(&git_dir_path) {
+    if let Some((repo, has_full_config, root_p, git_dir_p, common_dir_p, bare)) = cached_root {
+        if !bare && canon_dir.starts_with(&git_dir_p) {
             return None;
         }
-        let git_dir = Utf8PathBuf::from_path_buf(git_dir_path).ok()?;
-        let common_dir =
-            Utf8PathBuf::from_path_buf(std::fs::canonicalize(repo.common_dir()).ok()?).ok()?;
-        let root = if bare {
-            git_dir.clone()
-        } else {
-            let wt = repo.workdir()?;
-            Utf8PathBuf::from_path_buf(std::fs::canonicalize(wt).ok()?).ok()?
-        };
+        let root = Utf8PathBuf::from_path_buf(root_p).ok()?;
+        let git_dir = Utf8PathBuf::from_path_buf(git_dir_p).ok()?;
+        let common_dir = Utf8PathBuf::from_path_buf(common_dir_p).ok()?;
+        let linked_common = (git_dir != common_dir).then_some(common_dir);
+        return Some(DiscoveredRepo {
+            root,
+            git_dir,
+            linked_common,
+            bare,
+            gix_repo: Some(repo),
+            has_full_config,
+        });
+    }
+
+    // Cross-thread fast path: reuse a live repository layout already
+    // discovered on another thread (for either the exact root or a nested
+    // subdirectory with no intermediate `.git` marker).
+    let no_nested_git = |base: &Path, sub: &Path| -> bool {
+        if sub == base {
+            return true;
+        }
+        let mut cur = sub;
+        while cur != base {
+            if cur.join(".git").exists() {
+                return false;
+            }
+            let Some(parent) = cur.parent() else {
+                return false;
+            };
+            cur = parent;
+        }
+        true
+    };
+    let thread_hit = ISOLATED_REPO_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        let entry = cache.iter().rev().find(|e| {
+            e.root == canon_dir
+                || (!e.bare
+                    && canon_dir.starts_with(&e.root)
+                    && !canon_dir.starts_with(&e.git_dir)
+                    && no_nested_git(&e.root, &canon_dir))
+        })?;
+        if !entry.git_dir.exists() || file_stamp(&entry.pack_dir) != entry.pack_stamp {
+            return None;
+        }
+        if allow_full_config
+            && let Some(cached_cfg) = entry.config_repo.as_ref()
+            && cached_config_valid(&entry.config_path, cached_cfg, &env_key)
+        {
+            return Some((
+                Some(cached_cfg.repo.clone()),
+                true,
+                entry.root.clone(),
+                entry.git_dir.clone(),
+                entry.common_dir.clone(),
+                entry.bare,
+            ));
+        }
+        Some((
+            entry.repo.clone(),
+            false,
+            entry.root.clone(),
+            entry.git_dir.clone(),
+            entry.common_dir.clone(),
+            entry.bare,
+        ))
+    });
+    if let Some((repo, has_full_config, root_p, git_dir_p, common_dir_p, bare)) = thread_hit {
+        if !bare && canon_dir.starts_with(&git_dir_p) {
+            return None;
+        }
+        let root = Utf8PathBuf::from_path_buf(root_p).ok()?;
+        let git_dir = Utf8PathBuf::from_path_buf(git_dir_p).ok()?;
+        let common_dir = Utf8PathBuf::from_path_buf(common_dir_p).ok()?;
         let linked_common = (git_dir != common_dir).then_some(common_dir);
         return Some(DiscoveredRepo {
             root,
@@ -1257,6 +1724,166 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             gix_repo: repo,
             has_full_config,
         });
+    }
+    let shared_hit = {
+        let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = shared.iter().rposition(|e| {
+            e.root == canon_dir
+                || (!e.bare
+                    && canon_dir.starts_with(&e.root)
+                    && !canon_dir.starts_with(&e.git_dir)
+                    && no_nested_git(&e.root, &canon_dir))
+        });
+        if let Some(pos) = pos {
+            let entry = &shared[pos];
+            if !entry.git_dir.exists() || file_stamp(&entry.pack_dir) != entry.pack_stamp {
+                shared.remove(pos);
+                None
+            } else {
+                Some((
+                    entry.root.clone(),
+                    entry.git_dir.clone(),
+                    entry.common_dir.clone(),
+                    entry.bare,
+                ))
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((root_p, git_dir_p, common_dir_p, bare)) = shared_hit {
+        if !bare && canon_dir.starts_with(&git_dir_p) {
+            return None;
+        }
+        // Defer `gix::open_opts` on worker threads: direct ref/ODB/packed-refs
+        // caches serve `head_commit`, `head_tree`, `current_branch`, `tree_of`,
+        // and `repo_id` without opening a per-thread `gix::Repository` (each
+        // `gix::open_opts` unconditionally reads `HEAD`, `commondir`, `.git/config`,
+        // and `packed-refs`).
+        let root = Utf8PathBuf::from_path_buf(root_p).ok()?;
+        let git_dir = Utf8PathBuf::from_path_buf(git_dir_p).ok()?;
+        let common_dir = Utf8PathBuf::from_path_buf(common_dir_p).ok()?;
+        let linked_common = (git_dir != common_dir).then_some(common_dir);
+        return Some(DiscoveredRepo {
+            root,
+            git_dir,
+            linked_common,
+            bare,
+            gix_repo: None,
+            has_full_config: false,
+        });
+    }
+
+    // Direct worktree ancestor fast path: walk up from `canon_dir` looking for
+    // a plain `.git` directory (not a linked-worktree `.git` file or symlink)
+    // without `commondir`. When found, open it directly via `gix::open_opts`
+    // without paying `gix::discover::upwards`'s redundant pre-scan of
+    // `.git/commondir`, `.git/HEAD`, `.git/objects`, and `.git/refs`.
+    let mut direct_root: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
+    {
+        let mut cur = canon_dir.as_path();
+        loop {
+            let dot_git = cur.join(".git");
+            match std::fs::symlink_metadata(&dot_git) {
+                Ok(m) if m.is_dir() => {
+                    if !dot_git.join("commondir").exists() {
+                        direct_root = Some((cur.to_path_buf(), dot_git));
+                    }
+                    break;
+                }
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(parent) = cur.parent() else {
+                        break;
+                    };
+                    cur = parent;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    if let Some((wt_root, dot_git)) = direct_root
+        && !canon_dir.starts_with(&dot_git)
+    {
+        // Fast zero-`gix::open_opts` discovery for standard non-bare SHA-1
+        // worktrees: verify HEAD/objects/refs exist and `.git/config` declares
+        // no bare/extensions/objectformat/worktree/reftable overrides. Any
+        // unusual config falls through to `gix::open_opts`.
+        if dot_git.join("HEAD").is_file()
+            && dot_git.join("objects").is_dir()
+            && dot_git.join("refs").is_dir()
+            && let Ok(cfg_bytes) = std::fs::read(dot_git.join("config"))
+            && let Ok(cfg_str) = std::str::from_utf8(&cfg_bytes)
+        {
+            let mut plain = true;
+            for line in cfg_str.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') || l.starts_with(';') || l.starts_with('[') {
+                    continue;
+                }
+                if let Some((k, v)) = l.split_once('=') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_ascii_lowercase();
+                    match key.as_str() {
+                        "bare" if val != "false" => {
+                            plain = false;
+                            break;
+                        }
+                        "objectformat" if val != "sha1" => {
+                            plain = false;
+                            break;
+                        }
+                        "worktree" | "worktreeconfig" | "refstorage" => {
+                            plain = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if plain
+                && let (Ok(git_dir), Ok(root)) = (
+                    Utf8PathBuf::from_path_buf(dot_git.clone()),
+                    Utf8PathBuf::from_path_buf(wt_root.clone()),
+                )
+            {
+                return Some(DiscoveredRepo {
+                    root,
+                    git_dir,
+                    linked_common: None,
+                    bare: false,
+                    gix_repo: None,
+                    has_full_config: false,
+                });
+            }
+        }
+        let opened = if allow_full_config {
+            match gix::open_opts(&wt_root, full_config_open_options()) {
+                Ok(r) => Some((r, true)),
+                Err(_) => gix::open_opts(&wt_root, isolated_open_options())
+                    .ok()
+                    .map(|r| (r, false)),
+            }
+        } else {
+            gix::open_opts(&wt_root, isolated_open_options())
+                .ok()
+                .map(|r| (r, false))
+        };
+        if let Some((repo, has_full_config)) = opened
+            && !repo.is_bare()
+            && repo.object_hash() == gix::hash::Kind::Sha1
+        {
+            let git_dir = Utf8PathBuf::from_path_buf(dot_git).ok()?;
+            let root = Utf8PathBuf::from_path_buf(wt_root).ok()?;
+            return Some(DiscoveredRepo {
+                root,
+                git_dir,
+                linked_common: None,
+                bare: false,
+                gix_repo: Some(repo),
+                has_full_config,
+            });
+        }
     }
 
     let (git_path, _trust) = gix::discover::upwards(&canon_dir).ok()?;
@@ -1321,7 +1948,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         git_dir,
         linked_common,
         bare,
-        gix_repo: repo,
+        gix_repo: Some(repo),
         has_full_config,
     })
 }
@@ -1367,6 +1994,171 @@ pub(crate) fn has_commit_object(root: &Utf8Path, oid_hex: &str) -> Option<bool> 
 /// Returns `Some(Some(val))` if present, `Some(None)` if definitely unset, or
 /// `None` if `gix` could not read the config safely (caller falls back to
 /// `git config`).
+fn config_bytes_need_full_gix(bytes: &[u8]) -> bool {
+    // Reject `[include]` / `[includeIf ...]` and `worktreeConfig` so the full
+    // `gix` config loader handles conditional includes and worktree overrides.
+    for line in bytes.split(|&b| b == b'\n') {
+        let trimmed = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map_or(&[][..], |i| &line[i..]);
+        if trimmed.is_empty() || trimmed[0] == b'#' || trimmed[0] == b';' {
+            continue;
+        }
+        if trimmed[0] == b'[' {
+            let lower: Vec<u8> = trimmed
+                .iter()
+                .take(12)
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            if lower.starts_with(b"[include]")
+                || lower.starts_with(b"[include ")
+                || lower.starts_with(b"[include\t")
+                || lower.starts_with(b"[includeif ")
+                || lower.starts_with(b"[includeif\t")
+                || lower.starts_with(b"[includeif\"")
+            {
+                return true;
+            }
+        } else {
+            let lower: Vec<u8> = trimmed
+                .iter()
+                .take(24)
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            if lower.starts_with(b"worktreeconfig")
+                || lower.starts_with(b"objectformat")
+                || lower.starts_with(b"refstorage")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn env_is_truthy(name: &str) -> bool {
+    let Some(val) = std::env::var_os(name) else {
+        return false;
+    };
+    let s = val.to_string_lossy();
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn resolve_common_dir_fast(root: &Path) -> Option<std::path::PathBuf> {
+    let from_tls = ISOLATED_REPO_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .rev()
+            .find(|e| e.root == root)
+            .map(|e| e.common_dir.clone())
+    });
+    if from_tls.is_some() {
+        return from_tls;
+    }
+    if let Ok(shared) = LIVE_SHARED_REPOS.lock()
+        && let Some(e) = shared.iter().rev().find(|e| e.root == root)
+    {
+        return Some(e.common_dir.clone());
+    }
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() && !dot_git.join("commondir").exists() {
+        return Some(dot_git);
+    }
+    None
+}
+
+/// Fast path for reading git config without opening a full `gix::Repository`
+/// (avoids `HEAD`, `commondir`, and `packed-refs` I/O). Falls back to
+/// `open_with_config` whenever config env overrides, includes, or
+/// `extensions.worktreeConfig` are present.
+fn load_config_fast(root: &Path) -> Option<gix::config::File> {
+    if has_scrubbed_git_env()
+        || std::env::var_os("GIT_CONFIG").is_some()
+        || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+        || std::env::var_os("GIT_CONFIG_COUNT").is_some()
+    {
+        return None;
+    }
+    let common_dir = resolve_common_dir_fast(root)?;
+    let local_path = common_dir.join("config");
+    let local_bytes = std::fs::read(&local_path).ok()?;
+    if config_bytes_need_full_gix(&local_bytes) {
+        return None;
+    }
+
+    let mut files: Vec<Vec<u8>> = Vec::with_capacity(4);
+    if !env_is_truthy("GIT_CONFIG_NOSYSTEM") {
+        let sys_path = std::env::var_os("GIT_CONFIG_SYSTEM")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/etc/gitconfig"));
+        if let Ok(bytes) = std::fs::read(&sys_path)
+            && !bytes.is_empty()
+        {
+            if config_bytes_need_full_gix(&bytes) {
+                return None;
+            }
+            files.push(bytes);
+        }
+    }
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        if !global.is_empty()
+            && let Ok(bytes) = std::fs::read(global)
+            && !bytes.is_empty()
+        {
+            if config_bytes_need_full_gix(&bytes) {
+                return None;
+            }
+            files.push(bytes);
+        }
+    } else {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            if let Ok(bytes) = std::fs::read(std::path::PathBuf::from(xdg).join("git/config"))
+                && !bytes.is_empty()
+            {
+                if config_bytes_need_full_gix(&bytes) {
+                    return None;
+                }
+                files.push(bytes);
+            }
+        } else if let Some(home) = std::env::var_os("HOME")
+            && let Ok(bytes) =
+                std::fs::read(std::path::PathBuf::from(home).join(".config/git/config"))
+            && !bytes.is_empty()
+        {
+            if config_bytes_need_full_gix(&bytes) {
+                return None;
+            }
+            files.push(bytes);
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && let Ok(bytes) = std::fs::read(std::path::PathBuf::from(home).join(".gitconfig"))
+            && !bytes.is_empty()
+        {
+            if config_bytes_need_full_gix(&bytes) {
+                return None;
+            }
+            files.push(bytes);
+        }
+    }
+    files.push(local_bytes);
+
+    let mut merged = gix::config::File::new(gix::config::file::Metadata::api());
+    for bytes in &files {
+        let parsed = gix::config::File::from_bytes_no_includes(
+            bytes,
+            gix::config::file::Metadata::api(),
+            gix::config::file::init::Options::default(),
+        )
+        .ok()?;
+        merged.append(parsed).ok()?;
+    }
+    Some(merged)
+}
+
 pub(crate) fn config_get(root: &Utf8Path, key: &str) -> Option<Option<String>> {
     // Reject malformed keys so `git config` surfaces its exact error.
     let (section, rest) = key.split_once('.')?;
@@ -1384,6 +2176,12 @@ pub(crate) fn config_get(root: &Utf8Path, key: &str) -> Option<Option<String>> {
     {
         return None;
     }
+    if let Some(cfg) = load_config_fast(root.as_std_path()) {
+        return match cfg.string(key) {
+            Some(v) => Some(Some(String::from_utf8_lossy(v.as_ref()).trim().to_owned())),
+            None => Some(None),
+        };
+    }
     let repo = open_with_config(root.as_std_path())?;
     let snap = repo.config_snapshot();
     match snap.string(key) {
@@ -1394,33 +2192,38 @@ pub(crate) fn config_get(root: &Utf8Path, key: &str) -> Option<Option<String>> {
 
 /// Equivalent of `git config -z --get-regexp '^remote\..*\.(url|meta|metaside)$'`.
 pub(crate) fn remotes_config(root: &Utf8Path) -> Option<Vec<(String, String, bool, bool)>> {
+    let extract = |plumbing: &gix::config::File| -> Vec<(String, String, bool, bool)> {
+        let mut map: BTreeMap<String, (String, bool, bool)> = BTreeMap::new();
+        let Some(sections) = plumbing.sections_by_name("remote") else {
+            return Vec::new();
+        };
+        let is_truthy = |v: &str| matches!(v.trim(), "true" | "yes" | "on" | "1" | "");
+        for section in sections {
+            let Some(sub) = section.header().subsection_name() else {
+                continue;
+            };
+            let name = String::from_utf8_lossy(sub.as_ref()).into_owned();
+            if let Some(v) = section.body().values("url").last() {
+                map.entry(name.clone()).or_default().0 =
+                    String::from_utf8_lossy(v.as_ref()).into_owned();
+            }
+            if let Some(v) = section.body().values("meta").last() {
+                let val = String::from_utf8_lossy(v.as_ref());
+                map.entry(name.clone()).or_default().1 = is_truthy(&val);
+            }
+            if let Some(v) = section.body().values("metaside").last() {
+                let val = String::from_utf8_lossy(v.as_ref());
+                map.entry(name.clone()).or_default().2 = is_truthy(&val);
+            }
+        }
+        map.into_iter().map(|(n, (u, m, s))| (n, u, m, s)).collect()
+    };
+    if let Some(cfg) = load_config_fast(root.as_std_path()) {
+        return Some(extract(&cfg));
+    }
     let repo = open_with_config(root.as_std_path())?;
     let snap = repo.config_snapshot();
-    let plumbing = snap.plumbing();
-    let mut map: BTreeMap<String, (String, bool, bool)> = BTreeMap::new();
-    let Some(sections) = plumbing.sections_by_name("remote") else {
-        return Some(Vec::new());
-    };
-    let is_truthy = |v: &str| matches!(v.trim(), "true" | "yes" | "on" | "1" | "");
-    for section in sections {
-        let Some(sub) = section.header().subsection_name() else {
-            continue;
-        };
-        let name = String::from_utf8_lossy(sub.as_ref()).into_owned();
-        if let Some(v) = section.body().values("url").last() {
-            map.entry(name.clone()).or_default().0 =
-                String::from_utf8_lossy(v.as_ref()).into_owned();
-        }
-        if let Some(v) = section.body().values("meta").last() {
-            let val = String::from_utf8_lossy(v.as_ref());
-            map.entry(name.clone()).or_default().1 = is_truthy(&val);
-        }
-        if let Some(v) = section.body().values("metaside").last() {
-            let val = String::from_utf8_lossy(v.as_ref());
-            map.entry(name.clone()).or_default().2 = is_truthy(&val);
-        }
-    }
-    Some(map.into_iter().map(|(n, (u, m, s))| (n, u, m, s)).collect())
+    Some(extract(snap.plumbing()))
 }
 
 /// Whether `extensions.objectformat` is SHA-1 (returns `Some("sha1")` when
@@ -1432,84 +2235,99 @@ pub(crate) fn sha1_object_format(root: &Utf8Path) -> Option<&'static str> {
 
 /// Check if any `url.<base>.insteadOf` rule in config matches `url`.
 pub(crate) fn has_url_instead_of(root: &Utf8Path, url: &str) -> Option<bool> {
-    let repo = open_with_config(root.as_std_path())?;
-    let snap = repo.config_snapshot();
-    let plumbing = snap.plumbing();
-    let Some(sections) = plumbing.sections_by_name("url") else {
-        return Some(false);
-    };
-    for section in sections {
-        for v in section.body().values("insteadof") {
-            let prefix = String::from_utf8_lossy(v.as_ref());
-            if !prefix.is_empty() && url.starts_with(prefix.as_ref()) {
-                return Some(true);
+    let check = |plumbing: &gix::config::File| -> bool {
+        let Some(sections) = plumbing.sections_by_name("url") else {
+            return false;
+        };
+        for section in sections {
+            for v in section.body().values("insteadof") {
+                let prefix = String::from_utf8_lossy(v.as_ref());
+                if !prefix.is_empty() && url.starts_with(prefix.as_ref()) {
+                    return true;
+                }
             }
         }
+        false
+    };
+    if let Some(cfg) = load_config_fast(root.as_std_path()) {
+        return Some(check(&cfg));
     }
-    Some(false)
+    let repo = open_with_config(root.as_std_path())?;
+    let snap = repo.config_snapshot();
+    Some(check(snap.plumbing()))
 }
 
 /// Apply git's longest-prefix `url.<base>.insteadOf` rewrite to `url` if any
 /// matches; returns the rewritten URL (or the original URL unchanged).
 pub(crate) fn rewrite_url_instead_of(root: &Utf8Path, url: &str) -> Option<String> {
-    let repo = open_with_config(root.as_std_path())?;
-    let snap = repo.config_snapshot();
-    let plumbing = snap.plumbing();
-    let Some(sections) = plumbing.sections_by_name("url") else {
-        return Some(url.to_owned());
-    };
-    let mut best: Option<(usize, String)> = None;
-    for section in sections {
-        let Some(sub) = section.header().subsection_name() else {
-            continue;
+    let rewrite = |plumbing: &gix::config::File| -> String {
+        let Some(sections) = plumbing.sections_by_name("url") else {
+            return url.to_owned();
         };
-        let base = String::from_utf8_lossy(sub.as_ref());
-        for v in section.body().values("insteadof") {
-            let prefix = String::from_utf8_lossy(v.as_ref());
-            if !prefix.is_empty() && url.starts_with(prefix.as_ref()) {
-                let len = prefix.len();
-                if best.as_ref().is_none_or(|(b, _)| len > *b) {
-                    best = Some((len, format!("{base}{}", &url[len..])));
+        let mut best: Option<(usize, String)> = None;
+        for section in sections {
+            let Some(sub) = section.header().subsection_name() else {
+                continue;
+            };
+            let base = String::from_utf8_lossy(sub.as_ref());
+            for v in section.body().values("insteadof") {
+                let prefix = String::from_utf8_lossy(v.as_ref());
+                if !prefix.is_empty() && url.starts_with(prefix.as_ref()) {
+                    let len = prefix.len();
+                    if best.as_ref().is_none_or(|(b, _)| len > *b) {
+                        best = Some((len, format!("{base}{}", &url[len..])));
+                    }
                 }
             }
         }
+        best.map_or_else(|| url.to_owned(), |(_, u)| u)
+    };
+    if let Some(cfg) = load_config_fast(root.as_std_path()) {
+        return Some(rewrite(&cfg));
     }
-    Some(best.map_or_else(|| url.to_owned(), |(_, u)| u))
+    let repo = open_with_config(root.as_std_path())?;
+    let snap = repo.config_snapshot();
+    Some(rewrite(snap.plumbing()))
 }
 
 /// Whether `http.*` config specifies custom proxy, CA, SSL verify disable, or
 /// extra headers that our lightweight `h2` client does not implement.
 pub(crate) fn has_custom_http_config(root: &Utf8Path) -> Option<bool> {
-    let repo = open_with_config(root.as_std_path())?;
-    let snap = repo.config_snapshot();
-    let plumbing = snap.plumbing();
-    let Some(sections) = plumbing.sections_by_name("http") else {
-        return Some(false);
-    };
-    for section in sections {
-        for key in ["proxy", "extraheader", "sslcainfo", "sslcapath"] {
-            if section
-                .body()
-                .values(key)
-                .iter()
-                .any(|v| !String::from_utf8_lossy(v.as_ref()).trim().is_empty())
+    let check = |plumbing: &gix::config::File| -> bool {
+        let Some(sections) = plumbing.sections_by_name("http") else {
+            return false;
+        };
+        for section in sections {
+            for key in ["proxy", "extraheader", "sslcainfo", "sslcapath"] {
+                if section
+                    .body()
+                    .values(key)
+                    .iter()
+                    .any(|v| !String::from_utf8_lossy(v.as_ref()).trim().is_empty())
+                {
+                    return true;
+                }
+            }
+            if let Some(v) = section.body().values("sslverify").last()
+                && matches!(
+                    String::from_utf8_lossy(v.as_ref())
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "false" | "no" | "off" | "0"
+                )
             {
-                return Some(true);
+                return true;
             }
         }
-        if let Some(v) = section.body().values("sslverify").last()
-            && matches!(
-                String::from_utf8_lossy(v.as_ref())
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "false" | "no" | "off" | "0"
-            )
-        {
-            return Some(true);
-        }
+        false
+    };
+    if let Some(cfg) = load_config_fast(root.as_std_path()) {
+        return Some(check(&cfg));
     }
-    Some(false)
+    let repo = open_with_config(root.as_std_path())?;
+    let snap = repo.config_snapshot();
+    Some(check(snap.plumbing()))
 }
 
 /// Follow a `gix::Reference` (resolving symbolic refs without peeling tags) to
@@ -2609,13 +3427,30 @@ fn has_shallow_or_grafts(repo: &gix::Repository) -> bool {
 }
 
 fn has_replace_refs(repo: &gix::Repository) -> bool {
-    let Ok(platform) = repo.references() else {
-        return true;
+    let common_dir = repo.common_dir();
+    if common_dir.join("reftable").exists() {
+        let Ok(platform) = repo.references() else {
+            return true;
+        };
+        let Ok(mut iter) = platform.prefixed("refs/replace/") else {
+            return true;
+        };
+        return iter.next().is_some();
+    }
+    let dir_non_empty = |p: std::path::PathBuf| match std::fs::read_dir(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(mut it) => it.next().is_some(),
+        Err(_) => true,
     };
-    let Ok(mut iter) = platform.prefixed("refs/replace/") else {
+    if dir_non_empty(common_dir.join("refs/replace"))
+        || (repo.git_dir() != common_dir && dir_non_empty(repo.git_dir().join("refs/replace")))
+    {
         return true;
-    };
-    iter.next().is_some()
+    }
+    match read_packed_refs_cached(common_dir) {
+        Some(packed) => packed.has_replace,
+        None => true,
+    }
 }
 
 fn is_ancestor_in_repo(
@@ -3005,6 +3840,125 @@ fn collect_missing_diff_objects<O: gix::objs::Find + gix::objs::FindHeader>(
     Some(())
 }
 
+/// Direct loose-first resolution of `HEAD` to its raw target OID without
+/// going through `gix-ref`'s `packed-refs` stat on every call.
+///
+/// Returns `Some(Ok(oid))` on a valid target OID, `Some(Err(()))` on an unborn
+/// branch, or `None` to fall back to `gix-ref` (e.g. reftable or chained symref).
+fn resolve_head_oid_direct(git_dir: &Path, common_dir: &Path) -> Option<Result<gix::ObjectId, ()>> {
+    let head_raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head_trimmed = head_raw.trim_end_matches(['\r', '\n']);
+    if head_trimmed.len() == 40 {
+        let oid = gix::ObjectId::from_hex(head_trimmed.as_bytes()).ok()?;
+        return Some(Ok(oid));
+    }
+    let refname = head_trimmed.strip_prefix("ref:")?.trim();
+    // Reftable repositories always store the sentinel `ref: refs/heads/.invalid`
+    // in `HEAD`; fall back to `gix-ref` when that sentinel is seen.
+    if refname == "refs/heads/.invalid" {
+        return None;
+    }
+    let allowed = if git_dir == common_dir {
+        refname.starts_with("refs/")
+    } else {
+        refname.starts_with("refs/heads/")
+    };
+    if !allowed || refname.contains("..") || refname.contains('\\') {
+        return None;
+    }
+    match std::fs::read_to_string(common_dir.join(refname)) {
+        Ok(s) => {
+            let t = s.trim_end_matches(['\r', '\n']);
+            if t.len() == 40 {
+                let oid = gix::ObjectId::from_hex(t.as_bytes()).ok()?;
+                Some(Ok(oid))
+            } else {
+                None
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let packed = read_packed_refs_cached(common_dir)?;
+            match packed.refs.get(refname) {
+                Some(&oid) => Some(Ok(oid)),
+                None => Some(Err(())),
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// Peel `oid` (following annotated tags if any) to `(commit_id, tree_id)`
+/// using the bounded content-addressed `ODB_OBJ_CACHE` so repeated reads of
+/// the same commit (e.g. `HEAD` / `base` across `resolve`, `head_tree`,
+/// `tree_of`, `show_file`, `show_files`) pay one `try_find` instead of 15+.
+fn peel_to_commit_and_tree_cached(
+    common_dir: &Path,
+    odb: &gix::OdbHandle,
+    mut id: gix::ObjectId,
+    buf: &mut Vec<u8>,
+) -> Option<Option<(gix::ObjectId, gix::ObjectId)>> {
+    if let Some(tree_id) = odb_cache_get_commit_tree(common_dir, id) {
+        return Some(Some((id, tree_id)));
+    }
+    for _ in 0..16 {
+        buf.clear();
+        let data = match odb.try_find(&id, buf) {
+            Ok(Some(d)) => d,
+            Ok(None) => return Some(None),
+            Err(_) => return None,
+        };
+        match data.kind {
+            Kind::Commit => {
+                let commit =
+                    gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                let tree_id = commit.tree();
+                odb_cache_put_commit_tree(common_dir, id, tree_id);
+                return Some(Some((id, tree_id)));
+            }
+            Kind::Tag => {
+                let tag = gix::objs::TagRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                id = tag.target();
+                if let Some(tree_id) = odb_cache_get_commit_tree(common_dir, id) {
+                    return Some(Some((id, tree_id)));
+                }
+            }
+            Kind::Tree | Kind::Blob => return Some(None),
+        }
+    }
+    Some(None)
+}
+
+fn read_tree_entries_cached(
+    common_dir: &Path,
+    odb: &gix::OdbHandle,
+    tree_id: gix::ObjectId,
+) -> Option<std::sync::Arc<Vec<OwnedEntry>>> {
+    if let Some(cached) = odb_cache_get_tree(common_dir, tree_id) {
+        return Some(cached);
+    }
+    let mut buf = Vec::new();
+    let data = match odb.try_find(&tree_id, &mut buf) {
+        Ok(Some(d)) if d.kind == Kind::Tree => d,
+        _ => return None,
+    };
+    let raw_len = data.data.len();
+    let tree = gix::objs::TreeRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+    let entries = std::sync::Arc::new(
+        tree.entries
+            .into_iter()
+            .map(|e| OwnedEntry {
+                mode: e.mode,
+                filename: e.filename.to_vec(),
+                oid: e.oid.to_owned(),
+            })
+            .collect::<Vec<_>>(),
+    );
+    if raw_len <= ODB_OBJ_CACHE_MAX_TREE_BYTES {
+        odb_cache_put_tree(common_dir, tree_id, std::sync::Arc::clone(&entries));
+    }
+    Some(entries)
+}
+
 /// Resolve `HEAD` to its commit OID in `odb` (`refresh_never`).
 ///
 /// Returns `Some(Ok(id))` on a valid commit, `Some(Err(()))` on an unborn
@@ -3014,14 +3968,21 @@ fn resolve_head_commit_in_repo(
     odb: &gix::OdbHandle,
     buf: &mut Vec<u8>,
 ) -> Option<Result<gix::ObjectId, ()>> {
-    let r = match repo.try_find_reference("HEAD") {
-        Ok(Some(r)) => r,
-        _ => return None,
+    let target = match resolve_head_oid_direct(repo.git_dir(), repo.common_dir()) {
+        Some(Ok(id)) => id,
+        Some(Err(())) => return Some(Err(())),
+        None => {
+            let r = match repo.try_find_reference("HEAD") {
+                Ok(Some(r)) => r,
+                _ => return None,
+            };
+            let Some(t) = resolve_ref_target(repo, r).ok()? else {
+                return Some(Err(()));
+            };
+            t
+        }
     };
-    let Some(target) = resolve_ref_target(repo, r).ok()? else {
-        return Some(Err(()));
-    };
-    peel_to_commit_in_odb(odb, target, buf)?.map(Ok)
+    peel_to_commit_and_tree_cached(repo.common_dir(), odb, target, buf)?.map(|(cid, _)| Ok(cid))
 }
 
 /// Resolve `HEAD^{commit}` in-process on an already-open repo.
@@ -3049,17 +4010,15 @@ pub(crate) fn head_commit(root: &Utf8Path) -> Option<Result<String, ()>> {
 /// Read the tree OID of `commit_id` from `odb`, verifying the tree header is
 /// present locally.
 fn commit_tree_id_in_odb(
+    common_dir: &Path,
     odb: &gix::OdbHandle,
     commit_id: gix::ObjectId,
     buf: &mut Vec<u8>,
 ) -> Option<gix::ObjectId> {
-    buf.clear();
-    let data = match odb.try_find(&commit_id, buf) {
-        Ok(Some(d)) if d.kind == Kind::Commit => d,
-        _ => return None,
-    };
-    let commit = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
-    let tree_id = commit.tree();
+    let (_, tree_id) = peel_to_commit_and_tree_cached(common_dir, odb, commit_id, buf)??;
+    if odb_cache_get_tree(common_dir, tree_id).is_some() {
+        return Some(tree_id);
+    }
     match odb.try_header(&tree_id) {
         Ok(Some(h)) if h.kind == Kind::Tree => Some(tree_id),
         _ => None,
@@ -3071,7 +4030,7 @@ pub(crate) fn head_tree_in_repo(repo: &gix::Repository) -> Option<String> {
     let odb = &repo.objects;
     let mut buf = Vec::new();
     let head_id = resolve_head_commit_in_repo(repo, odb, &mut buf)?.ok()?;
-    let tree_id = commit_tree_id_in_odb(odb, head_id, &mut buf)?;
+    let tree_id = commit_tree_id_in_odb(repo.common_dir(), odb, head_id, &mut buf)?;
     Some(tree_id.to_hex().to_string())
 }
 
@@ -3335,48 +4294,203 @@ fn parse_commit_parents_partial(
     }
 }
 
-/// Fast partial-inflate reader for non-delta `OBJ_COMMIT` headers across local
-/// SHA-1 packfiles. Reuses a single `zlib_rs::Inflate` instance and stops
-/// decompressing as soon as all `parent ` header lines are read (~192 B vs
-/// ~1.6 KiB full commit average), falling back to `odb.try_find` per commit
-/// for deltas, loose commits, alternates, or malformed objects.
+fn read_git_delta_varint(data: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let b = *data.get(*pos)?;
+        *pos += 1;
+        val |= ((b & 0x7f) as usize).checked_shl(shift)?;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift >= usize::BITS {
+            return None;
+        }
+    }
+}
+
+fn apply_git_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
+    const MAX_DELTA_COMMIT_BYTES: usize = 4 * 1024 * 1024;
+    let mut pos = 0usize;
+    let src_size = read_git_delta_varint(delta, &mut pos)?;
+    if src_size != base.len() {
+        return None;
+    }
+    let dst_size = read_git_delta_varint(delta, &mut pos)?;
+    if dst_size > MAX_DELTA_COMMIT_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(dst_size);
+    while pos < delta.len() {
+        let cmd = delta[pos];
+        pos += 1;
+        if cmd & 0x80 != 0 {
+            let mut off = 0usize;
+            let mut len = 0usize;
+            if cmd & 0x01 != 0 {
+                off |= *delta.get(pos)? as usize;
+                pos += 1;
+            }
+            if cmd & 0x02 != 0 {
+                off |= (*delta.get(pos)? as usize) << 8;
+                pos += 1;
+            }
+            if cmd & 0x04 != 0 {
+                off |= (*delta.get(pos)? as usize) << 16;
+                pos += 1;
+            }
+            if cmd & 0x08 != 0 {
+                off |= (*delta.get(pos)? as usize) << 24;
+                pos += 1;
+            }
+            if cmd & 0x10 != 0 {
+                len |= *delta.get(pos)? as usize;
+                pos += 1;
+            }
+            if cmd & 0x20 != 0 {
+                len |= (*delta.get(pos)? as usize) << 8;
+                pos += 1;
+            }
+            if cmd & 0x40 != 0 {
+                len |= (*delta.get(pos)? as usize) << 16;
+                pos += 1;
+            }
+            if len == 0 {
+                len = 0x10000;
+            }
+            let end = off.checked_add(len)?;
+            out.extend_from_slice(base.get(off..end)?);
+        } else if cmd != 0 {
+            let n = cmd as usize;
+            let end = pos.checked_add(n)?;
+            out.extend_from_slice(delta.get(pos..end)?);
+            pos = end;
+        } else {
+            return None;
+        }
+    }
+    (out.len() == dst_size).then_some(out)
+}
+
+fn inflate_pack_entry_full(
+    pack: &gix::odb::pack::data::File<gix::odb::pack::MMap>,
+    entry: &gix::odb::pack::data::Entry,
+    inflate: &mut gix::zlib::Decompress,
+) -> Option<Vec<u8>> {
+    const MAX_PACK_COMMIT_BYTES: usize = 4 * 1024 * 1024;
+    let expected = usize::try_from(entry.decompressed_size).ok()?;
+    if expected > MAX_PACK_COMMIT_BYTES {
+        return None;
+    }
+    let slice = pack.entry_slice(entry.data_offset..pack.pack_end() as u64)?;
+    inflate.reset();
+    let mut out = vec![0u8; expected];
+    let mut in_pos = 0usize;
+    let mut filled = 0usize;
+    loop {
+        let before_in = inflate.total_in();
+        let before_out = inflate.total_out();
+        let status = inflate
+            .decompress(
+                &slice[in_pos..],
+                &mut out[filled..],
+                gix::zlib::FlushDecompress::None,
+            )
+            .ok()?;
+        let consumed = (inflate.total_in() - before_in) as usize;
+        let produced = (inflate.total_out() - before_out) as usize;
+        in_pos += consumed;
+        filled += produced;
+        if status == gix::zlib::Status::StreamEnd {
+            return (filled == expected).then_some(out);
+        }
+        if consumed == 0 && produced == 0 {
+            return None;
+        }
+    }
+}
+
+impl CachedPacks {
+    fn lookup(&self, id: gix::ObjectId) -> Option<(usize, u64)> {
+        for (i, slot) in self.packs.iter().enumerate() {
+            if let Some(entry_idx) = slot.idx.lookup(id) {
+                return Some((i, slot.idx.pack_offset_at_index(entry_idx)));
+            }
+        }
+        None
+    }
+
+    fn read_object_full_at(
+        &self,
+        slot_i: usize,
+        offset: u64,
+        depth: u8,
+        inflate: &mut gix::zlib::Decompress,
+    ) -> Option<(Kind, Vec<u8>)> {
+        if depth > 64 {
+            return None;
+        }
+        let pack = self.packs.get(slot_i)?.pack()?;
+        let entry = pack.entry(offset).ok()?;
+        match entry.header {
+            gix::odb::pack::data::entry::Header::Commit => Some((
+                Kind::Commit,
+                inflate_pack_entry_full(pack, &entry, inflate)?,
+            )),
+            gix::odb::pack::data::entry::Header::Tree => {
+                Some((Kind::Tree, inflate_pack_entry_full(pack, &entry, inflate)?))
+            }
+            gix::odb::pack::data::entry::Header::Blob => {
+                Some((Kind::Blob, inflate_pack_entry_full(pack, &entry, inflate)?))
+            }
+            gix::odb::pack::data::entry::Header::Tag => {
+                Some((Kind::Tag, inflate_pack_entry_full(pack, &entry, inflate)?))
+            }
+            gix::odb::pack::data::entry::Header::OfsDelta { base_distance } => {
+                let delta = inflate_pack_entry_full(pack, &entry, inflate)?;
+                let base_offset = offset.checked_sub(base_distance)?;
+                let (kind, base) =
+                    self.read_object_full_at(slot_i, base_offset, depth + 1, inflate)?;
+                Some((kind, apply_git_delta(&base, &delta)?))
+            }
+            gix::odb::pack::data::entry::Header::RefDelta { base_id } => {
+                let delta = inflate_pack_entry_full(pack, &entry, inflate)?;
+                let (base_slot, base_offset) = self.lookup(base_id)?;
+                let (kind, base) =
+                    self.read_object_full_at(base_slot, base_offset, depth + 1, inflate)?;
+                Some((kind, apply_git_delta(&base, &delta)?))
+            }
+        }
+    }
+
+    fn read_commit_full_at(
+        &self,
+        slot_i: usize,
+        offset: u64,
+        depth: u8,
+        inflate: &mut gix::zlib::Decompress,
+    ) -> Option<Vec<u8>> {
+        let (kind, bytes) = self.read_object_full_at(slot_i, offset, depth, inflate)?;
+        (kind == Kind::Commit).then_some(bytes)
+    }
+}
+
+/// Fast partial-inflate reader for `OBJ_COMMIT` headers (including `OFS_DELTA`
+/// and `REF_DELTA` commits) backed by the process-wide stamp-validated
+/// [`PACK_CACHE`]. Reuses a single `zlib_rs::Inflate` instance and stops
+/// decompressing non-delta commits as soon as all `parent ` header lines are
+/// read (~192 B vs ~1.6 KiB full commit average).
 struct PackCommitHeaderReader {
-    packs: Vec<(
-        gix::odb::pack::index::File,
-        std::path::PathBuf,
-        Option<gix::odb::pack::data::File<gix::odb::pack::MMap>>,
-    )>,
+    packs: std::sync::Arc<CachedPacks>,
     inflate: gix::zlib::Decompress,
     out: Vec<u8>,
 }
 
 impl PackCommitHeaderReader {
     fn open(objects_dir: &Path) -> Option<Self> {
-        const MAX_PACKS: usize = 32;
-        let pack_dir = objects_dir.join("pack");
-        let entries = std::fs::read_dir(&pack_dir).ok()?;
-        let mut packs = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("idx") {
-                continue;
-            }
-            let pack_path = path.with_extension("pack");
-            if !pack_path.is_file() {
-                continue;
-            }
-            let Ok(idx) = gix::odb::pack::index::File::at(&path, gix::hash::Kind::Sha1) else {
-                continue;
-            };
-            packs.push((idx, pack_path, None));
-            if packs.len() >= MAX_PACKS {
-                break;
-            }
-        }
-        if packs.is_empty() {
-            return None;
-        }
-        packs.sort_unstable_by_key(|a| std::cmp::Reverse(a.0.num_objects()));
+        let packs = open_cached_packs(objects_dir)?;
         Some(Self {
             packs,
             inflate: gix::zlib::Decompress::new(),
@@ -3388,74 +4502,78 @@ impl PackCommitHeaderReader {
         &mut self,
         id: gix::ObjectId,
         parents: &mut Vec<gix::ObjectId>,
-    ) -> Option<()> {
-        let mut found_idx = None;
-        let mut offset = 0u64;
-        for (i, (idx, _, _)) in self.packs.iter().enumerate() {
-            if let Some(entry_idx) = idx.lookup(id) {
-                found_idx = Some(i);
-                offset = idx.pack_offset_at_index(entry_idx);
-                break;
-            }
-        }
-        let pack_i = found_idx?;
-        if pack_i > 0 {
-            self.packs.swap(0, pack_i);
-        }
-        let slot = &mut self.packs[0];
-        let pack = match slot.2.as_ref() {
-            Some(p) => p,
-            None => {
-                let opened = gix::odb::pack::data::File::at(&slot.1, gix::hash::Kind::Sha1).ok()?;
-                slot.2.insert(opened)
-            }
-        };
+    ) -> Option<Option<gix::ObjectId>> {
+        let (slot_i, offset) = self.packs.lookup(id)?;
+        let pack = self.packs.packs[slot_i].pack()?;
         let entry = pack.entry(offset).ok()?;
-        if !matches!(entry.header, gix::odb::pack::data::entry::Header::Commit) {
-            return None;
-        }
-        let slice = pack.entry_slice(entry.data_offset..pack.pack_end() as u64)?;
-        self.inflate.reset();
-        let mut in_pos = 0usize;
-        let mut filled = 0usize;
-        let mut cap = 128usize;
-        if self.out.len() < cap {
-            self.out.resize(cap, 0);
-        }
-        loop {
-            let before_in = self.inflate.total_in();
-            let before_out = self.inflate.total_out();
-            let status = self
-                .inflate
-                .decompress(
-                    &slice[in_pos..],
-                    &mut self.out[filled..cap],
-                    gix::zlib::FlushDecompress::None,
-                )
-                .ok()?;
-            let consumed = (self.inflate.total_in() - before_in) as usize;
-            let produced = (self.inflate.total_out() - before_out) as usize;
-            in_pos += consumed;
-            filled += produced;
-            let done = status == gix::zlib::Status::StreamEnd;
-            match parse_commit_parents_partial(&self.out[..filled], done, parents) {
-                PartialCommitHeader::Complete => return Some(()),
-                PartialCommitHeader::Malformed => return None,
-                PartialCommitHeader::NeedMore => {
-                    if done || (consumed == 0 && produced == 0) {
-                        return None;
-                    }
-                    if filled == cap {
-                        if cap >= 16 * 1024 {
-                            return None;
+        match entry.header {
+            gix::odb::pack::data::entry::Header::Commit => {
+                let slice = pack.entry_slice(entry.data_offset..pack.pack_end() as u64)?;
+                self.inflate.reset();
+                let mut in_pos = 0usize;
+                let mut filled = 0usize;
+                let mut cap = 128usize;
+                if self.out.len() < cap {
+                    self.out.resize(cap, 0);
+                }
+                loop {
+                    let before_in = self.inflate.total_in();
+                    let before_out = self.inflate.total_out();
+                    let status = self
+                        .inflate
+                        .decompress(
+                            &slice[in_pos..],
+                            &mut self.out[filled..cap],
+                            gix::zlib::FlushDecompress::None,
+                        )
+                        .ok()?;
+                    let consumed = (self.inflate.total_in() - before_in) as usize;
+                    let produced = (self.inflate.total_out() - before_out) as usize;
+                    in_pos += consumed;
+                    filled += produced;
+                    let done = status == gix::zlib::Status::StreamEnd;
+                    match parse_commit_parents_partial(&self.out[..filled], done, parents) {
+                        PartialCommitHeader::Complete => {
+                            let tree = self
+                                .out
+                                .get(5..45)
+                                .and_then(|h| gix::ObjectId::from_hex(h).ok());
+                            return Some(tree);
                         }
-                        cap *= 2;
-                        if self.out.len() < cap {
-                            self.out.resize(cap, 0);
+                        PartialCommitHeader::Malformed => return None,
+                        PartialCommitHeader::NeedMore => {
+                            if done || (consumed == 0 && produced == 0) {
+                                return None;
+                            }
+                            if filled == cap {
+                                if cap >= 16 * 1024 {
+                                    return None;
+                                }
+                                cap *= 2;
+                                if self.out.len() < cap {
+                                    self.out.resize(cap, 0);
+                                }
+                            }
                         }
                     }
                 }
             }
+            gix::odb::pack::data::entry::Header::OfsDelta { .. }
+            | gix::odb::pack::data::entry::Header::RefDelta { .. } => {
+                let full = self
+                    .packs
+                    .read_commit_full_at(slot_i, offset, 0, &mut self.inflate)?;
+                match parse_commit_parents_partial(&full, true, parents) {
+                    PartialCommitHeader::Complete => {
+                        let tree = full
+                            .get(5..45)
+                            .and_then(|h| gix::ObjectId::from_hex(h).ok());
+                        Some(tree)
+                    }
+                    PartialCommitHeader::Malformed | PartialCommitHeader::NeedMore => None,
+                }
+            }
+            _ => None,
         }
     }
 }
@@ -3684,6 +4802,487 @@ fn repo_id_fast_cache_hit_with_xdg(
     mem_cache: &std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>,
     xdg_path: Option<&Path>,
 ) -> Option<String> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let has_mem = mem_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    let cache_path = common_dir.join("vci").join("repo-id");
+    let xdg_present = !has_mem && xdg_path.is_some_and(|p| p.exists());
+    let local_present = !has_mem && !xdg_present && cache_path.exists();
+    if !has_mem && !xdg_present && !local_present {
+        return None;
+    }
+    if common_dir.join("reftable").exists() {
+        return None;
+    }
+    match std::fs::metadata(common_dir.join("shallow")) {
+        Ok(m) if m.len() > 0 => return None,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    if common_dir.join("info/grafts").exists() {
+        return None;
+    }
+    let dir_non_empty = |p: std::path::PathBuf| match std::fs::read_dir(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(mut it) => it.next().is_some(),
+        Err(_) => true,
+    };
+    if dir_non_empty(common_dir.join("refs/replace"))
+        || (git_dir != common_dir && dir_non_empty(git_dir.join("refs/replace")))
+    {
+        return None;
+    }
+    let packed = read_packed_refs_cached(common_dir)?;
+    if packed.has_replace {
+        return None;
+    }
+    let head_id = resolve_head_oid_direct(git_dir, common_dir)?.ok()?;
+
+    if let Some((cached_head, cached_root)) = *mem_cache.lock().unwrap_or_else(|e| e.into_inner())
+        && cached_head == head_id
+    {
+        return Some(cached_root.to_hex().to_string());
+    }
+    let xdg_entries = xdg_path
+        .map(|p| read_repo_id_cache_bounded(p, XDG_REPO_ID_CACHE_MAX_ENTRIES))
+        .unwrap_or_default();
+    if let Some(root) = xdg_entries
+        .iter()
+        .find_map(|&(h, r)| (h == head_id).then_some(r))
+    {
+        *mem_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, root));
+        return Some(root.to_hex().to_string());
+    }
+    let entries = read_repo_id_cache(&cache_path);
+    let root = entries
+        .iter()
+        .find_map(|&(h, r)| (h == head_id).then_some(r))?;
+    if let Some(xp) = xdg_path {
+        write_repo_id_cache_bounded(
+            xp,
+            head_id,
+            root,
+            &xdg_entries,
+            XDG_REPO_ID_CACHE_MAX_ENTRIES,
+        );
+    }
+    *mem_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, root));
+    Some(root.to_hex().to_string())
+}
+
+/// Direct path-based `git symbolic-ref -q HEAD` without opening `gix::Repository`.
+pub(crate) fn head_symbolic_ref_direct(
+    git_dir: &Path,
+    common_dir: &Path,
+) -> Option<Option<String>> {
+    if has_scrubbed_git_env() || common_dir.join("reftable").exists() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(None);
+    }
+    if let Some(rest) = trimmed.strip_prefix("ref:") {
+        let name = rest.trim();
+        if !name.is_empty() && name.starts_with("refs/") {
+            return Some(Some(name.to_owned()));
+        }
+    }
+    None
+}
+
+/// Direct path-based commit tree lookup using `ODB_OBJ_CACHE`, `PACK_CACHE`,
+/// and loose objects without opening `gix::Repository`.
+fn read_commit_tree_direct(common_dir: &Path, id: gix::ObjectId) -> Option<gix::ObjectId> {
+    if let Some(tree_id) = odb_cache_get_commit_tree(common_dir, id) {
+        return Some(tree_id);
+    }
+    let objects_dir = common_dir.join("objects");
+    if objects_dir.join("info/alternates").exists() {
+        return None;
+    }
+    let mut parents = Vec::with_capacity(4);
+    if let Some(mut r) = PackCommitHeaderReader::open(&objects_dir)
+        && let Some(Some(tree_id)) = r.read_commit_parents(id, &mut parents)
+    {
+        odb_cache_put_commit_tree(common_dir, id, tree_id);
+        return Some(tree_id);
+    }
+    let mut inflate = gix::zlib::Decompress::new();
+    let mut compressed = Vec::with_capacity(512);
+    let mut out = Vec::with_capacity(512);
+    if let Some(Some(tree_id)) = read_loose_commit_parents(
+        &objects_dir,
+        id,
+        &mut inflate,
+        &mut compressed,
+        &mut out,
+        &mut parents,
+    ) {
+        odb_cache_put_commit_tree(common_dir, id, tree_id);
+        return Some(tree_id);
+    }
+    None
+}
+
+/// Direct path-based `HEAD^{commit}` resolution using loose refs,
+/// `PACKED_REFS_CACHE`, `ODB_OBJ_CACHE`, and `PACK_CACHE` without opening
+/// `gix::Repository`.
+pub(crate) fn head_commit_cached_direct(
+    git_dir: &Path,
+    common_dir: &Path,
+) -> Option<Result<String, ()>> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    match resolve_head_oid_direct(git_dir, common_dir)? {
+        Ok(id) if read_commit_tree_direct(common_dir, id).is_some() => {
+            Some(Ok(id.to_hex().to_string()))
+        }
+        Ok(_) => None,
+        Err(()) => Some(Err(())),
+    }
+}
+
+/// Direct path-based `HEAD^{tree}` lookup using `ODB_OBJ_CACHE` + `PACK_CACHE`
+/// without opening `gix::Repository`.
+pub(crate) fn head_tree_cached_direct(git_dir: &Path, common_dir: &Path) -> Option<String> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let head_id = resolve_head_oid_direct(git_dir, common_dir)?.ok()?;
+    let tree_id = read_commit_tree_direct(common_dir, head_id)?;
+    Some(tree_id.to_hex().to_string())
+}
+
+/// Direct path-based `<rev>^{tree}` resolution for a 40-hex commit OID or
+/// simple ref (including symbolic refs like `origin/HEAD`) without opening
+/// `gix::Repository`.
+pub(crate) fn commit_tree_direct(git_dir: &Path, common_dir: &Path, rev: &str) -> Option<String> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let id = if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        gix::ObjectId::from_hex(rev.as_bytes()).ok()?
+    } else if rev == "HEAD" {
+        resolve_head_oid_direct(git_dir, common_dir)?.ok()?
+    } else {
+        resolve_simple_ref_direct(git_dir, common_dir, rev)?.ok()?
+    };
+    let tree_id = read_commit_tree_direct(common_dir, id)?;
+    Some(tree_id.to_hex().to_string())
+}
+
+/// Direct path-based `<rev>^{commit}` resolution for a 40-hex commit OID or
+/// simple ref (including symbolic refs like `origin/HEAD`) without opening
+/// `gix::Repository`.
+pub(crate) fn resolve_commit_direct(
+    git_dir: &Path,
+    common_dir: &Path,
+    rev: &str,
+) -> Option<String> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let id = if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        gix::ObjectId::from_hex(rev.as_bytes()).ok()?
+    } else if rev == "HEAD" {
+        resolve_head_oid_direct(git_dir, common_dir)?.ok()?
+    } else {
+        resolve_simple_ref_direct(git_dir, common_dir, rev)?.ok()?
+    };
+    read_commit_tree_direct(common_dir, id)?;
+    Some(id.to_hex().to_string())
+}
+
+fn read_loose_object_full(
+    objects_dir: &Path,
+    id: gix::ObjectId,
+    inflate: &mut gix::zlib::Decompress,
+) -> Option<(Kind, Vec<u8>)> {
+    let hex_s = id.to_hex().to_string();
+    let compressed = std::fs::read(objects_dir.join(&hex_s[..2]).join(&hex_s[2..])).ok()?;
+    inflate.reset();
+    let mut out = Vec::with_capacity(compressed.len().saturating_mul(2).max(256));
+    let mut chunk = [0u8; 8192];
+    let mut in_pos = 0usize;
+    loop {
+        let before_in = inflate.total_in();
+        let before_out = inflate.total_out();
+        let status = inflate
+            .decompress(
+                &compressed[in_pos..],
+                &mut chunk,
+                gix::zlib::FlushDecompress::None,
+            )
+            .ok()?;
+        let consumed = (inflate.total_in() - before_in) as usize;
+        let produced = (inflate.total_out() - before_out) as usize;
+        in_pos += consumed;
+        if produced > 0 {
+            out.extend_from_slice(&chunk[..produced]);
+            if out.len() > 64 * 1024 * 1024 {
+                return None;
+            }
+        }
+        if matches!(status, gix::zlib::Status::StreamEnd) {
+            break;
+        }
+        if consumed == 0 && produced == 0 {
+            return None;
+        }
+    }
+    let nul = out.iter().position(|&b| b == 0)?;
+    let header = std::str::from_utf8(&out[..nul]).ok()?;
+    let (kind_str, len_str) = header.split_once(' ')?;
+    let expected_len: usize = len_str.parse().ok()?;
+    let kind = match kind_str {
+        "commit" => Kind::Commit,
+        "tree" => Kind::Tree,
+        "blob" => Kind::Blob,
+        "tag" => Kind::Tag,
+        _ => return None,
+    };
+    let body = out.split_off(nul + 1);
+    if body.len() != expected_len {
+        return None;
+    }
+    Some((kind, body))
+}
+
+fn read_object_direct(
+    objects_dir: &Path,
+    packs: Option<&CachedPacks>,
+    id: gix::ObjectId,
+    inflate: &mut gix::zlib::Decompress,
+) -> Option<(Kind, Vec<u8>)> {
+    if let Some(packs) = packs
+        && let Some((slot_i, offset)) = packs.lookup(id)
+    {
+        return packs.read_object_full_at(slot_i, offset, 0, inflate);
+    }
+    read_loose_object_full(objects_dir, id, inflate)
+}
+
+fn read_tree_entries_direct(
+    common_dir: &Path,
+    objects_dir: &Path,
+    packs: Option<&CachedPacks>,
+    tree_id: gix::ObjectId,
+    inflate: &mut gix::zlib::Decompress,
+) -> Option<std::sync::Arc<Vec<OwnedEntry>>> {
+    if let Some(cached) = odb_cache_get_tree(common_dir, tree_id) {
+        return Some(cached);
+    }
+    let (kind, data) = read_object_direct(objects_dir, packs, tree_id, inflate)?;
+    if kind != Kind::Tree {
+        return None;
+    }
+    let raw_len = data.len();
+    let tree = gix::objs::TreeRef::from_bytes(&data, gix::hash::Kind::Sha1).ok()?;
+    let entries = std::sync::Arc::new(
+        tree.entries
+            .into_iter()
+            .map(|e| OwnedEntry {
+                mode: e.mode,
+                filename: e.filename.to_vec(),
+                oid: e.oid.to_owned(),
+            })
+            .collect::<Vec<_>>(),
+    );
+    if raw_len <= ODB_OBJ_CACHE_MAX_TREE_BYTES {
+        odb_cache_put_tree(common_dir, tree_id, std::sync::Arc::clone(&entries));
+    }
+    Some(entries)
+}
+
+/// Direct path-based `show_files` backed by `PACK_CACHE` + `ODB_OBJ_CACHE` +
+/// loose objects without opening `gix::Repository` (avoids a duplicate pack
+/// mmap and `packed-refs`/`commondir` open on `vci plan`).
+pub(crate) fn show_files_direct(
+    git_dir: &Path,
+    common_dir: &Path,
+    rev: &str,
+    paths: &[&str],
+) -> Option<Result<Vec<ShowFileSlot>, ()>> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let id = if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        gix::ObjectId::from_hex(rev.as_bytes()).ok()?
+    } else if rev == "HEAD" {
+        match resolve_head_oid_direct(git_dir, common_dir)? {
+            Ok(id) => id,
+            Err(()) => return Some(Err(())),
+        }
+    } else {
+        match resolve_simple_ref_direct(git_dir, common_dir, rev)? {
+            Ok(id) => id,
+            Err(()) => return Some(Err(())),
+        }
+    };
+    let root_tree = read_commit_tree_direct(common_dir, id)?;
+    let objects_dir = common_dir.join("objects");
+    let packs = open_cached_packs(&objects_dir);
+    let mut inflate = gix::zlib::Decompress::new();
+    let mut tree_cache: BTreeMap<gix::ObjectId, std::sync::Arc<Vec<OwnedEntry>>> = BTreeMap::new();
+    let mut blob_cache: BTreeMap<gix::ObjectId, Vec<u8>> = BTreeMap::new();
+    let mut results = Vec::with_capacity(paths.len());
+
+    for &path in paths {
+        let mut cur_tree = root_tree;
+        let mut comps = path.split('/').peekable();
+        let mut slot: Option<ShowFileSlot> = None;
+        while let Some(comp) = comps.next() {
+            let entries = match tree_cache.entry(cur_tree) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(read_tree_entries_direct(
+                        common_dir,
+                        &objects_dir,
+                        packs.as_deref(),
+                        cur_tree,
+                        &mut inflate,
+                    )?)
+                }
+            };
+            let found = entries.iter().find(|e| e.filename == comp.as_bytes());
+            let Some(entry) = found else {
+                slot = Some(Ok(None));
+                break;
+            };
+            let mode = entry.mode;
+            let entry_oid = entry.oid;
+            if comps.peek().is_some() {
+                if mode.is_tree() {
+                    cur_tree = entry_oid;
+                } else {
+                    slot = Some(Ok(None));
+                    break;
+                }
+            } else {
+                use gix::objs::tree::EntryKind;
+                match mode.kind() {
+                    EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
+                        let bytes = match blob_cache.entry(entry_oid) {
+                            std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                let (kind, data) = read_object_direct(
+                                    &objects_dir,
+                                    packs.as_deref(),
+                                    entry_oid,
+                                    &mut inflate,
+                                )?;
+                                if kind != Kind::Blob {
+                                    return None;
+                                }
+                                e.insert(data).clone()
+                            }
+                        };
+                        slot = Some(Ok(Some(bytes)));
+                    }
+                    EntryKind::Tree => slot = Some(Err("tree")),
+                    EntryKind::Commit => slot = Some(Err("commit")),
+                }
+            }
+        }
+        results.push(slot.unwrap_or(Ok(None)));
+    }
+    Some(Ok(results))
+}
+
+/// Read a loose SHA-1 commit object's header from `objects/<xx>/<yy>` and
+/// extract its parent OIDs (plus optionally its tree OID) without opening
+/// `gix::Repository`.
+fn read_loose_commit_parents(
+    objects_dir: &Path,
+    id: gix::ObjectId,
+    inflate: &mut gix::zlib::Decompress,
+    compressed: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    parents: &mut Vec<gix::ObjectId>,
+) -> Option<Option<gix::ObjectId>> {
+    use std::io::Read as _;
+    let hex = id.to_hex();
+    let hex_s = hex.to_string();
+    let path = objects_dir.join(&hex_s[..2]).join(&hex_s[2..]);
+    let mut f = std::fs::File::open(path).ok()?;
+    compressed.clear();
+    f.read_to_end(compressed).ok()?;
+    inflate.reset();
+    let mut in_pos = 0usize;
+    let mut filled = 0usize;
+    let mut cap = 256usize;
+    if out.len() < cap {
+        out.resize(cap, 0);
+    }
+    loop {
+        let before_in = inflate.total_in();
+        let before_out = inflate.total_out();
+        let status = inflate
+            .decompress(
+                &compressed[in_pos..],
+                &mut out[filled..cap],
+                gix::zlib::FlushDecompress::None,
+            )
+            .ok()?;
+        let consumed = (inflate.total_in() - before_in) as usize;
+        let produced = (inflate.total_out() - before_out) as usize;
+        in_pos += consumed;
+        filled += produced;
+        let done = status == gix::zlib::Status::StreamEnd;
+        if let Some(nul) = out[..filled].iter().position(|&b| b == 0) {
+            if !out[..nul].starts_with(b"commit ") {
+                return None;
+            }
+            let body = &out[nul + 1..filled];
+            match parse_commit_parents_partial(body, done, parents) {
+                PartialCommitHeader::Complete => {
+                    let tree = body
+                        .strip_prefix(b"tree ")
+                        .and_then(|r| r.get(..40))
+                        .and_then(|h| gix::ObjectId::from_hex(h).ok());
+                    return Some(tree);
+                }
+                PartialCommitHeader::Malformed => return None,
+                PartialCommitHeader::NeedMore => {}
+            }
+        }
+        if done || (consumed == 0 && produced == 0) {
+            return None;
+        }
+        if filled == cap {
+            if cap >= 16 * 1024 {
+                return None;
+            }
+            cap *= 2;
+            if out.len() < cap {
+                out.resize(cap, 0);
+            }
+        }
+    }
+}
+
+/// Path-based [`Repo::repo_id`] that checks caches first and, on a cold miss,
+/// walks the commit DAG directly via [`PackCommitHeaderReader`] + loose commit
+/// objects without opening a `gix::Repository` (avoiding `gix::open_opts`'s
+/// `commondir`/`.git/config`/`packed-refs` reads and duplicate packfile mmap).
+/// Returns `None` on reftable, shallow/grafted/replace repos, commit-graphs,
+/// alternates, or deltified commits so callers fall back to `gix_repo()`.
+pub(crate) fn repo_id_from_paths_cached(
+    git_dir: &Path,
+    common_dir: &Path,
+    mem_cache: &std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>,
+) -> Option<Result<String, ()>> {
+    if let Some(hit) = repo_id_fast_cache_hit(git_dir, common_dir, mem_cache) {
+        return Some(Ok(hit));
+    }
     if has_scrubbed_git_env() || common_dir.join("reftable").exists() {
         return None;
     }
@@ -3706,90 +5305,96 @@ fn repo_id_fast_cache_hit_with_xdg(
     {
         return None;
     }
-    let packed = match std::fs::read(common_dir.join("packed-refs")) {
-        Ok(bytes) => {
-            let text = std::str::from_utf8(&bytes).ok()?;
-            for line in text.lines() {
-                if line.starts_with('#') || line.starts_with('^') {
-                    continue;
-                }
-                if let Some((_, refname)) = line.split_once(' ')
-                    && refname.starts_with("refs/replace/")
-                {
-                    return None;
-                }
-            }
-            Some(bytes)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
+    let objects_dir = common_dir.join("objects");
+    if objects_dir.join("info/commit-graph").exists()
+        || objects_dir.join("info/commit-graphs").exists()
+        || objects_dir.join("info/alternates").exists()
+    {
+        return None;
+    }
+    let packed = read_packed_refs_cached(common_dir)?;
+    if packed.has_replace {
+        return None;
+    }
+    let head_id = match resolve_head_oid_direct(git_dir, common_dir)? {
+        Ok(id) => id,
+        Err(()) => return Some(Err(())),
     };
-    let head_raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let head_trimmed = head_raw.trim_end_matches(['\r', '\n']);
-    let head_id = if head_trimmed.len() == 40 {
-        gix::ObjectId::from_hex(head_trimmed.as_bytes()).ok()?
-    } else {
-        let rest = head_trimmed.strip_prefix("ref:")?;
-        let refname = rest.trim();
-        let allowed = if git_dir == common_dir {
-            refname.starts_with("refs/")
-        } else {
-            refname.starts_with("refs/heads/")
-        };
-        if !allowed || refname.contains("..") || refname.contains('\\') {
-            return None;
-        }
-        match std::fs::read_to_string(common_dir.join(refname)) {
-            Ok(s) => {
-                let t = s.trim_end_matches(['\r', '\n']);
-                if t.len() != 40 {
-                    return None;
-                }
-                gix::ObjectId::from_hex(t.as_bytes()).ok()?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let bytes = packed.as_deref()?;
-                let text = std::str::from_utf8(bytes).ok()?;
-                let mut found = None;
-                for line in text.lines() {
-                    if line.starts_with('#') || line.starts_with('^') {
-                        continue;
-                    }
-                    if let Some((oid, name)) = line.split_once(' ')
-                        && name == refname
-                        && oid.len() == 40
-                    {
-                        found = gix::ObjectId::from_hex(oid.as_bytes()).ok();
-                        break;
-                    }
-                }
-                found?
-            }
-            Err(_) => return None,
-        }
-    };
-
     if let Some((cached_head, cached_root)) = *mem_cache.lock().unwrap_or_else(|e| e.into_inner())
         && cached_head == head_id
     {
-        return Some(cached_root.to_hex().to_string());
+        return Some(Ok(cached_root.to_hex().to_string()));
     }
+    let xdg_path = xdg_repo_id_cache_path(common_dir, Some(git_dir));
     let xdg_entries = xdg_path
+        .as_deref()
         .map(|p| read_repo_id_cache_bounded(p, XDG_REPO_ID_CACHE_MAX_ENTRIES))
         .unwrap_or_default();
-    if let Some(root) = xdg_entries
-        .iter()
-        .find_map(|&(h, r)| (h == head_id).then_some(r))
-    {
-        *mem_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, root));
-        return Some(root.to_hex().to_string());
-    }
     let cache_path = common_dir.join("vci").join("repo-id");
     let entries = read_repo_id_cache(&cache_path);
-    let root = entries
-        .iter()
-        .find_map(|&(h, r)| (h == head_id).then_some(r))?;
-    if let Some(xp) = xdg_path {
+    let mut cache_map: HashMap<gix::ObjectId, gix::ObjectId> =
+        HashMap::with_capacity(entries.len() + xdg_entries.len());
+    for &(k, v) in &xdg_entries {
+        cache_map.insert(k, v);
+    }
+    for &(k, v) in &entries {
+        cache_map.insert(k, v);
+    }
+    let mut visited: gix::hashtable::HashSet = gix::hashtable::HashSet::default();
+    let mut stack = vec![head_id];
+    visited.insert(head_id);
+    let mut min_root: Option<gix::ObjectId> = None;
+    let mut pack_reader = PackCommitHeaderReader::open(&objects_dir);
+    let mut loose_inflate = gix::zlib::Decompress::new();
+    let mut loose_in = Vec::with_capacity(512);
+    let mut loose_out = Vec::with_capacity(512);
+    let mut parents = Vec::with_capacity(4);
+    while let Some(id) = stack.pop() {
+        if let Some(&cached_root) = cache_map.get(&id) {
+            if min_root.is_none_or(|m| cached_root < m) {
+                min_root = Some(cached_root);
+            }
+            continue;
+        }
+        let read_ok = if let Some(r) = pack_reader.as_mut()
+            && let Some(tree_opt) = r.read_commit_parents(id, &mut parents)
+        {
+            if let Some(tree_id) = tree_opt {
+                odb_cache_put_commit_tree(common_dir, id, tree_id);
+            }
+            true
+        } else if let Some(tree_opt) = read_loose_commit_parents(
+            &objects_dir,
+            id,
+            &mut loose_inflate,
+            &mut loose_in,
+            &mut loose_out,
+            &mut parents,
+        ) {
+            if let Some(tree_id) = tree_opt {
+                odb_cache_put_commit_tree(common_dir, id, tree_id);
+            }
+            true
+        } else {
+            false
+        };
+        if !read_ok {
+            return None;
+        }
+        if parents.is_empty() {
+            if min_root.is_none_or(|m| id < m) {
+                min_root = Some(id);
+            }
+        } else {
+            for &p_id in &parents {
+                if visited.insert(p_id) {
+                    stack.push(p_id);
+                }
+            }
+        }
+    }
+    let root = min_root?;
+    if let Some(xp) = xdg_path.as_deref() {
         write_repo_id_cache_bounded(
             xp,
             head_id,
@@ -3798,8 +5403,9 @@ fn repo_id_fast_cache_hit_with_xdg(
             XDG_REPO_ID_CACHE_MAX_ENTRIES,
         );
     }
+    write_repo_id_cache(&cache_path, head_id, root, &entries);
     *mem_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, root));
-    Some(root.to_hex().to_string())
+    Some(Ok(root.to_hex().to_string()))
 }
 
 /// Lexicographically smallest root commit reachable from `HEAD` on an
@@ -3824,6 +5430,117 @@ pub(crate) fn repo_id(root: &Utf8Path) -> Option<Result<String, ()>> {
     repo_id_in_repo_inner(&repo, None)
 }
 
+/// Fast loose+cached-packed-refs resolution for simple non-revspec reference
+/// names (e.g. `origin/main`, `main`, `refs/heads/main`) following git's exact
+/// ref-precedence rules while avoiding `gix-ref`'s repeated `packed-refs` statx.
+fn resolve_simple_ref_direct(
+    git_dir: &Path,
+    common_dir: &Path,
+    rev: &str,
+) -> Option<Result<gix::ObjectId, ()>> {
+    if rev.is_empty()
+        || rev == "HEAD"
+        || rev == "@"
+        || rev.contains("..")
+        || rev.bytes().any(|b| {
+            !b.is_ascii()
+                || b.is_ascii_control()
+                || matches!(
+                    b,
+                    b'^' | b'~' | b':' | b'@' | b'{' | b'}' | b'*' | b'?' | b'[' | b' ' | b'\\'
+                )
+        })
+    {
+        return None;
+    }
+    if (4..=40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if common_dir.join("reftable").exists() {
+        return None;
+    }
+    enum LooseRef {
+        Oid(gix::ObjectId),
+        Symref(String),
+        Missing,
+    }
+    let read_loose = |cand: &str| -> Option<LooseRef> {
+        let base = if git_dir != common_dir && !cand.starts_with("refs/") {
+            git_dir
+        } else {
+            common_dir
+        };
+        match std::fs::read_to_string(base.join(cand)) {
+            Ok(s) => {
+                let t = s.trim_end_matches(['\r', '\n']);
+                if t.len() == 40 {
+                    gix::ObjectId::from_hex(t.as_bytes())
+                        .ok()
+                        .map(LooseRef::Oid)
+                } else if let Some(rest) = t.strip_prefix("ref:") {
+                    let target = rest.trim();
+                    if target.starts_with("refs/") {
+                        Some(LooseRef::Symref(target.to_owned()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(LooseRef::Missing),
+            Err(_) => None,
+        }
+    };
+    let resolve_full_ref =
+        |start: &str, packed: &ParsedPackedRefs| -> Option<Result<gix::ObjectId, ()>> {
+            let mut cur = start.to_owned();
+            for _ in 0..4 {
+                match read_loose(&cur)? {
+                    LooseRef::Oid(id) => return Some(Ok(id)),
+                    LooseRef::Symref(next) => cur = next,
+                    LooseRef::Missing => {
+                        return Some(packed.refs.get(cur.as_str()).copied().ok_or(()));
+                    }
+                }
+            }
+            None
+        };
+    if rev.starts_with("refs/") {
+        match read_loose(rev)? {
+            LooseRef::Oid(id) => return Some(Ok(id)),
+            LooseRef::Symref(next) => {
+                let packed = read_packed_refs_cached(common_dir)?;
+                return resolve_full_ref(&next, &packed);
+            }
+            LooseRef::Missing => {
+                let packed = read_packed_refs_cached(common_dir)?;
+                return Some(packed.refs.get(rev).copied().ok_or(()));
+            }
+        }
+    }
+    let packed = read_packed_refs_cached(common_dir)?;
+    let candidates = [
+        format!("refs/{rev}"),
+        format!("refs/tags/{rev}"),
+        format!("refs/heads/{rev}"),
+        format!("refs/remotes/{rev}"),
+        format!("refs/remotes/{rev}/HEAD"),
+    ];
+    for cand in &candidates {
+        match read_loose(cand)? {
+            LooseRef::Oid(id) => return Some(Ok(id)),
+            LooseRef::Symref(next) => return resolve_full_ref(&next, &packed),
+            LooseRef::Missing => {
+                if let Some(&id) = packed.refs.get(cand.as_str()) {
+                    return Some(Ok(id));
+                }
+            }
+        }
+    }
+    Some(Err(()))
+}
+
 /// Resolve `rev` to an `ObjectId` in `repo` without ever lazy-fetching.
 ///
 /// `Some(Ok(id))` = resolved OID, `Some(Err(()))` = definitely missing locally,
@@ -3839,6 +5556,11 @@ fn resolve_rev_to_oid(
     }
     if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         let id = gix::ObjectId::from_hex(rev.as_bytes()).ok()?;
+        if odb_cache_get_commit_tree(repo.common_dir(), id).is_some()
+            || odb_cache_get_tree(repo.common_dir(), id).is_some()
+        {
+            return Some(Ok(id));
+        }
         match odb.try_header(&id) {
             Ok(Some(_)) => return Some(Ok(id)),
             Ok(None) => {
@@ -3852,6 +5574,9 @@ fn resolve_rev_to_oid(
     }
     if rev.contains("@{") {
         return None;
+    }
+    if let Some(res) = resolve_simple_ref_direct(repo.git_dir(), repo.common_dir(), rev) {
+        return Some(res);
     }
     match repo.rev_parse_single(rev) {
         Ok(id) => Some(Ok(id.detach())),
@@ -3910,6 +5635,20 @@ fn is_definitely_absent_simple_ref(repo: &gix::Repository, rev: &str) -> bool {
 /// (including unborn branches), `Some(None)` when `HEAD` is detached, or
 /// `None` to fall back to `git`.
 pub(crate) fn head_symbolic_ref_in_repo(repo: &gix::Repository) -> Option<Option<String>> {
+    if !repo.common_dir().join("reftable").exists()
+        && let Ok(raw) = std::fs::read_to_string(repo.git_dir().join("HEAD"))
+    {
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(None);
+        }
+        if let Some(rest) = trimmed.strip_prefix("ref:") {
+            let name = rest.trim();
+            if !name.is_empty() && name.starts_with("refs/") {
+                return Some(Some(name.to_owned()));
+            }
+        }
+    }
     match repo.head().ok()?.kind {
         gix::head::Kind::Symbolic(r) => Some(Some(r.name.as_bstr().to_string())),
         gix::head::Kind::Unborn(name) => Some(Some(name.as_bstr().to_string())),
@@ -4072,13 +5811,26 @@ pub(crate) fn resolve_commit_in_repo(
     rev: &str,
 ) -> Option<Result<String, ()>> {
     let odb = &repo.objects;
+    let common_dir = repo.common_dir();
     let mut buf = Vec::new();
+    if rev.len() == 40
+        && rev.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(id) = gix::ObjectId::from_hex(rev.as_bytes())
+    {
+        if let Some((cid, _)) = peel_to_commit_and_tree_cached(common_dir, odb, id, &mut buf)? {
+            return Some(Ok(cid.to_hex().to_string()));
+        }
+        // Only definitively missing if no reference literally has this 40-hex name.
+        if matches!(repo.try_find_reference(rev), Ok(None)) {
+            return Some(Err(()));
+        }
+    }
     let oid = match resolve_rev_to_oid(repo, odb, rev, &mut buf)? {
         Ok(id) => id,
         Err(()) => return Some(Err(())),
     };
-    match peel_to_commit_in_odb(odb, oid, &mut buf)? {
-        Some(cid) => Some(Ok(cid.to_hex().to_string())),
+    match peel_to_commit_and_tree_cached(common_dir, odb, oid, &mut buf)? {
+        Some((cid, _)) => Some(Ok(cid.to_hex().to_string())),
         None => Some(Err(())),
     }
 }
@@ -4097,25 +5849,45 @@ pub(crate) fn resolve_commit(root: &Utf8Path, rev: &str) -> Option<Result<String
 /// Equivalent of `git rev-parse --verify --quiet <rev>^{tree}` on an already-open repo.
 pub(crate) fn resolve_tree_in_repo(repo: &gix::Repository, rev: &str) -> Option<String> {
     let odb = &repo.objects;
+    let common_dir = repo.common_dir();
     let mut buf = Vec::new();
-    let mut id = resolve_rev_to_oid(repo, odb, rev, &mut buf)?.ok()?;
+    let mut id = if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        gix::ObjectId::from_hex(rev.as_bytes()).ok()?
+    } else {
+        resolve_rev_to_oid(repo, odb, rev, &mut buf)?.ok()?
+    };
+    if let Some(tree_id) = odb_cache_get_commit_tree(common_dir, id) {
+        if odb_cache_get_tree(common_dir, tree_id).is_some()
+            || matches!(odb.try_header(&tree_id), Ok(Some(h)) if h.kind == Kind::Tree)
+        {
+            return Some(tree_id.to_hex().to_string());
+        }
+        return None;
+    }
+    if odb_cache_get_tree(common_dir, id).is_some() {
+        return Some(id.to_hex().to_string());
+    }
     for _ in 0..16 {
-        let hdr = match odb.try_header(&id) {
-            Ok(Some(h)) => h,
+        buf.clear();
+        let data = match odb.try_find(&id, &mut buf) {
+            Ok(Some(d)) => d,
             _ => return None,
         };
-        match hdr.kind {
+        match data.kind {
             Kind::Tree => return Some(id.to_hex().to_string()),
             Kind::Commit => {
-                let tree_id = commit_tree_id_in_odb(odb, id, &mut buf)?;
-                return Some(tree_id.to_hex().to_string());
+                let commit =
+                    gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                let tree_id = commit.tree();
+                odb_cache_put_commit_tree(common_dir, id, tree_id);
+                if odb_cache_get_tree(common_dir, tree_id).is_some()
+                    || matches!(odb.try_header(&tree_id), Ok(Some(h)) if h.kind == Kind::Tree)
+                {
+                    return Some(tree_id.to_hex().to_string());
+                }
+                return None;
             }
             Kind::Tag => {
-                buf.clear();
-                let data = match odb.try_find(&id, &mut buf) {
-                    Ok(Some(d)) => d,
-                    _ => return None,
-                };
                 let tag = gix::objs::TagRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
                 id = tag.target();
             }
@@ -4148,17 +5920,41 @@ pub(crate) fn show_files_in_repo(
     paths: &[&str],
 ) -> Option<Result<Vec<ShowFileSlot>, ()>> {
     let odb = &repo.objects;
+    let common_dir = repo.common_dir();
     let mut buf = Vec::new();
-    let oid = match resolve_rev_to_oid(repo, odb, rev, &mut buf)? {
-        Ok(id) => id,
-        Err(()) => return Some(Err(())),
+    let root_tree = if rev.len() == 40
+        && rev.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(id) = gix::ObjectId::from_hex(rev.as_bytes())
+    {
+        if let Some((_, tree_id)) = peel_to_commit_and_tree_cached(common_dir, odb, id, &mut buf)? {
+            tree_id
+        } else if matches!(repo.try_find_reference(rev), Ok(None)) {
+            return Some(Err(()));
+        } else {
+            let oid = match resolve_rev_to_oid(repo, odb, rev, &mut buf)? {
+                Ok(id) => id,
+                Err(()) => return Some(Err(())),
+            };
+            let Some((_, tree_id)) =
+                peel_to_commit_and_tree_cached(common_dir, odb, oid, &mut buf)?
+            else {
+                return Some(Err(()));
+            };
+            tree_id
+        }
+    } else {
+        let oid = match resolve_rev_to_oid(repo, odb, rev, &mut buf)? {
+            Ok(id) => id,
+            Err(()) => return Some(Err(())),
+        };
+        let Some((_, tree_id)) = peel_to_commit_and_tree_cached(common_dir, odb, oid, &mut buf)?
+        else {
+            return Some(Err(()));
+        };
+        tree_id
     };
-    let Some(commit_id) = peel_to_commit_in_odb(odb, oid, &mut buf)? else {
-        return Some(Err(()));
-    };
-    let root_tree = commit_tree_id_in_odb(odb, commit_id, &mut buf)?;
 
-    let mut tree_cache: BTreeMap<gix::ObjectId, Vec<OwnedEntry>> = BTreeMap::new();
+    let mut tree_cache: BTreeMap<gix::ObjectId, std::sync::Arc<Vec<OwnedEntry>>> = BTreeMap::new();
     let mut blob_cache: BTreeMap<gix::ObjectId, Vec<u8>> = BTreeMap::new();
     let mut results = Vec::with_capacity(paths.len());
 
@@ -4170,7 +5966,7 @@ pub(crate) fn show_files_in_repo(
             let entries = match tree_cache.entry(cur_tree) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(read_tree_entries(odb, cur_tree)?)
+                    e.insert(read_tree_entries_cached(common_dir, odb, cur_tree)?)
                 }
             };
             let found = entries.iter().find(|e| e.filename == comp.as_bytes());

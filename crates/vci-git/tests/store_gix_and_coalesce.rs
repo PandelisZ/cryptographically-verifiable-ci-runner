@@ -1414,7 +1414,7 @@ fn empty_repo_batch_lazy_init_zero_write_noop_and_v6_schema_parity() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(index_count, 11, "all v6 + vci secondary indexes must exist");
+    assert_eq!(index_count, 13, "all v6 + vci secondary indexes must exist");
     let trigger_count: i64 = db
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'",
@@ -1579,7 +1579,7 @@ fn incremental_cold_db_fetch_merges_tombstone_pack_and_passes_stock_git_fsck() {
             0
         );
 
-        // Verify all 11 secondary indexes were built in the bulk transaction.
+        // Verify all 13 secondary indexes were built in the bulk transaction.
         let db = rusqlite::Connection::open(peer.join(".git/git-meta.sqlite")).unwrap();
         let idx_count: i64 = db
             .query_row(
@@ -1588,7 +1588,7 @@ fn incremental_cold_db_fetch_merges_tombstone_pack_and_passes_stock_git_fsck() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(idx_count, 11);
+        assert_eq!(idx_count, 13);
         let tombs: i64 = db
             .query_row(
                 "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata'",

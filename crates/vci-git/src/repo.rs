@@ -194,9 +194,13 @@ impl Repo {
         let _s = vci_core::span!(debug, "vci.git.discover");
         if let Some(found) = gix_read::discover(dir) {
             let token = GixCacheToken::new(&found.root);
+            let common_dir = found.linked_common.as_deref().unwrap_or(&found.git_dir);
             gix_read::cache_isolated_repo(
                 token.id,
                 &found.root,
+                &found.git_dir,
+                common_dir,
+                found.bare,
                 found.gix_repo,
                 found.has_full_config,
             );
@@ -376,12 +380,12 @@ impl Repo {
             && let Some(linked) = self.linked_common.get()
         {
             let common_dir = linked.as_deref().unwrap_or(git_dir);
-            if let Some(root) = gix_read::repo_id_fast_cache_hit(
+            if let Some(res) = gix_read::repo_id_from_paths_cached(
                 git_dir.as_std_path(),
                 common_dir.as_std_path(),
                 &self.repo_id_cache,
             ) {
-                return Ok(root);
+                return res.map_err(|()| GitError::NoCommits);
             }
         }
         if let Some(res) = self
@@ -413,6 +417,17 @@ impl Repo {
         if let Some(tree) = self.head_tree.get() {
             return Ok(tree.clone());
         }
+        if let Some(git_dir) = self.git_dir.get()
+            && let Some(linked) = self.linked_common.get()
+        {
+            let common_dir = linked.as_deref().unwrap_or(git_dir);
+            if let Some(tree) =
+                gix_read::head_tree_cached_direct(git_dir.as_std_path(), common_dir.as_std_path())
+            {
+                let _ = self.head_tree.set(tree.clone());
+                return Ok(tree);
+            }
+        }
         if let Some(tree) = self
             .gix_repo()
             .and_then(|r| gix_read::head_tree_in_repo(&r))
@@ -438,6 +453,22 @@ impl Repo {
             let trees = self.commit_trees.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(tree) = trees.get(rev) {
                 return Ok(tree.clone());
+            }
+        }
+        if let Some(git_dir) = self.git_dir.get()
+            && let Some(linked) = self.linked_common.get()
+        {
+            let common_dir = linked.as_deref().unwrap_or(git_dir);
+            if let Some(tree) =
+                gix_read::commit_tree_direct(git_dir.as_std_path(), common_dir.as_std_path(), rev)
+            {
+                if cacheable {
+                    self.commit_trees
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(rev.to_owned(), tree.clone());
+                }
+                return Ok(tree);
             }
         }
         if let Some(tree) = self
@@ -672,6 +703,16 @@ impl Repo {
 
     /// The commit HEAD points at.
     pub fn head_commit(&self) -> Result<String, GitError> {
+        if let Some(git_dir) = self.git_dir.get()
+            && let Some(linked) = self.linked_common.get()
+        {
+            let common_dir = linked.as_deref().unwrap_or(git_dir);
+            if let Some(res) =
+                gix_read::head_commit_cached_direct(git_dir.as_std_path(), common_dir.as_std_path())
+            {
+                return res.map_err(|()| GitError::NoCommits);
+            }
+        }
         if let Some(res) = self
             .gix_repo()
             .and_then(|r| gix_read::head_commit_in_repo(&r))
@@ -715,6 +756,18 @@ impl Repo {
     /// [`NO_LAZY_FETCH`]).
     pub fn resolve(&self, rev: &str) -> Result<String, GitError> {
         validate::rev(rev)?;
+        if let Some(git_dir) = self.git_dir.get()
+            && let Some(linked) = self.linked_common.get()
+        {
+            let common_dir = linked.as_deref().unwrap_or(git_dir);
+            if let Some(oid) = gix_read::resolve_commit_direct(
+                git_dir.as_std_path(),
+                common_dir.as_std_path(),
+                rev,
+            ) {
+                return Ok(oid);
+            }
+        }
         if let Some(res) = self
             .gix_repo()
             .and_then(|r| gix_read::resolve_commit_in_repo(&r, rev))
@@ -750,6 +803,16 @@ impl Repo {
     /// or `Ok(None)` when `HEAD` is detached (equivalent to
     /// `git symbolic-ref -q HEAD`).
     pub fn current_branch(&self) -> Result<Option<String>, GitError> {
+        if let Some(git_dir) = self.git_dir.get()
+            && let Some(linked) = self.linked_common.get()
+        {
+            let common_dir = linked.as_deref().unwrap_or(git_dir);
+            if let Some(res) =
+                gix_read::head_symbolic_ref_direct(git_dir.as_std_path(), common_dir.as_std_path())
+            {
+                return Ok(res);
+            }
+        }
         if let Some(res) = self
             .gix_repo()
             .and_then(|r| gix_read::head_symbolic_ref_in_repo(&r))
@@ -1069,6 +1132,14 @@ impl Repo {
 
     /// `git rev-parse --is-shallow-repository`.
     pub fn is_shallow(&self) -> Result<bool, GitError> {
+        if let Some(git_dir) = self.git_dir.get()
+            && let Some(linked) = self.linked_common.get()
+        {
+            let common = linked.as_deref().unwrap_or(git_dir);
+            if !common.as_std_path().join("shallow").exists() {
+                return Ok(false);
+            }
+        }
         if let Some(shallow) = self.gix_repo().map(|r| r.is_shallow()) {
             return Ok(shallow);
         }
@@ -1112,8 +1183,17 @@ impl Repo {
         }
         validate::rev(rev)?;
         if let Some(res) = self
-            .gix_repo()
-            .and_then(|r| gix_read::show_files_in_repo(&r, rev, paths))
+            .git_dir
+            .get()
+            .zip(self.linked_common.get())
+            .and_then(|(gd, linked)| {
+                let cd = linked.as_deref().unwrap_or(gd);
+                gix_read::show_files_direct(gd.as_std_path(), cd.as_std_path(), rev, paths)
+            })
+            .or_else(|| {
+                self.gix_repo()
+                    .and_then(|r| gix_read::show_files_in_repo(&r, rev, paths))
+            })
         {
             let slots = res.map_err(|()| GitError::UnknownRevision(rev.to_owned()))?;
             return Ok(paths
