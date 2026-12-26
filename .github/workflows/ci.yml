@@ -2358,7 +2358,9 @@ jobs:
       # deps into a single restore (unit-linux-toolchain-deps-v1).
       - name: Prepare prebuilt unit-linux binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v10 --unit-linux >> "$GITHUB_OUTPUT"
+        run: |
+          scripts/ci-ws-cache.sh rustup-check-prefetch
+          scripts/ci-ws-cache.sh bins-key unit-linux-bins-v10 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2451,11 +2453,17 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          rustup_pid=""
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
+            rustup default stable --force-non-host >/dev/null &
+            rustup_pid=$!
           fi
           if [ "${{ steps.bins-cache.outputs.cache-hit }}" != "true" ]; then
             scripts/ci-ws-cache.sh restore-mtimes --unit-linux
+            if [ -n "$rustup_pid" ]; then
+              wait "$rustup_pid"
+              rustup_pid=""
+            fi
             scripts/ci-bg.sh start unit-linux-compile -- bash -euo pipefail -c '
               sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
               ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
@@ -2488,6 +2496,9 @@ jobs:
               --config profile.dev.package.vci-core.codegen-units=64 \
               --config 'profile.dev.package.vci-core.strip="symbols"' \
               -p vci-adapter -p vci-core --lib
+          fi
+          if [ -n "$rustup_pid" ]; then
+            wait "$rustup_pid"
           fi
       # Reuse store-cli's overlaid Go build cache so vci-adapter's
       # golang::tests::go_deps_cache_* tests (which run `go test -overlay=...`
@@ -2636,6 +2647,7 @@ jobs:
       - name: Prepare OpenTelemetry prebuilt binary and demo cache keys
         id: otel-bins-key
         run: |
+          scripts/ci-ws-cache.sh rustup-check-prefetch
           scripts/ci-bg.sh start otel-meta-fetch -- \
             nice -n 19 ionice -c 3 git fetch --no-tags --quiet origin +refs/meta/main:refs/meta/main
           scripts/ci-otel-build.sh bins-key otel-bin-v10 >> "$GITHUB_OUTPUT"
@@ -2777,7 +2789,9 @@ jobs:
           fetch-cargo: "false"
       - name: Pre-activate demo bundles and pre-fetch refs/meta/main
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-otel-build.sh pre-smoke
+        run: >-
+          scripts/ci-otel-build.sh pre-smoke
+          "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
       - name: Wait for the OpenTelemetry release build
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
         env:
@@ -2879,6 +2893,7 @@ jobs:
       - name: Prepare prebuilt binary cache key
         id: bins-key
         run: |
+          scripts/ci-ws-cache.sh rustup-check-prefetch
           scripts/ci-ws-cache.sh bins-key store-cli-bins-v14 >> "$GITHUB_OUTPUT"
           harness_out=$(scripts/ci-ws-cache.sh bins-key store-cli-backends-harness-v1 --store-backends-harness)
           echo "harness_key=${harness_out#key=}" >> "$GITHUB_OUTPUT"
@@ -2977,10 +2992,15 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          rustup_pid=""
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
+            rustup default stable --force-non-host >/dev/null &
+            rustup_pid=$!
           fi
           scripts/ci-ws-cache.sh restore-mtimes
+          if [ -n "$rustup_pid" ]; then
+            wait "$rustup_pid"
+          fi
           # Optimistically build target/debug/vci + the tiny std-only
           # workflow_key target (preserving vci-cli dev-dependency feature
           # unification with store-cli-ws-v11) so backends-harness-cache
@@ -3133,10 +3153,11 @@ jobs:
         env:
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_JOBS: "2"
           GOMAXPROCS: "1"
         run: >-
           scripts/ci-bg.sh start store-cli-tests -- bash -euo pipefail -c
-          'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-tests.sh'
+          'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-cargo-test.sh --store-cli-lpt'
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -3195,6 +3216,7 @@ jobs:
       - name: Prepare prebuilt binary cache key
         id: bins-key
         run: |
+          scripts/ci-ws-cache.sh rustup-check-prefetch
           scripts/ci-ws-cache.sh bins-key store-cli-bins-v14 >> "$GITHUB_OUTPUT"
           harness_out=$(scripts/ci-ws-cache.sh bins-key store-cli-backends-harness-v1 --store-backends-harness)
           echo "harness_key=${harness_out#key=}" >> "$GITHUB_OUTPUT"
@@ -3292,10 +3314,15 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          rustup_pid=""
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
+            rustup default stable --force-non-host >/dev/null &
+            rustup_pid=$!
           fi
           scripts/ci-ws-cache.sh restore-mtimes
+          if [ -n "$rustup_pid" ]; then
+            wait "$rustup_pid"
+          fi
           test_targets=(-p vci-cli --test store_backends)
           if [ -f crates/vci-cli/tests/workflow_key.rs ]; then
             test_targets=(-p vci-cli --test workflow_key)
@@ -3434,6 +3461,11 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait libsql-sqld
+          sqld_pid=$(cat "${{ runner.temp }}/vci-shared-sqld/sqld.pid" 2>/dev/null || true)
+          if [ -n "$sqld_pid" ] && kill -0 "$sqld_pid" 2>/dev/null; then
+            sudo -n renice -n -16 -p "$sqld_pid" >/dev/null 2>&1 || true
+            sudo -n ionice -c 2 -n 0 -p "$sqld_pid" >/dev/null 2>&1 || true
+          fi
           scripts/ci-bg.sh start store-cli-libsql-tests -- bash -euo pipefail -c \
             'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-libsql-tests.sh'
       - uses: actions/cache/save@v4
@@ -3484,6 +3516,7 @@ jobs:
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
         run: |
+          scripts/ci-ws-cache.sh rustup-check-prefetch
           scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v13 --cred >> "$GITHUB_OUTPUT"
           harnesses_out=$(scripts/ci-ws-cache.sh bins-key store-cli-cred-harnesses-v1 --cred-harnesses)
           echo "harnesses_key=${harnesses_out#key=}" >> "$GITHUB_OUTPUT"
@@ -3583,10 +3616,15 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          rustup_pid=""
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
+            rustup default stable --force-non-host >/dev/null &
+            rustup_pid=$!
           fi
           scripts/ci-ws-cache.sh restore-mtimes
+          if [ -n "$rustup_pid" ]; then
+            wait "$rustup_pid"
+          fi
           test_targets=(-p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select)
           if [ -f crates/vci-cli/tests/workflow_key.rs ]; then
             test_targets=(-p vci-cli --test workflow_key)
@@ -3771,13 +3809,14 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          CARGO_TEST_CRED_REST_THREADS: "3"
+          CARGO_TEST_CRED_REST_THREADS: "4"
+          VCI_JOBS: "2"
           GOMAXPROCS: "1"
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait libsql-sqld
           scripts/ci-bg.sh start credential-tests -- bash -euo pipefail -c \
-            'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-credential-tests.sh'
+            'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-cargo-test.sh --store-cli-cred-lpt'
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-cache.outputs.cache-hit != 'true'
         continue-on-error: true

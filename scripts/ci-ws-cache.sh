@@ -4,6 +4,7 @@
 # workspace crates stay Fresh across commits and actions/checkout.
 #
 # Usage:
+#   scripts/ci-ws-cache.sh rustup-check-prefetch
 #   scripts/ci-ws-cache.sh rustup-minimal
 #   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]
 #   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]
@@ -15,15 +16,55 @@ set -euo pipefail
 
 cmd=${1:-}
 MANIFEST="target/debug/.vci-ci-src-manifest.tsv"
+RUSTUP_CHECK_BASE="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+
+rustup_check_prefetch() {
+  if ! command -v rustup >/dev/null 2>&1; then
+    return 0
+  fi
+  rm -f "${RUSTUP_CHECK_BASE}.out" "${RUSTUP_CHECK_BASE}.tmp" "${RUSTUP_CHECK_BASE}.done"
+  : >"${RUSTUP_CHECK_BASE}.pending"
+  nohup bash -c '
+    out=$(rustup check --no-self-update 2>/dev/null || true)
+    printf "%s\n" "$out" >"$1.tmp"
+    mv -f "$1.tmp" "$1.out"
+    : >"$1.done"
+    rm -f "$1.pending"
+  ' _ "$RUSTUP_CHECK_BASE" </dev/null >/dev/null 2>&1 &
+  disown || true
+}
 
 rustup_minimal() {
   if ! command -v rustup >/dev/null 2>&1; then
     return 0
   fi
-  rustup set profile minimal >/dev/null
   local out line triple target rhome
-  rhome=$(rustup show home)
-  out=$(rustup check --no-self-update 2>/dev/null || true)
+  if [ -n "${RUSTUP_HOME:-}" ]; then
+    rhome="$RUSTUP_HOME"
+  elif [ -d "${HOME:-}/.rustup" ]; then
+    rhome="$HOME/.rustup"
+  else
+    rhome=$(rustup show home)
+  fi
+  if [ -f "${RUSTUP_CHECK_BASE}.pending" ] && [ ! -f "${RUSTUP_CHECK_BASE}.done" ]; then
+    local i
+    for i in $(seq 1 250); do
+      if [ -f "${RUSTUP_CHECK_BASE}.done" ] || [ ! -f "${RUSTUP_CHECK_BASE}.pending" ]; then
+        break
+      fi
+      sleep 0.02
+    done
+  fi
+  if [ -f "${RUSTUP_CHECK_BASE}.done" ] && [ -f "${RUSTUP_CHECK_BASE}.out" ]; then
+    out=$(cat "${RUSTUP_CHECK_BASE}.out")
+    rm -f "${RUSTUP_CHECK_BASE}.out" "${RUSTUP_CHECK_BASE}.done" "${RUSTUP_CHECK_BASE}.pending"
+  else
+    out=$(rustup check --no-self-update 2>/dev/null || true)
+  fi
+  # Minimal profile only matters if a deps-cache miss invokes dtolnay/rust-toolchain;
+  # apply it asynchronously after rustup check finishes so settings.toml is never contended.
+  nohup bash -c 'rustup set profile minimal >/dev/null 2>&1 || true' </dev/null >/dev/null 2>&1 &
+  disown || true
   line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
   triple=""
   target=""
@@ -112,11 +153,7 @@ def hash_files(paths):
         h.update(rel.encode())
         h.update(b"\0")
         with open(rel, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
+            h.update(f.read())
         h.update(b"\0")
     return h.hexdigest()[:16]
 
@@ -524,11 +561,7 @@ def hash_files(paths):
         h.update(rel.encode())
         h.update(b"\0")
         with open(rel, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
+            h.update(f.read())
         h.update(b"\0")
     return h.hexdigest()[:16]
 
@@ -736,15 +769,13 @@ restored = 0
 changed = 0
 deleted = 0
 
+file_digest = getattr(hashlib, "file_digest", None)
 for rel in current_files:
-    h = hashlib.sha256()
     with open(rel, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    digest = h.hexdigest()
+        if file_digest is not None:
+            digest = file_digest(f, "sha256").hexdigest()
+        else:
+            digest = hashlib.sha256(f.read()).hexdigest()
     prev = saved_src.get(rel)
     if prev is not None and prev[0] == digest:
         os.utime(rel, ns=(prev[1], prev[1]))
@@ -926,17 +957,16 @@ for dep_path in sorted(dep_files):
             continue
         src_files.add(rel)
 
+file_digest = getattr(hashlib, "file_digest", None)
 lines = []
 for rel in sorted(p for p in src_files if os.path.isfile(p)):
     st = os.stat(rel)
-    h = hashlib.sha256()
     with open(rel, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    lines.append(f"SRC\t{h.hexdigest()}\t{st.st_mtime_ns}\t{rel}\n")
+        if file_digest is not None:
+            digest = file_digest(f, "sha256").hexdigest()
+        else:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    lines.append(f"SRC\t{digest}\t{st.st_mtime_ns}\t{rel}\n")
 
 if mode == "vci-git":
     file_pats = [
@@ -1050,6 +1080,9 @@ PY
 }
 
 case "$cmd" in
+  rustup-check-prefetch)
+    rustup_check_prefetch
+    ;;
   rustup-minimal)
     rustup_minimal
     ;;
@@ -1078,7 +1111,7 @@ case "$cmd" in
     save_manifest "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
     exit 2
     ;;
 esac
