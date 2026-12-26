@@ -581,18 +581,11 @@ activate_demo() {
   done
 
   local expected_py="$PWD/demo/pytest-app/.venv/bin/python"
-  local shebang
-  shebang=$(head -n1 demo/pytest-app/.venv/bin/pytest 2>/dev/null || true)
-  case "$shebang" in
-    "#!${expected_py}"|"#!${expected_py}3"|"#!${expected_py}3."*)
-      if [ ! -x "$expected_py" ]; then
-        (cd demo/pytest-app && uv sync --locked)
-      fi
-      ;;
-    *)
-      (cd demo/pytest-app && uv sync --locked)
-      ;;
-  esac
+  # Long runner paths (>127 bytes) cause uv to emit a #!/bin/sh exec wrapper
+  # referencing expected_py on line 2, so inspect the first 3 lines.
+  if [ ! -x "$expected_py" ] || ! head -n3 demo/pytest-app/.venv/bin/pytest 2>/dev/null | grep -qF "$expected_py"; then
+    (cd demo/pytest-app && uv sync --locked)
+  fi
 }
 
 smoke() {
