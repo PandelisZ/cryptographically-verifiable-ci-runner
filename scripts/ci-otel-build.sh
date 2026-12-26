@@ -36,13 +36,21 @@ def git_files(paths):
     files = sorted({p.decode() for p in out.split(b"\0") if p})
     return [f for f in files if os.path.isfile(f)]
 
+file_cache = {}
+def read_bytes(rel):
+    data = file_cache.get(rel)
+    if data is None:
+        with open(rel, "rb") as f:
+            data = f.read()
+        file_cache[rel] = data
+    return data
+
 def hash_files(paths):
     h = hashlib.sha256()
     for rel in paths:
         h.update(rel.encode())
         h.update(b"\0")
-        with open(rel, "rb") as f:
-            h.update(f.read())
+        h.update(read_bytes(rel))
         h.update(b"\0")
     return h.hexdigest()[:16]
 
@@ -73,8 +81,12 @@ src_paths = [
 ]
 if os.path.exists("crates/vci-attest/tests/fixtures"):
     src_paths.append("crates/vci-attest/tests/fixtures")
+lock_inputs = ["Cargo.toml", "Cargo.lock"]
 for entry in sorted(os.listdir("crates")):
     base = os.path.join("crates", entry)
+    manifest = os.path.join(base, "Cargo.toml")
+    if os.path.isfile(manifest):
+        lock_inputs.append(manifest)
     for rel in ("Cargo.toml", "build.rs", "src"):
         cand = os.path.join(base, rel)
         if os.path.exists(cand):
@@ -82,9 +94,23 @@ for entry in sorted(os.listdir("crates")):
 src_inputs = git_files(src_paths)
 src_hash = hash_files(src_inputs)
 
+# Reuse the single file-read pass to precompute otel-ws / otel-deps hashes so
+# prepare-cache skips a second Python + git ls-files + 116-file SHA-256 pass on
+# bins-cache miss.
+ws_src_inputs = [
+    rel for rel in src_inputs
+    if not rel.startswith("examples/")
+    and not rel.startswith("crates/vci-cli/src/")
+    and rel != "crates/vci-cli/build.rs"
+]
+ws_lock_hash = hash_files(lock_inputs)
+ws_src_hash = hash_files(ws_src_inputs)
+
 runner_os = os.environ.get("RUNNER_OS", "Linux")
 runner_arch = os.environ.get("RUNNER_ARCH", "X64")
 print(f"key={prefix}-{runner_os}-{runner_arch}-{env_hash}-{src_hash}")
+print(f"ws_lock_hash={ws_lock_hash}")
+print(f"ws_src_hash={ws_src_hash}")
 PY
 }
 
@@ -135,6 +161,8 @@ prune_deps() {
 
 prepare_cache() {
   local toolchain_target=""
+  local lock_hash=""
+  local src_hash=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --toolchain-target)
@@ -145,12 +173,40 @@ prepare_cache() {
         fi
         shift 2
         ;;
+      --lock-hash)
+        lock_hash=${2:-}
+        if [ -z "$lock_hash" ]; then
+          echo "ci-otel-build: --lock-hash requires a value" >&2
+          exit 2
+        fi
+        shift 2
+        ;;
+      --src-hash)
+        src_hash=${2:-}
+        if [ -z "$src_hash" ]; then
+          echo "ci-otel-build: --src-hash requires a value" >&2
+          exit 2
+        fi
+        shift 2
+        ;;
       *)
-        echo "usage: scripts/ci-otel-build.sh prepare-cache [--toolchain-target <target>]" >&2
+        echo "usage: scripts/ci-otel-build.sh prepare-cache [--toolchain-target <target>] [--lock-hash <hash> --src-hash <hash>]" >&2
         exit 2
         ;;
     esac
   done
+
+  if [ -n "$toolchain_target" ] && [ -n "$lock_hash" ] && [ -n "$src_hash" ]; then
+    local runner_os="${RUNNER_OS:-Linux}"
+    local runner_arch="${RUNNER_ARCH:-X64}"
+    local deps_restore_key="otel-toolchain-deps-v1-${runner_os}-${runner_arch}-${toolchain_target}-"
+    local restore_key="otel-ws-v10-${runner_os}-${toolchain_target}-${lock_hash}-"
+    printf 'deps_key=%s%s\n' "$deps_restore_key" "$lock_hash"
+    printf 'deps_restore_key=%s\n' "$deps_restore_key"
+    printf 'key=%s%s\n' "$restore_key" "$src_hash"
+    printf 'restore_key=%s\n' "$restore_key"
+    return 0
+  fi
 
   python3 - "$toolchain_target" <<'PY'
 import hashlib, os, subprocess, sys
@@ -456,7 +512,15 @@ PY
 }
 
 start() {
+  local rustup_pid=""
+  if [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
+    rustup default stable --force-non-host >/dev/null &
+    rustup_pid=$!
+  fi
   restore_mtimes
+  if [ -n "$rustup_pid" ]; then
+    wait "$rustup_pid"
+  fi
   : >"$dir/build.log"
   rm -f "$dir/build.status"
   # nohup: GitHub Actions ends the step's process group when the step exits.

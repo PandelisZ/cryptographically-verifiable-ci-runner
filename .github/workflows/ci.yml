@@ -431,7 +431,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -745,7 +745,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1001,7 +1001,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1286,7 +1286,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1587,7 +1587,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2009,7 +2009,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2636,6 +2636,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Prefetch rustup toolchain metadata
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+            rm -f "${base}.out" "${base}.tmp" "${base}.done"
+            : >"${base}.pending"
+            nohup bash -c '
+              out=$(rustup check --no-self-update 2>/dev/null || true)
+              printf "%s\n" "$out" >"$1.tmp"
+              mv -f "$1.tmp" "$1.out"
+              : >"$1.done"
+              rm -f "$1.pending"
+            ' _ "$base" </dev/null >/dev/null 2>&1 &
+            disown || true
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # full commit graph for repoId plus HEAD^1 for the smoke plan
@@ -2647,7 +2662,6 @@ jobs:
       - name: Prepare OpenTelemetry prebuilt binary and demo cache keys
         id: otel-bins-key
         run: |
-          scripts/ci-ws-cache.sh rustup-check-prefetch
           scripts/ci-bg.sh start otel-meta-fetch -- \
             nice -n 19 ionice -c 3 git fetch --no-tags --quiet origin +refs/meta/main:refs/meta/main
           scripts/ci-otel-build.sh bins-key otel-bin-v10 >> "$GITHUB_OUTPUT"
@@ -2683,7 +2697,10 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-otel-build.sh prepare-cache --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+            scripts/ci-otel-build.sh prepare-cache \
+              --toolchain-target "$target" \
+              --lock-hash "${{ steps.otel-bins-key.outputs.ws_lock_hash }}" \
+              --src-hash "${{ steps.otel-bins-key.outputs.ws_src_hash }}" >> "$GITHUB_OUTPUT"
           else
             scripts/ci-otel-build.sh prepare-cache >> "$GITHUB_OUTPUT"
           fi
@@ -2714,7 +2731,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2741,12 +2758,8 @@ jobs:
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.otel-deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-        run: |
-          set -euo pipefail
-          if [ -n "${{ steps.otel-deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
-          fi
-          scripts/ci-otel-build.sh start
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.otel-deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+        run: scripts/ci-otel-build.sh start
 
       # Cache the pinned standalone otelcol-contrib 0.116.1 binary (verified by
       # SHA-256 on miss in the background) so span capture starts natively in
@@ -2797,11 +2810,20 @@ jobs:
         env:
           VCI_SAVE_WS_MANIFEST: ${{ github.event_name != 'pull_request' && steps.otel-ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: scripts/ci-otel-build.sh wait
-      # Launch the read-only demo fetch, OTLP collector span capture, and
-      # smoke-plan check in the background so the prebuilt binary and slim
-      # workspace cache saves overlap with the network fetch and collector
-      # round-trip instead of sitting sequentially at the end of the job.
+      # On PRs and bins-cache hits no post-build cache saves run, so execute
+      # smoke synchronously in one step; on main bins-cache misses launch smoke
+      # in the background so otel-bin and otel-ws saves overlap with the fetch
+      # and collector round-trip.
+      - name: Run smoke fetch, span capture, and plan check
+        if: github.event_name == 'pull_request' || steps.otel-bins-cache.outputs.cache-hit == 'true'
+        env:
+          VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
+          VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
+          VCI_RUBY_COLLECTOR: ${{ github.workspace }}/ruby/vci-collector
+        run: >-
+          scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
       - name: Start smoke fetch, span capture, and plan check
+        if: github.event_name != 'pull_request' && steps.otel-bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
           VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
@@ -2828,6 +2850,7 @@ jobs:
             target/release/.vci-ci-src-manifest.tsv
           key: ${{ steps.otel-ws-key.outputs.key }}
       - name: Wait for smoke plan and span capture
+        if: github.event_name != 'pull_request' && steps.otel-bins-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait otel-smoke
       - uses: actions/upload-artifact@v4
         if: always()
@@ -2839,10 +2862,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Prune workspace artifacts before saving OpenTelemetry deps cache
-        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-ws-key.outputs.triple != ''
+        if: github.event_name != 'pull_request' && steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-ws-key.outputs.triple != ''
         run: scripts/ci-otel-build.sh prune-deps
       - uses: actions/cache/save@v4
-        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-ws-key.outputs.triple != ''
+        if: github.event_name != 'pull_request' && steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2857,7 +2880,7 @@ jobs:
             target/release/.fingerprint
           key: ${{ steps.otel-ws-key.outputs.deps_key }}
       - uses: actions/cache/save@v4
-        if: success() && steps.otelcol-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.otelcol-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2883,6 +2906,21 @@ jobs:
       VCI_TEST_POSTGRES: require
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Prefetch rustup toolchain metadata
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+            rm -f "${base}.out" "${base}.tmp" "${base}.done"
+            : >"${base}.pending"
+            nohup bash -c '
+              out=$(rustup check --no-self-update 2>/dev/null || true)
+              printf "%s\n" "$out" >"$1.tmp"
+              mv -f "$1.tmp" "$1.out"
+              : >"$1.done"
+              rm -f "$1.pending"
+            ' _ "$base" </dev/null >/dev/null 2>&1 &
+            disown || true
+          fi
       - uses: actions/checkout@v4
       - name: Start PostgreSQL
         run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh --postgres-only
@@ -2892,11 +2930,9 @@ jobs:
       # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: |
-          scripts/ci-ws-cache.sh rustup-check-prefetch
-          scripts/ci-ws-cache.sh bins-key store-cli-bins-v14 >> "$GITHUB_OUTPUT"
-          harness_out=$(scripts/ci-ws-cache.sh bins-key store-cli-backends-harness-v1 --store-backends-harness)
-          echo "harness_key=${harness_out#key=}" >> "$GITHUB_OUTPUT"
+        run: >-
+          scripts/ci-ws-cache.sh bins-key store-cli-bins-v14
+          --harness-prefix store-cli-backends-harness-v1 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2963,7 +2999,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3176,10 +3212,10 @@ jobs:
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
         run: scripts/ci-bg.sh wait store-cli-tests
       - name: Prune workspace artifacts before saving store-cli deps cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         run: scripts/ci-ws-cache.sh prune-deps
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3206,6 +3242,21 @@ jobs:
       VCI_TEST_LIBSQL: require
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Prefetch rustup toolchain metadata
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+            rm -f "${base}.out" "${base}.tmp" "${base}.done"
+            : >"${base}.pending"
+            nohup bash -c '
+              out=$(rustup check --no-self-update 2>/dev/null || true)
+              printf "%s\n" "$out" >"$1.tmp"
+              mv -f "$1.tmp" "$1.out"
+              : >"$1.done"
+              rm -f "$1.pending"
+            ' _ "$base" </dev/null >/dev/null 2>&1 &
+            disown || true
+          fi
       - uses: actions/checkout@v4
       - name: Start installing and starting sqld 0.24.32
         run: >-
@@ -3215,11 +3266,9 @@ jobs:
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: |
-          scripts/ci-ws-cache.sh rustup-check-prefetch
-          scripts/ci-ws-cache.sh bins-key store-cli-bins-v14 >> "$GITHUB_OUTPUT"
-          harness_out=$(scripts/ci-ws-cache.sh bins-key store-cli-backends-harness-v1 --store-backends-harness)
-          echo "harness_key=${harness_out#key=}" >> "$GITHUB_OUTPUT"
+        run: >-
+          scripts/ci-ws-cache.sh bins-key store-cli-bins-v14
+          --harness-prefix store-cli-backends-harness-v1 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3285,7 +3334,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3508,6 +3557,21 @@ jobs:
       VCI_TEST_LIBSQL: require
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Prefetch rustup toolchain metadata
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+            rm -f "${base}.out" "${base}.tmp" "${base}.done"
+            : >"${base}.pending"
+            nohup bash -c '
+              out=$(rustup check --no-self-update 2>/dev/null || true)
+              printf "%s\n" "$out" >"$1.tmp"
+              mv -f "$1.tmp" "$1.out"
+              : >"$1.done"
+              rm -f "$1.pending"
+            ' _ "$base" </dev/null >/dev/null 2>&1 &
+            disown || true
+          fi
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
@@ -3515,11 +3579,9 @@ jobs:
       # and libsql token tests only execute target/debug/vci, sqld, and go.
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
-        run: |
-          scripts/ci-ws-cache.sh rustup-check-prefetch
-          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v13 --cred >> "$GITHUB_OUTPUT"
-          harnesses_out=$(scripts/ci-ws-cache.sh bins-key store-cli-cred-harnesses-v1 --cred-harnesses)
-          echo "harnesses_key=${harnesses_out#key=}" >> "$GITHUB_OUTPUT"
+        run: >-
+          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v13 --cred
+          --harness-prefix store-cli-cred-harnesses-v1 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3587,7 +3649,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3809,7 +3871,7 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          CARGO_TEST_CRED_REST_THREADS: "4"
+          CARGO_TEST_CRED_REST_THREADS: "5"
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
         run: |
@@ -3928,7 +3990,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
