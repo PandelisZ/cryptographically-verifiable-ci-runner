@@ -27,9 +27,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::ChildEnv;
+use crate::cache_util::{looks_like_shim_path, resolve_executable_path};
+#[cfg(test)]
+use crate::pytest::resolve_native_executable;
 use crate::pytest::{
     NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching, probe_cache_disabled,
-    read_checked_cache, resolve_native_executable, stat_fingerprint, write_checked_cache,
+    read_checked_cache, stat_fingerprint, write_checked_cache,
 };
 use crate::rails::{RailsLightDeps, gemfile_is_dynamic};
 use crate::vitest::apply_env;
@@ -4214,6 +4217,202 @@ pub(crate) fn verify_tracked_file(
     true
 }
 
+/// Cached 4 KiB head/tail slices from [`native_binary_identity_file_and_edges`]
+/// so `Elf64File` can reuse the already-open file descriptor and edge bytes of
+/// `bin/ruby` without a second `openat`, `fstat`, or `pread64(0, ...)`.
+pub(crate) struct RubyElfFileEdges {
+    head: Vec<u8>,
+    tail_offset: u64,
+    tail: Vec<u8>,
+}
+
+impl RubyElfFileEdges {
+    fn slice(&self, off: usize, len: usize) -> Option<&[u8]> {
+        let end = off.checked_add(len)?;
+        if end <= self.head.len() {
+            return self.head.get(off..end);
+        }
+        let off_u64 = u64::try_from(off).ok()?;
+        let end_u64 = u64::try_from(end).ok()?;
+        if !self.tail.is_empty()
+            && off_u64 >= self.tail_offset
+            && end_u64 <= self.tail_offset.saturating_add(self.tail.len() as u64)
+        {
+            let s = usize::try_from(off_u64 - self.tail_offset).ok()?;
+            let e = usize::try_from(end_u64 - self.tail_offset).ok()?;
+            return self.tail.get(s..e);
+        }
+        None
+    }
+}
+
+fn is_native_binary_magic_bytes(head: &[u8]) -> bool {
+    if head.len() >= 4 {
+        let m = &head[..4];
+        if m == b"\x7fELF"
+            || m == [0xfe, 0xed, 0xfa, 0xce]
+            || m == [0xfe, 0xed, 0xfa, 0xcf]
+            || m == [0xce, 0xfa, 0xed, 0xfe]
+            || m == [0xcf, 0xfa, 0xed, 0xfe]
+            || m == [0xca, 0xfe, 0xba, 0xbe]
+            || m == [0xbe, 0xba, 0xfe, 0xca]
+        {
+            return true;
+        }
+    }
+    head.len() >= 2 && &head[..2] == b"MZ"
+}
+
+fn read_exact_file_at(file: &std::fs::File, off: u64, buf: &mut [u8]) -> Option<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = file
+                .read_at(&mut buf[done..], off.checked_add(done as u64)?)
+                .ok()?;
+            if n == 0 {
+                return None;
+            }
+            done += n;
+        }
+        Some(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut f = file.try_clone().ok()?;
+        f.seek(SeekFrom::Start(off)).ok()?;
+        f.read_exact(buf).ok()?;
+        Some(())
+    }
+}
+
+fn canonicalize_open_file(original: &Path, file: &std::fs::File) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        if let Ok(resolved) = std::fs::read_link(&fd_link)
+            && resolved.is_absolute()
+            && !resolved.to_string_lossy().ends_with(" (deleted)")
+        {
+            return Some(resolved);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+    std::fs::canonicalize(original).ok()
+}
+
+fn native_binary_identity_file_and_edges(
+    program: &OsStr,
+    env: &ChildEnv,
+) -> Option<(
+    NativeBinaryIdentity,
+    Arc<std::fs::File>,
+    Arc<RubyElfFileEdges>,
+)> {
+    let resolved = resolve_executable_path(program, env)?;
+    let file = std::fs::File::open(&resolved).ok()?;
+    let canonical = canonicalize_open_file(&resolved, &file)?;
+    if looks_like_shim_path(&resolved, &canonical) {
+        return None;
+    }
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stat = stat_fingerprint_from_meta(&meta);
+    let file_len = meta.len();
+    const EDGE: usize = 4096;
+    let head_len = EDGE.min(usize::try_from(file_len).ok()?);
+    let mut head = vec![0u8; head_len];
+    read_exact_file_at(&file, 0, &mut head)?;
+    if !is_native_binary_magic_bytes(&head) {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(&head);
+    let (tail_offset, tail) = if file_len > EDGE as u64 {
+        let off = file_len - EDGE as u64;
+        let mut tail = vec![0u8; EDGE];
+        read_exact_file_at(&file, off, &mut tail)?;
+        h.update(&tail);
+        (off, tail)
+    } else {
+        (0, Vec::new())
+    };
+    Some((
+        NativeBinaryIdentity {
+            canonical_path: canonical.to_string_lossy().into_owned(),
+            stat,
+            edge_sha256: hex::encode(h.finalize()),
+        },
+        Arc::new(file),
+        Arc::new(RubyElfFileEdges {
+            head,
+            tail_offset,
+            tail,
+        }),
+    ))
+}
+
+type RubyExecEdgesStatKey = (u64, u64, u64, i64, u32, i64, u32, u32);
+type RubyExecEdgesKey = (String, RubyExecEdgesStatKey);
+type RubyExecEdgesVal = (Arc<std::fs::File>, Arc<RubyElfFileEdges>);
+
+fn ruby_exec_edges_stat_key(st: &StatFingerprint) -> RubyExecEdgesStatKey {
+    (
+        st.dev,
+        st.ino,
+        st.size,
+        st.mtime_sec,
+        st.mtime_nsec,
+        st.ctime_sec,
+        st.ctime_nsec,
+        st.mode,
+    )
+}
+
+fn ruby_native_exec_edges_cache() -> &'static Mutex<HashMap<RubyExecEdgesKey, RubyExecEdgesVal>> {
+    static CACHE: OnceLock<Mutex<HashMap<RubyExecEdgesKey, RubyExecEdgesVal>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn store_ruby_native_exec_edges(
+    id: &NativeBinaryIdentity,
+    file: Arc<std::fs::File>,
+    edges: Arc<RubyElfFileEdges>,
+) {
+    let mut map = ruby_native_exec_edges_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 16 {
+        map.clear();
+    }
+    map.insert(
+        (
+            id.canonical_path.clone(),
+            ruby_exec_edges_stat_key(&id.stat),
+        ),
+        (file, edges),
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn lookup_ruby_native_exec_edges(
+    canonical_path: &str,
+    stat: &StatFingerprint,
+) -> Option<RubyExecEdgesVal> {
+    let map = ruby_native_exec_edges_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(&(canonical_path.to_owned(), ruby_exec_edges_stat_key(stat)))
+        .map(|(f, e)| (Arc::clone(f), Arc::clone(e)))
+}
+
 enum RubyNativeExecFlightState {
     InFlight,
     Ready(NativeBinaryIdentity),
@@ -4247,11 +4446,22 @@ pub(crate) fn ruby_native_executable_is_in_flight(program: &OsStr, env: &ChildEn
     }
 }
 
+fn resolve_ruby_native_executable_uncached(
+    program: &OsStr,
+    env: &ChildEnv,
+) -> Option<NativeBinaryIdentity> {
+    let (id, file, edges) = native_binary_identity_file_and_edges(program, env)?;
+    store_ruby_native_exec_edges(&id, file, edges);
+    Some(id)
+}
+
 /// Process-wide singleflight + stat-validated cache for Ruby native executable
 /// identity (`PATH` + program -> `NativeBinaryIdentity`). Avoids repeating
 /// `canonicalize` (`readlink` chain) + binary edge-SHA256 reads when multiple
 /// Ruby/Rails/RSpec projects run in the same `vci plan` process, while failing
-/// closed on any stat change or racy mtime.
+/// closed on any stat change or racy mtime. Also retains the open file handle
+/// and 4 KiB head/tail edges so `Elf64File` skips re-opening and re-reading
+/// `bin/ruby`.
 pub(crate) fn resolve_ruby_native_executable(
     program: &OsStr,
     env: &ChildEnv,
@@ -4295,7 +4505,7 @@ pub(crate) fn resolve_ruby_native_executable(
         {
             return Some(id);
         }
-        let fresh = resolve_native_executable(program, env);
+        let fresh = resolve_ruby_native_executable_uncached(program, env);
         let (lock, cv) = &*slot;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         *st = match &fresh {
@@ -4316,10 +4526,10 @@ pub(crate) fn resolve_ruby_native_executable(
             return Some(id.clone());
         }
         drop(st);
-        return resolve_native_executable(program, env);
+        return resolve_ruby_native_executable_uncached(program, env);
     }
 
-    let fresh = resolve_native_executable(program, env);
+    let fresh = resolve_ruby_native_executable_uncached(program, env);
     let (lock, cv) = &*slot;
     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
     *st = match &fresh {
@@ -4328,6 +4538,281 @@ pub(crate) fn resolve_ruby_native_executable(
     };
     cv.notify_all();
     fresh
+}
+
+#[derive(Clone)]
+enum SharedOptionalFileEntry {
+    Present {
+        file_stat: StatFingerprint,
+        bytes: Arc<Vec<u8>>,
+    },
+    Absent {
+        watched_dir: PathBuf,
+        watched_stat: StatFingerprint,
+    },
+}
+
+enum SharedOptFlightState {
+    InFlight,
+    Done {
+        entry: Option<SharedOptionalFileEntry>,
+        last_bytes: Option<Arc<Vec<u8>>>,
+    },
+}
+
+type SharedOptFlightSlot = Arc<(Mutex<SharedOptFlightState>, Condvar)>;
+
+fn shared_optional_file_cache() -> &'static Mutex<HashMap<PathBuf, SharedOptFlightSlot>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, SharedOptFlightSlot>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct SharedOptFlightGuard {
+    slot: SharedOptFlightSlot,
+    done: bool,
+}
+
+impl SharedOptFlightGuard {
+    fn complete(
+        mut self,
+        entry: Option<SharedOptionalFileEntry>,
+        last_bytes: Option<Arc<Vec<u8>>>,
+    ) {
+        let (lock, cv) = &*self.slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *st = SharedOptFlightState::Done { entry, last_bytes };
+        cv.notify_all();
+        self.done = true;
+    }
+}
+
+impl Drop for SharedOptFlightGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*st, SharedOptFlightState::InFlight) {
+                *st = SharedOptFlightState::Done {
+                    entry: None,
+                    last_bytes: None,
+                };
+                cv.notify_all();
+            }
+        }
+    }
+}
+
+fn memoized_dir_lstat(
+    dir: &Path,
+    memo: &mut HashMap<PathBuf, Option<(StatFingerprint, bool)>>,
+) -> Option<(StatFingerprint, bool)> {
+    if let Some(hit) = memo.get(dir) {
+        return hit.clone();
+    }
+    let res = std::fs::symlink_metadata(dir).ok().map(|meta| {
+        let ft = meta.file_type();
+        (stat_fingerprint_from_meta(&meta), ft.is_dir())
+    });
+    memo.insert(dir.to_path_buf(), res.clone());
+    res
+}
+
+/// Process-wide singleflight + stat-validated positive & negative cache for
+/// shared optional ancestor/home config files (e.g., `<repo>/.bundle/config`,
+/// `$HOME/.bundle/config`, `$HOME/.gemrc`, `<ancestor>/.mise/config.toml`,
+/// `<ancestor>/.config/mise.toml`).
+///
+/// Fail-closed invariants:
+/// - Positive entries re-validate the file's `StatFingerprint` and bypass when
+///   racy (`is_stat_racy`).
+/// - Negative entries watch the nearest existing non-symlink ancestor directory
+///   (at most 2 levels up, refusing to negative-cache through any symlinked
+///   intermediate directory) and bypass whenever the watched directory's stat
+///   changes or is racy (`is_stat_racy`).
+/// - Concurrent callers join the active in-flight check via singleflight; all
+///   subsequent callers re-validate against the current directory/file stat.
+/// - `dir_stat_memo` shares the watched directory's `lstat` across sibling
+///   lookups in the same call (e.g., `$HOME/.bundle/config` + `$HOME/.gemrc`).
+pub(crate) fn read_shared_optional_file_cached(
+    path: &Path,
+    dir_stat_memo: &mut HashMap<PathBuf, Option<(StatFingerprint, bool)>>,
+) -> std::io::Result<Option<Arc<Vec<u8>>>> {
+    let now = current_unix_secs();
+
+    enum LookupAction {
+        Owner(SharedOptFlightSlot),
+        Wait(SharedOptFlightSlot),
+        Validate(SharedOptFlightSlot, Option<SharedOptionalFileEntry>),
+    }
+
+    let action = {
+        let mut map = shared_optional_file_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 256 && !map.contains_key(path) {
+            map.clear();
+        }
+        match map.get(path) {
+            Some(existing) => {
+                let (lock, _) = &**existing;
+                let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                match &*st {
+                    SharedOptFlightState::InFlight => LookupAction::Wait(Arc::clone(existing)),
+                    SharedOptFlightState::Done { entry, .. } => {
+                        LookupAction::Validate(Arc::clone(existing), entry.clone())
+                    }
+                }
+            }
+            None => {
+                let slot = Arc::new((Mutex::new(SharedOptFlightState::InFlight), Condvar::new()));
+                map.insert(path.to_path_buf(), Arc::clone(&slot));
+                LookupAction::Owner(slot)
+            }
+        }
+    };
+
+    let owner_slot = match action {
+        LookupAction::Wait(slot) => {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while matches!(*st, SharedOptFlightState::InFlight) {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if let SharedOptFlightState::Done { last_bytes, .. } = &*st {
+                return Ok(last_bytes.clone());
+            }
+            drop(st);
+            return read_file_and_stat_optional(path).map(|opt| opt.map(|(_, b)| Arc::new(b)));
+        }
+        LookupAction::Validate(slot, cached_entry) => {
+            if let Some(entry) = cached_entry {
+                match entry {
+                    SharedOptionalFileEntry::Present { file_stat, bytes } => {
+                        if !is_stat_racy(&file_stat, now)
+                            && stat_fingerprint(path).as_ref() == Some(&file_stat)
+                        {
+                            return Ok(Some(bytes));
+                        }
+                    }
+                    SharedOptionalFileEntry::Absent {
+                        watched_dir,
+                        watched_stat,
+                    } => {
+                        if !is_stat_racy(&watched_stat, now)
+                            && let Some((cur_stat, is_real_dir)) =
+                                memoized_dir_lstat(&watched_dir, dir_stat_memo)
+                            && is_real_dir
+                            && cur_stat == watched_stat
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            // Stale or racy: claim the slot (or wait if another thread just claimed it).
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*st, SharedOptFlightState::InFlight) {
+                while matches!(*st, SharedOptFlightState::InFlight) {
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if let SharedOptFlightState::Done { last_bytes, .. } = &*st {
+                    return Ok(last_bytes.clone());
+                }
+                drop(st);
+                return read_file_and_stat_optional(path).map(|opt| opt.map(|(_, b)| Arc::new(b)));
+            }
+            *st = SharedOptFlightState::InFlight;
+            drop(st);
+            slot
+        }
+        LookupAction::Owner(slot) => slot,
+    };
+
+    let guard = SharedOptFlightGuard {
+        slot: owner_slot,
+        done: false,
+    };
+
+    // For two-level optional config files whose immediate parent directory is
+    // commonly absent (e.g. `.bundle/config`, `.mise/config.toml`,
+    // `.config/mise.toml`), checking the parent with `lstat` first proves
+    // absence in 1 syscall instead of `openat(ENOENT)` + `lstat(ENOENT)`.
+    if let Some(pdir) = path.parent() {
+        if let Some((pstat, is_real_dir)) = memoized_dir_lstat(pdir, dir_stat_memo) {
+            if is_real_dir {
+                return match read_file_and_stat_optional(path)? {
+                    Some((file_stat, bytes)) => {
+                        let arc = Arc::new(bytes);
+                        let entry =
+                            (file_stat.ino != 0 && !is_stat_racy(&file_stat, now)).then(|| {
+                                SharedOptionalFileEntry::Present {
+                                    file_stat,
+                                    bytes: Arc::clone(&arc),
+                                }
+                            });
+                        guard.complete(entry, Some(Arc::clone(&arc)));
+                        Ok(Some(arc))
+                    }
+                    None => {
+                        let entry = (pstat.ino != 0 && !is_stat_racy(&pstat, now)).then(|| {
+                            SharedOptionalFileEntry::Absent {
+                                watched_dir: pdir.to_path_buf(),
+                                watched_stat: pstat,
+                            }
+                        });
+                        guard.complete(entry, None);
+                        Ok(None)
+                    }
+                };
+            }
+        } else if let Some(grandparent) = pdir.parent()
+            && let Some((gpstat, gp_is_dir)) = memoized_dir_lstat(grandparent, dir_stat_memo)
+            && gp_is_dir
+        {
+            let entry = (gpstat.ino != 0 && !is_stat_racy(&gpstat, now)).then(|| {
+                SharedOptionalFileEntry::Absent {
+                    watched_dir: grandparent.to_path_buf(),
+                    watched_stat: gpstat,
+                }
+            });
+            guard.complete(entry, None);
+            return Ok(None);
+        }
+    }
+
+    match read_file_and_stat_optional(path)? {
+        Some((file_stat, bytes)) => {
+            let arc = Arc::new(bytes);
+            let entry = (file_stat.ino != 0 && !is_stat_racy(&file_stat, now)).then(|| {
+                SharedOptionalFileEntry::Present {
+                    file_stat,
+                    bytes: Arc::clone(&arc),
+                }
+            });
+            guard.complete(entry, Some(Arc::clone(&arc)));
+            Ok(Some(arc))
+        }
+        None => {
+            guard.complete(None, None);
+            Ok(None)
+        }
+    }
+}
+
+fn read_file_and_stat_optional(path: &Path) -> std::io::Result<Option<(StatFingerprint, Vec<u8>)>> {
+    use std::io::Read as _;
+    match std::fs::File::open(path) {
+        Ok(mut f) => {
+            let meta = f.metadata()?;
+            let st = stat_fingerprint_from_meta(&meta);
+            let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+            f.read_to_end(&mut buf)?;
+            Ok(Some((st, buf)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 struct RailsGitRepo {
@@ -6929,9 +7414,11 @@ mod native_ruby_elf {
     /// (`libc.so.6`, `libm.so.6`) only read headers, `PT_DYNAMIC`, and
     /// optionally `.dynsym`/`.dynstr` (~10–150 KiB instead of tens of MiB).
     pub(super) struct Elf64File {
-        file: std::fs::File,
+        file: Arc<std::fs::File>,
         file_len: usize,
         pub(super) stat: StatFingerprint,
+        edges: Option<Arc<RubyElfFileEdges>>,
+        head_cache: Vec<u8>,
         loads: Vec<LoadSeg>,
         pub(super) interp: Option<String>,
         pub(super) soname: Option<String>,
@@ -6942,6 +7429,84 @@ mod native_ruby_elf {
         dynsym: Vec<u8>,
         dynsym_entsize: usize,
         dynstr: Vec<u8>,
+    }
+
+    /// Collect candidate `.dynsym` file offsets for up to 4 symbols directly
+    /// from an in-memory `DT_GNU_HASH` section without touching `.dynsym` or
+    /// `.dynstr` on disk.
+    struct RawSymCand {
+        slot: usize,
+        order: usize,
+        need_len: usize,
+        sym_file_off: usize,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_gnu_hash_raw_cands_4(
+        gh_bytes: &[u8],
+        nbuckets: usize,
+        symoffset: usize,
+        buckets_off: usize,
+        chains_off: usize,
+        sym_off: usize,
+        sym_end_off: usize,
+        dynsym_entsize: usize,
+        targets: [&str; 4],
+    ) -> Vec<RawSymCand> {
+        let mut raw_cands: Vec<RawSymCand> = Vec::with_capacity(8);
+        if dynsym_entsize < 24 {
+            return raw_cands;
+        }
+        for (slot, &target) in targets.iter().enumerate() {
+            if target.len() >= 256 {
+                continue;
+            }
+            let need_len = target.len() + 1;
+            let h = gnu_hash_name(target);
+            let bucket_idx = (h as usize) % nbuckets;
+            let Some(start_idx) = buckets_off
+                .checked_add(bucket_idx * 4)
+                .and_then(|o| read_u32_le(gh_bytes, o))
+                .map(|v| v as usize)
+            else {
+                continue;
+            };
+            if start_idx < symoffset {
+                continue;
+            }
+            for (order, sym_idx) in (start_idx..).take(4096).enumerate() {
+                let Some(chain_pos) = sym_idx
+                    .checked_sub(symoffset)
+                    .and_then(|d| d.checked_mul(4))
+                    .and_then(|o| chains_off.checked_add(o))
+                else {
+                    break;
+                };
+                let Some(chain) = read_u32_le(gh_bytes, chain_pos) else {
+                    break;
+                };
+                if (chain | 1) == (h | 1)
+                    && let Some(sym_file_off) = sym_idx
+                        .checked_mul(dynsym_entsize)
+                        .and_then(|o| sym_off.checked_add(o))
+                    && sym_file_off
+                        .checked_add(dynsym_entsize)
+                        .is_some_and(|e| e <= sym_end_off)
+                {
+                    raw_cands.push(RawSymCand {
+                        slot,
+                        order,
+                        need_len,
+                        sym_file_off,
+                    });
+                }
+                if (chain & 1) != 0 {
+                    break;
+                }
+            }
+        }
+        raw_cands.sort_by_key(|c| c.sym_file_off);
+        raw_cands
     }
 
     pub(super) fn stat_fingerprint_from_meta_unix(meta: &std::fs::Metadata) -> StatFingerprint {
@@ -7000,29 +7565,34 @@ mod native_ruby_elf {
     }
 
     /// Adaptive head-buffer cap for `Elf64File::open_with_interp` (stack-backed
-    /// up to 16 KiB, zero heap allocation), sized so no extra 4 KiB pages are
-    /// ever faulted on cold/evicted page cache:
+    /// up to 16 KiB, zero heap allocation), tuned against Linux `mincore` on
+    /// cold/evicted DSOs so zero extra 4 KiB pages are ever faulted:
     /// - `Full` (`sqlite3_native.so`): 8 KiB (ehdr + phdrs + `.gnu.hash`..`.dynstr` <= 7.6 KiB)
-    /// - `Lookup` small (`<= 512 KiB`, e.g. `libyaml`): 5 KiB (`.gnu.hash`..`.dynstr` ends ~4.8 KiB; page 1 is already touched)
+    /// - `Lookup` small (`<= 512 KiB`, e.g. `libyaml`): 12 KiB (covers `.gnu.hash`..`.dynstr` AND `yaml_get_version_string` at ~10.1 KiB in 1 `pread64`, avoiding sequential readahead and saving 4 evicted pages)
     /// - `Lookup` large (`> 512 KiB`, e.g. `libruby.so`): 16 KiB (`.gnu.hash` ends ~14.3 KiB; pages 0..3 are already touched -> 1 `pread64` instead of 2)
-    /// - `None` small/medium (`<= 256 KiB`, e.g. `ruby`, `encdb`, `transdb`, `psych`, `libz`, `libgcc_s`, `libcrypt`, `libdl`, `libpthread`): 3 KiB (fits ehdr + phdrs + `.dynstr` for small DSOs while staying inside page 0 and cutting 1 KiB per DSO)
-    /// - `None` large (`> 256 KiB`, e.g. `libc`, `libm`, `libgmp`): 1 KiB (covers ehdr + up to 17 phdrs; `.dynstr`/`PT_DYNAMIC` are 32 KiB–2.1 MiB away, cutting 9 KiB of wasted copies)
+    /// - `None` tiny (`<= 16 KiB`, e.g. `libdl.so.2`, `libpthread.so.0`): full file (1 `pread64`, 0 extra resident pages)
+    /// - `None` small/medium (`<= 256 KiB`, e.g. `psych.so`, `libz.so.1.3`, `encdb`, `transdb`, `libcrypt`, `libgcc_s`): 8 KiB (covers `.dynstr` for `libz`/`psych` in 1 `pread64`, avoiding sequential readahead and saving 7-8 evicted pages each with 0 extra pages on `encdb`/`transdb`/`libcrypt`/`libgcc_s`)
+    /// - `None` large (`> 256 KiB`, e.g. `libc`, `libm`, `libgmp`): 1 KiB (covers ehdr + up to 17 phdrs; `.dynstr`/`PT_DYNAMIC` are 32 KiB–2.1 MiB away)
     const ELF_HEAD_BUF_MAX: usize = 16_384;
     const SQLITE_WITNESS_MAX_SLICE: usize = 4_096;
+    const SQLITE_WITNESS_VERIFY_BUF: usize = 8_192;
+    const SPARSE_COALESCE_SPAN_MAX: usize = 96 * 1024;
 
     fn elf_head_cap(file_len: usize, mode: DynsymMode) -> usize {
         match mode {
             DynsymMode::Full => 8_192,
             DynsymMode::Lookup => {
                 if file_len <= 512 * 1024 {
-                    5_120
+                    12_288
                 } else {
                     ELF_HEAD_BUF_MAX
                 }
             }
             DynsymMode::None => {
-                if file_len <= 256 * 1024 {
-                    3_072
+                if file_len <= 16_384 {
+                    file_len
+                } else if file_len <= 256 * 1024 {
+                    8_192
                 } else {
                     1_024
                 }
@@ -7062,8 +7632,41 @@ mod native_ruby_elf {
     }
 
     impl Elf64File {
+        #[cfg(test)]
         pub(super) fn open(path: &Path, mode: DynsymMode) -> Option<Self> {
             Self::open_with_interp(path, mode, true)
+        }
+
+        pub(super) fn open_with_edges(
+            path: &Path,
+            expected_stat: &StatFingerprint,
+            mode: DynsymMode,
+            read_interp: bool,
+        ) -> Option<Self> {
+            if let Some((file, edges)) =
+                lookup_ruby_native_exec_edges(&path.to_string_lossy(), expected_stat)
+                && let Ok(file_len) = usize::try_from(expected_stat.size)
+                && file_len >= 64
+                && edges.head.len() >= 64
+                && (mode == DynsymMode::None
+                    || edges.head.len() >= file_len.min(elf_head_cap(file_len, mode)))
+            {
+                let head_slice = edges.head.clone();
+                if let Some((elf, _)) = Self::from_open_file_inner(
+                    file,
+                    expected_stat.clone(),
+                    file_len,
+                    &head_slice,
+                    Some(edges),
+                    mode,
+                    read_interp,
+                    None,
+                    None,
+                ) {
+                    return Some(elf);
+                }
+            }
+            Self::open_with_interp(path, mode, read_interp)
         }
 
         pub(super) fn open_with_interp(
@@ -7071,6 +7674,37 @@ mod native_ruby_elf {
             mode: DynsymMode,
             read_interp: bool,
         ) -> Option<Self> {
+            Self::open_with_interp_and_prefetch(path, mode, read_interp, None).map(|(elf, _)| elf)
+        }
+
+        /// Open a `DynsymMode::Lookup` DSO and resolve up to 4 dynamic symbols
+        /// during initialization, coalescing `.dynsym` candidates, `.dynstr`
+        /// symbol names, and `DT_*` strings into a single bounded `pread64`
+        /// (e.g. `libruby.so.3.4.9`: 10 -> 4 `pread64`s, 0 extra evicted pages).
+        pub(super) fn open_lookup_with_4_syms(
+            path: &Path,
+            read_interp: bool,
+            targets: [&str; 4],
+        ) -> Option<(Self, [Option<Elf64Sym>; 4])> {
+            let (elf, prefetched) = Self::open_with_interp_and_prefetch(
+                path,
+                DynsymMode::Lookup,
+                read_interp,
+                Some(targets),
+            )?;
+            let syms = match prefetched {
+                Some(s) => s,
+                None => elf.find_dynsyms_4(targets),
+            };
+            Some((elf, syms))
+        }
+
+        fn open_with_interp_and_prefetch(
+            path: &Path,
+            mode: DynsymMode,
+            read_interp: bool,
+            prefetch_syms: Option<[&str; 4]>,
+        ) -> Option<(Self, Option<[Option<Elf64Sym>; 4]>)> {
             let file = std::fs::File::open(path).ok()?;
             let meta = file.metadata().ok()?;
             let stat = stat_fingerprint_from_meta_unix(&meta);
@@ -7079,55 +7713,50 @@ mod native_ruby_elf {
                 return None;
             }
             let head_len = file_len.min(elf_head_cap(file_len, mode));
-            // Size the stack buffer to the actual read tier so 1 KiB / 3 KiB
+            let file = Arc::new(file);
+            // Size the stack buffer to the actual read tier so 1 KiB / 8 KiB
             // DSO opens never zero-fill a 16 KiB stack array.
             if head_len <= 1_024 {
                 let mut head_buf = [0u8; 1_024];
                 read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
-                Self::from_open_file(
+                Self::from_open_file_inner(
                     file,
                     stat,
                     file_len,
                     &head_buf[..head_len],
+                    None,
                     mode,
                     read_interp,
                     None,
-                )
-            } else if head_len <= 3_072 {
-                let mut head_buf = [0u8; 3_072];
-                read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
-                Self::from_open_file(
-                    file,
-                    stat,
-                    file_len,
-                    &head_buf[..head_len],
-                    mode,
-                    read_interp,
-                    None,
+                    prefetch_syms,
                 )
             } else if head_len <= 8_192 {
                 let mut head_buf = [0u8; 8_192];
                 read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
-                Self::from_open_file(
+                Self::from_open_file_inner(
                     file,
                     stat,
                     file_len,
                     &head_buf[..head_len],
+                    None,
                     mode,
                     read_interp,
                     None,
+                    prefetch_syms,
                 )
             } else {
                 let mut head_buf = [0u8; ELF_HEAD_BUF_MAX];
                 read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
-                Self::from_open_file(
+                Self::from_open_file_inner(
                     file,
                     stat,
                     file_len,
                     &head_buf[..head_len],
+                    None,
                     mode,
                     read_interp,
                     None,
+                    prefetch_syms,
                 )
             }
         }
@@ -7139,8 +7768,34 @@ mod native_ruby_elf {
             head: &[u8],
             mode: DynsymMode,
             read_interp: bool,
-            mut witness: Option<&mut WitnessRecorder>,
+            witness: Option<&mut WitnessRecorder>,
         ) -> Option<Self> {
+            Self::from_open_file_inner(
+                Arc::new(file),
+                stat,
+                file_len,
+                head,
+                None,
+                mode,
+                read_interp,
+                witness,
+                None,
+            )
+            .map(|(elf, _)| elf)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn from_open_file_inner(
+            file: Arc<std::fs::File>,
+            stat: StatFingerprint,
+            file_len: usize,
+            head: &[u8],
+            edges: Option<Arc<RubyElfFileEdges>>,
+            mode: DynsymMode,
+            read_interp: bool,
+            mut witness: Option<&mut WitnessRecorder>,
+            prefetch_syms: Option<[&str; 4]>,
+        ) -> Option<(Self, Option<[Option<Elf64Sym>; 4]>)> {
             let head_len = head.len();
             if file_len < 64 || head_len < 64 {
                 return None;
@@ -7218,10 +7873,22 @@ mod native_ruby_elf {
                 }
             }
 
+            let head_cache = if mode == DynsymMode::Lookup
+                && edges.is_none()
+                && file_len <= 512 * 1024
+                && head_len <= ELF_HEAD_BUF_MAX
+            {
+                head.to_vec()
+            } else {
+                Vec::new()
+            };
+
             let mut elf = Elf64File {
                 file,
                 file_len,
                 stat,
+                edges,
+                head_cache,
                 loads,
                 interp,
                 soname: None,
@@ -7233,6 +7900,7 @@ mod native_ruby_elf {
                 dynsym_entsize: 0,
                 dynstr: Vec::new(),
             };
+            let mut prefetched_syms: Option<[Option<Elf64Sym>; 4]> = None;
 
             let mut dynstr_buf: Option<(usize, usize, Vec<u8>)> = None;
             let mut dynsym_loaded = false;
@@ -7245,6 +7913,8 @@ mod native_ruby_elf {
                 let dbuf_owned;
                 let dbuf: &[u8] = if doff.checked_add(capped)? <= head_len {
                     &head[doff..doff + capped]
+                } else if let Some(slice) = elf.edges.as_ref().and_then(|e| e.slice(doff, capped)) {
+                    slice
                 } else if capped <= dbuf_stack.len() {
                     read_exact_at_buf(&elf.file, doff as u64, &mut dbuf_stack[..capped])?;
                     if let Some(w) = witness.as_deref_mut() {
@@ -7414,7 +8084,86 @@ mod native_ruby_elf {
                             && let Some(chains_off) = buckets_off.checked_add(nb.checked_mul(4)?)
                             && chains_off <= gh_len
                         {
-                            if any_str {
+                            let mut coalesced_done = false;
+                            if let Some(targets) = prefetch_syms {
+                                let raw_cands = collect_gnu_hash_raw_cands_4(
+                                    &gh_bytes,
+                                    nb,
+                                    symoff,
+                                    buckets_off,
+                                    chains_off,
+                                    sym_off,
+                                    str_off,
+                                    ent_sz,
+                                    targets,
+                                );
+                                // Coalesce `.dynsym` candidates + `.dynstr` symbol
+                                // names + `DT_*` strings into ONE non-contiguous
+                                // `pread64` when bounded (`<= 96 KiB` and strictly
+                                // past `head_len` so Linux never ramps sequential
+                                // readahead). On `libruby.so.3.4.9` this collapses
+                                // 7 tiny `pread64`s into 1 with 0 extra evicted pages.
+                                if let Some(first_cand) = raw_cands.first()
+                                    && first_cand.sym_file_off > head_len
+                                    && span_end > first_cand.sym_file_off
+                                    && span_end - first_cand.sym_file_off
+                                        <= SPARSE_COALESCE_SPAN_MAX
+                                {
+                                    let win_start = first_cand.sym_file_off;
+                                    let win_len = span_end - win_start;
+                                    let win = read_exact_at(&elf.file, win_start as u64, win_len)?;
+                                    if any_str {
+                                        let str_rel = str_off.checked_sub(win_start)?;
+                                        populate_dyn_strings(&mut elf, &win[str_rel..], 0)?;
+                                    }
+                                    let mut out: [Option<Elf64Sym>; 4] = [None, None, None, None];
+                                    let mut best_order = [usize::MAX; 4];
+                                    let str_base = str_off.checked_sub(win_start)?;
+                                    let str_slice = &win[str_base..str_base + str_sz];
+                                    for rc in &raw_cands {
+                                        let rel = rc.sym_file_off - win_start;
+                                        let Some(sym_buf) = win.get(rel..rel + 24) else {
+                                            continue;
+                                        };
+                                        if let (
+                                            Some(st_name),
+                                            Some(st_shndx),
+                                            Some(st_value),
+                                            Some(st_size),
+                                        ) = (
+                                            read_u32_le(sym_buf, 0)
+                                                .and_then(|v| usize::try_from(v).ok()),
+                                            read_u16_le(sym_buf, 6),
+                                            read_u64_le(sym_buf, 8),
+                                            read_u64_le(sym_buf, 16),
+                                        ) {
+                                            let st_info = sym_buf[4];
+                                            let bind = st_info >> 4;
+                                            let target = targets[rc.slot];
+                                            if st_shndx != 0
+                                                && (bind == STB_GLOBAL || bind == STB_WEAK)
+                                                && st_name
+                                                    .checked_add(rc.need_len)
+                                                    .is_some_and(|e| e <= str_slice.len())
+                                                && &str_slice[st_name..st_name + target.len()]
+                                                    == target.as_bytes()
+                                                && str_slice[st_name + target.len()] == 0
+                                                && rc.order < best_order[rc.slot]
+                                            {
+                                                best_order[rc.slot] = rc.order;
+                                                out[rc.slot] = Some(Elf64Sym {
+                                                    st_value,
+                                                    st_size,
+                                                    st_info,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    prefetched_syms = Some(out);
+                                    coalesced_done = true;
+                                }
+                            }
+                            if !coalesced_done && any_str {
                                 read_tight_dyn_strings(&mut elf, str_off)?;
                             }
                             elf.gnu_hash = Some(GnuHashTable {
@@ -7583,7 +8332,20 @@ mod native_ruby_elf {
                 }
             }
 
-            Some(elf)
+            Some((elf, prefetched_syms))
+        }
+
+        fn read_cached_slice(&self, off: usize, len: usize) -> Option<&[u8]> {
+            if let Some(ref edges) = self.edges
+                && let Some(slice) = edges.slice(off, len)
+            {
+                return Some(slice);
+            }
+            let end = off.checked_add(len)?;
+            if end <= self.head_cache.len() {
+                return Some(&self.head_cache[off..end]);
+            }
+            None
         }
 
         fn vaddr_to_offset(&self, vaddr: u64, len: usize) -> Option<usize> {
@@ -7763,9 +8525,9 @@ mod native_ruby_elf {
         }
 
         /// Resolve up to 4 dynamic symbols using O(1) `DT_GNU_HASH` when loaded
-        /// (batching same-4KiB-page `.dynsym` entries and nearby `.dynstr` name
-        /// checks in `Sparse` mode into stack-buffered `pread64`s), else a single
-        /// `.dynsym` pass.
+        /// (batching same-or-adjacent 4 KiB page `.dynsym` entries and `.dynstr`
+        /// name checks in `Sparse` mode into stack-buffered `pread64`s with zero
+        /// intermediate pages), else a single `.dynsym` pass.
         pub(super) fn find_dynsyms_4(&self, targets: [&str; 4]) -> [Option<Elf64Sym>; 4] {
             if let Some(gh) = self.gnu_hash.as_ref() {
                 if let GnuHashStorage::Sparse {
@@ -7777,68 +8539,22 @@ mod native_ruby_elf {
                 } = &gh.storage
                     && self.dynsym_entsize >= 24
                 {
-                    struct RawSymCand {
-                        slot: usize,
-                        order: usize,
-                        need_len: usize,
-                        sym_file_off: usize,
-                    }
-                    let mut raw_cands: Vec<RawSymCand> = Vec::with_capacity(8);
-                    for (slot, &target) in targets.iter().enumerate() {
-                        if target.len() >= 256 {
-                            continue;
-                        }
-                        let need_len = target.len() + 1;
-                        let h = gnu_hash_name(target);
-                        let bucket_idx = (h as usize) % gh.nbuckets;
-                        let Some(start_idx) = gh
-                            .buckets_off
-                            .checked_add(bucket_idx * 4)
-                            .and_then(|o| read_u32_le(gh_bytes, o))
-                            .map(|v| v as usize)
-                        else {
-                            continue;
-                        };
-                        if start_idx < gh.symoffset {
-                            continue;
-                        }
-                        for (order, sym_idx) in (start_idx..).take(4096).enumerate() {
-                            let Some(chain_pos) = sym_idx
-                                .checked_sub(gh.symoffset)
-                                .and_then(|d| d.checked_mul(4))
-                                .and_then(|o| gh.chains_off.checked_add(o))
-                            else {
-                                break;
-                            };
-                            let Some(chain) = read_u32_le(gh_bytes, chain_pos) else {
-                                break;
-                            };
-                            if (chain | 1) == (h | 1)
-                                && let Some(sym_file_off) = sym_idx
-                                    .checked_mul(self.dynsym_entsize)
-                                    .and_then(|o| sym_off.checked_add(o))
-                                && sym_file_off
-                                    .checked_add(self.dynsym_entsize)
-                                    .is_some_and(|e| e <= *sym_end_off)
-                            {
-                                raw_cands.push(RawSymCand {
-                                    slot,
-                                    order,
-                                    need_len,
-                                    sym_file_off,
-                                });
-                            }
-                            if (chain & 1) != 0 {
-                                break;
-                            }
-                        }
-                    }
+                    let raw_cands = collect_gnu_hash_raw_cands_4(
+                        gh_bytes,
+                        gh.nbuckets,
+                        gh.symoffset,
+                        gh.buckets_off,
+                        gh.chains_off,
+                        *sym_off,
+                        *sym_end_off,
+                        self.dynsym_entsize,
+                        targets,
+                    );
 
                     let mut out: [Option<Elf64Sym>; 4] = [None, None, None, None];
                     if raw_cands.is_empty() {
                         return out;
                     }
-                    raw_cands.sort_by_key(|c| c.sym_file_off);
 
                     struct SparseCand {
                         slot: usize,
@@ -7848,7 +8564,7 @@ mod native_ruby_elf {
                         sym: Elf64Sym,
                     }
                     let mut cands: Vec<SparseCand> = Vec::with_capacity(raw_cands.len());
-                    let mut sym_win = [0u8; 4096];
+                    let mut sym_win = [0u8; 8192];
                     let mut ri = 0usize;
                     while ri < raw_cands.len() {
                         let start = raw_cands[ri].sym_file_off;
@@ -7856,10 +8572,8 @@ mod native_ruby_elf {
                         let mut rj = ri + 1;
                         while rj < raw_cands.len() {
                             let next_end = end.max(raw_cands[rj].sym_file_off + 24);
-                            let same_page = (start >> 12) == ((next_end - 1) >> 12);
-                            if (same_page || next_end - start <= 512)
-                                && next_end - start <= sym_win.len()
-                            {
+                            let page_gap = ((next_end - 1) >> 12).saturating_sub(start >> 12);
+                            if page_gap <= 1 && next_end - start <= sym_win.len() {
                                 end = next_end;
                                 rj += 1;
                             } else {
@@ -7867,12 +8581,21 @@ mod native_ruby_elf {
                             }
                         }
                         let len = end - start;
-                        if read_exact_at_buf(&self.file, start as u64, &mut sym_win[..len])
+                        let slice_opt: Option<&[u8]> = if let Some(cached) =
+                            self.read_cached_slice(start, len)
+                        {
+                            Some(cached)
+                        } else if read_exact_at_buf(&self.file, start as u64, &mut sym_win[..len])
                             .is_some()
                         {
+                            Some(&sym_win[..len])
+                        } else {
+                            None
+                        };
+                        if let Some(win) = slice_opt {
                             for rc in &raw_cands[ri..rj] {
                                 let rel = rc.sym_file_off - start;
-                                let sym_buf = &sym_win[rel..rel + 24];
+                                let sym_buf = &win[rel..rel + 24];
                                 if let (
                                     Some(st_name),
                                     Some(st_shndx),
@@ -7915,7 +8638,7 @@ mod native_ruby_elf {
                         return out;
                     }
                     cands.sort_by_key(|c| c.st_name);
-                    let mut win_buf = [0u8; 4096];
+                    let mut win_buf = [0u8; 8192];
                     let mut i = 0usize;
                     while i < cands.len() {
                         let start = cands[i].st_name;
@@ -7923,11 +8646,9 @@ mod native_ruby_elf {
                         let mut j = i + 1;
                         while j < cands.len() {
                             let next_end = end.max(cands[j].st_name + cands[j].need_len);
-                            let same_page =
-                                (str_off + start) >> 12 == (str_off + next_end - 1) >> 12;
-                            if (same_page || next_end - start <= 512)
-                                && next_end - start <= win_buf.len()
-                            {
+                            let page_gap = ((str_off + next_end - 1) >> 12)
+                                .saturating_sub((str_off + start) >> 12);
+                            if page_gap <= 1 && next_end - start <= win_buf.len() {
                                 end = next_end;
                                 j += 1;
                             } else {
@@ -7935,19 +8656,32 @@ mod native_ruby_elf {
                             }
                         }
                         let len = end - start;
-                        if let Some(file_off) = str_off.checked_add(start)
-                            && read_exact_at_buf(&self.file, file_off as u64, &mut win_buf[..len])
+                        if let Some(file_off) = str_off.checked_add(start) {
+                            let slice_opt: Option<&[u8]> =
+                                if let Some(cached) = self.read_cached_slice(file_off, len) {
+                                    Some(cached)
+                                } else if read_exact_at_buf(
+                                    &self.file,
+                                    file_off as u64,
+                                    &mut win_buf[..len],
+                                )
                                 .is_some()
-                        {
-                            for cand in &cands[i..j] {
-                                let target = targets[cand.slot];
-                                let rel = cand.st_name - start;
-                                if &win_buf[rel..rel + target.len()] == target.as_bytes()
-                                    && win_buf[rel + target.len()] == 0
-                                    && cand.order < best_order[cand.slot]
                                 {
-                                    best_order[cand.slot] = cand.order;
-                                    out[cand.slot] = Some(cand.sym);
+                                    Some(&win_buf[..len])
+                                } else {
+                                    None
+                                };
+                            if let Some(win) = slice_opt {
+                                for cand in &cands[i..j] {
+                                    let target = targets[cand.slot];
+                                    let rel = cand.st_name - start;
+                                    if &win[rel..rel + target.len()] == target.as_bytes()
+                                        && win[rel + target.len()] == 0
+                                        && cand.order < best_order[cand.slot]
+                                    {
+                                        best_order[cand.slot] = cand.order;
+                                        out[cand.slot] = Some(cand.sym);
+                                    }
                                 }
                             }
                         }
@@ -8187,6 +8921,13 @@ mod native_ruby_elf {
         ) -> Option<String> {
             let off = self.vaddr_to_offset(vaddr, 1)?;
             let want = max_len.min(self.file_len.saturating_sub(off));
+            if let Some(slice) = self.read_cached_slice(off, want) {
+                let s = read_cstr(slice, 0, want)?;
+                if let Some(w) = witness {
+                    w.record(off as u64, &slice[..=s.len()]);
+                }
+                return Some(s.to_owned());
+            }
             if want <= 128 {
                 let mut buf = [0u8; 128];
                 read_exact_at_buf(&self.file, off as u64, &mut buf[..want])?;
@@ -8207,6 +8948,9 @@ mod native_ruby_elf {
 
         pub(super) fn read_i32_at_vaddr(&self, vaddr: u64) -> Option<i32> {
             let off = self.vaddr_to_offset(vaddr, 4)?;
+            if let Some(slice) = self.read_cached_slice(off, 4) {
+                return read_i32_le(slice, 0);
+            }
             let mut buf = [0u8; 4];
             read_exact_at_buf(&self.file, off as u64, &mut buf)?;
             read_i32_le(&buf, 0)
@@ -8321,26 +9065,35 @@ mod native_ruby_elf {
         ) -> Option<String> {
             let off = self.vaddr_to_offset(func_vaddr, 8)?;
             let want = 12usize.min(self.file_len.saturating_sub(off));
-            let mut code = [0u8; 12];
-            read_exact_at_buf(&self.file, off as u64, &mut code[..want])?;
+            let mut code_stack = [0u8; 12];
+            let code: &[u8] = if let Some(cached) = self.read_cached_slice(off, want) {
+                cached
+            } else {
+                read_exact_at_buf(&self.file, off as u64, &mut code_stack[..want])?;
+                &code_stack[..want]
+            };
             if let Some(w) = witness.as_deref_mut() {
-                w.record(off as u64, &code[..want]);
+                w.record(off as u64, code);
             }
-            let str_vaddr = Self::decode_x86_64_lea_rip_ret_target(func_vaddr, &code[..want])?;
+            let str_vaddr = Self::decode_x86_64_lea_rip_ret_target(func_vaddr, code)?;
             self.read_cstr_at_vaddr_recorded(str_vaddr, 64, witness)
         }
 
         fn read_x86_64_yaml_get_version(&self, func_vaddr: u64) -> Option<(i32, i32, i32)> {
             let off = self.vaddr_to_offset(func_vaddr, 19)?;
             let want = 23usize.min(self.file_len.saturating_sub(off));
+            if let Some(cached) = self.read_cached_slice(off, want) {
+                return Self::decode_x86_64_yaml_get_version_code(cached);
+            }
             let mut code = [0u8; 23];
             read_exact_at_buf(&self.file, off as u64, &mut code[..want])?;
             Self::decode_x86_64_yaml_get_version_code(&code[..want])
         }
 
         /// Decode `yaml_get_version_string` and optional `yaml_get_version`
-        /// cross-check in a single coalesced code `pread64` when adjacent
-        /// (typical `libyaml`: 16 bytes apart).
+        /// cross-check from the retained head buffer when covered (0 syscalls
+        /// on `libyaml-0.so.2.0.9`), else in a single coalesced code `pread64`
+        /// when adjacent.
         #[allow(clippy::type_complexity)]
         pub(super) fn read_x86_64_yaml_versions(
             &self,
@@ -8361,18 +9114,27 @@ mod native_ruby_elf {
                 let win_len = max_end.saturating_sub(min_off);
                 if win_len > 0 && win_len <= 256 {
                     let mut buf = [0u8; 256];
-                    if read_exact_at_buf(&self.file, min_off as u64, &mut buf[..win_len]).is_some()
-                    {
+                    let win_opt: Option<&[u8]> =
+                        if let Some(cached) = self.read_cached_slice(min_off, win_len) {
+                            Some(cached)
+                        } else if read_exact_at_buf(&self.file, min_off as u64, &mut buf[..win_len])
+                            .is_some()
+                        {
+                            Some(&buf[..win_len])
+                        } else {
+                            None
+                        };
+                    if let Some(win) = win_opt {
                         let s_rel = so - min_off;
                         let s_len = 12usize.min(win_len - s_rel);
                         let str_vaddr = Self::decode_x86_64_lea_rip_ret_target(
                             str_fn_vaddr,
-                            &buf[s_rel..s_rel + s_len],
+                            &win[s_rel..s_rel + s_len],
                         )?;
                         let v_rel = vo - min_off;
                         let v_len = 23usize.min(win_len - v_rel);
                         let tuple =
-                            Self::decode_x86_64_yaml_get_version_code(&buf[v_rel..v_rel + v_len]);
+                            Self::decode_x86_64_yaml_get_version_code(&win[v_rel..v_rel + v_len]);
                         let ver = self.read_cstr_at_vaddr(str_vaddr, 64)?;
                         return Some((ver, tuple));
                     }
@@ -9515,6 +10277,31 @@ mod native_ruby_elf {
         }
     }
 
+    /// Seed the process-wide system-DSO metadata cache from an already-parsed
+    /// `Elf64File` (e.g., `libruby.so`, `psych.so`, `libyaml-0.so`) when its
+    /// stat is non-racy so concurrent or subsequent projects skip re-opening it.
+    pub(super) fn sys_elf_meta_seed(
+        cur_path: &Path,
+        stat: &StatFingerprint,
+        meta: &DynMeta,
+        now_sec: i64,
+    ) {
+        if stat.ino == 0 || is_stat_racy(stat, now_sec) {
+            return;
+        }
+        let key: SysElfMetaKey = (cur_path.to_path_buf(), StatCacheKey::from(stat));
+        let mut map = sys_elf_meta_map().lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 256 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.entry(key).or_insert_with(|| {
+            Arc::new((
+                Mutex::new(SysElfMetaFlight::Ready(meta.clone())),
+                Condvar::new(),
+            ))
+        });
+    }
+
     /// Look up or parse a canonical DSO's `PT_INTERP`/`DT_SONAME`/`DT_NEEDED`/
     /// `DT_RPATH`/`DT_RUNPATH` metadata via an in-process singleflight cache
     /// keyed on `(canonical_path, StatFingerprint)` with fail-closed racy-stat
@@ -9536,7 +10323,7 @@ mod native_ruby_elf {
             let key: SysElfMetaKey = (cur_path.to_path_buf(), StatCacheKey::from(&key_stat));
             let (slot, is_owner, already_ready) = {
                 let mut map = sys_elf_meta_map().lock().unwrap_or_else(|e| e.into_inner());
-                if map.len() >= 128 && !map.contains_key(&key) {
+                if map.len() >= 256 && !map.contains_key(&key) {
                     map.clear();
                 }
                 match map.get(&key) {
@@ -9622,11 +10409,20 @@ mod native_ruby_elf {
         // are canonical directories — seeding them eliminates repeated `readlink`s
         // on the Ruby prefix during libruby/psych/encdb resolution.
         canon_cache.seed_canonical_dir(ruby_bin_dir);
-        let Some(ruby_elf) = Elf64File::open(ruby_path, DynsymMode::None) else {
+        let Some(ruby_elf) =
+            Elf64File::open_with_edges(ruby_path, &ruby_bin.stat, DynsymMode::None, true)
+        else {
             return Err("ruby_elf_parse");
         };
         let ruby_rpaths = ruby_elf.rpaths_refs();
         let ruby_runpaths = ruby_elf.runpaths_refs();
+
+        const RUBY_VER_SYMS: [&str; 4] = [
+            "ruby_version",
+            "ruby_patchlevel",
+            "ruby_engine",
+            "ruby_platform",
+        ];
 
         // Resolve libruby.so if dynamically linked; otherwise read symbols from ruby itself.
         let libruby_soname = ruby_elf
@@ -9634,6 +10430,7 @@ mod native_ruby_elf {
             .iter()
             .map(String::as_str)
             .find(|s| s.starts_with("libruby.so") || s.starts_with("libruby-"));
+        let mut prefetched_ruby_syms: Option<[Option<Elf64Sym>; 4]> = None;
         let libruby_owned: Option<(String, PathBuf, Elf64File)> =
             if let Some(soname) = libruby_soname {
                 let Some(p) = resolve_soname_cached(
@@ -9646,16 +10443,21 @@ mod native_ruby_elf {
                 ) else {
                     return Err("libruby_resolve");
                 };
-                let Some(e) = Elf64File::open_with_interp(&p, DynsymMode::Lookup, false) else {
+                let Some((e, syms)) = Elf64File::open_lookup_with_4_syms(&p, false, RUBY_VER_SYMS)
+                else {
                     return Err("libruby_elf_parse");
                 };
+                prefetched_ruby_syms = Some(syms);
                 Some((soname.to_owned(), p, e))
             } else {
                 None
             };
         let ruby_sym_elf = if libruby_owned.is_none() {
-            match Elf64File::open(ruby_path, DynsymMode::Lookup) {
-                Some(e) => Some(e),
+            match Elf64File::open_lookup_with_4_syms(ruby_path, true, RUBY_VER_SYMS) {
+                Some((e, syms)) => {
+                    prefetched_ruby_syms = Some(syms);
+                    Some(e)
+                }
                 None => return Err("ruby_sym_elf_parse"),
             }
         } else {
@@ -9667,12 +10469,8 @@ mod native_ruby_elf {
             .or(ruby_sym_elf.as_ref())
             .unwrap();
 
-        let [ver_sym_opt, pl_sym_opt, eng_sym_opt, plat_sym_opt] = sym_elf.find_dynsyms_4([
-            "ruby_version",
-            "ruby_patchlevel",
-            "ruby_engine",
-            "ruby_platform",
-        ]);
+        let [ver_sym_opt, pl_sym_opt, eng_sym_opt, plat_sym_opt] =
+            prefetched_ruby_syms.unwrap_or_else(|| sym_elf.find_dynsyms_4(RUBY_VER_SYMS));
         let Some(ver_sym) = ver_sym_opt.filter(|s| s.sym_type() == STT_OBJECT) else {
             return Err("sym_ruby_version");
         };
@@ -9887,7 +10685,10 @@ mod native_ruby_elf {
                 ext_set.insert(ic);
             }
         }
-        // Reuse already-resolved libruby and libyaml instead of resolving them again.
+        // Reuse already-resolved libruby and libyaml instead of resolving them again,
+        // and seed the process-wide system-DSO metadata cache so concurrent or
+        // subsequent Ruby/Rails/RSpec probes reuse them without re-opening.
+        let now_sec = current_unix_secs();
         let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
         if let Some((lr_needed, lr_path, le)) = libruby_owned {
             loaded_sonames.insert(lr_needed);
@@ -9895,6 +10696,7 @@ mod native_ruby_elf {
                 loaded_sonames.insert(sn.clone());
             }
             let lr_meta: DynMeta = (le.interp, le.soname, le.needed, le.rpaths, le.runpaths);
+            sys_elf_meta_seed(&lr_path, &le.stat, &lr_meta, now_sec);
             base_ext_stats.insert(lr_path.to_string_lossy().into_owned(), le.stat);
             mem_meta.insert(lr_path.clone(), lr_meta);
             enqueue_lib(lr_path, &mut ext_set, &mut visited, &mut queue);
@@ -9941,6 +10743,7 @@ mod native_ruby_elf {
             psych_elf.rpaths,
             psych_elf.runpaths,
         );
+        sys_elf_meta_seed(&psych_canon, &psych_elf.stat, &psych_meta, now_sec);
         base_ext_stats.insert(psych_canon.to_string_lossy().into_owned(), psych_elf.stat);
         enqueue_lib(psych_canon.clone(), &mut ext_set, &mut visited, &mut queue);
         mem_meta.insert(psych_canon, psych_meta);
@@ -9955,6 +10758,7 @@ mod native_ruby_elf {
             yaml_elf.rpaths,
             yaml_elf.runpaths,
         );
+        sys_elf_meta_seed(&yaml_path, &yaml_elf.stat, &yaml_meta, now_sec);
         base_ext_stats.insert(yaml_path.to_string_lossy().into_owned(), yaml_elf.stat);
         enqueue_lib(yaml_path.clone(), &mut ext_set, &mut visited, &mut queue);
         mem_meta.insert(yaml_path, yaml_meta);
@@ -9964,12 +10768,14 @@ mod native_ruby_elf {
                 if let Some(m) = mem_meta.remove(&cur_path) {
                     m
                 } else {
-                    let Some(e) = Elf64File::open_with_interp(&cur_path, DynsymMode::None, false)
+                    let known_st = canon_cache.cached_stat(&cur_path);
+                    let Some((st, m)) =
+                        sys_elf_meta_lookup_or_parse(&cur_path, known_st.as_ref(), true, now_sec)
                     else {
                         return Err("dep_elf_parse");
                     };
-                    base_ext_stats.insert(cur_path.to_string_lossy().into_owned(), e.stat);
-                    (e.interp, e.soname, e.needed, e.rpaths, e.runpaths)
+                    base_ext_stats.insert(cur_path.to_string_lossy().into_owned(), st);
+                    m
                 };
             if let Some(sn) = soname {
                 loaded_sonames.insert(sn);
@@ -10402,7 +11208,7 @@ mod native_ruby_elf {
         if candidates.is_empty() {
             return None;
         }
-        let mut verify_buf = [0u8; SQLITE_WITNESS_MAX_SLICE];
+        let mut verify_buf = [0u8; SQLITE_WITNESS_VERIFY_BUF];
         'cand: for w in candidates {
             let slices = &w.extra_slices;
             let mut i = 0usize;
@@ -10410,18 +11216,20 @@ mod native_ruby_elf {
                 let batch_start = slices[i].0;
                 let mut batch_end = batch_start.saturating_add(slices[i].1.len() as u64);
                 let mut j = i + 1;
-                // Coalesce consecutive slices that lie within the exact same
-                // 4 KiB page into one `pread64` (zero extra cold page faults)
-                // while still checking EVERY recorded slice byte-for-byte.
+                // Coalesce consecutive slices that lie within the same or
+                // immediately adjacent 4 KiB page (0 intermediate pages, 0
+                // extra cold page faults) while checking EVERY recorded slice
+                // byte-for-byte.
                 while j < slices.len() {
                     let next_start = slices[j].0;
                     let next_end = next_start.saturating_add(slices[j].1.len() as u64);
                     let merged_end = batch_end.max(next_end);
-                    let same_page = next_start >= batch_start
+                    let page_gap = ((merged_end - 1) >> 12).saturating_sub(batch_start >> 12);
+                    let page_tight = next_start >= batch_start
                         && merged_end > batch_start
-                        && (batch_start >> 12) == ((merged_end - 1) >> 12)
+                        && page_gap <= 1
                         && (merged_end - batch_start) <= verify_buf.len() as u64;
-                    if same_page {
+                    if page_tight {
                         batch_end = merged_end;
                         j += 1;
                     } else {
@@ -12459,7 +13267,7 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
         return None;
     }
 
-    let ruby_bin = resolve_native_executable(input.ruby, input.env)?;
+    let ruby_bin = resolve_ruby_native_executable(input.ruby, input.env)?;
     let bundle_cfg = parse_bundle_env_and_configs(input.project_dir, input.repo_root, input.env)?;
     let (spec_dirs, ext_dirs) = collect_bundle_spec_and_ext_dirs(&bundle_cfg, input.env)?;
 
@@ -17071,6 +17879,286 @@ end
             for c in &ld_res[1..] {
                 assert!(std::sync::Arc::ptr_eq(c, &ld_res[0]));
             }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn coalesced_elf_parsing_parity_on_system_dsos_and_ruby_edges() {
+        use native_ruby_elf::{DynsymMode, Elf64File};
+
+        // 1) `bin/ruby` Edge reuse (`open_with_edges` after `resolve_ruby_native_executable`)
+        //    must match a fresh `Elf64File::open` on every parsed dynamic field.
+        if let Some(ruby_bin) = resolve_ruby_native_executable(OsStr::new("ruby"), &None) {
+            let ruby_path = Path::new(&ruby_bin.canonical_path);
+            let edges_hit = lookup_ruby_native_exec_edges(&ruby_bin.canonical_path, &ruby_bin.stat);
+            assert!(
+                edges_hit.is_some(),
+                "resolve_ruby_native_executable must populate RubyElfFileEdges"
+            );
+            let via_edges =
+                Elf64File::open_with_edges(ruby_path, &ruby_bin.stat, DynsymMode::None, true)
+                    .expect("open_with_edges");
+            let via_fresh = Elf64File::open(ruby_path, DynsymMode::None).expect("open fresh");
+            assert_eq!(via_edges.interp, via_fresh.interp);
+            assert_eq!(via_edges.soname, via_fresh.soname);
+            assert_eq!(via_edges.needed, via_fresh.needed);
+            assert_eq!(via_edges.rpaths, via_fresh.rpaths);
+            assert_eq!(via_edges.runpaths, via_fresh.runpaths);
+
+            // 2) `libruby.so` coalesced `open_lookup_with_4_syms` must match
+            //    `DynsymMode::Full` + `find_dynsyms_4` bit-for-bit on symbols and DT_*.
+            if let Some(lr_soname) = via_fresh
+                .needed
+                .iter()
+                .find(|s| s.starts_with("libruby.so") || s.starts_with("libruby-"))
+                && let Some(ld_st) = stat_fingerprint(Path::new("/etc/ld.so.cache"))
+                && let Some(ld) = native_ruby_elf::LdSoCache::load_with_stat(&ld_st)
+            {
+                let mut cc = native_ruby_elf::CanonCache::new();
+                let rpaths: Vec<&str> = via_fresh.rpaths.iter().map(String::as_str).collect();
+                let runpaths: Vec<&str> = via_fresh.runpaths.iter().map(String::as_str).collect();
+                if let Some(lr_path) = native_ruby_elf::resolve_soname_cached(
+                    lr_soname,
+                    ruby_path.parent().unwrap(),
+                    &rpaths,
+                    &runpaths,
+                    &ld,
+                    &mut cc,
+                ) {
+                    const TARGETS: [&str; 4] = [
+                        "ruby_version",
+                        "ruby_patchlevel",
+                        "ruby_engine",
+                        "ruby_platform",
+                    ];
+                    let (coal_elf, coal_syms) =
+                        Elf64File::open_lookup_with_4_syms(&lr_path, false, TARGETS)
+                            .expect("open_lookup_with_4_syms");
+                    let full_elf = Elf64File::open_with_interp(&lr_path, DynsymMode::Full, false)
+                        .expect("full libruby");
+                    let full_syms = full_elf.find_dynsyms_4(TARGETS);
+                    assert_eq!(coal_elf.soname, full_elf.soname);
+                    assert_eq!(coal_elf.needed, full_elf.needed);
+                    assert_eq!(coal_elf.rpaths, full_elf.rpaths);
+                    assert_eq!(coal_elf.runpaths, full_elf.runpaths);
+                    for (c, f) in coal_syms.iter().zip(full_syms.iter()) {
+                        let (cs, fs) = (c.as_ref().unwrap(), f.as_ref().unwrap());
+                        assert_eq!(cs.st_value, fs.st_value);
+                        assert_eq!(cs.st_size, fs.st_size);
+                        assert_eq!(cs.st_info, fs.st_info);
+                    }
+                    let coal_vals = coal_elf
+                        .read_ruby_version_symbols(
+                            coal_syms[0].unwrap().st_value,
+                            coal_syms[1].unwrap().st_value,
+                            coal_syms[2].unwrap().st_value,
+                            coal_syms[3].unwrap().st_value,
+                        )
+                        .expect("coal ruby_version_symbols");
+                    let full_vals = full_elf
+                        .read_ruby_version_symbols(
+                            full_syms[0].unwrap().st_value,
+                            full_syms[1].unwrap().st_value,
+                            full_syms[2].unwrap().st_value,
+                            full_syms[3].unwrap().st_value,
+                        )
+                        .expect("full ruby_version_symbols");
+                    assert_eq!(coal_vals, full_vals);
+                }
+            }
+        }
+
+        // 3) System DSOs across all adaptive head tiers (tiny <=16 KiB, medium <=256 KiB,
+        //    lookup <=512 KiB, large >256 KiB) must match `DynsymMode::Full`.
+        let mut tested = 0usize;
+        for cand in [
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/usr/lib/x86_64-linux-gnu/libz.so.1",
+            "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+            "/usr/lib/x86_64-linux-gnu/libdl.so.2",
+            "/usr/lib/x86_64-linux-gnu/libpthread.so.0",
+            "/usr/lib/x86_64-linux-gnu/libyaml-0.so.2",
+        ] {
+            let Ok(canon) = std::fs::canonicalize(cand) else {
+                continue;
+            };
+            let full = Elf64File::open_with_interp(&canon, DynsymMode::Full, false).unwrap();
+            let none = Elf64File::open_with_interp(&canon, DynsymMode::None, false).unwrap();
+            assert_eq!(none.soname, full.soname, "{canon:?}");
+            assert_eq!(none.needed, full.needed, "{canon:?}");
+            assert_eq!(none.rpaths, full.rpaths, "{canon:?}");
+            assert_eq!(none.runpaths, full.runpaths, "{canon:?}");
+            if cand.contains("libyaml") {
+                let lookup =
+                    Elf64File::open_with_interp(&canon, DynsymMode::Lookup, false).unwrap();
+                let s_l = lookup.find_dynsym("yaml_get_version_string").unwrap();
+                let v_l = lookup.find_dynsym("yaml_get_version");
+                let s_f = full.find_dynsym("yaml_get_version_string").unwrap();
+                let v_f = full.find_dynsym("yaml_get_version");
+                assert_eq!(
+                    lookup.read_x86_64_yaml_versions(s_l.st_value, v_l.map(|s| s.st_value)),
+                    full.read_x86_64_yaml_versions(s_f.st_value, v_f.map(|s| s.st_value)),
+                    "retained 12 KiB head must match Full libyaml version decode"
+                );
+            }
+            tested += 1;
+        }
+        assert!(tested > 0, "expected at least one Linux system DSO");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn cross_project_system_dso_singleflight_and_seed_sharing() {
+        let Some(src) = [
+            "/usr/lib/x86_64-linux-gnu/libz.so.1",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+        ]
+        .into_iter()
+        .find_map(|p| std::fs::canonicalize(p).ok()) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let copy_a = tmp.path().join("shared_sys_dso_a.so");
+        let copy_b = tmp.path().join("shared_sys_dso_b.so");
+        std::fs::copy(&src, &copy_a).unwrap();
+        std::fs::copy(&src, &copy_b).unwrap();
+        let st_a = stat_fingerprint(&copy_a).unwrap();
+        let st_b = stat_fingerprint(&copy_b).unwrap();
+        let future_now = st_a.ctime_sec.max(st_b.ctime_sec) + 10;
+
+        // 1) Concurrent 4-thread singleflight lookup parses `copy_a` exactly once.
+        let barrier = std::sync::Barrier::new(4);
+        let res: Vec<_> = std::thread::scope(|s| {
+            (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        native_ruby_elf::sys_elf_meta_lookup_or_parse(
+                            &copy_a,
+                            Some(&st_a),
+                            true,
+                            future_now,
+                        )
+                        .expect("singleflight lookup")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        for item in &res[1..] {
+            assert_eq!(item, &res[0]);
+        }
+        assert_eq!(
+            native_ruby_elf::sys_elf_meta_parse_count(&copy_a),
+            1,
+            "concurrent threads must share singleflight system-DSO parse"
+        );
+
+        // 2) Seeding `copy_b` (as `probe_base_ruby` does for libruby/psych/libyaml)
+        //    serves subsequent lookups with 0 parses, while mutating `copy_b`
+        //    invalidates fail-closed.
+        let seed_meta = res[0].1.clone();
+        native_ruby_elf::sys_elf_meta_seed(&copy_b, &st_b, &seed_meta, future_now);
+        let got_seeded =
+            native_ruby_elf::sys_elf_meta_lookup_or_parse(&copy_b, Some(&st_b), true, future_now)
+                .expect("seeded lookup");
+        assert_eq!(got_seeded.1, seed_meta);
+        assert_eq!(
+            native_ruby_elf::sys_elf_meta_parse_count(&copy_b),
+            0,
+            "seeded system DSO must hit cache without re-parsing"
+        );
+    }
+
+    #[test]
+    fn shared_optional_file_negative_cache_shares_and_invalidates_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let bundle_cfg = home.join(".bundle").join("config");
+        let gemrc = home.join(".gemrc");
+        let mise_cfg = home.join(".mise").join("config.toml");
+
+        // 1) Initial lookup on absent paths returns None and shares `home` lstat in memo.
+        let mut memo = HashMap::new();
+        assert_eq!(
+            read_shared_optional_file_cached(&bundle_cfg, &mut memo).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_shared_optional_file_cached(&gemrc, &mut memo).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_shared_optional_file_cached(&mise_cfg, &mut memo).unwrap(),
+            None
+        );
+        assert!(memo.contains_key(&home));
+
+        // 2) Creating a file (even within the same second!) must immediately
+        //    invalidate the negative cache fail-closed.
+        std::fs::write(&gemrc, b"gem: --no-document\n").unwrap();
+        let mut memo2 = HashMap::new();
+        let got_gemrc = read_shared_optional_file_cached(&gemrc, &mut memo2)
+            .unwrap()
+            .expect("newly created .gemrc must be observed immediately");
+        assert_eq!(got_gemrc.as_slice(), b"gem: --no-document\n");
+
+        // 3) Creating a previously-absent intermediate directory + file
+        //    (`.mise/config.toml` and `.bundle/config`) must invalidate immediately.
+        std::fs::create_dir_all(mise_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&mise_cfg, b"[tools]\nruby = \"3.4.9\"\n").unwrap();
+        let got_mise = read_shared_optional_file_cached(&mise_cfg, &mut HashMap::new())
+            .unwrap()
+            .expect("newly created .mise/config.toml must be observed immediately");
+        assert_eq!(got_mise.as_slice(), b"[tools]\nruby = \"3.4.9\"\n");
+
+        std::fs::create_dir_all(bundle_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&bundle_cfg, b"---\nBUNDLE_PATH: \"vendor/bundle\"\n").unwrap();
+        let got_bundle = read_shared_optional_file_cached(&bundle_cfg, &mut HashMap::new())
+            .unwrap()
+            .expect("newly created .bundle/config must be observed immediately");
+        assert_eq!(
+            got_bundle.as_slice(),
+            b"---\nBUNDLE_PATH: \"vendor/bundle\"\n"
+        );
+
+        // 4) Updating and deleting a file must invalidate positive cache fail-closed.
+        std::fs::write(&gemrc, b"gem: --document\n").unwrap();
+        let updated_gemrc = read_shared_optional_file_cached(&gemrc, &mut HashMap::new())
+            .unwrap()
+            .expect("updated .gemrc");
+        assert_eq!(updated_gemrc.as_slice(), b"gem: --document\n");
+
+        std::fs::remove_file(&gemrc).unwrap();
+        assert_eq!(
+            read_shared_optional_file_cached(&gemrc, &mut HashMap::new()).unwrap(),
+            None
+        );
+
+        // 5) Symlinked intermediate directory MUST NOT be falsely negative-cached
+        //    when a target file is later created inside the symlink destination.
+        #[cfg(unix)]
+        {
+            let ext_dir = tmp.path().join("ext_bundle");
+            std::fs::create_dir_all(&ext_dir).unwrap();
+            let sym_home = tmp.path().join("sym_home");
+            std::fs::create_dir_all(&sym_home).unwrap();
+            std::os::unix::fs::symlink(&ext_dir, sym_home.join(".bundle")).unwrap();
+            let sym_cfg = sym_home.join(".bundle").join("config");
+            assert_eq!(
+                read_shared_optional_file_cached(&sym_cfg, &mut HashMap::new()).unwrap(),
+                None
+            );
+            std::fs::write(ext_dir.join("config"), b"---\nBUNDLE_FROZEN: \"true\"\n").unwrap();
+            let got_sym = read_shared_optional_file_cached(&sym_cfg, &mut HashMap::new())
+                .unwrap()
+                .expect("file created via symlinked intermediate dir must never be missed");
+            assert_eq!(got_sym.as_slice(), b"---\nBUNDLE_FROZEN: \"true\"\n");
         }
     }
 }
