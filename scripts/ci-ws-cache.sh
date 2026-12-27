@@ -1048,22 +1048,29 @@ def rm_tree(path):
     bytes_freed += sz
 
 if mode == "vci-git":
-    inc_prefixes = ()
+    # store-stock-git compiles both libvci_git (reused by all four
+    # store-stock-git* jobs) and the vci-git --lib unit-test crate; keep at
+    # most those two newest crate dirs so every store-stock-git* shard gets
+    # warm incremental reuse without unbounded directory growth.
+    inc_prefixes = ("vci_git",)
+    max_crate_dirs = 2
 elif mode == "unit-linux":
     inc_prefixes = ("vci_adapter",)
+    max_crate_dirs = 1
 else:
     inc_prefixes = ("vci_git", "vci")
+    max_crate_dirs = 1
 
 for prefix in inc_prefixes:
     crate_dirs = sorted(
         d for d in glob.glob(f"target/debug/incremental/{prefix}-*")
         if os.path.isdir(d)
     )
-    if len(crate_dirs) > 1:
+    if len(crate_dirs) > max_crate_dirs:
         ranked = sorted(crate_dirs, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
-        for stale in ranked[1:]:
+        for stale in ranked[max_crate_dirs:]:
             rm_tree(stale)
-        crate_dirs = ranked[:1]
+        crate_dirs = ranked[:max_crate_dirs]
     for crate_dir in crate_dirs:
         for working in glob.glob(os.path.join(crate_dir, "*-working")):
             if os.path.isdir(working):

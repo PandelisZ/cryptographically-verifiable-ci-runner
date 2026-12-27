@@ -629,7 +629,7 @@ start() {
   # incomplete.
   nohup bash -c '
     set +e
-    sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true
+    sudo -n renice -n -8 -p $$ >/dev/null 2>&1 || true
     ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
     export CARGO_INCREMENTAL=1
     status_file=$1
