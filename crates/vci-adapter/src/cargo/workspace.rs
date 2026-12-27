@@ -50,11 +50,11 @@ pub(crate) fn direct_workspace_disabled(env: &ChildEnv) -> bool {
 /// without spawning `cargo metadata`. Returns `None` when config files are
 /// unreadable, use `include` or `build.build-dir`, specify target-dir
 /// templates (`{...}`), or point through a symlinked target directory.
-pub(crate) fn resolve_target_dir(
+pub(super) fn resolve_target_dir_with_exists(
     project_dir: &Utf8Path,
     env: &ChildEnv,
     cfg_files: &[config::ConfigFile],
-) -> Option<Utf8PathBuf> {
+) -> Option<(Utf8PathBuf, bool)> {
     if CargoAdapter::child_var(env, "CARGO_BUILD_BUILD_DIR").is_some() {
         return None;
     }
@@ -86,13 +86,17 @@ pub(crate) fn resolve_target_dir(
 
     match std::fs::symlink_metadata(raw.as_std_path()) {
         Ok(m) if m.file_type().is_symlink() => return None,
-        Ok(_) if raw.parent() == Some(project_dir) => return Some(raw),
+        Ok(_) if raw.parent() == Some(project_dir) => return Some((raw, true)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && raw.parent() == Some(project_dir) => {
-            return Some(raw);
+            return Some((raw, false));
         }
-        _ => {}
+        Ok(_) => return Some((canonical(&raw), true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some((canonical(&raw), false));
+        }
+        Err(_) => {}
     }
-    Some(canonical(&raw))
+    Some((canonical(&raw), true))
 }
 
 fn first_config_target_dir(
@@ -1060,27 +1064,40 @@ fn resolve_dep_path(
     if p.is_absolute() {
         return None;
     }
-    let abs = normalise(&base_dir.join(p));
+    // Every directory from `ws_root` down to `base_dir` inclusive is already
+    // verified symlink-free during `try_load_direct_workspace` +
+    // `scan_pkg_dir_no_symlink`. Collapse leading `..`/`.` segments directly
+    // against `base_dir` (failing closed if they escape `ws_root`) so
+    // `normalise` does not re-stat `base_dir` for standard `../sibling` deps.
+    let mut cur = base_dir.to_owned();
+    let mut seen_normal = false;
+    let mut has_bounce = false;
+    for comp in p.components() {
+        match comp {
+            camino::Utf8Component::CurDir => {}
+            camino::Utf8Component::ParentDir if !seen_normal => {
+                if cur == ws_root || !cur.starts_with(ws_root) {
+                    return None;
+                }
+                cur = cur.parent()?.to_owned();
+            }
+            camino::Utf8Component::ParentDir => {
+                has_bounce = true;
+                cur.push("..");
+            }
+            camino::Utf8Component::Normal(seg) => {
+                seen_normal = true;
+                cur.push(seg);
+            }
+            camino::Utf8Component::RootDir | camino::Utf8Component::Prefix(_) => return None,
+        }
+    }
+    let abs = if has_bounce { normalise(&cur) } else { cur };
     // Fail closed if the path dep is outside the workspace or not an explicit
     // workspace member (Cargo would auto-add in-workspace path deps as implicit
     // workspace members).
     if !abs.starts_with(ws_root) || !member_dirs.contains(&abs) {
         return None;
-    }
-    // Every member in `member_dirs` is verified symlink-free under `ws_root`
-    // during `try_load_direct_workspace`. Only check on disk if `rel` bounces
-    // `normal/..` through an unverified intermediate component.
-    let mut seen_normal = false;
-    let mut has_bounce = false;
-    for comp in p.components() {
-        match comp {
-            camino::Utf8Component::Normal(_) => seen_normal = true,
-            camino::Utf8Component::ParentDir if seen_normal => {
-                has_bounce = true;
-                break;
-            }
-            _ => {}
-        }
     }
     if has_bounce && !is_dir_no_symlink(abs.as_std_path()) {
         return None;
@@ -2012,6 +2029,45 @@ required-features = ["with_core"]
         assert!(
             try_load_direct_workspace(&a_sym_toml, &env, &a_sym_toml.shared_ctx(&env)).is_none(),
             "symlinked member Cargo.toml must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_dep_path_handles_sibling_dotdot_and_rejects_escape_or_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let ws = root.join("ws");
+        let pkg_a = ws.join("a");
+        let pkg_b = ws.join("b");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let members: BTreeSet<Utf8PathBuf> = [pkg_a.clone(), pkg_b.clone()].into_iter().collect();
+
+        // Valid sibling dep via `../b` (already verified member dir)
+        assert_eq!(
+            resolve_dep_path(&ws, &pkg_a, "../b", &members, false),
+            Some(pkg_b.to_string())
+        );
+        // Self dep via `.`
+        assert_eq!(
+            resolve_dep_path(&ws, &pkg_a, ".", &members, false),
+            Some(pkg_a.to_string())
+        );
+        // Escaping ws_root via `../../outside` must fail closed
+        assert_eq!(
+            resolve_dep_path(&ws, &pkg_a, "../../outside", &members, false),
+            None
+        );
+        // Symlinked target inside ws_root must fail closed
+        let sym = ws.join("sym-b");
+        std::os::unix::fs::symlink(&outside, &sym).unwrap();
+        assert_eq!(
+            resolve_dep_path(&ws, &pkg_a, "../sym-b", &members, false),
+            None
         );
     }
 }
