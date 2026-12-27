@@ -153,6 +153,16 @@ pub(super) fn write_direct_versions_cache(
     None
 }
 
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
+pub(super) fn direct_versions_disk_open_count(_dir: &Utf8Path) -> usize {
+    0
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
+pub(super) fn direct_versions_proof_check_count(_dir: &Utf8Path) -> usize {
+    0
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn inspect_direct_toolchain_versions(
@@ -190,6 +200,16 @@ pub(super) fn write_direct_versions_cache(
     entry: &DirectVersionsCacheEntry,
 ) -> Option<Utf8PathBuf> {
     linux_x86_64::write_cache(dirs, entry)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn direct_versions_disk_open_count(dir: &Utf8Path) -> usize {
+    linux_x86_64::direct_versions_disk_open_count(dir)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn direct_versions_proof_check_count(dir: &Utf8Path) -> usize {
+    linux_x86_64::direct_versions_proof_check_count(dir)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -3489,6 +3509,38 @@ mod linux_x86_64 {
         payload: String,
     }
 
+    #[cfg(test)]
+    fn direct_versions_disk_opens_map() -> &'static Mutex<HashMap<Utf8PathBuf, usize>> {
+        static MAP: OnceLock<Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    fn direct_versions_proof_checks_map() -> &'static Mutex<HashMap<Utf8PathBuf, usize>> {
+        static MAP: OnceLock<Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_versions_disk_open_count(dir: &Utf8Path) -> usize {
+        direct_versions_disk_opens_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_versions_proof_check_count(dir: &Utf8Path) -> usize {
+        direct_versions_proof_checks_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Read a checked `DirectVersionsCacheEntry` in one `openat(O_NOFOLLOW)` +
     /// `fstat` + single stack-buffer `read`, reusing the `fstat` fingerprint so
     /// warm reads do not issue a duplicate `statx` or trailing `read() -> 0`.
@@ -3505,6 +3557,13 @@ mod linux_x86_64 {
 
         let fname = format!("{key}.json");
         for dir in dirs {
+            #[cfg(test)]
+            {
+                let mut counts = direct_versions_disk_opens_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *counts.entry(dir.clone()).or_insert(0) += 1;
+            }
             let path = dir.join(&fname);
             let mut file = match OpenOptions::new()
                 .read(true)
@@ -3594,6 +3653,13 @@ mod linux_x86_64 {
                 stat_regular_file_no_symlink(cached.cache_path.as_std_path())
                     .is_some_and(|st| st == cached.cache_stat && stat_is_stable_for_cache(&st, now))
             });
+            #[cfg(test)]
+            if file_ok && let Some(dir) = dirs.first() {
+                let mut counts = direct_versions_proof_checks_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *counts.entry(dir.clone()).or_insert(0) += 1;
+            }
             if file_ok
                 && verify_direct_versions_proof(
                     &cached.entry.proof,
@@ -3612,6 +3678,13 @@ mod linux_x86_64 {
         }
 
         let (entry, cache_path, cache_stat) = read_checked_direct_versions_with_stat(dirs, &key)?;
+        #[cfg(test)]
+        if let Some(dir) = cache_path.parent() {
+            let mut counts = direct_versions_proof_checks_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *counts.entry(dir.to_owned()).or_insert(0) += 1;
+        }
         if !verify_direct_versions_proof(&entry.proof, sysroot, toolchain_name, host, precomputed) {
             return None;
         }
@@ -3638,7 +3711,12 @@ mod linux_x86_64 {
             return None;
         }
         let key = direct_versions_cache_key(Utf8Path::new(&p.sysroot), &p.toolchain_name, &p.host);
-        write_checked_cache_returning_path(dirs, &key, entry)
+        let written = write_checked_cache_returning_path(dirs, &key, entry)?;
+        let mut guard = mem_direct_versions_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, k), v| k != &key && v.cache_path != written);
+        Some(written)
     }
 
     #[cfg(test)]
