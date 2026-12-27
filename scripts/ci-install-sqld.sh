@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
-# Install the sqld 0.24.32 binary the libSQL tests use, and optionally launch
-# one shared namespace-isolated sqld daemon in the background so it is already
-# healthy before compilation finishes.
+# Install the sqld 0.24.32 binary the libSQL tests use (reusing a cached copy
+# when present and verified), and optionally launch one shared
+# namespace-isolated sqld daemon in the background so it is already healthy
+# before compilation finishes.
 #
 # Usage:
 #   scripts/ci-install-sqld.sh [--start-shared <state-dir>]
 set -euo pipefail
+
+SQLD_VERSION="0.24.32"
+SQLD_TARBALL_SHA256="71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f"
+SQLD_URL="https://github.com/tursodatabase/libsql/releases/download/libsql-server-v${SQLD_VERSION}/libsql-server-x86_64-unknown-linux-gnu.tar.xz"
+cache_dir="${VCI_SQLD_CACHE_DIR:-$HOME/.local/vci-sqld-${SQLD_VERSION}}"
+cache_bin="${cache_dir}/sqld"
+cache_marker="${cache_dir}/.tarball-sha256"
+cache_bin_sha="${cache_dir}/.bin-sha256"
 
 shared_dir=""
 while [ "$#" -gt 0 ]; do
@@ -25,12 +34,41 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if ! command -v sqld >/dev/null 2>&1; then
-  curl -fsSL --retry 3 -o /tmp/libsql-server.tar.xz \
-    https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz
-  echo "71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f  /tmp/libsql-server.tar.xz" | sha256sum -c -
-  tar -xJf /tmp/libsql-server.tar.xz -C /tmp
-  sudo install -m 755 /tmp/libsql-server-x86_64-unknown-linux-gnu/sqld /usr/local/bin/sqld
+install_cached_link() {
+  if ! sudo ln -sf "$cache_bin" /usr/local/bin/sqld 2>/dev/null; then
+    sudo install -m 755 "$cache_bin" /usr/local/bin/sqld
+  fi
+}
+
+sqld_ready=0
+if command -v sqld >/dev/null 2>&1 && sqld --version 2>&1 | grep -qF "$SQLD_VERSION"; then
+  sqld_ready=1
+elif [ -x "$cache_bin" ] \
+  && [ -f "$cache_marker" ] \
+  && [ -f "$cache_bin_sha" ] \
+  && [ "$(cat "$cache_marker" 2>/dev/null || true)" = "$SQLD_TARBALL_SHA256" ] \
+  && (cd "$cache_dir" && sha256sum -c --status .bin-sha256) \
+  && "$cache_bin" --version 2>&1 | grep -qF "$SQLD_VERSION"; then
+  install_cached_link
+  if command -v sqld >/dev/null 2>&1 && sqld --version 2>&1 | grep -qF "$SQLD_VERSION"; then
+    echo "ci-install-sqld: reused cached sqld ${SQLD_VERSION} from ${cache_bin}"
+    sqld_ready=1
+  fi
+fi
+
+if [ "$sqld_ready" -ne 1 ]; then
+  tmp_dir=$(mktemp -d)
+  trap 'rm -rf "$tmp_dir"' EXIT
+  curl -fsSL --retry 3 -o "$tmp_dir/libsql-server.tar.xz" "$SQLD_URL"
+  echo "${SQLD_TARBALL_SHA256}  $tmp_dir/libsql-server.tar.xz" | sha256sum -c -
+  tar -xJf "$tmp_dir/libsql-server.tar.xz" -C "$tmp_dir"
+  mkdir -p "$cache_dir"
+  install -m 755 "$tmp_dir/libsql-server-x86_64-unknown-linux-gnu/sqld" "$cache_bin"
+  (cd "$cache_dir" && sha256sum sqld > .bin-sha256)
+  printf '%s\n' "$SQLD_TARBALL_SHA256" >"$cache_marker"
+  install_cached_link
+  rm -rf "$tmp_dir"
+  trap - EXIT
 fi
 sqld --version
 

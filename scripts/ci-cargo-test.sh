@@ -334,17 +334,19 @@ cred_expected = list_tests(cred_bin)
 
 # Run store_select in one OS process so its OnceLock attested repo template is
 # built once across all 8 tests (a_local_file_url... sorts first so it starts
-# at t=0). Balance the 14 store_credential tests 5 vs 9: cred_top runs the 2
-# heavy tests + 2s hang + 2 fail_open (--test-threads=5, 4 CPU-active at
-# nice -2) while cred_rest runs a_plan + 8 fail_open (--test-threads=4, 2 exact
-# waves of 4 at nice 0) so all three shards finish together around ~10s without
-# starving overlapped actions/cache/save@v4 (nice 0).
+# at t=0). Balance the 14 store_credential tests 7 vs 7: cred_top runs the 2
+# heavy tests + 2s hang + 4 fail_open (--test-threads=7, all 7 in wave 1) while
+# cred_rest runs tiny a_plan (~0.3s) + 6 fail_open (--test-threads=6, single
+# wave with zero wave-2 straggler tail) so select_all, cred_top, and cred_rest
+# converge around ~11-12s.
 cred_top_set = {
     "a_token_command_that_hangs_is_stopped_and_fails_open",
     "the_token_command_supplies_the_token_and_nothing_else_sees_it",
     "an_environment_token_is_never_sent_to_a_url_from_vci_toml",
     "a_token_command_that_fails_fails_open_pipeline",
     "a_token_command_that_fails_fails_open_wrapper",
+    "a_token_command_that_fails_fails_open_exit_nonzero",
+    "a_token_command_that_fails_fails_open_empty_output",
 }
 
 buckets = {
@@ -363,7 +365,11 @@ sel_assigned = buckets["select_all"]
 cred_assigned = buckets["cred_top"] + buckets["cred_rest"]
 if len(sel_assigned) != len(select_expected) or len(set(sel_assigned)) != len(select_expected):
     sys.exit("ci-cargo-test: store_select LPT partition mismatch")
-if len(cred_assigned) != len(cred_expected) or len(set(cred_assigned)) != len(cred_expected):
+if (
+    len(cred_assigned) != len(cred_expected)
+    or len(set(cred_assigned)) != len(cred_expected)
+    or not set(buckets["cred_top"]).isdisjoint(buckets["cred_rest"])
+):
     sys.exit("ci-cargo-test: store_credential LPT partition mismatch")
 
 for key, items in buckets.items():
@@ -381,24 +387,33 @@ PY
   "$libsql_bin" tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture >"$out_libsql" 2>&1 &
   pid_libsql=$!
 
-  # Launch the 2 heaviest store_credential tests (+ 2s hang sleep + 2 fail_open)
-  # at t=0 with parent nice -2 (only 4 CPU-active threads) so all 5 start at
-  # t=0 while cred_rest, store_select, and overlapped cache save share nice 0.
+  # Launch all 7 cred_top tests (2 heavy + 2s hang sleep + 4 fail_open) in one
+  # wave at t=0 so neither heavy test waits behind a fail_open wave.
   if [ "${#cred_top[@]}" -gt 0 ]; then
-    "$cred_bin" --exact "${cred_top[@]}" --test-threads=5 >"$out_cred_top" 2>&1 &
+    "$cred_bin" --exact "${cred_top[@]}" --test-threads=7 >"$out_cred_top" 2>&1 &
     pid_cred_top=$!
   fi
 
   # Single store_select process shares one OnceLock attested template across all
-  # 8 tests (a_local_file_url... runs on thread 1, 7 fast tests on thread 2).
+  # 8 tests (--test-threads=3: a_local_file_url... runs on thread 1 while the 7
+  # shorter tests drain on threads 2-3). Give it a small CFS lead (-6, or -4
+  # during overlapped bins-cache save) so the serial a_local_file_url chain does
+  # not trail cred_top/cred_rest by +1 s under 16-thread contention.
   if [ "${#select_all[@]}" -gt 0 ]; then
-    nice -n 2 "$select_bin" --exact "${select_all[@]}" --test-threads=2 >"$out_select" 2>&1 &
+    (
+      if [ "${VCI_OVERLAP_BINS_SAVE:-0}" = "1" ]; then
+        sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true
+      else
+        sudo -n renice -n -6 -p $$ >/dev/null 2>&1 || true
+      fi
+      exec "$select_bin" --exact "${select_all[@]}" --test-threads=3
+    ) >"$out_select" 2>&1 &
     pid_select=$!
   fi
 
-  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-4}
+  local cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-6}
   if [ "${#cred_rest[@]}" -gt 0 ]; then
-    nice -n 2 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
+    nice -n 1 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
     pid_cred_rest=$!
   fi
 
