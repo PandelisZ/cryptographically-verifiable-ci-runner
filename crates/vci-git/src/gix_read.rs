@@ -597,16 +597,9 @@ static ODB_OBJ_CACHE: std::sync::Mutex<Vec<OdbObjCacheEntry>> = std::sync::Mutex
 thread_local! {
     static FAST_CONFIG_CACHE: std::cell::RefCell<Vec<CachedFastConfig>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// One-shot handoff from `resolve_commit_direct` (which returns `Option<String>`
-    /// and therefore collapses definitive `Some(Err(()))` misses to `None`) to the
-    /// immediately following `resolve_commit_in_repo` in `Repo::resolve`, eliminating
-    /// the duplicate full `refs/` probe on every missing base-ref candidate.
-    static LAST_DIRECT_MISSING_REF: std::cell::RefCell<
-        Option<(std::path::PathBuf, std::path::PathBuf, String)>,
-    > = const { std::cell::RefCell::new(None) };
     /// Per-`(common_dir, subdir)` probe counter so `resolve_simple_ref_direct`
-    /// avoids paying a 5-syscall `read_dir` on `refs/{tags,heads,remotes}` during
-    /// short 1–2 ref lookups while lazily scanning & caching on repeated probes.
+    /// avoids paying a 5-syscall `read_dir` on `refs` and `refs/{tags,heads,remotes}`
+    /// during short 1–2 ref lookups while lazily scanning & caching on repeated probes.
     static REF_DIR_PROBE_COUNTS: std::cell::RefCell<
         HashMap<(std::path::PathBuf, &'static str), u8>,
     > = std::cell::RefCell::new(HashMap::new());
@@ -622,12 +615,6 @@ fn bump_ref_dir_probe(common_dir: &Path, sub: &'static str) -> u8 {
         *count = count.saturating_add(1);
         *count
     })
-}
-
-fn clear_last_direct_missing_ref() {
-    LAST_DIRECT_MISSING_REF.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
 }
 
 fn clear_ref_dir_probe_counts() {
@@ -656,7 +643,6 @@ fn with_git_dir_info_mut<R>(dir: &Path, f: impl FnOnce(&mut GitDirInfo) -> R) ->
 }
 
 pub(crate) fn invalidate_git_dir_info(dir: &Path) {
-    clear_last_direct_missing_ref();
     clear_ref_dir_probe_counts();
     {
         let mut cache = GIT_DIR_INFO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -676,13 +662,14 @@ pub(crate) fn invalidate_git_dir_info(dir: &Path) {
                 entry
                     .inspected_local_remotes
                     .retain(|(p, c)| p != dir && c != dir);
+                entry.remote_dir_flags.retain(|(d, _, _)| d != dir);
+                entry.remote_objects_fanout_masks.retain(|(d, _)| d != dir);
             }
         }
     });
 }
 
 fn invalidate_ref_cache_for_dir(dir: &Path, refname: &str, invalidate_packed: bool) {
-    clear_last_direct_missing_ref();
     clear_ref_dir_probe_counts();
     let is_replace = refname.starts_with("refs/replace/");
     {
@@ -841,24 +828,65 @@ pub(crate) fn has_commondir_cached(git_dir: &Path) -> bool {
     )
 }
 
-fn scoped_has_reftable_get(common_dir: &Path) -> Option<bool> {
+fn has_any_active_repo_scope() -> bool {
+    REPO_SCOPE.with(|cell| !cell.borrow().is_empty())
+}
+
+fn has_active_scope_for_common_dir(common_dir: &Path) -> bool {
     REPO_SCOPE.with(|cell| {
         cell.borrow()
+            .iter()
+            .any(|e| e.common_dir.as_deref() == Some(common_dir))
+    })
+}
+
+fn scoped_has_reftable_get(common_dir: &Path) -> Option<bool> {
+    REPO_SCOPE.with(|cell| {
+        let scopes = cell.borrow();
+        if let Some(val) = scopes
             .iter()
             .rev()
             .find(|e| e.common_dir.as_deref() == Some(common_dir))
             .and_then(|e| e.has_reftable)
+        {
+            return Some(val);
+        }
+        scopes.iter().rev().find_map(|e| {
+            e.remote_dir_flags
+                .iter()
+                .rev()
+                .find(|(d, _, _)| d == common_dir)
+                .and_then(|(_, rt, _)| *rt)
+        })
     })
 }
 
 fn scoped_has_reftable_set(common_dir: &Path, val: bool) {
     REPO_SCOPE.with(|cell| {
         let mut scopes = cell.borrow_mut();
+        let mut matched_primary = false;
         for entry in scopes
             .iter_mut()
             .filter(|e| e.common_dir.as_deref() == Some(common_dir))
         {
             entry.has_reftable = Some(val);
+            matched_primary = true;
+        }
+        if !matched_primary && let Some(entry) = scopes.last_mut() {
+            if let Some(slot) = entry
+                .remote_dir_flags
+                .iter_mut()
+                .find(|(d, _, _)| d == common_dir)
+            {
+                slot.1 = Some(val);
+            } else {
+                if entry.remote_dir_flags.len() >= 8 {
+                    entry.remote_dir_flags.remove(0);
+                }
+                entry
+                    .remote_dir_flags
+                    .push((common_dir.to_path_buf(), Some(val), None));
+            }
         }
     });
 }
@@ -866,6 +894,11 @@ fn scoped_has_reftable_set(common_dir: &Path, val: bool) {
 fn has_reftable_and_dir_stamp(common_dir: &Path) -> (bool, Option<FileStamp>) {
     if let Some(cached) = scoped_has_reftable_get(common_dir) {
         return (cached, None);
+    }
+    if has_any_active_repo_scope() {
+        let val = common_dir.join("reftable").exists();
+        scoped_has_reftable_set(common_dir, val);
+        return (val, None);
     }
     let stamp = settled_dir_stamp(common_dir);
     let val = dir_entry_exists_with_stamp(
@@ -885,17 +918,29 @@ pub(crate) fn has_reftable_cached(common_dir: &Path) -> bool {
 
 fn scoped_has_shallow_get(common_dir: &Path) -> Option<bool> {
     REPO_SCOPE.with(|cell| {
-        cell.borrow()
+        let scopes = cell.borrow();
+        if let Some(val) = scopes
             .iter()
             .rev()
             .find(|e| e.common_dir.as_deref() == Some(common_dir))
             .and_then(|e| e.has_shallow)
+        {
+            return Some(val);
+        }
+        scopes.iter().rev().find_map(|e| {
+            e.remote_dir_flags
+                .iter()
+                .rev()
+                .find(|(d, _, _)| d == common_dir)
+                .and_then(|(_, _, sh)| *sh)
+        })
     })
 }
 
 fn scoped_has_shallow_set(common_dir: &Path, val: bool) {
     REPO_SCOPE.with(|cell| {
         let mut scopes = cell.borrow_mut();
+        let mut matched_primary = false;
         for entry in scopes
             .iter_mut()
             .filter(|e| e.common_dir.as_deref() == Some(common_dir))
@@ -903,6 +948,23 @@ fn scoped_has_shallow_set(common_dir: &Path, val: bool) {
             entry.has_shallow = Some(val);
             if !val {
                 entry.has_non_empty_shallow = Some(false);
+            }
+            matched_primary = true;
+        }
+        if !matched_primary && let Some(entry) = scopes.last_mut() {
+            if let Some(slot) = entry
+                .remote_dir_flags
+                .iter_mut()
+                .find(|(d, _, _)| d == common_dir)
+            {
+                slot.2 = Some(val);
+            } else {
+                if entry.remote_dir_flags.len() >= 8 {
+                    entry.remote_dir_flags.remove(0);
+                }
+                entry
+                    .remote_dir_flags
+                    .push((common_dir.to_path_buf(), None, Some(val)));
             }
         }
     });
@@ -937,6 +999,11 @@ pub(crate) fn has_shallow_file_cached(common_dir: &Path) -> bool {
     if let Some(cached) = scoped_has_shallow_get(common_dir) {
         return cached;
     }
+    if has_any_active_repo_scope() {
+        let val = common_dir.join("shallow").exists();
+        scoped_has_shallow_set(common_dir, val);
+        return val;
+    }
     let stamp = settled_dir_stamp(common_dir);
     let val = dir_entry_exists_with_stamp(
         common_dir,
@@ -957,6 +1024,27 @@ fn has_reftable_or_shallow_cached(common_dir: &Path) -> bool {
     }
     if scoped_rt == Some(false) && scoped_sh == Some(false) {
         return false;
+    }
+    if has_any_active_repo_scope() {
+        let rt = match scoped_rt {
+            Some(v) => v,
+            None => {
+                let v = common_dir.join("reftable").exists();
+                scoped_has_reftable_set(common_dir, v);
+                v
+            }
+        };
+        if rt {
+            return true;
+        }
+        return match scoped_sh {
+            Some(v) => v,
+            None => {
+                let v = common_dir.join("shallow").exists();
+                scoped_has_shallow_set(common_dir, v);
+                v
+            }
+        };
     }
     let stamp = settled_dir_stamp(common_dir);
     let rt = match scoped_rt {
@@ -1017,6 +1105,30 @@ fn has_reftable_or_non_empty_shallow(common_dir: &Path) -> Option<bool> {
         && let Some(ne_sh) = scoped_ne_sh
     {
         return Some(ne_sh);
+    }
+    if has_any_active_repo_scope() {
+        if scoped_rt.is_none() {
+            let rt = common_dir.join("reftable").exists();
+            scoped_has_reftable_set(common_dir, rt);
+            if rt {
+                return Some(true);
+            }
+        }
+        if let Some(ne_sh) = scoped_ne_sh {
+            return Some(ne_sh);
+        }
+        let has_sh = match scoped_has_shallow_get(common_dir) {
+            Some(v) => v,
+            None => {
+                let v = common_dir.join("shallow").exists();
+                scoped_has_shallow_set(common_dir, v);
+                v
+            }
+        };
+        if !has_sh {
+            return Some(false);
+        }
+        return has_non_empty_shallow_cached(common_dir);
     }
     let stamp = if scoped_rt.is_none() || scoped_ne_sh.is_none() {
         settled_dir_stamp(common_dir)
@@ -1789,6 +1901,7 @@ fn is_ref_dir_cached(
 fn ref_dir_may_contain(
     common_dir: &Path,
     cand: &str,
+    eager_refs_scan: bool,
     eager_leaf_scan: bool,
     local_cache: &mut HashMap<String, Option<RefDirContents>>,
 ) -> bool {
@@ -1803,14 +1916,16 @@ fn ref_dir_may_contain(
     let c2 = parts.next();
     let has_more_after_c2 = parts.next().is_some();
 
-    match read_ref_dir_cached(common_dir, "refs", local_cache) {
-        None => return false,
-        Some(RefDirContents::Overflow) => return true,
-        Some(RefDirContents::Entries(map)) => match map.get(c0) {
+    if eager_refs_scan || is_ref_dir_cached(common_dir, "refs", local_cache) {
+        match read_ref_dir_cached(common_dir, "refs", local_cache) {
             None => return false,
-            Some(&true) if c1.is_some() => return false,
-            Some(_) => {}
-        },
+            Some(RefDirContents::Overflow) => return true,
+            Some(RefDirContents::Entries(map)) => match map.get(c0) {
+                None => return false,
+                Some(&true) if c1.is_some() => return false,
+                Some(_) => {}
+            },
+        }
     }
     let Some(c1_name) = c1 else {
         return true;
@@ -2105,7 +2220,9 @@ fn read_packed_refs_cached_with_dir_stamp(
     let (fd_stamp, bytes) = match read_file_and_stamp(&packed_path) {
         Ok(pair) => pair,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(st) = pre_dir_stamp.or_else(|| settled_dir_stamp(common_dir)) {
+            if !has_active_scope_for_common_dir(common_dir)
+                && let Some(st) = pre_dir_stamp.or_else(|| settled_dir_stamp(common_dir))
+            {
                 with_git_dir_info_mut(common_dir, |entry| {
                     entry.sync_dir_stamp(st);
                     entry.packed_refs = None;
@@ -2999,6 +3116,7 @@ struct ScopedRepoEntry {
     extra_local_configs: Vec<(std::path::PathBuf, CachedLocalConfigBytes)>,
     extra_fast_configs: Vec<ScopedExtraFastConfig>,
     inspected_local_remotes: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    remote_dir_flags: Vec<(std::path::PathBuf, Option<bool>, Option<bool>)>,
     config_stamp: Option<(Vec<u8>, Option<Vec<u8>>)>,
     has_reftable: Option<bool>,
     has_shallow: Option<bool>,
@@ -3013,6 +3131,7 @@ struct ScopedRepoEntry {
     ref_dirs: HashMap<String, Option<RefDirContents>>,
     resolved_simple_refs: HashMap<String, Option<gix::ObjectId>>,
     objects_fanout_mask: Option<[u64; 4]>,
+    remote_objects_fanout_masks: Vec<(std::path::PathBuf, [u64; 4])>,
     packs: Option<(std::path::PathBuf, Option<std::sync::Arc<CachedPacks>>)>,
     pack_dir_stamp: Option<Option<FileStamp>>,
     missing_loose: std::collections::HashSet<gix::ObjectId>,
@@ -3021,7 +3140,14 @@ struct ScopedRepoEntry {
     scoped_objects: BoundedLru<gix::ObjectId, (Kind, std::rc::Rc<[u8]>)>,
 }
 
-pub(crate) fn available_parallelism_cached() -> usize {
+/// Process-cached [`std::thread::available_parallelism`], falling back to `1`
+/// if the OS query fails.
+///
+/// Linux `std::thread::available_parallelism` reads cgroup v1/v2 quota files
+/// (~28 syscalls per call), so sharing one `OnceLock` across `vci-git` and
+/// downstream crates avoids repeating those probes while preserving caller
+/// environment overrides such as `VCI_JOBS`.
+pub fn available_parallelism_cached() -> usize {
     static AVAIL_PAR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *AVAIL_PAR.get_or_init(|| {
         std::thread::available_parallelism()
@@ -3104,6 +3230,7 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 extra_local_configs: Vec::new(),
                 extra_fast_configs: Vec::new(),
                 inspected_local_remotes: Vec::new(),
+                remote_dir_flags: Vec::new(),
                 config_stamp: None,
                 has_reftable: None,
                 has_shallow: None,
@@ -3118,6 +3245,7 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 ref_dirs: HashMap::new(),
                 resolved_simple_refs: HashMap::new(),
                 objects_fanout_mask: None,
+                remote_objects_fanout_masks: Vec::new(),
                 packs: None,
                 pack_dir_stamp: None,
                 missing_loose: std::collections::HashSet::new(),
@@ -3339,22 +3467,51 @@ fn scoped_mark_missing_loose(common_dir: &Path, oid: gix::ObjectId) {
 
 fn scoped_objects_fanout_mask_get(common_dir: &Path) -> Option<[u64; 4]> {
     REPO_SCOPE.with(|cell| {
-        cell.borrow()
+        let scopes = cell.borrow();
+        if let Some(mask) = scopes
             .iter()
             .rev()
             .find(|e| e.common_dir.as_deref() == Some(common_dir))
             .and_then(|e| e.objects_fanout_mask)
+        {
+            return Some(mask);
+        }
+        scopes.iter().rev().find_map(|e| {
+            e.remote_objects_fanout_masks
+                .iter()
+                .rev()
+                .find(|(d, _)| d == common_dir)
+                .map(|(_, mask)| *mask)
+        })
     })
 }
 
 fn scoped_objects_fanout_mask_put(common_dir: &Path, mask: [u64; 4]) {
     REPO_SCOPE.with(|cell| {
         if let Ok(mut scopes) = cell.try_borrow_mut() {
+            let mut matched_primary = false;
             for entry in scopes
                 .iter_mut()
                 .filter(|e| e.common_dir.as_deref() == Some(common_dir))
             {
                 entry.objects_fanout_mask = Some(mask);
+                matched_primary = true;
+            }
+            if !matched_primary && let Some(entry) = scopes.last_mut() {
+                if let Some(slot) = entry
+                    .remote_objects_fanout_masks
+                    .iter_mut()
+                    .find(|(d, _)| d == common_dir)
+                {
+                    slot.1 = mask;
+                } else {
+                    if entry.remote_objects_fanout_masks.len() >= 8 {
+                        entry.remote_objects_fanout_masks.remove(0);
+                    }
+                    entry
+                        .remote_objects_fanout_masks
+                        .push((common_dir.to_path_buf(), mask));
+                }
             }
         }
     });
@@ -3363,12 +3520,16 @@ fn scoped_objects_fanout_mask_put(common_dir: &Path, mask: [u64; 4]) {
 fn scoped_objects_fanout_mask_mark(common_dir: &Path, bucket: u8) {
     REPO_SCOPE.with(|cell| {
         if let Ok(mut scopes) = cell.try_borrow_mut() {
-            for entry in scopes
-                .iter_mut()
-                .filter(|e| e.common_dir.as_deref() == Some(common_dir))
-            {
-                if let Some(mask) = entry.objects_fanout_mask.as_mut() {
+            for entry in scopes.iter_mut() {
+                if entry.common_dir.as_deref() == Some(common_dir)
+                    && let Some(mask) = entry.objects_fanout_mask.as_mut()
+                {
                     mask[(bucket >> 6) as usize] |= 1u64 << (bucket & 63);
+                }
+                for (d, mask) in &mut entry.remote_objects_fanout_masks {
+                    if d == common_dir {
+                        mask[(bucket >> 6) as usize] |= 1u64 << (bucket & 63);
+                    }
                 }
             }
         }
@@ -3456,7 +3617,6 @@ fn with_matching_recent_pack<R>(
 /// Used right after acquiring an exclusive repository sync lock so ref reads
 /// are strictly linearizable with a writer that released the lock just before.
 pub(crate) fn refresh_repo_scope_refs(root: &Utf8Path) {
-    clear_last_direct_missing_ref();
     clear_ref_dir_probe_counts();
     let target = root.as_std_path();
     let mut dirs_to_clear: Vec<std::path::PathBuf> = Vec::new();
@@ -3523,6 +3683,7 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
             entry.extra_local_configs.clear();
             entry.extra_fast_configs.clear();
             entry.inspected_local_remotes.clear();
+            entry.remote_dir_flags.clear();
             entry.config_stamp = None;
             entry.has_reftable = None;
             entry.has_shallow = None;
@@ -3537,6 +3698,7 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
             entry.ref_dirs.clear();
             entry.resolved_simple_refs.clear();
             entry.objects_fanout_mask = None;
+            entry.remote_objects_fanout_masks.clear();
             entry.packs = None;
             entry.pack_dir_stamp = None;
             entry.missing_loose.clear();
@@ -7056,13 +7218,16 @@ fn resolve_ref_target<'a>(
     repo: &'a gix::Repository,
     mut r: gix::Reference<'a>,
 ) -> Result<Option<gix::ObjectId>, ()> {
-    let can_direct = !has_scrubbed_git_env() && !has_reftable_cached(repo.common_dir());
+    let mut can_direct: Option<bool> = None;
     for _ in 0..16 {
         match r.target() {
             gix::refs::TargetRef::Object(id) => return Ok(Some(id.to_owned())),
             gix::refs::TargetRef::Symbolic(sym) => {
                 let next_name = sym.as_bstr().to_str().map_err(|_| ())?.to_owned();
-                if can_direct
+                let direct = *can_direct.get_or_insert_with(|| {
+                    !has_scrubbed_git_env() && !has_reftable_cached(repo.common_dir())
+                });
+                if direct
                     && is_direct_full_refname(repo.git_dir(), repo.common_dir(), &next_name)
                     && let Some(resolved) =
                         resolve_simple_ref_direct(repo.git_dir(), repo.common_dir(), &next_name)
@@ -10907,36 +11072,33 @@ pub(crate) fn commit_tree_direct(git_dir: &Path, common_dir: &Path, rev: &str) -
 /// Direct path-based `<rev>^{commit}` resolution for a 40-hex commit OID or
 /// simple ref (including symbolic refs like `origin/HEAD`) without opening
 /// `gix::Repository`.
+///
+/// Returns `Some(Ok(oid))` when resolved to a verified commit, `Some(Err(()))`
+/// when a simple ref is definitively absent locally (avoiding `gix::open_opts`),
+/// or `None` to fall back to `gix::Repository` / `git`.
 pub(crate) fn resolve_commit_direct(
     git_dir: &Path,
     common_dir: &Path,
     rev: &str,
-) -> Option<String> {
-    clear_last_direct_missing_ref();
+) -> Option<Result<String, ()>> {
     if has_scrubbed_git_env() {
         return None;
     }
     let id = if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         gix::ObjectId::from_hex(rev.as_bytes()).ok()?
     } else if rev == "HEAD" {
-        resolve_head_oid_direct(git_dir, common_dir)?.ok()?
+        match resolve_head_oid_direct(git_dir, common_dir)? {
+            Ok(id) => id,
+            Err(()) => return Some(Err(())),
+        }
     } else {
         match resolve_simple_ref_direct(git_dir, common_dir, rev)? {
             Ok(id) => id,
-            Err(()) => {
-                LAST_DIRECT_MISSING_REF.with(|cell| {
-                    *cell.borrow_mut() = Some((
-                        git_dir.to_path_buf(),
-                        common_dir.to_path_buf(),
-                        rev.to_owned(),
-                    ));
-                });
-                return None;
-            }
+            Err(()) => return Some(Err(())),
         }
     };
     read_commit_tree_direct(common_dir, id)?;
-    Some(id.to_hex().to_string())
+    Some(Ok(id.to_hex().to_string()))
 }
 
 fn read_loose_object_full(
@@ -11565,6 +11727,13 @@ fn resolve_simple_ref_direct(
     if (4..=40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    // Root-level pseudorefs (e.g. `FETCH_HEAD`, `ORIG_HEAD`, `MERGE_HEAD`,
+    // `CHERRY_PICK_HEAD`, `AUTO_MERGE`) live directly under `git_dir` rather
+    // than `refs/`; fall back to `gix::Repository` / `git` so they are never
+    // misclassified as missing.
+    if !rev.contains('/') && rev.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+        return None;
+    }
     if let Some(scoped) = REPO_SCOPE.with(|cell| {
         cell.borrow()
             .iter()
@@ -11656,27 +11825,38 @@ fn resolve_simple_ref_direct(
     }
     let mut packed: Option<std::sync::Arc<ParsedPackedRefs>> = None;
     let mut local_dirs: HashMap<String, Option<RefDirContents>> = HashMap::new();
+    let eager_refs = bump_ref_dir_probe(common_dir, "refs") >= 3;
     let candidates = [
         (format!("refs/{rev}"), None),
         (format!("refs/tags/{rev}"), Some("refs/tags")),
         (format!("refs/heads/{rev}"), Some("refs/heads")),
         (format!("refs/remotes/{rev}"), Some("refs/remotes")),
-        (format!("refs/remotes/{rev}/HEAD"), Some("refs/remotes")),
+        (format!("refs/remotes/{rev}/HEAD"), None),
     ];
     let mut remotes_direct_missing = false;
+    let mut remotes_eager = false;
     for (idx, (cand, sub_key)) in candidates.iter().enumerate() {
-        let eager_leaf = match sub_key {
-            Some(sub) => bump_ref_dir_probe(common_dir, sub) >= 3,
-            None => false,
-        };
         let loose = if idx == 4 && remotes_direct_missing {
             // `refs/remotes/{rev}` returned ENOENT (neither file nor dir), so
             // loose `refs/remotes/{rev}/HEAD` cannot exist on disk.
             CachedLooseRef::Missing
-        } else if !ref_dir_may_contain(common_dir, cand, eager_leaf, &mut local_dirs) {
-            CachedLooseRef::Missing
         } else {
-            read_loose(cand)?
+            let eager_leaf = match sub_key {
+                Some(sub) => {
+                    let e = bump_ref_dir_probe(common_dir, sub) >= 3;
+                    if idx == 3 {
+                        remotes_eager = e;
+                    }
+                    e
+                }
+                None if idx == 4 => remotes_eager,
+                None => false,
+            };
+            if !ref_dir_may_contain(common_dir, cand, eager_refs, eager_leaf, &mut local_dirs) {
+                CachedLooseRef::Missing
+            } else {
+                read_loose(cand)?
+            }
         };
         if idx == 3 && matches!(loose, CachedLooseRef::Missing) {
             remotes_direct_missing = true;
@@ -11990,14 +12170,6 @@ pub(crate) fn resolve_commit_in_repo(
     repo: &gix::Repository,
     rev: &str,
 ) -> Option<Result<String, ()>> {
-    let direct_miss = LAST_DIRECT_MISSING_REF.with(|cell| cell.borrow_mut().take());
-    if let Some((gd, cd, missing_rev)) = direct_miss
-        && missing_rev == rev
-        && gd == repo.git_dir()
-        && cd == repo.common_dir()
-    {
-        return Some(Err(()));
-    }
     let odb = &repo.objects;
     let common_dir = repo.common_dir();
     let mut buf = Vec::new();
@@ -12329,6 +12501,108 @@ fn ref_target_commit_tree(
         }
     }
     Some(None)
+}
+
+/// Direct zero-`gix::open_opts` equivalent of `Repo::live_trees` for standard
+/// SHA-1 files-backed repositories. Walks `packed-refs` and loose
+/// `refs/{heads,remotes,tags}` once, checking `reftable` once, and resolves
+/// deduplicated commit OIDs via `read_commit_tree_direct`. Falls back (`None`)
+/// on reftables, symbolic refs, annotated tags, or non-commit targets so
+/// `live_trees_in_repo` handles every edge case identically.
+pub(crate) fn live_trees_direct(
+    _git_dir: &Path,
+    common_dir: &Path,
+    namesakes: &[String],
+) -> Option<BTreeSet<String>> {
+    if has_scrubbed_git_env() || !common_dir_is_sha1(common_dir) {
+        return None;
+    }
+    let (has_reftable, dir_stamp) = has_reftable_and_dir_stamp(common_dir);
+    if has_reftable {
+        return None;
+    }
+    let packed = read_packed_refs_cached_with_dir_stamp(common_dir, dir_stamp)?;
+    let mut refs_map: HashMap<String, gix::ObjectId> = HashMap::new();
+    for (name, &oid) in &packed.refs {
+        if (name.starts_with("refs/heads/")
+            || name.starts_with("refs/remotes/")
+            || name.starts_with("refs/tags/"))
+            && !name.ends_with("/HEAD")
+            && !namesakes.iter().any(|n| n == name)
+        {
+            refs_map.insert(name.clone(), oid);
+        }
+    }
+
+    fn walk_loose_refs(
+        dir: &Path,
+        prefix: &str,
+        namesakes: &[String],
+        refs_map: &mut HashMap<String, gix::ObjectId>,
+    ) -> Option<()> {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(()),
+            Err(_) => return None,
+        };
+        for item in rd {
+            let entry = item.ok()?;
+            let fname_os = entry.file_name();
+            let fname = fname_os.to_str()?;
+            if fname.ends_with(".lock") {
+                return None;
+            }
+            let ft = entry.file_type().ok()?;
+            let path = entry.path();
+            if ft.is_dir() {
+                let mut next_prefix = String::with_capacity(prefix.len() + fname.len() + 1);
+                next_prefix.push_str(prefix);
+                next_prefix.push_str(fname);
+                next_prefix.push('/');
+                walk_loose_refs(&path, &next_prefix, namesakes, refs_map)?;
+            } else if ft.is_file() {
+                let mut full_name = String::with_capacity(prefix.len() + fname.len());
+                full_name.push_str(prefix);
+                full_name.push_str(fname);
+                if full_name.ends_with("/HEAD") || namesakes.iter().any(|n| n == &full_name) {
+                    refs_map.remove(&full_name);
+                    continue;
+                }
+                let raw = read_small_ref_file(&path).ok()?;
+                let trimmed = raw.trim_end_matches(['\r', '\n']);
+                if trimmed.len() == 40
+                    && let Ok(oid) = gix::ObjectId::from_hex(trimmed.as_bytes())
+                {
+                    refs_map.insert(full_name, oid);
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    let refs_root = common_dir.join("refs");
+    for (sub, prefix) in [
+        ("heads", "refs/heads/"),
+        ("remotes", "refs/remotes/"),
+        ("tags", "refs/tags/"),
+    ] {
+        walk_loose_refs(&refs_root.join(sub), prefix, namesakes, &mut refs_map)?;
+    }
+
+    let mut seen_commits: HashSet<gix::ObjectId> = HashSet::with_capacity(refs_map.len());
+    let mut trees = BTreeSet::new();
+    for oid in refs_map.into_values() {
+        if !seen_commits.insert(oid) {
+            continue;
+        }
+        let tree_id = read_commit_tree_direct(common_dir, oid)?;
+        trees.insert(tree_id.to_hex().to_string());
+    }
+    Some(trees)
 }
 
 /// In-process equivalent of `Repo::live_trees` given precomputed `namesakes`
@@ -16445,17 +16719,20 @@ pub(crate) fn direct_local_fetch_pack(
 
     let (tip_id, tip_hex, mut remote_reader) = if let Some((remote_common, cfg)) =
         inspect_local_repo_fast(remote_path)
-        && !remote_common.join("shallow").exists()
-        && alternates_stamp_for_common_dir(&remote_common).is_none()
-        && matches!(cfg.boolean("uploadpack.allowFilter"), Ok(Some(true)))
-        && matches!(
-            cfg.boolean("uploadpackfilter.tree.allow"),
-            Ok(None | Some(true))
-        )
-        && cfg.string("uploadpack.hideRefs").is_none()
-        && cfg.string("transfer.hideRefs").is_none()
-        && cfg.string("uploadpack.packObjectsHook").is_none()
     {
+        if has_shallow_file_cached(&remote_common)
+            || alternates_stamp_for_common_dir(&remote_common).is_some()
+            || !matches!(cfg.boolean("uploadpack.allowFilter"), Ok(Some(true)))
+            || !matches!(
+                cfg.boolean("uploadpackfilter.tree.allow"),
+                Ok(None | Some(true))
+            )
+            || cfg.string("uploadpack.hideRefs").is_some()
+            || cfg.string("transfer.hideRefs").is_some()
+            || cfg.string("uploadpack.packObjectsHook").is_some()
+        {
+            return None;
+        }
         match read_local_repo_direct_ref(&remote_common, remote_ref) {
             Some(None) => return Some(DirectLocalFetch::MissingRef),
             Some(Some(tip_id)) => {
@@ -17790,7 +18067,12 @@ pub(crate) fn direct_local_push_pack(
                 .iter()
                 .map(|(k, oid, b)| (*k, *oid, b.as_slice()))
                 .collect();
-            write_loose_objects_fast_opts(&remote_common.join("objects"), &slice, sync)?;
+            write_loose_objects_fast_opts_inner(
+                &remote_common.join("objects"),
+                &slice,
+                sync,
+                true,
+            )?;
         } else if preencoded_count > 0 {
             let inputs: Vec<MixedPackInput<'_>> = order
                 .iter()
@@ -18243,6 +18525,30 @@ fn write_loose_objects_fast_opts(
     objects: &[(Kind, gix::ObjectId, &[u8])],
     sync: bool,
 ) -> Option<()> {
+    write_loose_objects_fast_opts_inner(objects_dir, objects, sync, false)
+}
+
+fn scan_objects_fanout_mask(objects_dir: &Path) -> Option<[u64; 4]> {
+    let rd = std::fs::read_dir(objects_dir).ok()?;
+    let mut mask = [0u64; 4];
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && s.len() == 2
+            && let Ok(b) = u8::from_str_radix(s, 16)
+        {
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    Some(mask)
+}
+
+fn write_loose_objects_fast_opts_inner(
+    objects_dir: &Path,
+    objects: &[(Kind, gix::ObjectId, &[u8])],
+    sync: bool,
+    known_absent: bool,
+) -> Option<()> {
     use std::io::Write as _;
     if objects.is_empty() {
         return Some(());
@@ -18252,6 +18558,16 @@ fn write_loose_objects_fast_opts(
     let mut scratch = vec![0u8; 32 * 1024];
     let mut compressed = Vec::with_capacity(8192);
     let common_dir = objects_dir.parent();
+    let mut fanout_mask = common_dir.and_then(scoped_objects_fanout_mask_get);
+    if fanout_mask.is_none()
+        && objects.len() >= 6
+        && let Some(mask) = scan_objects_fanout_mask(objects_dir)
+    {
+        if let Some(cd) = common_dir {
+            scoped_objects_fanout_mask_put(cd, mask);
+        }
+        fanout_mask = Some(mask);
+    }
     for &(kind, oid, data) in objects {
         let mut hex_buf = [0u8; 40];
         let mut cursor = &mut hex_buf[..];
@@ -18259,8 +18575,14 @@ fn write_loose_objects_fast_opts(
         let hex = std::str::from_utf8(&hex_buf).ok()?;
         let fanout_dir = objects_dir.join(&hex[..2]);
         let dest = fanout_dir.join(&hex[2..]);
-        let known_missing = common_dir.is_some_and(|cd| scoped_is_missing_loose(cd, oid));
-        if !known_missing && dest.exists() {
+        let first_byte = oid.as_bytes()[0];
+        let fanout_absent = fanout_mask
+            .is_some_and(|m| (m[(first_byte >> 6) as usize] & (1u64 << (first_byte & 63))) == 0);
+        if !fanout_absent
+            && !known_absent
+            && !common_dir.is_some_and(|cd| scoped_is_missing_loose(cd, oid))
+            && dest.exists()
+        {
             continue;
         }
         let header = gix::objs::encode::loose_header(kind, data.len() as u64);
@@ -18278,13 +18600,23 @@ fn write_loose_objects_fast_opts(
             use std::os::unix::fs::PermissionsExt as _;
             builder.permissions(std::fs::Permissions::from_mode(0o444));
         }
+        if fanout_absent {
+            let _ = std::fs::create_dir(&fanout_dir);
+            if let Some(m) = fanout_mask.as_mut() {
+                m[(first_byte >> 6) as usize] |= 1u64 << (first_byte & 63);
+            }
+            if let Some(cd) = common_dir {
+                scoped_objects_fanout_mask_mark(cd, first_byte);
+            }
+        }
         let mut tmp = match builder.tempfile_in(&fanout_dir) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let _ = std::fs::create_dir(&fanout_dir);
-                if let Some(cd) = common_dir
-                    && let Some(&first_byte) = oid.as_bytes().first()
-                {
+                if let Some(m) = fanout_mask.as_mut() {
+                    m[(first_byte >> 6) as usize] |= 1u64 << (first_byte & 63);
+                }
+                if let Some(cd) = common_dir {
                     scoped_objects_fanout_mask_mark(cd, first_byte);
                 }
                 builder.tempfile_in(&fanout_dir).ok()?
@@ -20574,6 +20906,7 @@ fn inspect_local_repo_fast(
         if cd.join("commondir").exists() || cd.join("reftable").exists() {
             return None;
         }
+        scoped_has_reftable_set(&cd, false);
         cd
     };
     let cfg = load_config_fast_for_common_dir(&common_dir)?;
@@ -20776,10 +21109,11 @@ pub(crate) fn ls_remote_local_ref(
     if !remote_path.is_dir() {
         return None;
     }
-    if let Some((remote_common, cfg)) = inspect_local_repo_fast(&remote_path)
-        && cfg.string("uploadpack.hideRefs").is_none()
-        && cfg.string("transfer.hideRefs").is_none()
-    {
+    if let Some((remote_common, cfg)) = inspect_local_repo_fast(&remote_path) {
+        if cfg.string("uploadpack.hideRefs").is_some() || cfg.string("transfer.hideRefs").is_some()
+        {
+            return None;
+        }
         match read_local_repo_direct_ref(&remote_common, remote_ref) {
             Some(None) => return Some(None),
             Some(Some(id)) if local_repo_has_object_fast(&remote_common, id) => {
@@ -25226,12 +25560,21 @@ mod tests {
         // settle and `GIT_DIR_INFO_CACHE.ref_dirs` genuinely caches the dirs.
         std::thread::sleep(std::time::Duration::from_millis(30));
 
-        // Outside REPO_SCOPE: direct misses populate `GIT_DIR_INFO_CACHE.ref_dirs`
-        // (top-level `refs` immediately, and `refs/{tags,heads}` lazily once probed 3×)
-        // and set one-shot `LAST_DIRECT_MISSING_REF` consumed by `resolve_commit_in_repo`.
-        assert!(resolve_commit_direct(&common_dir, &common_dir, "origin/HEAD").is_none());
-        assert!(resolve_commit_direct(&common_dir, &common_dir, "origin/master").is_none());
-        assert!(resolve_commit_direct(&common_dir, &common_dir, "origin/main").is_none());
+        // Outside REPO_SCOPE: direct misses return `Some(Err(()))` directly
+        // (avoiding `gix::open_opts`) and lazily populate `GIT_DIR_INFO_CACHE.ref_dirs`
+        // for `refs` and `refs/{tags,heads}` once probed 3×.
+        assert_eq!(
+            resolve_commit_direct(&common_dir, &common_dir, "origin/HEAD"),
+            Some(Err(()))
+        );
+        assert_eq!(
+            resolve_commit_direct(&common_dir, &common_dir, "origin/master"),
+            Some(Err(()))
+        );
+        assert_eq!(
+            resolve_commit_direct(&common_dir, &common_dir, "origin/main"),
+            Some(Err(()))
+        );
         let has_cached_dirs = {
             let cache = GIT_DIR_INFO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             cache
@@ -25753,5 +26096,154 @@ mod tests {
         // After `repo_scope` drops, `scoped_object_get` must be empty.
         assert!(scoped_object_get(&common_dir, &tree_oid).is_none());
         assert!(scoped_object_get(&common_dir, &small_oid).is_none());
+    }
+
+    #[test]
+    fn scoped_reftable_and_remote_dir_flags_cache_within_scope_and_invalidate_on_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("work");
+        let bare = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        run_git(
+            tmp.path(),
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+        );
+        let root = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+        let common_dir = dir.join(".git");
+
+        // Simulate a freshly touched `.git` directory (racily-clean window, e.g.
+        // SQLite `-wal`/`-shm` creation): inside `repo_scope`, reftable/shallow
+        // flags still populate and hit `REPO_SCOPE` without requiring a settled
+        // directory stamp, for both local `.git` and inspected remote `bare.git`.
+        std::fs::write(common_dir.join("vci-touch-sim-wal"), b"").unwrap();
+        {
+            let _scope = repo_scope(&root);
+            assert!(!has_reftable_and_dir_stamp(&common_dir).0);
+            assert!(!has_shallow_file_cached(&common_dir));
+            assert_eq!(scoped_has_reftable_get(&common_dir), Some(false));
+            assert_eq!(scoped_has_shallow_get(&common_dir), Some(false));
+
+            assert!(!has_reftable_or_shallow_cached(&bare));
+            assert_eq!(scoped_has_reftable_get(&bare), Some(false));
+            assert_eq!(scoped_has_shallow_get(&bare), Some(false));
+
+            // Creating `.git/reftable` and `bare.git/shallow` then calling
+            // `refresh_repo_scope` MUST immediately invalidate both primary
+            // and remote dir flags.
+            std::fs::create_dir(common_dir.join("reftable")).unwrap();
+            std::fs::write(
+                bare.join("shallow"),
+                b"0000000000000000000000000000000000000000\n",
+            )
+            .unwrap();
+            refresh_repo_scope(&root);
+            assert!(has_reftable_and_dir_stamp(&common_dir).0);
+            assert!(has_reftable_or_shallow_cached(&bare));
+
+            // Clean up sentinels and verify outside-scope immediate detection.
+            std::fs::remove_dir(common_dir.join("reftable")).unwrap();
+            std::fs::remove_file(bare.join("shallow")).unwrap();
+        }
+        assert!(!has_reftable_cached(&common_dir));
+        std::fs::create_dir(common_dir.join("reftable")).unwrap();
+        assert!(
+            has_reftable_cached(&common_dir),
+            "outside repo_scope, freshly created .git/reftable must be detected immediately"
+        );
+    }
+
+    #[test]
+    fn live_trees_direct_matches_live_trees_in_repo_across_loose_packed_namesakes_and_tags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        run_git(dir, &["config", "user.name", "Test"]);
+        run_git(dir, &["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("f.txt"), "v1\n").unwrap();
+        run_git(dir, &["add", "f.txt"]);
+        run_git(dir, &["commit", "-q", "-m", "c1"]);
+        let c1 = run_git(dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("f.txt"), "v2\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "c2"]);
+        let c2 = run_git(dir, &["rev-parse", "HEAD"]);
+
+        run_git(dir, &["update-ref", "refs/heads/feat/one", &c1]);
+        run_git(dir, &["update-ref", "refs/remotes/origin/main", &c1]);
+        run_git(dir, &["update-ref", "refs/remotes/origin/other", &c2]);
+        run_git(dir, &["tag", "light-v1", &c1]);
+        run_git(dir, &["pack-refs", "--all"]);
+        // Loose override on top of packed-refs + remote HEAD excluded.
+        run_git(dir, &["update-ref", "refs/heads/feat/one", &c2]);
+        run_git(dir, &["update-ref", "refs/remotes/origin/HEAD", &c1]);
+
+        let common_dir = dir.join(".git");
+        let namesakes = vec!["refs/remotes/origin/main".to_owned()];
+        let gix_repo = open_isolated(dir).expect("open_isolated");
+        let direct = live_trees_direct(&common_dir, &common_dir, &namesakes)
+            .expect("live_trees_direct should handle loose+packed direct refs");
+        let via_gix = live_trees_in_repo(&gix_repo, &namesakes).expect("live_trees_in_repo");
+        assert_eq!(direct, via_gix);
+        assert_eq!(direct.len(), 2);
+
+        // Annotated tag causes `live_trees_direct` to fall back cleanly (`None`),
+        // and `live_trees_in_repo` resolves it identically.
+        run_git(dir, &["tag", "-a", "ann-v1", "-m", "annotated", &c1]);
+        assert!(live_trees_direct(&common_dir, &common_dir, &namesakes).is_none());
+        let via_gix_ann = live_trees_in_repo(&gix_repo, &namesakes).expect("live_trees_in_repo");
+        assert_eq!(via_gix_ann, via_gix);
+    }
+
+    #[test]
+    fn write_loose_objects_fast_opts_fanout_mask_known_absent_and_already_exists_safety() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        let root = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+        let common_dir = dir.join(".git");
+        let objects_dir = common_dir.join("objects");
+
+        let payloads: Vec<Vec<u8>> = (0..12)
+            .map(|i| format!("loose-fanout-test-payload-{i:02}\n").into_bytes())
+            .collect();
+        let objs: Vec<(Kind, gix::ObjectId, &[u8])> = payloads
+            .iter()
+            .map(|p| {
+                let oid = hash_git_object(Kind::Blob, p).unwrap();
+                (Kind::Blob, oid, p.as_slice())
+            })
+            .collect();
+
+        {
+            let _scope = repo_scope(&root);
+            // First batch with `known_absent = true` populates the 256-bit fanout mask
+            // and creates missing fanout subdirs before `tempfile_in`.
+            write_loose_objects_fast_opts_inner(&objects_dir, &objs, false, true)
+                .expect("write known_absent batch");
+            let mask = scoped_objects_fanout_mask_get(&common_dir)
+                .expect("fanout mask should be cached in REPO_SCOPE");
+            for &(_, oid, _) in &objs {
+                let b = oid.as_bytes()[0];
+                assert_ne!(mask[(b >> 6) as usize] & (1u64 << (b & 63)), 0);
+            }
+            // Re-writing the exact same objects with `known_absent = true` and `false`
+            // must succeed cleanly via atomic `persist_noclobber` `AlreadyExists`.
+            write_loose_objects_fast_opts_inner(&objects_dir, &objs, false, true)
+                .expect("rewrite with known_absent = true handles AlreadyExists");
+            write_loose_objects_fast_opts_inner(&objects_dir, &objs, false, false)
+                .expect("rewrite with known_absent = false skips existing");
+        }
+        run_git(dir, &["fsck", "--full", "--no-dangling"]);
+    }
+
+    #[test]
+    fn available_parallelism_cached_matches_std_and_is_positive() {
+        let expected = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let got = crate::available_parallelism_cached();
+        assert!(got >= 1);
+        assert_eq!(got, expected);
+        assert_eq!(crate::available_parallelism_cached(), got);
     }
 }

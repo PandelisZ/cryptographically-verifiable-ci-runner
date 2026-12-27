@@ -27,6 +27,7 @@ mod repo;
 mod store;
 mod validate;
 
+pub use gix_read::available_parallelism_cached;
 pub use meta::{
     AttestStore, Compacted, DeletionRecords, FetchOutcome, Hydration, KEY_PREFIX, KeyHint,
     MANIFEST_PREFIX, PushOutcome, PushStatus, Reader, SETUP_FILE, StoredEnvelope, StoredManifest,
