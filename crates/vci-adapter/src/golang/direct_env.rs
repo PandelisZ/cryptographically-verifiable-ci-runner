@@ -21,7 +21,12 @@ use camino::{Utf8Path, Utf8PathBuf};
 use sha2::{Digest as _, Sha256};
 
 use crate::ChildEnv;
+use crate::cache_util::{StatFingerprint, stat_fingerprint_from_meta};
 
+use super::scan_cache::{
+    DirectEnvStamps, ZDefaultCcStamp, capture_ancestor_dir_stamps, capture_path_dir_stamp,
+    now_unix_timespec,
+};
 use super::{GO_ENV_VARS, golist, lex_gomod_line, user_go_env_path};
 
 #[derive(Debug, Clone)]
@@ -90,6 +95,7 @@ fn looks_like_go_shim(path: &Path) -> bool {
         .any(is_shim_component)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn is_executable_regular_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -109,10 +115,11 @@ fn is_executable_regular_file(path: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn resolve_executable_in_path(
+fn resolve_executable_in_path_with_stamps(
     program: &OsStr,
     path_env: Option<&OsStr>,
-) -> Result<PathBuf, &'static str> {
+    now: Option<(i64, u32)>,
+) -> Result<(PathBuf, Vec<(String, Option<StatFingerprint>)>), &'static str> {
     let p = Path::new(program);
     let ps = program.to_string_lossy();
     if ps.contains('/') || ps.contains('\\') {
@@ -122,40 +129,76 @@ fn resolve_executable_in_path(
         if !is_executable_regular_file(p) {
             return Err("go binary not executable");
         }
-        return Ok(p.to_path_buf());
+        return Ok((p.to_path_buf(), Vec::new()));
     }
     let path_env = path_env.ok_or("PATH unset")?;
     if path_env.is_empty() {
         return Err("PATH empty");
     }
+    let mut earlier_dirs = Vec::new();
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             return Err("empty or relative PATH entry");
         }
         let cand = dir.join(p);
         if is_executable_regular_file(&cand) {
-            return Ok(cand);
+            return Ok((cand, earlier_dirs));
+        }
+        if let Some(dir_str) = dir.to_str() {
+            earlier_dirs.push((dir_str.to_owned(), capture_path_dir_stamp(&dir, now)));
+        } else {
+            return Err("non-utf8 PATH entry");
         }
     }
     Err("go binary not found on PATH")
 }
 
-fn find_cc_on_path(cc: &str, path_env: Option<&OsStr>) -> Result<bool, &'static str> {
+type CcPathSearch = (
+    Option<(String, StatFingerprint)>,
+    Vec<(String, Option<StatFingerprint>)>,
+);
+
+fn find_cc_on_path_with_stamps(
+    cc: &str,
+    path_env: Option<&OsStr>,
+    now: Option<(i64, u32)>,
+) -> Result<CcPathSearch, &'static str> {
     let Some(path_env) = path_env else {
-        return Ok(false);
+        return Ok((None, Vec::new()));
     };
     if path_env.is_empty() {
-        return Ok(false);
+        return Ok((None, Vec::new()));
     }
+    let mut checked_dirs = Vec::new();
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             return Err("empty or relative PATH entry");
         }
-        if is_executable_regular_file(&dir.join(cc)) {
-            return Ok(true);
+        let cand = dir.join(cc);
+        if let Ok(meta) = std::fs::metadata(&cand)
+            && meta.is_file()
+            && {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    meta.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            }
+        {
+            let cand_str = cand.to_str().ok_or("non-utf8 CC path")?.to_owned();
+            return Ok((
+                Some((cand_str, stat_fingerprint_from_meta(&meta))),
+                checked_dirs,
+            ));
         }
+        let dir_str = dir.to_str().ok_or("non-utf8 PATH entry")?.to_owned();
+        checked_dirs.push((dir_str, capture_path_dir_stamp(&dir, now)));
     }
-    Ok(false)
+    Ok((None, checked_dirs))
 }
 
 /// Verify that `hdr` is a native executable header matching `(host_goos, host_goarch)`.
@@ -222,7 +265,9 @@ fn verify_native_go_binary_arch(
 }
 
 #[cfg(target_os = "linux")]
-fn try_open_exec_file_linux(path: &Path) -> Option<(std::fs::File, std::os::fd::RawFd)> {
+fn try_open_exec_file_linux(
+    path: &Path,
+) -> Option<(std::fs::File, std::os::fd::RawFd, StatFingerprint)> {
     use std::ffi::CString;
     use std::os::fd::FromRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
@@ -247,8 +292,17 @@ fn try_open_exec_file_linux(path: &Path) -> Option<(std::fs::File, std::os::fd::
     if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
         return None;
     }
-    Some((file, fd))
+    let stat = stat_fingerprint_from_meta(&meta);
+    Some((file, fd, stat))
 }
+
+#[cfg(target_os = "linux")]
+type ResolvedGoBin = (
+    PathBuf,
+    PathBuf,
+    StatFingerprint,
+    Vec<(String, Option<StatFingerprint>)>,
+);
 
 #[cfg(target_os = "linux")]
 fn resolve_and_verify_go_binary_linux(
@@ -256,15 +310,17 @@ fn resolve_and_verify_go_binary_linux(
     path_env: Option<&OsStr>,
     host_goos: &str,
     host_goarch: &str,
-) -> Result<(PathBuf, PathBuf), &'static str> {
+    now: Option<(i64, u32)>,
+) -> Result<ResolvedGoBin, &'static str> {
     let p = Path::new(program);
     let ps = program.to_string_lossy();
-    let (resolved_bin, mut file, fd) = if ps.contains('/') || ps.contains('\\') {
+    let mut earlier_dirs = Vec::new();
+    let (resolved_bin, mut file, fd, canon_stat) = if ps.contains('/') || ps.contains('\\') {
         if !p.is_absolute() {
             return Err("relative go binary path");
         }
-        let (file, fd) = try_open_exec_file_linux(p).ok_or("go binary not executable")?;
-        (p.to_path_buf(), file, fd)
+        let (file, fd, stat) = try_open_exec_file_linux(p).ok_or("go binary not executable")?;
+        (p.to_path_buf(), file, fd, stat)
     } else {
         let path_env = path_env.ok_or("PATH unset")?;
         if path_env.is_empty() {
@@ -276,10 +332,12 @@ fn resolve_and_verify_go_binary_linux(
                 return Err("empty or relative PATH entry");
             }
             let cand = dir.join(p);
-            if let Some((file, fd)) = try_open_exec_file_linux(&cand) {
-                found = Some((cand, file, fd));
+            if let Some((file, fd, stat)) = try_open_exec_file_linux(&cand) {
+                found = Some((cand, file, fd, stat));
                 break;
             }
+            let dir_str = dir.to_str().ok_or("non-utf8 PATH entry")?.to_owned();
+            earlier_dirs.push((dir_str, capture_path_dir_stamp(&dir, now)));
         }
         found.ok_or("go binary not found on PATH")?
     };
@@ -299,11 +357,17 @@ fn resolve_and_verify_go_binary_linux(
     file.read_exact(&mut hdr)
         .map_err(|_| "go binary shorter than header")?;
     verify_native_go_binary_header(&hdr, host_goos, host_goarch)?;
-    Ok((resolved_bin, canon_bin))
+    Ok((resolved_bin, canon_bin, canon_stat, earlier_dirs))
 }
 
-fn read_regular_non_symlink_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
-    super::read_regular_non_symlink_bytes(path)
+fn read_regular_non_symlink_with_stat(
+    path: &Path,
+) -> Result<(StatFingerprint, Vec<u8>), &'static str> {
+    super::read_regular_non_symlink_with_stat(path).map_err(|e| match e {
+        super::RegularReadErr::NotFound => "stat failed",
+        super::RegularReadErr::NotRegular => "not a regular non-symlink file",
+        super::RegularReadErr::Io => "read failed",
+    })
 }
 
 fn parse_go_const_rhs(rhs: &str) -> Result<String, &'static str> {
@@ -540,17 +604,17 @@ fn is_goroot_dir(path: &Path) -> bool {
     std::fs::metadata(path.join("pkg").join("tool")).is_ok_and(|m| m.is_dir())
 }
 
-struct ScannedEnv {
-    path: Option<OsString>,
-    home: Option<OsString>,
-    gopath: Option<OsString>,
-    gomodcache: Option<OsString>,
-    cgo_enabled_override: Option<&'static str>,
-    goenv_off: bool,
-    gotoolchain_set: bool,
+pub(crate) struct ScannedEnv {
+    pub path: Option<OsString>,
+    pub home: Option<OsString>,
+    pub gopath: Option<OsString>,
+    pub gomodcache: Option<OsString>,
+    pub cgo_enabled_override: Option<&'static str>,
+    pub goenv_off: bool,
+    pub gotoolchain_set: bool,
 }
 
-fn scan_env_for_direct_probe(env: &ChildEnv) -> Result<ScannedEnv, &'static str> {
+pub(crate) fn scan_env_for_direct_probe(env: &ChildEnv) -> Result<ScannedEnv, &'static str> {
     let mut out = ScannedEnv {
         path: None,
         home: None,
@@ -656,6 +720,7 @@ fn scan_env_for_direct_probe(env: &ChildEnv) -> Result<ScannedEnv, &'static str>
 }
 
 /// Fail-closed pure-Rust `go env -json <GO_ENV_VARS>` resolver.
+#[cfg(test)]
 pub(crate) fn try_direct_go_env(
     go_bin: &OsStr,
     project_dir: &Utf8Path,
@@ -664,6 +729,41 @@ pub(crate) fn try_direct_go_env(
     preloaded_go_mod: Option<&[u8]>,
     prechecked_ancestor_go_work: Option<bool>,
 ) -> Result<DirectGoEnv, &'static str> {
+    let preloaded = match preloaded_go_mod {
+        Some(bytes) => {
+            let meta =
+                std::fs::symlink_metadata(project_dir.join("go.mod")).map_err(|_| "stat failed")?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("not a regular non-symlink file");
+            }
+            Some((stat_fingerprint_from_meta(&meta), bytes))
+        }
+        None => None,
+    };
+    try_direct_go_env_with_stamps(
+        go_bin,
+        project_dir,
+        project_dir_is_canonical,
+        env,
+        preloaded,
+        prechecked_ancestor_go_work,
+        None,
+    )
+    .map(|(direct, _)| direct)
+}
+
+/// Fail-closed pure-Rust `go env -json <GO_ENV_VARS>` resolver that also
+/// captures `DirectEnvStamps` from the already-opened fds/metadata so warm
+/// runs can validate purely by `statx`/`lstat` with zero ELF or GOROOT reads.
+pub(crate) fn try_direct_go_env_with_stamps(
+    go_bin: &OsStr,
+    project_dir: &Utf8Path,
+    project_dir_is_canonical: bool,
+    env: &ChildEnv,
+    preloaded_go_mod: Option<(StatFingerprint, &[u8])>,
+    prechecked_ancestor_go_work: Option<bool>,
+    root_dir_stat: Option<StatFingerprint>,
+) -> Result<(DirectGoEnv, DirectEnvStamps), &'static str> {
     if !cfg!(unix) {
         return Err("non-unix host");
     }
@@ -675,18 +775,27 @@ pub(crate) fn try_direct_go_env(
     }
 
     let scanned = scan_env_for_direct_probe(env)?;
+    let now = now_unix_timespec();
 
     // Check default user go/env file unless GOENV=off.
-    if !scanned.goenv_off {
+    let user_go_env_stamp = if !scanned.goenv_off {
         let goenv_path = user_go_env_path(env).ok_or("cannot resolve default user go/env")?;
+        let goenv_str = goenv_path
+            .to_str()
+            .ok_or("non-utf8 user go/env path")?
+            .to_owned();
         match std::fs::symlink_metadata(&goenv_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() && meta.len() == 0 => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((goenv_str, None)),
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() && meta.len() == 0 => {
+                Some((goenv_str, Some(stat_fingerprint_from_meta(&meta))))
+            }
             _ => return Err("default user go/env exists and is non-empty or irregular"),
         }
-    }
+    } else {
+        None
+    };
 
-    // Check no ancestor go.work exists.
+    // Check no ancestor go.work exists and capture ancestor directory stamps.
     match prechecked_ancestor_go_work {
         Some(true) => return Err("ancestor go.work present"),
         Some(false) => {}
@@ -699,30 +808,36 @@ pub(crate) fn try_direct_go_env(
             }
         }
     }
+    let ancestor_dirs = capture_ancestor_dir_stamps(project_dir, root_dir_stat, now)
+        .ok_or("non-regular ancestor directory")?;
 
     // Read go.mod (regular non-symlink file in project_dir).
     let gomod_path = project_dir.join("go.mod");
     let owned_gomod;
-    let gomod_bytes = match preloaded_go_mod {
-        Some(b) => b,
+    let (go_mod_stat, gomod_bytes) = match preloaded_go_mod {
+        Some((st, b)) => (st, b),
         None => {
-            owned_gomod = read_regular_non_symlink_bytes(gomod_path.as_std_path())?;
-            owned_gomod.as_slice()
+            let (st, bytes) = read_regular_non_symlink_with_stat(gomod_path.as_std_path())?;
+            owned_gomod = bytes;
+            (st, owned_gomod.as_slice())
         }
     };
     let gomod_text = std::str::from_utf8(gomod_bytes).map_err(|_| "non-utf8 go.mod")?;
 
     // Resolve <go_bin> -> canonical <goroot>/bin/go and verify native arch.
     #[cfg(target_os = "linux")]
-    let (_resolved_bin, canon_bin) = resolve_and_verify_go_binary_linux(
-        go_bin,
-        scanned.path.as_deref(),
-        host_goos,
-        host_goarch,
-    )?;
+    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs) =
+        resolve_and_verify_go_binary_linux(
+            go_bin,
+            scanned.path.as_deref(),
+            host_goos,
+            host_goarch,
+            now,
+        )?;
     #[cfg(not(target_os = "linux"))]
-    let (resolved_bin, canon_bin) = {
-        let resolved_bin = resolve_executable_in_path(go_bin, scanned.path.as_deref())?;
+    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs) = {
+        let (resolved_bin, earlier_path_dirs) =
+            resolve_executable_in_path_with_stamps(go_bin, scanned.path.as_deref(), now)?;
         if looks_like_go_shim(&resolved_bin) {
             return Err("go binary looks like a shim");
         }
@@ -731,7 +846,17 @@ pub(crate) fn try_direct_go_env(
         if looks_like_go_shim(&canon_bin) {
             return Err("canonical go binary looks like a shim");
         }
-        (resolved_bin, canon_bin)
+        let canon_meta =
+            std::fs::symlink_metadata(&canon_bin).map_err(|_| "stat canonical go binary failed")?;
+        if canon_meta.file_type().is_symlink() || !canon_meta.is_file() {
+            return Err("canonical go binary not regular file");
+        }
+        (
+            resolved_bin,
+            canon_bin,
+            stat_fingerprint_from_meta(&canon_meta),
+            earlier_path_dirs,
+        )
     };
     if canon_bin.file_name() != Some(OsStr::new("go")) {
         return Err("canonical go binary is not named go");
@@ -779,12 +904,16 @@ pub(crate) fn try_direct_go_env(
         .join("pkg")
         .join("tool")
         .join(format!("{host_goos}_{host_goarch}"));
-    if !std::fs::metadata(&tool_dir).is_ok_and(|m| m.is_dir()) {
+    let tool_meta =
+        std::fs::metadata(&tool_dir).map_err(|_| "missing GOROOT/pkg/tool/<os>_<arch>")?;
+    if !tool_meta.is_dir() {
         return Err("missing GOROOT/pkg/tool/<os>_<arch>");
     }
+    let tool_dir_stat = stat_fingerprint_from_meta(&tool_meta);
 
     // Read <goroot>/VERSION and verify strictly against go.mod and zbootstrap.go.
-    let version_bytes = read_regular_non_symlink_bytes(&goroot_std.join("VERSION"))?;
+    let (version_stat, version_bytes) =
+        read_regular_non_symlink_with_stat(&goroot_std.join("VERSION"))?;
     let version_text = std::str::from_utf8(&version_bytes).map_err(|_| "non-utf8 VERSION")?;
     let goversion = version_text
         .lines()
@@ -798,7 +927,7 @@ pub(crate) fn try_direct_go_env(
     check_gomod_for_direct_env(gomod_text, local_ver)?;
 
     // Read and cross-check <goroot>/src/internal/buildcfg/zbootstrap.go.
-    let zb_bytes = read_regular_non_symlink_bytes(
+    let (zbootstrap_stat, zb_bytes) = read_regular_non_symlink_with_stat(
         &goroot_std
             .join("src")
             .join("internal")
@@ -848,16 +977,18 @@ pub(crate) fn try_direct_go_env(
 
     // Read & validate <goroot>/go.env (and keep its SHA-256 for GoRootCheck).
     let go_env_path = goroot_std.join("go.env");
-    let goroot_go_env_sha256 = match super::read_regular_non_symlink_with_stat(&go_env_path) {
-        Err(super::RegularReadErr::NotFound) => None,
-        Ok((_, bytes)) => {
-            validate_goroot_go_env(&bytes, scanned.gotoolchain_set)?;
-            Some(hex::encode(Sha256::digest(&bytes)))
-        }
-        Err(_) => return Err("GOROOT/go.env is irregular or symlink"),
-    };
+    let (go_env_stat, goroot_go_env_sha256) =
+        match super::read_regular_non_symlink_with_stat(&go_env_path) {
+            Err(super::RegularReadErr::NotFound) => (None, None),
+            Ok((st, bytes)) => {
+                validate_goroot_go_env(&bytes, scanned.gotoolchain_set)?;
+                (Some(st), Some(hex::encode(Sha256::digest(&bytes))))
+            }
+            Err(_) => return Err("GOROOT/go.env is irregular or symlink"),
+        };
 
     // Derive CGO_ENABLED (cmd/go/internal/cfg/cfg.go: explicit "0"/"1" overrides default).
+    let mut zdefaultcc_stamp: Option<ZDefaultCcStamp> = None;
     let cgo_enabled = if let Some(explicit) = scanned.cgo_enabled_override {
         explicit
     } else {
@@ -865,7 +996,7 @@ pub(crate) fn try_direct_go_env(
             Some("1") => "1",
             Some("0") => "0",
             None | Some("") => {
-                let zcc_bytes = read_regular_non_symlink_bytes(
+                let (zcc_stat, zcc_bytes) = read_regular_non_symlink_with_stat(
                     &goroot_std
                         .join("src")
                         .join("cmd")
@@ -877,11 +1008,16 @@ pub(crate) fn try_direct_go_env(
                 let zcc_text =
                     std::str::from_utf8(&zcc_bytes).map_err(|_| "non-utf8 zdefaultcc.go")?;
                 let cc = parse_zdefaultcc_default_cc(zcc_text, host_goos)?;
-                if find_cc_on_path(cc, scanned.path.as_deref())? {
-                    "1"
-                } else {
-                    "0"
-                }
+                let (found_cc, checked_path_dirs) =
+                    find_cc_on_path_with_stamps(cc, scanned.path.as_deref(), now)?;
+                let has_cc = found_cc.is_some();
+                zdefaultcc_stamp = Some(ZDefaultCcStamp {
+                    zdefaultcc_stat: zcc_stat,
+                    cc_name: cc.to_owned(),
+                    found_cc,
+                    checked_path_dirs,
+                });
+                if has_cc { "1" } else { "0" }
             }
             Some(_) => return Err("zbootstrap.go unexpected DefaultCGO_ENABLED"),
         }
@@ -911,6 +1047,14 @@ pub(crate) fn try_direct_go_env(
         join_clean_unix_path(&def_gopath, "pkg/mod")
     };
 
+    let resolved_bin_str = resolved_bin
+        .to_str()
+        .ok_or("non-utf8 resolved go binary")?
+        .to_owned();
+    let canon_bin_str = canon_bin
+        .to_str()
+        .ok_or("non-utf8 canonical go binary")?
+        .to_owned();
     let goroot = goroot_utf8.into_string();
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     for &k in GO_ENV_VARS {
@@ -930,11 +1074,29 @@ pub(crate) fn try_direct_go_env(
         vars.insert(arch_key.to_owned(), arch_val);
     }
 
-    Ok(DirectGoEnv {
-        vars,
-        goroot,
-        goroot_go_env_sha256,
-    })
+    let stamps = DirectEnvStamps {
+        resolved_bin: resolved_bin_str,
+        canon_bin: canon_bin_str,
+        canon_bin_stat,
+        earlier_path_dirs,
+        user_go_env: user_go_env_stamp,
+        tool_dir_stat,
+        version_stat,
+        zbootstrap_stat,
+        go_env_stat,
+        zdefaultcc: zdefaultcc_stamp,
+        ancestor_dirs,
+        go_mod_stat,
+    };
+
+    Ok((
+        DirectGoEnv {
+            vars,
+            goroot,
+            goroot_go_env_sha256,
+        },
+        stamps,
+    ))
 }
 
 #[cfg(test)]

@@ -16,6 +16,9 @@ use std::sync::Mutex;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
 
+use crate::cache_util::StatFingerprint;
+
+use super::scan_cache::{GoPkgScanSection, build_scan_section, rel_to_root};
 use super::{dirhash, scan};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1578,10 +1581,15 @@ fn simple_star_match(pattern: &str, name: &str) -> bool {
 /// (broken patterns, `all:`, directory embeds, `_test.go` embeds, missing
 /// `import "embed"`, quotes, `?`, `[...]`, symlinks, etc.) bails out to live
 /// `go list`.
+type DirScanCache = HashMap<Utf8PathBuf, super::DirEntriesWithStat>;
+
+#[allow(clippy::too_many_arguments)]
 fn validate_simple_go_embeds(
+    root: &Utf8Path,
     pkg_dir: &Utf8Path,
     pkg_entries: &[(String, super::DirEntryKind)],
-    dir_cache: &mut std::collections::HashMap<Utf8PathBuf, Vec<(String, super::DirEntryKind)>>,
+    dir_cache: &mut DirScanCache,
+    dir_stamps: &mut BTreeMap<String, StatFingerprint>,
     text: &str,
     body_start: usize,
     imports_embed: bool,
@@ -1646,11 +1654,13 @@ fn validate_simple_go_embeds(
             }
             cur.push(seg);
             if !dir_cache.contains_key(&cur) {
-                let scanned = super::read_dir_entries_fast(&cur)
+                let (stat, scanned) = super::read_dir_entries_fast_with_stat(&cur)
                     .map_err(|_| "go:embed dir missing or not regular dir")?;
-                dir_cache.insert(cur.clone(), scanned);
+                let rel = rel_to_root(root, &cur).ok_or("go:embed dir outside root")?;
+                dir_stamps.insert(rel, stat.clone());
+                dir_cache.insert(cur.clone(), (stat, scanned));
             }
-            let entries = dir_cache
+            let (_, entries) = dir_cache
                 .get(&cur)
                 .ok_or("go:embed dir missing or not regular dir")?;
             if entries.iter().any(|(name, _)| name == "go.mod") {
@@ -1662,7 +1672,7 @@ fn validate_simple_go_embeds(
         } else {
             dir_cache
                 .get(&cur)
-                .map(Vec::as_slice)
+                .map(|(_, e)| e.as_slice())
                 .ok_or("go:embed read_dir failed")?
         };
         let mut matched = 0usize;
@@ -2142,6 +2152,44 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
     max_go_files: usize,
     max_go_bytes: u64,
 ) -> Result<Vec<Utf8PathBuf>, &'static str> {
+    let preloaded_root = match preloaded_root_entries {
+        Some(entries) => {
+            let meta = std::fs::symlink_metadata(root).map_err(|_| "read_dir failed")?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("read_dir failed");
+            }
+            Some((
+                crate::cache_util::stat_fingerprint_from_meta(&meta),
+                entries,
+            ))
+        }
+        None => None,
+    };
+    scan_module_test_dirs_with_stamps(
+        root,
+        preloaded_go_mod,
+        prechecked_vendor_present,
+        preloaded_root,
+        max_dirs,
+        max_go_files,
+        max_go_bytes,
+    )
+    .map(|(dirs, _)| dirs)
+}
+
+/// Pure-Rust Go module test-directory scanner that also collects directory and
+/// `.go` file `StatFingerprint` stamps atomically from the open fds so warm
+/// runs can validate against `go-direct-plan-v1` with zero directory reads or
+/// `.go` file reads.
+pub(crate) fn scan_module_test_dirs_with_stamps(
+    root: &Utf8Path,
+    preloaded_go_mod: Option<&[u8]>,
+    prechecked_vendor_present: Option<bool>,
+    preloaded_root: Option<(StatFingerprint, &[(String, super::DirEntryKind)])>,
+    max_dirs: usize,
+    max_go_files: usize,
+    max_go_bytes: u64,
+) -> Result<(Vec<Utf8PathBuf>, GoPkgScanSection), &'static str> {
     let owned_go_mod;
     let go_mod_text = match preloaded_go_mod {
         Some(bytes) => std::str::from_utf8(bytes).map_err(|_| "unreadable go.mod")?,
@@ -2165,9 +2213,10 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
     }
 
     let mut test_dirs: Vec<Utf8PathBuf> = Vec::new();
+    let mut dir_stamps: BTreeMap<String, StatFingerprint> = BTreeMap::new();
+    let mut file_stamps: BTreeMap<String, StatFingerprint> = BTreeMap::new();
     let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
-    let mut dir_cache: std::collections::HashMap<Utf8PathBuf, Vec<(String, super::DirEntryKind)>> =
-        std::collections::HashMap::new();
+    let mut dir_cache: DirScanCache = HashMap::new();
     let mut dirs_seen = 0usize;
     let mut go_files_seen = 0usize;
     let mut go_bytes_seen = 0u64;
@@ -2179,16 +2228,20 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
         }
         let is_root = dir == root;
         let owned_entries;
-        let entries: &[(String, super::DirEntryKind)] =
-            if is_root && let Some(pre) = preloaded_root_entries {
-                pre
-            } else if let Some(cached) = dir_cache.remove(&dir) {
+        let (dir_stat, entries): (StatFingerprint, &[(String, super::DirEntryKind)]) =
+            if is_root && let Some((ref stat, pre)) = preloaded_root {
+                (stat.clone(), pre)
+            } else if let Some((stat, cached)) = dir_cache.remove(&dir) {
                 owned_entries = cached;
-                owned_entries.as_slice()
+                (stat, owned_entries.as_slice())
             } else {
-                owned_entries = super::read_dir_entries_fast(&dir)?;
-                owned_entries.as_slice()
+                let (stat, scanned) = super::read_dir_entries_fast_with_stat(&dir)?;
+                owned_entries = scanned;
+                (stat, owned_entries.as_slice())
             };
+        let rel_dir = rel_to_root(root, &dir).ok_or("dir outside root")?;
+        dir_stamps.insert(rel_dir, dir_stat);
+
         let mut subdirs: Vec<Utf8PathBuf> = Vec::new();
         let mut go_entries: Vec<(String, Utf8PathBuf)> = Vec::new();
         let mut has_native_file = false;
@@ -2242,8 +2295,12 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
                 if go_files_seen > max_go_files {
                     return Err("too many go files");
                 }
-                let bytes = super::read_regular_non_symlink_bytes(path.as_std_path())
-                    .map_err(|_| "read go file failed")?;
+                let (file_stat, bytes) =
+                    super::read_regular_non_symlink_with_stat(path.as_std_path())
+                        .map_err(|_| "read go file failed")?;
+                let rel_file = rel_to_root(root, &path).ok_or("go file outside root")?;
+                file_stamps.insert(rel_file, file_stat);
+
                 go_bytes_seen = go_bytes_seen.saturating_add(bytes.len() as u64);
                 if go_bytes_seen > max_go_bytes {
                     return Err("too many go bytes");
@@ -2252,9 +2309,11 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
                 let is_test = name.ends_with("_test.go");
                 let header = parse_go_file_header(text)?;
                 validate_simple_go_embeds(
+                    root,
                     &dir,
                     entries,
                     &mut dir_cache,
+                    &mut dir_stamps,
                     text,
                     header.body_start,
                     header.imports_embed,
@@ -2309,7 +2368,9 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
 
     test_dirs.sort();
     test_dirs.dedup();
-    Ok(test_dirs)
+    let section = build_scan_section(root, &test_dirs, dir_stamps, file_stamps)
+        .ok_or("invalid scan stamp path")?;
+    Ok((test_dirs, section))
 }
 
 #[cfg(test)]
