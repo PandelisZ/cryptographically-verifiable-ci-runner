@@ -131,11 +131,14 @@ pub fn factories(repo: &Repo) -> Vec<Box<dyn BackendFactory>> {
 /// What a backend may need from `repo` to open its store, for `command`.
 /// The repository id is asked of git only when a backend needs it.
 pub fn open_context(repo: &Repo, command: &str) -> OpenContext {
-    let git_dir: PathBuf = repo
-        .git_dir()
-        .map(Utf8PathBuf::into_std_path_buf)
-        .unwrap_or_else(|_| repo.root().join(".git").into_std_path_buf());
+    let (git_dir, has_verified_git_dir) = match repo.git_dir() {
+        Ok(d) => (d.into_std_path_buf(), true),
+        Err(_) => (repo.root().join(".git").into_std_path_buf(), false),
+    };
     let git_common_dir = common_dir(&git_dir);
+    if has_verified_git_dir {
+        crate::metrics::cache_git_common_dir(repo.root().as_std_path(), &git_common_dir);
+    }
     let id_of = repo.clone();
     let id: Arc<OnceLock<Result<String, String>>> = Arc::default();
     OpenContext {
@@ -170,13 +173,28 @@ fn common_dir(git_dir: &Path) -> PathBuf {
     }
 }
 
+/// Process-wide memoized CPU count (`std::thread::available_parallelism()`).
+///
+/// On Linux cgroup v2, each uncached call walks `/proc/self/cgroup` and every
+/// ancestor `/sys/fs/cgroup/.../cpu.max` (~28 syscalls). Memoizing once per
+/// short-lived CLI process avoids repeating that walk across
+/// [`open_context`] and [`crate::metrics::write`] while keeping `VCI_JOBS`
+/// overrides dynamic in [`jobs`].
+pub(crate) fn available_parallelism() -> usize {
+    static CPUS: OnceLock<usize> = OnceLock::new();
+    *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
 /// `VCI_JOBS`, else one per CPU: how many threads use the store at once.
 fn jobs() -> usize {
-    std::env::var("VCI_JOBS")
-        .ok()
+    jobs_with(&|k| std::env::var(k).ok())
+}
+
+fn jobs_with(env: &dyn Fn(&str) -> Option<String>) -> usize {
+    env("VCI_JOBS")
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .unwrap_or_else(available_parallelism)
 }
 
 /// The attestation store of `repo`, opened once per process and shared.
@@ -1140,5 +1158,65 @@ mod tests {
         assert!(s.writes() > 0);
         assert!(!s.caps().shared_writes);
         assert!(s.shared(true).caps().shared_writes);
+    }
+
+    #[test]
+    fn available_parallelism_memoizes_and_vci_jobs_overrides_dynamically() {
+        let expected = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert!(expected >= 1);
+        let first = available_parallelism();
+        assert_eq!(first, expected);
+        // Concurrent readers always observe the exact memoized value.
+        let results: Vec<usize> = std::thread::scope(|s| {
+            (0..8)
+                .map(|_| s.spawn(available_parallelism))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert!(results.iter().all(|&n| n == expected));
+
+        // `VCI_JOBS` overrides remain dynamic on every call while invalid/unset
+        // values fall back to the memoized CPU count.
+        assert_eq!(jobs_with(&env_of(&[("VCI_JOBS", "1")])), 1);
+        assert_eq!(jobs_with(&env_of(&[("VCI_JOBS", " 7 ")])), 7);
+        assert_eq!(jobs_with(&env_of(&[("VCI_JOBS", "3")])), 3);
+        for fallback in [
+            vec![],
+            vec![("VCI_JOBS", "")],
+            vec![("VCI_JOBS", "0")],
+            vec![("VCI_JOBS", "-2")],
+            vec![("VCI_JOBS", "not-a-number")],
+        ] {
+            assert_eq!(jobs_with(&env_of(&fallback)), expected, "{fallback:?}");
+        }
+    }
+
+    #[test]
+    fn open_context_populates_metrics_common_dir_cache_isolated_per_repo() {
+        let (_t1, repo1) = git_repo();
+        let (_t2, repo2) = git_repo();
+
+        let cx1 = open_context(&repo1, "plan");
+        let cx2 = open_context(&repo2, "push");
+        assert_ne!(cx1.git_common_dir, cx2.git_common_dir);
+
+        let hit1 =
+            crate::metrics::lookup_cached_git_common_dir_for_test(repo1.root().as_std_path())
+                .expect("repo1 cached");
+        let hit2 =
+            crate::metrics::lookup_cached_git_common_dir_for_test(repo2.root().as_std_path())
+                .expect("repo2 cached");
+        assert_eq!(hit1.as_std_path(), cx1.git_common_dir.as_path());
+        assert_eq!(hit2.as_std_path(), cx2.git_common_dir.as_path());
+        assert_ne!(hit1, hit2);
+
+        // An unrelated temp directory is never served from another repo's entry.
+        let non_git = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::metrics::lookup_cached_git_common_dir_for_test(non_git.path()),
+            None
+        );
     }
 }
