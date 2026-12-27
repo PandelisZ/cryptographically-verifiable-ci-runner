@@ -196,7 +196,7 @@ impl<'a> Collector<'a> {
             if let Some((fp, racy)) = self.dir_cache.dir_meta(dir.as_std_path())
                 && (!racy || snap_mode)
                 && let Some(cached) =
-                    dir_stat_cache::lookup_ancestor_set(self.repo_root, dir, set, fp)
+                    dir_stat_cache::lookup_ancestor_set(self.repo_root, dir, set, fp, snap_mode)
             {
                 for (rp, obs) in cached.iter() {
                     self.out.insert(rp.clone(), *obs);
@@ -1013,10 +1013,11 @@ mod dir_stat_cache {
     }
 
     pub(crate) type DirSnapshot = Arc<HashMap<OsString, EntryKind>>;
-    type CacheMap = HashMap<PathBuf, (DirFingerprint, DirSnapshot)>;
+    type CacheMap = HashMap<PathBuf, (Option<DirFingerprint>, DirSnapshot)>;
     type FileListCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<[String]>)>;
     type DirSingleflight = Singleflight<(PathBuf, DirFingerprint), DirSnapshot>;
-    type PlanDirSingleflight = Singleflight<PathBuf, (DirFingerprint, DirSnapshot)>;
+    type PlanDirSingleflight = Singleflight<PathBuf, (Option<DirFingerprint>, DirSnapshot)>;
+    type ColdLiveDirSingleflight = Singleflight<PathBuf, (DirFingerprint, DirSnapshot)>;
     type FileListSingleflight = Singleflight<(PathBuf, FileFingerprint), Arc<[String]>>;
 
     const MAX_CACHE_ENTRIES: usize = 256;
@@ -1077,6 +1078,11 @@ mod dir_stat_cache {
 
     fn plan_dir_sf() -> &'static PlanDirSingleflight {
         static SF: OnceLock<PlanDirSingleflight> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn cold_live_dir_sf() -> &'static ColdLiveDirSingleflight {
+        static SF: OnceLock<ColdLiveDirSingleflight> = OnceLock::new();
         SF.get_or_init(Singleflight::new)
     }
 
@@ -1375,20 +1381,13 @@ mod dir_stat_cache {
     }
 
     /// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`
-    /// (`OpenOptions` adds `O_CLOEXEC`), `fstat` its descriptor for
-    /// `DirFingerprint`, and stream entries via `SYS_getdents64` into a 4 KiB
-    /// aligned uninitialized stack buffer (zero pre-`statx`, zero TOCTOU, zero
-    /// glibc `fdopendir` 32 KiB heap allocation, fail-closed on symlinks).
+    /// (`OpenOptions` adds `O_CLOEXEC`), failing closed on symlinks (`ELOOP`),
+    /// non-directories (`ENOTDIR`), and missing paths (`ENOENT`).
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    #[inline(never)]
-    pub(super) fn read_dir_with_fp_direct(dir: &Path) -> Option<(DirFingerprint, DirSnapshot)> {
-        use std::ffi::c_long;
-        use std::mem::MaybeUninit;
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::ffi::OsStrExt as _;
+    fn open_dir_nofollow(dir: &Path) -> Option<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
 
         // Linux `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`.
@@ -1396,6 +1395,25 @@ mod dir_stat_cache {
         const DIR_FLAGS: i32 = 0x0001_0000 | 0x0002_0000 | 0x0000_0800;
         #[cfg(target_arch = "aarch64")]
         const DIR_FLAGS: i32 = 0x0000_4000 | 0x0001_0000 | 0x0000_0800;
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(DIR_FLAGS)
+            .open(dir)
+            .ok()
+    }
+
+    /// Stream entries from an already-open directory fd via `SYS_getdents64`
+    /// into a 4 KiB aligned uninitialized stack buffer (zero glibc `fdopendir`
+    /// 32 KiB heap allocation).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn read_dir_entries_from_fd(dir: &Path, fd: std::os::fd::RawFd) -> Option<DirSnapshot> {
+        use std::ffi::c_long;
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStrExt as _;
 
         #[cfg(target_arch = "x86_64")]
         const SYS_GETDENTS64: c_long = 217;
@@ -1411,26 +1429,15 @@ mod dir_stat_cache {
             fn syscall(number: c_long, ...) -> c_long;
         }
 
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(DIR_FLAGS)
-            .open(dir)
-            .ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.file_type().is_dir() {
-            return None;
-        }
-        let fp = DirFingerprint::from_meta(&meta);
-
         let mut map = HashMap::new();
         let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
         let buf_len = std::mem::size_of::<[u64; 512]>();
 
         loop {
-            // SAFETY: `file.as_raw_fd()` is an open directory fd and
+            // SAFETY: `fd` is an open directory fd and
             // `[buf_ptr, buf_ptr + buf_len)` is valid writable stack memory.
-            let nread = unsafe { syscall(SYS_GETDENTS64, file.as_raw_fd(), buf_ptr, buf_len) };
+            let nread = unsafe { syscall(SYS_GETDENTS64, fd, buf_ptr, buf_len) };
             if nread < 0 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                     continue;
@@ -1483,7 +1490,118 @@ mod dir_stat_cache {
                 map.insert(os_name.to_os_string(), kind);
             }
         }
-        Some((fp, Arc::new(map)))
+        Some(Arc::new(map))
+    }
+
+    /// Snapshot-mode directory listing: open with `O_DIRECTORY | O_NOFOLLOW`
+    /// and stream entries via `SYS_getdents64` without a separate `statx` /
+    /// `fstat` call, since single-shot read-only plans do not re-validate
+    /// directory fingerprints.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline(never)]
+    pub(super) fn read_dir_snapshot_direct(dir: &Path) -> Option<DirSnapshot> {
+        use std::os::fd::AsRawFd as _;
+
+        let file = open_dir_nofollow(dir)?;
+        read_dir_entries_from_fd(dir, file.as_raw_fd())
+    }
+
+    /// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`,
+    /// `fstat` its open descriptor for `DirFingerprint`, optionally bail
+    /// before `SYS_getdents64` when racy and `skip_racy_read_dir` is set, and
+    /// stream entries from the same descriptor (zero path `statx`, zero TOCTOU,
+    /// fail-closed on symlinks).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline(never)]
+    pub(super) fn read_dir_with_fp_direct_checked(
+        dir: &Path,
+        now_sec: i64,
+        skip_racy_read_dir: bool,
+    ) -> Option<(DirFingerprint, bool, DirSnapshot)> {
+        use std::os::fd::AsRawFd as _;
+
+        let file = open_dir_nofollow(dir)?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        let fp = DirFingerprint::from_meta(&meta);
+        let racy = fp.is_racy(now_sec);
+        if racy && skip_racy_read_dir {
+            return None;
+        }
+        let snap = read_dir_entries_from_fd(dir, file.as_raw_fd())?;
+        Some((fp, racy, snap))
+    }
+
+    /// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`
+    /// (`OpenOptions` adds `O_CLOEXEC`), `fstat` its descriptor for
+    /// `DirFingerprint`, and stream entries via `SYS_getdents64` into a 4 KiB
+    /// aligned uninitialized stack buffer (zero pre-`statx`, zero TOCTOU, zero
+    /// glibc `fdopendir` 32 KiB heap allocation, fail-closed on symlinks).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline(never)]
+    pub(super) fn read_dir_with_fp_direct(dir: &Path) -> Option<(DirFingerprint, DirSnapshot)> {
+        use std::os::fd::AsRawFd as _;
+
+        let file = open_dir_nofollow(dir)?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        let fp = DirFingerprint::from_meta(&meta);
+        let snap = read_dir_entries_from_fd(dir, file.as_raw_fd())?;
+        Some((fp, snap))
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(super) fn read_dir_snapshot_direct(dir: &Path) -> Option<DirSnapshot> {
+        read_dir_with_fp_direct(dir).map(|(_, snap)| snap)
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(super) fn read_dir_with_fp_direct_checked(
+        dir: &Path,
+        now_sec: i64,
+        skip_racy_read_dir: bool,
+    ) -> Option<(DirFingerprint, bool, DirSnapshot)> {
+        let lmeta = std::fs::symlink_metadata(dir).ok()?;
+        if !lmeta.file_type().is_dir() {
+            return None;
+        }
+        let fp = DirFingerprint::from_meta(&lmeta);
+        let racy = fp.is_racy(now_sec);
+        if racy && skip_racy_read_dir {
+            return None;
+        }
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut map = HashMap::new();
+        for ent in rd {
+            let ent = ent.ok()?;
+            let kind = match ent.file_type() {
+                Ok(ft) if ft.is_symlink() => EntryKind::Other,
+                Ok(ft) if ft.is_dir() => EntryKind::Directory,
+                Ok(ft) if ft.is_file() => EntryKind::RegularFile,
+                _ => EntryKind::Other,
+            };
+            map.insert(ent.file_name(), kind);
+        }
+        Some((fp, racy, Arc::new(map)))
     }
 
     #[cfg(not(all(
@@ -1535,6 +1653,7 @@ mod dir_stat_cache {
             return Some(snap.get(OsStr::new(name)).copied());
         }
         let (cached_fp, snap) = cache().read().ok()?.get(dir).cloned()?;
+        let cached_fp = cached_fp?;
         if cached_fp.is_racy(now_sec) {
             return None;
         }
@@ -1549,7 +1668,7 @@ mod dir_stat_cache {
         Some(snap.get(OsStr::new(name)).copied())
     }
 
-    fn store_dir_cache(dir: &Path, fp: DirFingerprint, snap: &DirSnapshot) {
+    fn store_dir_cache(dir: &Path, fp: Option<DirFingerprint>, snap: &DirSnapshot) {
         if let Ok(mut g) = cache().write() {
             if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(dir) {
                 g.clear();
@@ -1586,7 +1705,7 @@ mod dir_stat_cache {
         skip_racy_read_dir: bool,
         check_vitest_bridge: bool,
         snapshot_mode: bool,
-    ) -> Option<(DirFingerprint, bool, DirSnapshot)> {
+    ) -> Option<(Option<DirFingerprint>, bool, DirSnapshot)> {
         if snapshot_mode {
             let lookup_plan = || {
                 cache()
@@ -1595,7 +1714,7 @@ mod dir_stat_cache {
                     .and_then(|g| g.get(dir).map(|(fp, snap)| (*fp, Arc::clone(snap))))
             };
             if let Some((fp, snap)) = lookup_plan() {
-                return Some((fp, fp.is_racy(now_sec), snap));
+                return Some((fp, fp.is_none_or(|f| f.is_racy(now_sec)), snap));
             }
             let (fp, snap) = plan_dir_sf().run_or_wait(dir.to_path_buf(), lookup_plan, || {
                 if check_vitest_bridge {
@@ -1605,15 +1724,51 @@ mod dir_stat_cache {
                     }
                     let fp = DirFingerprint::from_meta(&lmeta);
                     if let Some(snap) = lookup_vitest_dir_bridge(dir, fp) {
-                        store_dir_cache(dir, fp, &snap);
-                        return Some((fp, snap));
+                        store_dir_cache(dir, Some(fp), &snap);
+                        return Some((Some(fp), snap));
                     }
                 }
-                let (fp, snap) = read_dir_with_fp_direct(dir)?;
-                store_dir_cache(dir, fp, &snap);
-                Some((fp, snap))
+                let snap = read_dir_snapshot_direct(dir)?;
+                store_dir_cache(dir, None, &snap);
+                Some((None, snap))
             })?;
-            return Some((fp, fp.is_racy(now_sec), snap));
+            return Some((fp, fp.is_none_or(|f| f.is_racy(now_sec)), snap));
+        }
+
+        let has_cached = cache()
+            .read()
+            .is_ok_and(|g| g.get(dir).is_some_and(|(fp, _)| fp.is_some()));
+        if !has_cached && !check_vitest_bridge {
+            let mut ran_leader = false;
+            let mut local_racy: Option<(DirFingerprint, DirSnapshot)> = None;
+            let sf_res = cold_live_dir_sf().run_or_wait(
+                dir.to_path_buf(),
+                || None,
+                || {
+                    ran_leader = true;
+                    let (open_fp, racy, snap) =
+                        read_dir_with_fp_direct_checked(dir, now_sec, skip_racy_read_dir)?;
+                    if !racy {
+                        store_dir_cache(dir, Some(open_fp), &snap);
+                        Some((open_fp, snap))
+                    } else {
+                        local_racy = Some((open_fp, snap));
+                        None
+                    }
+                },
+            );
+            if let Some((fp, snap)) = sf_res {
+                return Some((Some(fp), false, snap));
+            }
+            if ran_leader {
+                return local_racy.map(|(fp, snap)| (Some(fp), true, snap));
+            }
+            let (open_fp, racy, snap) =
+                read_dir_with_fp_direct_checked(dir, now_sec, skip_racy_read_dir)?;
+            if !racy {
+                store_dir_cache(dir, Some(open_fp), &snap);
+            }
+            return Some((Some(open_fp), racy, snap));
         }
 
         let lmeta = std::fs::symlink_metadata(dir).ok()?;
@@ -1628,17 +1783,17 @@ mod dir_stat_cache {
         let lookup = || {
             cache().read().ok().and_then(|g| {
                 g.get(dir)
-                    .filter(|(cfp, _)| *cfp == fp)
+                    .filter(|(cfp, _)| *cfp == Some(fp))
                     .map(|(_, entries)| Arc::clone(entries))
             })
         };
         if !racy {
             if let Some(hit) = lookup() {
-                return Some((fp, false, hit));
+                return Some((Some(fp), false, hit));
             }
             if check_vitest_bridge && let Some(snap) = lookup_vitest_dir_bridge(dir, fp) {
-                store_dir_cache(dir, fp, &snap);
-                return Some((fp, false, snap));
+                store_dir_cache(dir, Some(fp), &snap);
+                return Some((Some(fp), false, snap));
             }
         }
         if racy && skip_racy_read_dir {
@@ -1652,7 +1807,7 @@ mod dir_stat_cache {
             let (open_fp, snap) = read_dir_with_fp_direct(dir)?;
             let cache_ok = !racy && open_fp == fp && !open_fp.is_racy(now_sec);
             if cache_ok {
-                store_dir_cache(dir, open_fp, &snap);
+                store_dir_cache(dir, Some(open_fp), &snap);
             } else if let Ok(mut g) = cache().write() {
                 g.remove(dir);
             }
@@ -1664,11 +1819,11 @@ mod dir_stat_cache {
         } else {
             load_and_store()
         }?;
-        Some((fp, racy, snap))
+        Some((Some(fp), racy, snap))
     }
 
     type AncestorCacheKey = (Utf8PathBuf, Utf8PathBuf, AncestorProbeSet);
-    type AncestorCacheVal = (DirFingerprint, Arc<[(RepoPath, Observation)]>);
+    type AncestorCacheVal = (Option<DirFingerprint>, Arc<[(RepoPath, Observation)]>);
 
     fn ancestor_cache() -> &'static RwLock<HashMap<AncestorCacheKey, AncestorCacheVal>> {
         static CACHE: OnceLock<RwLock<HashMap<AncestorCacheKey, AncestorCacheVal>>> =
@@ -1680,12 +1835,13 @@ mod dir_stat_cache {
         repo_root: &Utf8Path,
         dir: &Utf8Path,
         set: AncestorProbeSet,
-        fp: DirFingerprint,
+        fp: Option<DirFingerprint>,
+        snapshot_mode: bool,
     ) -> Option<Arc<[(RepoPath, Observation)]>> {
         let key = (repo_root.to_owned(), dir.to_owned(), set);
         ancestor_cache().read().ok().and_then(|g| {
             g.get(&key)
-                .filter(|(cfp, _)| *cfp == fp)
+                .filter(|(cfp, _)| snapshot_mode || (fp.is_some() && *cfp == fp))
                 .map(|(_, entries)| Arc::clone(entries))
         })
     }
@@ -1694,7 +1850,7 @@ mod dir_stat_cache {
         repo_root: &Utf8Path,
         dir: &Utf8Path,
         set: AncestorProbeSet,
-        fp: DirFingerprint,
+        fp: Option<DirFingerprint>,
         entries: Arc<[(RepoPath, Observation)]>,
     ) {
         let key = (repo_root.to_owned(), dir.to_owned(), set);
@@ -1850,7 +2006,7 @@ mod dir_stat_cache {
         entry
     }
 
-    type LocalDirEntry = (DirFingerprint, bool, DirSnapshot);
+    type LocalDirEntry = (Option<DirFingerprint>, bool, DirSnapshot);
 
     pub(super) struct LocalDirCache {
         now_sec: i64,
@@ -1889,7 +2045,7 @@ mod dir_stat_cache {
             &mut self,
             dir: &Path,
             skip_racy_read_dir: bool,
-        ) -> Option<&(DirFingerprint, bool, DirSnapshot)> {
+        ) -> Option<&(Option<DirFingerprint>, bool, DirSnapshot)> {
             if let Some(idx) = self.entries.iter().position(|(p, _)| p.as_path() == dir) {
                 return self.entries[idx].1.as_ref();
             }
@@ -1904,7 +2060,7 @@ mod dir_stat_cache {
             self.entries.last().and_then(|(_, s)| s.as_ref())
         }
 
-        pub(super) fn dir_meta(&mut self, dir: &Path) -> Option<(DirFingerprint, bool)> {
+        pub(super) fn dir_meta(&mut self, dir: &Path) -> Option<(Option<DirFingerprint>, bool)> {
             self.get_or_load_entry(dir, false)
                 .map(|(fp, racy, _)| (*fp, *racy))
         }
@@ -1913,10 +2069,11 @@ mod dir_stat_cache {
             let mut out = Vec::with_capacity(self.entries.len());
             for (path, entry) in &self.entries {
                 let (fp, racy, _) = entry.as_ref()?;
+                let fp = (*fp)?;
                 if *racy {
                     return None;
                 }
-                out.push((path.clone(), *fp));
+                out.push((path.clone(), fp));
             }
             Some(out)
         }
@@ -4236,5 +4393,115 @@ mod tests {
         );
         assert_eq!(find(&live_after, "tsconfig.json"), Some(&Observation::Read));
         assert_eq!(find(&live_after, "base.json"), Some(&Observation::Read));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_snapshot_and_checked_fp_preserve_symlink_fail_closed_and_recheck_parity() {
+        let (_t, root) = tmp_repo();
+        let dir = root.join("dirfd_check");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        write(&dir, "a.txt", "alpha");
+        std::os::unix::fs::symlink(dir.join("a.txt"), dir.join("sym_file")).unwrap();
+        std::os::unix::fs::symlink(dir.join("sub"), dir.join("sym_dir")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing_target"), dir.join("sym_dangling")).unwrap();
+
+        let dir_link = root.join("dirfd_link");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+
+        // 1. `read_dir_snapshot_direct` matches `read_dir_with_fp_direct` entries
+        // and fails closed on symlinks (`ELOOP`), files (`ENOTDIR`), and missing paths.
+        let snap = dir_stat_cache::read_dir_snapshot_direct(dir.as_std_path()).unwrap();
+        let (fp, fp_snap) = dir_stat_cache::read_dir_with_fp_direct(dir.as_std_path()).unwrap();
+        assert_eq!(*snap, *fp_snap);
+        let expected_fp = dir_stat_cache::DirFingerprint::from_meta(
+            &std::fs::symlink_metadata(dir.as_std_path()).unwrap(),
+        );
+        assert_eq!(fp, expected_fp);
+        assert!(dir_stat_cache::read_dir_snapshot_direct(dir_link.as_std_path()).is_none());
+        assert!(
+            dir_stat_cache::read_dir_snapshot_direct(dir.join("a.txt").as_std_path()).is_none()
+        );
+        assert!(
+            dir_stat_cache::read_dir_snapshot_direct(root.join("no_such_dir").as_std_path())
+                .is_none()
+        );
+
+        // 2. `read_dir_with_fp_direct_checked` respects `skip_racy_read_dir` and
+        // produces identical `(dev, ino, nlink, mtime, ctime)` fingerprints.
+        let now = dir_stat_cache::now_unix_secs();
+        let future = now.saturating_add(3600);
+        assert!(
+            dir_stat_cache::read_dir_with_fp_direct_checked(dir.as_std_path(), now, true).is_none(),
+            "racy dir with skip_racy_read_dir=true must bail out"
+        );
+        let (checked_fp, racy, checked_snap) =
+            dir_stat_cache::read_dir_with_fp_direct_checked(dir.as_std_path(), future, true)
+                .unwrap();
+        assert!(!racy);
+        assert_eq!(checked_fp, expected_fp);
+        assert_eq!(*checked_snap, *fp_snap);
+        assert!(
+            dir_stat_cache::read_dir_with_fp_direct_checked(dir_link.as_std_path(), future, false)
+                .is_none()
+        );
+
+        // 3. Snapshot-mode entries (`fp == None`) MUST NEVER be trusted by live
+        // mode (`snapshot_mode == false`, i.e. `VCI_PLAN_RECHECK=1` semantics).
+        let (snap_fp, _, snap_listing) = dir_stat_cache::listing_meta_at_opts_mode(
+            dir.as_std_path(),
+            future,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(snap_fp.is_none());
+        assert_eq!(snap_listing.get(std::ffi::OsStr::new("b.txt")), None);
+        assert_eq!(
+            dir_stat_cache::lookup_loaded_dir_entry_mode(dir.as_std_path(), "a.txt", future, false),
+            None,
+            "live mode must reject snapshot-only cache entry without DirFingerprint"
+        );
+
+        // Mutate the directory, then query in live mode (`VCI_PLAN_RECHECK=1`):
+        // must re-read via openat+fstat and observe `b.txt` immediately.
+        write(&dir, "b.txt", "beta");
+        let (live_fp, live_racy, live_listing) = dir_stat_cache::listing_meta_at_opts_mode(
+            dir.as_std_path(),
+            future,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!live_racy);
+        let expected_after_fp = dir_stat_cache::DirFingerprint::from_meta(
+            &std::fs::symlink_metadata(dir.as_std_path()).unwrap(),
+        );
+        assert_eq!(live_fp, Some(expected_after_fp));
+        assert_eq!(
+            live_listing.get(std::ffi::OsStr::new("b.txt")),
+            Some(&EntryKind::RegularFile)
+        );
+        assert_eq!(
+            dir_stat_cache::lookup_loaded_dir_entry_mode(dir.as_std_path(), "b.txt", future, false),
+            Some(Some(EntryKind::RegularFile))
+        );
+
+        // Replacing the directory with a symlink must fail closed in live mode.
+        let moved = root.join("dirfd_moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &dir).unwrap();
+        assert!(
+            dir_stat_cache::listing_meta_at_opts_mode(
+                dir.as_std_path(),
+                future,
+                false,
+                false,
+                false,
+            )
+            .is_none()
+        );
     }
 }
