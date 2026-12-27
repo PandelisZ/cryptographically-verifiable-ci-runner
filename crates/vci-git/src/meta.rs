@@ -5504,6 +5504,7 @@ impl Reader {
         let Some((path, db)) = self.borrow_db()? else {
             return Ok(Some(vci_store::Collected::default()));
         };
+        let _rtx = ReadTxGuard::new(&db);
         struct GcCleanRow {
             state_min_newest: i64,
             grace_min_issued: i64,
@@ -7103,7 +7104,45 @@ struct SerializeOutcome {
     /// `tombstones` when `commit` was proven to hold every store row up to
     /// that log entry.
     log_rowid: Option<i64>,
+    /// True when the store was proven free of both filter and prune rules in
+    /// the same RO snapshot.
+    settings_clean: bool,
     pending_post_meta: Option<PendingPostSerializeMeta>,
+}
+
+type MetaKeyTuple = (TargetType, String, String);
+type MetaRowTuple = (String, String, i64, i64);
+type IncrementalRowsMap = (
+    BTreeMap<MetaKeyTuple, MetaRowTuple>,
+    BTreeMap<MetaKeyTuple, Tombstone>,
+);
+
+/// Pre-loaded read-only snapshot used to coalesce filter/prune checks,
+/// `last_materialized` / `metadata_log` / modified-key lookup, and modified
+/// row + tombstone reads into ONE `BEGIN DEFERRED` SQLite read transaction.
+enum PreSerializeIncremental {
+    /// `last_materialized` was set and no keys changed since it: `(log_rowid)`.
+    Empty(i64),
+    /// `last_materialized` was set and modified rows + tombstones were loaded
+    /// in the same snapshot: `(now_ms_minus_1, log_rowid, keys, rows_map, deleted)`.
+    Loaded {
+        now: i64,
+        log_rowid: i64,
+        keys: BTreeSet<MetaKeyTuple>,
+        rows_map: BTreeMap<MetaKeyTuple, MetaRowTuple>,
+        deleted: BTreeMap<MetaKeyTuple, Tombstone>,
+    },
+    /// Unknown `TargetType` or `VCI_SERIALIZE=git-meta` encountered while
+    /// pre-loading incremental rows: fail closed to `git-meta`.
+    Fallback,
+}
+
+struct PreSerializeSnapshot {
+    has_pending_journal: bool,
+    has_filter_rules: bool,
+    has_prune_rules: bool,
+    store_empty: bool,
+    incremental: Option<PreSerializeIncremental>,
 }
 
 struct PublishedDeletions {
@@ -14676,47 +14715,60 @@ impl<'a> AttestStore<'a> {
     /// so a new or replaced store has none, and cleared by triggers on any
     /// deletion of a row or a deletion record (the only ways the store stops
     /// covering a commit it covered). `None` when unknown.
+    fn covered_commit_ro_on(ro: &rusqlite::Connection) -> Option<Option<String>> {
+        let _rtx = ReadTxGuard::new(ro);
+        let local = match ro.query_row("SELECT local FROM vci_cover LIMIT 1", [], |r| {
+            r.get::<_, String>(0)
+        }) {
+            Ok(s) if is_oid(&s) => s,
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => return Some(None),
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                return Some(None);
+            }
+            Err(_) => return None,
+        };
+        let has_gone: bool = ro
+            .query_row("SELECT EXISTS (SELECT 1 FROM vci_cover_gone)", [], |r| {
+                r.get(0)
+            })
+            .ok()?;
+        if !has_gone {
+            return Some(Some(local));
+        }
+        // Even when `vci_cover_gone` has trigger rows (e.g. from
+        // `collect_objects` or `prune` deletes that immediately wrote
+        // tombstones), verify read-only whether any deleted key is
+        // actually missing from both `metadata` and `tombstones`. When
+        // `!lost`, the store still covers `local` — return without
+        // opening `db_rw()` or writing a `DELETE FROM vci_cover_gone`.
+        let lost: Option<bool> = ro
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM vci_cover_gone g \
+                 WHERE NOT EXISTS (SELECT 1 FROM metadata m WHERE m.target_type = g.target_type \
+                   AND m.target_value = g.target_value AND m.key = g.key) \
+                 AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.tombstone_type = 'metadata' \
+                   AND t.target_type = g.target_type AND t.target_value = g.target_value \
+                   AND t.key = g.key))",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if lost == Some(false) {
+            return Some(Some(local));
+        }
+        None
+    }
+
     fn covered_commit(&self) -> Option<String> {
         // Fast path: check `vci_cover` and `vci_cover_gone` read-only so we do
         // not open a read-write connection or run DDL when nothing was deleted.
         match self.db_ro() {
             Ok(None) => return None,
             Ok(Some((_, ro))) => {
-                let _rtx = ReadTxGuard::new(&ro);
-                let local = ro
-                    .query_row("SELECT local FROM vci_cover LIMIT 1", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok()
-                    .filter(|o| is_oid(o))?;
-                let has_gone: bool = ro
-                    .query_row("SELECT EXISTS (SELECT 1 FROM vci_cover_gone)", [], |r| {
-                        r.get(0)
-                    })
-                    .ok()?;
-                if !has_gone {
-                    return Some(local);
-                }
-                // Even when `vci_cover_gone` has trigger rows (e.g. from
-                // `collect_objects` or `prune` deletes that immediately wrote
-                // tombstones), verify read-only whether any deleted key is
-                // actually missing from both `metadata` and `tombstones`. When
-                // `!lost`, the store still covers `local` — return without
-                // opening `db_rw()` or writing a `DELETE FROM vci_cover_gone`.
-                let lost: Option<bool> = ro
-                    .query_row(
-                        "SELECT EXISTS (SELECT 1 FROM vci_cover_gone g \
-                         WHERE NOT EXISTS (SELECT 1 FROM metadata m WHERE m.target_type = g.target_type \
-                           AND m.target_value = g.target_value AND m.key = g.key) \
-                         AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.tombstone_type = 'metadata' \
-                           AND t.target_type = g.target_type AND t.target_value = g.target_value \
-                           AND t.key = g.key))",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                if lost == Some(false) {
-                    return Some(local);
+                if let Some(res) = Self::covered_commit_ro_on(&ro) {
+                    return res;
                 }
             }
             Err(_) => {}
@@ -17534,10 +17586,21 @@ impl<'a> AttestStore<'a> {
         commit: &str,
         capture_listing: bool,
     ) -> Result<(bool, Option<(String, Vec<u8>)>), GitError> {
+        self.complete_tree_deferred_with_listing_known(remote, commit, capture_listing, None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn complete_tree_deferred_with_listing_known(
+        &self,
+        remote: &str,
+        commit: &str,
+        capture_listing: bool,
+        complete_hint: Option<Vec<String>>,
+    ) -> Result<(bool, Option<(String, Vec<u8>)>), GitError> {
         // Checked complete before (2.7.19): trees the refs reach stay.
         // Read `vci_complete` once on a read-only connection to answer both
         // `known_complete` and `complete_by_diff` without opening a RW DB.
-        let complete = self.complete_commits_ro();
+        let complete = complete_hint.unwrap_or_else(|| self.complete_commits_ro());
         if complete.iter().any(|c| c == commit) {
             return Ok((false, None));
         }
@@ -17554,12 +17617,7 @@ impl<'a> AttestStore<'a> {
         Ok((true, None))
     }
 
-    /// Commits recorded complete in `vci_complete` on a read-only connection,
-    /// without creating tables or touching the WAL.
-    fn complete_commits_ro(&self) -> Vec<String> {
-        let Ok(Some((_, db))) = self.db_ro() else {
-            return Vec::new();
-        };
+    fn complete_commits_on(db: &rusqlite::Connection) -> Vec<String> {
         let Ok(mut stmt) = db.prepare("SELECT commit_id FROM vci_complete") else {
             return Vec::new();
         };
@@ -17567,6 +17625,15 @@ impl<'a> AttestStore<'a> {
             .ok()
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// Commits recorded complete in `vci_complete` on a read-only connection,
+    /// without creating tables or touching the WAL.
+    fn complete_commits_ro(&self) -> Vec<String> {
+        let Ok(Some((_, db))) = self.db_ro() else {
+            return Vec::new();
+        };
+        Self::complete_commits_on(&db)
     }
 
     /// Whether `commit`'s tree is complete, from a walk of the objects it
@@ -19128,19 +19195,20 @@ impl<'a> AttestStore<'a> {
     /// Delete store rows (values, deletion records) whose target git-meta
     /// cannot serialize: one such row (left by an earlier fetch of a
     /// malformed tree) fails every serialization. Returns how many.
-    fn purge_unserializable_rows(&self) -> Result<usize, GitError> {
-        let Some((path, ro)) = self.db_ro()? else {
-            return Ok(0);
-        };
+    fn purge_unserializable_rows_ro_on(
+        ro: &rusqlite::Connection,
+        path: &Utf8Path,
+    ) -> Result<(Vec<i64>, Vec<i64>), GitError> {
+        let _rtx = ReadTxGuard::new(ro);
         let tables: i64 = ro
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('metadata', 'tombstones')",
                 [],
                 |r| r.get(0),
             )
-            .map_err(|e| sql_err(&path, e))?;
+            .map_err(|e| sql_err(path, e))?;
         if tables < 2 {
-            return Ok(0);
+            return Ok((Vec::new(), Vec::new()));
         }
         let bad = |conn: &rusqlite::Connection, table: &str| -> Result<Vec<i64>, GitError> {
             // Push a sound superset of `!valid_target` into SQL over the
@@ -19170,7 +19238,7 @@ impl<'a> AttestStore<'a> {
                         OR instr(target_value, ?1) > 0 \
                         OR (target_type = 'commit' AND target_value GLOB '*[^0-9A-Za-z]*'))"
             };
-            let mut stmt = conn.prepare_cached(sql).map_err(|e| sql_err(&path, e))?;
+            let mut stmt = conn.prepare_cached(sql).map_err(|e| sql_err(path, e))?;
             let rows = stmt
                 .query_map(["\0"], |r| {
                     Ok((
@@ -19179,10 +19247,10 @@ impl<'a> AttestStore<'a> {
                         r.get::<_, String>(2)?,
                     ))
                 })
-                .map_err(|e| sql_err(&path, e))?;
+                .map_err(|e| sql_err(path, e))?;
             let mut out = Vec::new();
             for r in rows {
-                let (id, ty, value) = r.map_err(|e| sql_err(&path, e))?;
+                let (id, ty, value) = r.map_err(|e| sql_err(path, e))?;
                 let ok = TargetType::from_str(&ty).is_ok_and(|ty| valid_target(&ty, &value));
                 if !ok {
                     out.push(id);
@@ -19190,7 +19258,6 @@ impl<'a> AttestStore<'a> {
             }
             Ok(out)
         };
-        let _rtx = ReadTxGuard::new(&ro);
         // If `Reader::all_meta` just verified every row in `metadata` against
         // `TargetType::from_str` + `valid_target` under an identical DB
         // fingerprint, skip rescanning `metadata` and check only `tombstones`.
@@ -19223,7 +19290,7 @@ impl<'a> AttestStore<'a> {
                 if wal_stamp != exp_wal_stamp {
                     return false;
                 }
-                hints_db_fingerprint(&ro)
+                hints_db_fingerprint(ro)
                     .ok()
                     .flatten()
                     .is_some_and(|(dv, mc, mid, lid)| {
@@ -19234,19 +19301,25 @@ impl<'a> AttestStore<'a> {
         let values = if metadata_already_clean {
             Vec::new()
         } else {
-            bad(&ro, "metadata")?
+            bad(ro, "metadata")?
         };
-        let deletions = bad(&ro, "tombstones")?;
+        let deletions = bad(ro, "tombstones")?;
+        Ok((values, deletions))
+    }
+
+    fn delete_unserializable_rows(
+        &self,
+        values: &[i64],
+        deletions: &[i64],
+    ) -> Result<usize, GitError> {
         if values.is_empty() && deletions.is_empty() {
             return Ok(0);
         }
-        drop(_rtx);
-        drop(ro);
         let Some((path, db)) = self.db_rw()? else {
             return Ok(0);
         };
         let tx = db.unchecked_transaction().map_err(|e| sql_err(&path, e))?;
-        for id in &values {
+        for id in values {
             for sql in [
                 "DELETE FROM list_values WHERE metadata_id = ?1",
                 "DELETE FROM set_values WHERE metadata_id = ?1",
@@ -19255,12 +19328,21 @@ impl<'a> AttestStore<'a> {
                 tx.execute(sql, [id]).map_err(|e| sql_err(&path, e))?;
             }
         }
-        for id in &deletions {
+        for id in deletions {
             tx.execute("DELETE FROM tombstones WHERE rowid = ?1", [id])
                 .map_err(|e| sql_err(&path, e))?;
         }
         tx.commit().map_err(|e| sql_err(&path, e))?;
         Ok(values.len() + deletions.len())
+    }
+
+    fn purge_unserializable_rows(&self) -> Result<usize, GitError> {
+        let Some((path, ro)) = self.db_ro()? else {
+            return Ok(0);
+        };
+        let (values, deletions) = Self::purge_unserializable_rows_ro_on(&ro, &path)?;
+        drop(ro);
+        self.delete_unserializable_rows(&values, &deletions)
     }
 
     /// Make the store cover `refs/<ns>/local/main`: copy in every value of
@@ -19537,19 +19619,26 @@ impl<'a> AttestStore<'a> {
     /// O(1) count and minimum timestamp of metadata tombstones via the
     /// `vci_tombstones_ts(tombstone_type, timestamp)` covering index so no-op
     /// pushes avoid loading every tombstone row into a `BTreeSet`.
-    fn tombstone_count_and_min_ts_ro(&self) -> Result<(usize, Option<i64>), GitError> {
-        let Some((path, db)) = self.db_ro()? else {
-            return Ok((0, None));
-        };
+    fn tombstone_count_and_min_ts_on(
+        db: &rusqlite::Connection,
+        path: &Utf8Path,
+    ) -> Result<(usize, Option<i64>), GitError> {
         let mut stmt = db
             .prepare_cached(
                 "SELECT COUNT(*), MIN(timestamp) FROM tombstones WHERE tombstone_type = 'metadata'",
             )
-            .map_err(|e| sql_err(&path, e))?;
+            .map_err(|e| sql_err(path, e))?;
         let (count, min_ts): (i64, Option<i64>) = stmt
             .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|e| sql_err(&path, e))?;
+            .map_err(|e| sql_err(path, e))?;
         Ok((count.max(0) as usize, min_ts))
+    }
+
+    fn tombstone_count_and_min_ts_ro(&self) -> Result<(usize, Option<i64>), GitError> {
+        let Some((path, db)) = self.db_ro()? else {
+            return Ok((0, None));
+        };
+        Self::tombstone_count_and_min_ts_on(&db, &path)
     }
 
     fn deletion_records_ro(&self) -> Result<BTreeSet<Key>, GitError> {
@@ -19660,6 +19749,7 @@ impl<'a> AttestStore<'a> {
             commit_parent_override,
             checkpoint_after,
             false,
+            None,
         )
     }
 
@@ -19719,21 +19809,28 @@ impl<'a> AttestStore<'a> {
         commit_parent_override: Option<&str>,
         checkpoint_after: bool,
         defer_post_meta: bool,
+        pre_snap: Option<PreSerializeSnapshot>,
     ) -> Result<SerializeOutcome, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "serialize_checked");
         let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
-        self.recover_serialize_journal()?;
+        let pre_snap = if pre_snap.as_ref().is_some_and(|s| !s.has_pending_journal) {
+            pre_snap
+        } else {
+            self.recover_serialize_journal()?;
+            None
+        };
         let prev = match prev_hint {
             Some(p) => Some(p.to_owned()),
             None => self.read_ref(local_ref)?,
         };
-        let (used_fast, fast_serialized_at, fast_commit, log_rowid) = self
+        let (used_fast, fast_serialized_at, fast_commit, log_rowid, settings_clean) = self
             .serialize_checked_inner(
                 session,
                 local_ref,
                 prev.clone(),
                 local_listing,
                 commit_parent_override,
+                pre_snap,
             )?;
         let current = match fast_commit {
             Some(c) => Some(c),
@@ -19757,6 +19854,7 @@ impl<'a> AttestStore<'a> {
                 commit: current,
                 used_fast: moved && used_fast,
                 log_rowid,
+                settings_clean,
                 pending_post_meta: Some(pending),
             });
         }
@@ -19775,7 +19873,146 @@ impl<'a> AttestStore<'a> {
             commit: current,
             used_fast: moved && used_fast,
             log_rowid,
+            settings_clean,
             pending_post_meta: None,
+        })
+    }
+
+    fn load_incremental_rows_on(
+        db: &rusqlite::Connection,
+        db_path: &Utf8Path,
+        keys: &BTreeSet<MetaKeyTuple>,
+    ) -> Result<Option<IncrementalRowsMap>, GitError> {
+        let mut rows_map: BTreeMap<MetaKeyTuple, MetaRowTuple> = BTreeMap::new();
+        let mut deleted: BTreeMap<MetaKeyTuple, Tombstone> = BTreeMap::new();
+        let key_list: Vec<&MetaKeyTuple> = keys.iter().collect();
+        for chunk in key_list.chunks(250) {
+            let mut tuple_list = String::with_capacity(chunk.len() * 8);
+            for i in 0..chunk.len() {
+                if i > 0 {
+                    tuple_list.push(',');
+                }
+                tuple_list.push_str("(?,?,?)");
+            }
+            let owned_tt: Vec<&str> = chunk.iter().map(|(tt, _, _)| tt.as_str()).collect();
+            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 3);
+            for (i, (_, tv, key)) in chunk.iter().enumerate() {
+                params.push(&owned_tt[i]);
+                params.push(tv);
+                params.push(key);
+            }
+            let sql = format!(
+                "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
+                 FROM metadata WHERE (target_type, target_value, key) IN (VALUES {tuple_list})"
+            );
+            let mut stmt = db.prepare(&sql).map_err(|e| sql_err(db_path, e))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params.iter().copied()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                })
+                .map_err(|e| sql_err(db_path, e))?;
+            for row in rows {
+                let (tt, tv, key, value, vt, git_ref, promised) =
+                    row.map_err(|e| sql_err(db_path, e))?;
+                let Ok(tt) = TargetType::from_str(&tt) else {
+                    return Ok(None);
+                };
+                rows_map.insert((tt, tv, key), (value, vt, git_ref, promised));
+            }
+            drop(stmt);
+            let tomb_sql = format!(
+                "SELECT target_type, target_value, key, timestamp, email \
+                 FROM tombstones WHERE tombstone_type = 'metadata' \
+                 AND (target_type, target_value, key) IN (VALUES {tuple_list})"
+            );
+            let mut tstmt = db.prepare(&tomb_sql).map_err(|e| sql_err(db_path, e))?;
+            let trows = tstmt
+                .query_map(rusqlite::params_from_iter(params.iter().copied()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|e| sql_err(db_path, e))?;
+            for row in trows {
+                let (tt, tv, key, timestamp, email) = row.map_err(|e| sql_err(db_path, e))?;
+                let Ok(tt) = TargetType::from_str(&tt) else {
+                    return Ok(None);
+                };
+                deleted.insert((tt, tv, key), Tombstone { timestamp, email });
+            }
+        }
+        Ok(Some((rows_map, deleted)))
+    }
+
+    fn load_pre_serialize_snapshot_on(
+        ro: &rusqlite::Connection,
+        db_path: &Utf8Path,
+        has_prev: bool,
+        now: i64,
+    ) -> Result<PreSerializeSnapshot, GitError> {
+        let _rtx = ReadTxGuard::new(ro);
+        let has_pending_journal = Self::has_pending_serialize_journal_on(ro, db_path)?;
+        if has_pending_journal {
+            return Ok(PreSerializeSnapshot {
+                has_pending_journal: true,
+                has_filter_rules: false,
+                has_prune_rules: false,
+                store_empty: false,
+                incremental: None,
+            });
+        }
+        let has_filter_rules = Self::ro_has_filter_rules(ro, db_path)?;
+        let has_prune_rules = Self::ro_has_prune_rules(ro, db_path)?;
+        let store_empty = if !has_prev && !has_filter_rules {
+            Self::store_is_empty_on(ro, db_path)?
+        } else {
+            false
+        };
+        let incremental = if !has_filter_rules
+            && has_prev
+            && let Some(since) = Self::ro_last_materialized(ro, db_path)?
+        {
+            let max_log_rowid = Self::ro_max_metadata_log_rowid(ro, db_path)?;
+            let keys = Self::ro_modified_keys_since(ro, db_path, since)?;
+            if keys.is_empty() {
+                Some(PreSerializeIncremental::Empty(max_log_rowid))
+            } else if has_prune_rules
+                || std::env::var_os("VCI_SERIALIZE").is_some_and(|v| v == "git-meta")
+            {
+                Some(PreSerializeIncremental::Fallback)
+            } else {
+                match Self::load_incremental_rows_on(ro, db_path, &keys)? {
+                    Some((rows_map, deleted)) => Some(PreSerializeIncremental::Loaded {
+                        now,
+                        log_rowid: max_log_rowid,
+                        keys,
+                        rows_map,
+                        deleted,
+                    }),
+                    None => Some(PreSerializeIncremental::Fallback),
+                }
+            }
+        } else {
+            None
+        };
+        Ok(PreSerializeSnapshot {
+            has_pending_journal: false,
+            has_filter_rules,
+            has_prune_rules,
+            store_empty,
+            incremental,
         })
     }
 
@@ -19787,50 +20024,85 @@ impl<'a> AttestStore<'a> {
         prev: Option<String>,
         local_listing: Option<(&str, &str, &[u8])>,
         commit_parent_override: Option<&str>,
-    ) -> Result<(bool, Option<i64>, Option<String>, Option<i64>), GitError> {
-        // Reuse one RO SQLite connection across filter-rule check, modified-key
-        // check, and fast incremental serialization.
+        pre_snap: Option<PreSerializeSnapshot>,
+    ) -> Result<(bool, Option<i64>, Option<String>, Option<i64>, bool), GitError> {
+        // Reuse one RO SQLite connection + one `ReadTxGuard` across filter-rule
+        // check, prune-rule check, modified-key check, and modified-row reads.
         let _ro_scope = self.ro_scope();
+        let snap = match pre_snap {
+            Some(s) => Some(s),
+            None => match self.db_ro()? {
+                Some((db_path, ro)) => {
+                    let now = now_ms().saturating_sub(1);
+                    Some(Self::load_pre_serialize_snapshot_on(
+                        &ro,
+                        &db_path,
+                        prev.is_some(),
+                        now,
+                    )?)
+                }
+                None => None,
+            },
+        };
+        let settings_clean = snap
+            .as_ref()
+            .is_some_and(|s| !s.has_filter_rules && !s.has_prune_rules);
         // With filter rules (meta:filter, local:meta:filter), git-meta's
         // incremental serialization keeps the untouched targets' subtrees as
         // they are, so a rule that excludes vci's keys would leave the
         // published values in place but silently leave new ones out: the
         // full serialization applies the rules to everything, and the check
         // below then refuses the commit that drops values.
-        let full = if let Some((db_path, ro)) = self.db_ro()? {
-            if Self::ro_has_filter_rules(&ro, &db_path)? {
-                let s = self.ensure_session(session)?;
-                !guarded("reading git-meta filter rules", || {
-                    git_meta_lib::tree::filter::parse_filter_rules(s.store())
-                })?
-                .is_empty()
-            } else {
-                false
-            }
+        let full = if snap.as_ref().is_some_and(|s| s.has_filter_rules) {
+            let s = self.ensure_session(session)?;
+            !guarded("reading git-meta filter rules", || {
+                git_meta_lib::tree::filter::parse_filter_rules(s.store())
+            })?
+            .is_empty()
         } else {
             false
         };
-        // Nothing changed in the store since it was last serialized or
-        // materialized: the ref already holds it. (git-meta's serialization
-        // with no modified rows rebuilds, and hashes, the whole tree.)
-        let mut pre_keys: Option<(BTreeSet<(TargetType, String, String)>, i64)> = None;
-        if !full
-            && prev.is_some()
-            && let Some((db_path, ro)) = self.db_ro()?
-            && let Some(since) = Self::ro_last_materialized(&ro, &db_path)?
-        {
-            let max_log_rowid = Self::ro_max_metadata_log_rowid(&ro, &db_path)?;
-            let keys = Self::ro_modified_keys_since(&ro, &db_path, since)?;
-            if keys.is_empty() {
-                return Ok((false, None, None, Some(max_log_rowid)));
+        let mut pre_loaded: Option<(
+            i64,
+            i64,
+            BTreeSet<MetaKeyTuple>,
+            BTreeMap<MetaKeyTuple, MetaRowTuple>,
+            BTreeMap<MetaKeyTuple, Tombstone>,
+        )> = None;
+        let mut pre_skip_fast = false;
+        let mut pre_no_prune_rules = false;
+        if let Some(s) = snap {
+            pre_no_prune_rules = !s.has_prune_rules;
+            if !full {
+                // Nothing changed in the store since it was last serialized or
+                // materialized: the ref already holds it.
+                if let Some(inc) = s.incremental {
+                    match inc {
+                        PreSerializeIncremental::Empty(max_log_rowid) => {
+                            return Ok((false, None, None, Some(max_log_rowid), settings_clean));
+                        }
+                        PreSerializeIncremental::Loaded {
+                            now,
+                            log_rowid,
+                            keys,
+                            rows_map,
+                            deleted,
+                        } => {
+                            pre_loaded = Some((now, log_rowid, keys, rows_map, deleted));
+                        }
+                        PreSerializeIncremental::Fallback => {
+                            pre_skip_fast = true;
+                        }
+                    }
+                }
+                // Cold clone with no local metadata commit yet and an empty
+                // SQLite store: nothing to serialize.
+                if prev.is_none() && s.store_empty {
+                    return Ok((false, None, None, None, settings_clean));
+                }
             }
-            pre_keys = Some((keys, max_log_rowid));
-        }
-        // Cold clone with no local metadata commit yet and an empty SQLite
-        // store: nothing to serialize, so skip creating a scratch git dir and
-        // running git-meta's serializer.
-        if !full && prev.is_none() && self.store_is_empty()? {
-            return Ok((false, None, None, None));
+        } else if !full && prev.is_none() {
+            return Ok((false, None, None, None, false));
         }
         // Incremental: only the targets with rows modified since the last
         // materialization are rebuilt (the rest of the tree is reused by
@@ -19838,14 +20110,15 @@ impl<'a> AttestStore<'a> {
         // again, most of the cost of a fetch or push on a large store. The
         // check below still refuses a commit that drops a value.
         let t = std::time::Instant::now();
-        let fast = if full {
+        let fast = if full || pre_skip_fast {
             Ok(None)
         } else {
-            self.serialize_changed(
+            self.serialize_changed_with_preloaded(
                 session,
                 local_ref,
                 prev.as_deref(),
-                pre_keys,
+                pre_loaded,
+                pre_no_prune_rules,
                 local_listing,
                 commit_parent_override,
             )
@@ -19862,7 +20135,13 @@ impl<'a> AttestStore<'a> {
                 // Only keys with a row or a deletion record were written:
                 // no value was dropped without one, and no value not fetched
                 // fell out (the check below is for git-meta's rebuild).
-                return Ok((true, Some(serialized_at), commit, Some(log_rowid)));
+                return Ok((
+                    true,
+                    Some(serialized_at),
+                    commit,
+                    Some(log_rowid),
+                    settings_clean,
+                ));
             }
             other => {
                 if let Err(e) = other
@@ -19879,7 +20158,7 @@ impl<'a> AttestStore<'a> {
         let deleted = self.deletion_records_ro()?;
         let promised = self.promised_keys()?;
         self.serialize_with_git_meta(s, local_ref, prev.as_deref(), full, &deleted, &promised)?;
-        Ok((false, None, None, None))
+        Ok((false, None, None, None, settings_clean))
     }
 
     /// git-meta's serialization of the store (`full`: every target, its
@@ -20197,27 +20476,33 @@ impl<'a> AttestStore<'a> {
     /// marker goes back to the one recorded (or stays, when it is older),
     /// so those rows are serialized again; the scratch directories left
     /// are removed. Returns whether there was one.
+    fn has_pending_serialize_journal_on(
+        ro: &rusqlite::Connection,
+        path: &Utf8Path,
+    ) -> Result<bool, GitError> {
+        let e = |err| sql_err(path, err);
+        let exists: i64 = ro
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vci_serialize_pending'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(e)?;
+        if exists == 0 {
+            return Ok(false);
+        }
+        ro.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vci_serialize_pending WHERE id = 1)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(e)
+    }
+
     fn recover_serialize_journal(&self) -> Result<bool, GitError> {
         if let Some((path, ro)) = self.db_ro()? {
-            let e = |err| sql_err(&path, err);
-            let exists: i64 = ro
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vci_serialize_pending'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(e)?;
-            if exists == 0 {
-                return Ok(false);
-            }
-            let has_row: bool = ro
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM vci_serialize_pending WHERE id = 1)",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(e)?;
-            if !has_row {
+            let _rtx = ReadTxGuard::new(&ro);
+            if !Self::has_pending_serialize_journal_on(&ro, &path)? {
                 return Ok(false);
             }
         } else {
@@ -20271,21 +20556,14 @@ impl<'a> AttestStore<'a> {
         Ok(true)
     }
 
-    /// Whether the local SQLite store holds neither metadata rows nor
-    /// deletion records (cold clone before any local writes or materialize).
-    fn store_is_empty(&self) -> Result<bool, GitError> {
-        let Some((db_path, db)) = self.db_ro()? else {
-            return Ok(true);
-        };
-        let empty: bool = db
-            .query_row(
-                "SELECT NOT EXISTS (SELECT 1 FROM metadata) \
-                 AND NOT EXISTS (SELECT 1 FROM tombstones)",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| sql_err(&db_path, e))?;
-        Ok(empty)
+    fn store_is_empty_on(db: &rusqlite::Connection, db_path: &Utf8Path) -> Result<bool, GitError> {
+        db.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM metadata) \
+             AND NOT EXISTS (SELECT 1 FROM tombstones)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql_err(db_path, e))
     }
 
     /// git-meta's incremental serialization, for the entries vci writes,
@@ -20308,6 +20586,7 @@ impl<'a> AttestStore<'a> {
     /// git-meta must serialize (a local commit with no marker yet, prune
     /// rules, a set or list value, a value not fetched, a row gone
     /// without a deletion record; or `VCI_SERIALIZE=git-meta`).
+    #[cfg(test)]
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn serialize_changed(
         &self,
@@ -20318,39 +20597,82 @@ impl<'a> AttestStore<'a> {
         local_listing: Option<(&str, &str, &[u8])>,
         commit_parent_override: Option<&str>,
     ) -> Result<Option<(usize, i64, Option<String>, i64)>, GitError> {
+        let pre_loaded = match (prev, pre_keys) {
+            (Some(_), Some((keys, log_rowid))) => {
+                if std::env::var_os("VCI_SERIALIZE").is_some_and(|v| v == "git-meta") {
+                    return Ok(None);
+                }
+                if keys.is_empty() {
+                    return Ok(Some((0, now_ms().saturating_sub(1), None, log_rowid)));
+                }
+                let Some((db_path, db)) = self.db_ro()? else {
+                    return Ok(None);
+                };
+                let now = now_ms().saturating_sub(1);
+                let _rtx = ReadTxGuard::new(&db);
+                if Self::ro_has_prune_rules(&db, &db_path)? {
+                    drop(_rtx);
+                    drop(db);
+                    let s = self.ensure_session(session)?;
+                    if guarded("reading git-meta prune rules", || {
+                        git_meta_lib::prune::read_prune_rules(s.store())
+                    })?
+                    .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    return self.serialize_changed_with_preloaded(
+                        session,
+                        local_ref,
+                        prev,
+                        None,
+                        true,
+                        local_listing,
+                        commit_parent_override,
+                    );
+                }
+                let Some((rows_map, deleted)) =
+                    Self::load_incremental_rows_on(&db, &db_path, &keys)?
+                else {
+                    return Ok(None);
+                };
+                Some((now, log_rowid, keys, rows_map, deleted))
+            }
+            _ => None,
+        };
+        self.serialize_changed_with_preloaded(
+            session,
+            local_ref,
+            prev,
+            pre_loaded,
+            false,
+            local_listing,
+            commit_parent_override,
+        )
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn serialize_changed_with_preloaded(
+        &self,
+        session: &mut Option<Session>,
+        local_ref: &str,
+        prev: Option<&str>,
+        pre_loaded: Option<(
+            i64,
+            i64,
+            BTreeSet<MetaKeyTuple>,
+            BTreeMap<MetaKeyTuple, MetaRowTuple>,
+            BTreeMap<MetaKeyTuple, Tombstone>,
+        )>,
+        skip_prune_check: bool,
+        local_listing: Option<(&str, &str, &[u8])>,
+        commit_parent_override: Option<&str>,
+    ) -> Result<Option<(usize, i64, Option<String>, i64)>, GitError> {
         if std::env::var_os("VCI_SERIALIZE").is_some_and(|v| v == "git-meta") {
             return Ok(None);
         }
-        let Some((db_path, db)) = self.db_ro()? else {
-            return Ok(None);
-        };
-        if Self::ro_has_prune_rules(&db, &db_path)? {
-            let s = self.ensure_session(session)?;
-            if guarded("reading git-meta prune rules", || {
-                git_meta_lib::prune::read_prune_rules(s.store())
-            })?
-            .is_some()
-            {
-                return Ok(None);
-            }
-        }
-        // As git-meta does: the marker is the time before the store is
-        // read, minus 1 ms so a concurrent `put` + `stamp_written` landing in
-        // the same wall-clock millisecond after our snapshot still satisfies
-        // `metadata_log.timestamp > last_materialized` on the next push.
-        let now = now_ms().saturating_sub(1);
-        // Capture `MAX(rowid)` of `metadata_log` before reading `metadata` or
-        // `tombstones` so a subsequent `materialize_lazy` in the same round can
-        // check `EXISTS(SELECT 1 FROM metadata_log WHERE rowid > log_rowid)`
-        // inside its `BEGIN IMMEDIATE` transaction (strictly fail-closed to any
-        // concurrent writer, without the same-ms `timestamp > now_ms() - 1`
-        // false positive).
-        let (pre_keys_only, log_rowid) = match pre_keys {
-            Some((keys, r)) => (Some(keys), r),
-            None => (None, Self::ro_max_metadata_log_rowid(&db, &db_path)?),
-        };
-        type MetaKey = (TargetType, String, String);
-        type MetaRow = (String, String, i64, i64);
+        type MetaKey = MetaKeyTuple;
+        type MetaRow = MetaRowTuple;
         let mut by_oid: Vec<(String, String)> = Vec::new();
         let mut by_bytes: Vec<(String, Vec<u8>)> = Vec::new();
         let mut removed: Vec<String> = Vec::new();
@@ -20368,358 +20690,349 @@ impl<'a> AttestStore<'a> {
 
         let mut deleted: BTreeMap<MetaKey, Tombstone> = BTreeMap::new();
         let mut rows_map: BTreeMap<MetaKey, MetaRow> = BTreeMap::new();
-        let incremental_keys: Option<BTreeSet<MetaKey>> = if let Some(prev_oid) = prev {
-            let keys_opt = match pre_keys_only {
-                Some(k) => Some(k),
-                None => match Self::ro_last_materialized(&db, &db_path)? {
+        let now: i64;
+        let log_rowid: i64;
+        let incremental_keys: Option<BTreeSet<MetaKey>> = if let Some((
+            pre_now,
+            pre_log_rowid,
+            keys,
+            pre_rows,
+            pre_deleted,
+        )) = pre_loaded
+        {
+            now = pre_now;
+            log_rowid = pre_log_rowid;
+            if keys.is_empty() {
+                return Ok(Some((0, now, None, log_rowid)));
+            }
+            rows_map = pre_rows;
+            deleted = pre_deleted;
+            Some(keys)
+        } else {
+            let Some((db_path, db)) = self.db_ro()? else {
+                return Ok(None);
+            };
+            // As git-meta does: the marker is the time before the store is
+            // read, minus 1 ms so a concurrent `put` + `stamp_written` landing in
+            // the same wall-clock millisecond after our snapshot still satisfies
+            // `metadata_log.timestamp > last_materialized` on the next push.
+            now = now_ms().saturating_sub(1);
+            let mut rtx = Some(ReadTxGuard::new(&db));
+            if !skip_prune_check && Self::ro_has_prune_rules(&db, &db_path)? {
+                drop(rtx.take());
+                let s = self.ensure_session(session)?;
+                if guarded("reading git-meta prune rules", || {
+                    git_meta_lib::prune::read_prune_rules(s.store())
+                })?
+                .is_some()
+                {
+                    return Ok(None);
+                }
+                rtx = Some(ReadTxGuard::new(&db));
+            }
+            // Capture `MAX(rowid)` of `metadata_log` before reading `metadata` or
+            // `tombstones` so a subsequent `materialize_lazy` in the same round can
+            // check `EXISTS(SELECT 1 FROM metadata_log WHERE rowid > log_rowid)`
+            // inside its `BEGIN IMMEDIATE` transaction (strictly fail-closed to any
+            // concurrent writer, without the same-ms `timestamp > now_ms() - 1`
+            // false positive).
+            log_rowid = Self::ro_max_metadata_log_rowid(&db, &db_path)?;
+            if let Some(prev_oid) = prev {
+                let keys_opt = match Self::ro_last_materialized(&db, &db_path)? {
                     Some(since) => Some(Self::ro_modified_keys_since(&db, &db_path, since)?),
                     None => None,
-                },
-            };
-            if let Some(keys) = keys_opt {
-                if keys.is_empty() {
+                };
+                if let Some(keys) = keys_opt {
+                    if keys.is_empty() {
+                        drop(rtx);
+                        drop(db);
+                        return Ok(Some((0, now, None, log_rowid)));
+                    }
+                    let Some((rm, del)) = Self::load_incremental_rows_on(&db, &db_path, &keys)?
+                    else {
+                        return Ok(None);
+                    };
+                    rows_map = rm;
+                    deleted = del;
+                    drop(rtx);
                     drop(db);
-                    return Ok(Some((0, now, None, log_rowid)));
-                }
-                // Fetch ONLY the modified rows and their tombstones in bulk
-                // (chunks of 250 tuples = 750 bind parameters) rather than
-                // scanning the entire `tombstones` table.
-                let key_list: Vec<&MetaKey> = keys.iter().collect();
-                for chunk in key_list.chunks(250) {
-                    let mut tuple_list = String::with_capacity(chunk.len() * 8);
-                    for i in 0..chunk.len() {
-                        if i > 0 {
-                            tuple_list.push(',');
-                        }
-                        tuple_list.push_str("(?,?,?)");
-                    }
-                    let owned_tt: Vec<&str> = chunk.iter().map(|(tt, _, _)| tt.as_str()).collect();
-                    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 3);
-                    for (i, (_, tv, key)) in chunk.iter().enumerate() {
-                        params.push(&owned_tt[i]);
-                        params.push(tv);
-                        params.push(key);
-                    }
-                    let sql = format!(
-                        "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
-                         FROM metadata WHERE (target_type, target_value, key) IN (VALUES {tuple_list})"
-                    );
-                    let mut stmt = db.prepare(&sql).map_err(|e| sql_err(&db_path, e))?;
-                    let rows = stmt
-                        .query_map(rusqlite::params_from_iter(params.iter().copied()), |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, String>(3)?,
-                                r.get::<_, String>(4)?,
-                                r.get::<_, i64>(5)?,
-                                r.get::<_, i64>(6)?,
-                            ))
-                        })
-                        .map_err(|e| sql_err(&db_path, e))?;
-                    for row in rows {
-                        let (tt, tv, key, value, vt, git_ref, promised) =
-                            row.map_err(|e| sql_err(&db_path, e))?;
-                        let Ok(tt) = TargetType::from_str(&tt) else {
-                            return Ok(None);
-                        };
-                        rows_map.insert((tt, tv, key), (value, vt, git_ref, promised));
-                    }
-                    drop(stmt);
-                    let tomb_sql = format!(
-                        "SELECT target_type, target_value, key, timestamp, email \
-                         FROM tombstones WHERE tombstone_type = 'metadata' \
-                         AND (target_type, target_value, key) IN (VALUES {tuple_list})"
-                    );
-                    let mut tstmt = db.prepare(&tomb_sql).map_err(|e| sql_err(&db_path, e))?;
-                    let trows = tstmt
-                        .query_map(rusqlite::params_from_iter(params.iter().copied()), |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, i64>(3)?,
-                                r.get::<_, String>(4)?,
-                            ))
-                        })
-                        .map_err(|e| sql_err(&db_path, e))?;
-                    for row in trows {
-                        let (tt, tv, key, timestamp, email) =
-                            row.map_err(|e| sql_err(&db_path, e))?;
-                        let Ok(tt) = TargetType::from_str(&tt) else {
-                            return Ok(None);
-                        };
-                        deleted.insert((tt, tv, key), Tombstone { timestamp, email });
-                    }
-                }
-                drop(db);
-                Some(keys)
-            } else {
-                // `prev` exists, `last_materialized` is NULL: compute the exact
-                // minimal diff of `metadata` + `tombstones` against `prev`'s
-                // tree listing in ONE zero-copy streaming pass without
-                // allocating per-row `String`s or an `all_rows` `HashMap`,
-                // failing closed to `git-meta` on any foreign/non-canonical
-                // tree entries, non-string values, missing promised values, or
-                // genuine value drops without a deletion record.
-                let (prev_listing_owned, prev_listing_borrowed, prev_listing_clean): (
-                    Option<Vec<u8>>,
-                    Option<&[u8]>,
-                    bool,
-                ) = if let Some((c, t, l)) = local_listing
-                    && c == prev_oid
-                    && !l.is_empty()
-                {
-                    let clean = Self::is_listing_marked_clean(&db, t);
-                    (None, Some(l), clean)
+                    Some(keys)
                 } else {
-                    let cached_listing_row: Option<(String, String, Vec<u8>)> = db
-                        .query_row(
-                            "SELECT commit_id, tree, listing FROM vci_tree_listing LIMIT 1",
-                            [],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )
-                        .ok();
-                    let cached_listing_clean = cached_listing_row
-                        .as_ref()
-                        .is_some_and(|(_, t, _)| Self::is_listing_marked_clean(&db, t));
+                    // `prev` exists, `last_materialized` is NULL: compute the exact
+                    // minimal diff of `metadata` + `tombstones` against `prev`'s
+                    // tree listing in ONE zero-copy streaming pass without
+                    // allocating per-row `String`s or an `all_rows` `HashMap`,
+                    // failing closed to `git-meta` on any foreign/non-canonical
+                    // tree entries, non-string values, missing promised values, or
+                    // genuine value drops without a deletion record.
+                    let (prev_listing_owned, prev_listing_borrowed, prev_listing_clean): (
+                        Option<Vec<u8>>,
+                        Option<&[u8]>,
+                        bool,
+                    ) = if let Some((c, t, l)) = local_listing
+                        && c == prev_oid
+                        && !l.is_empty()
+                    {
+                        let clean = Self::is_listing_marked_clean(&db, t);
+                        drop(rtx.take());
+                        (None, Some(l), clean)
+                    } else {
+                        let cached_listing_row: Option<(String, String, Vec<u8>)> = db
+                            .query_row(
+                                "SELECT commit_id, tree, listing FROM vci_tree_listing LIMIT 1",
+                                [],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .ok();
+                        let cached_listing_clean = cached_listing_row
+                            .as_ref()
+                            .is_some_and(|(_, t, _)| Self::is_listing_marked_clean(&db, t));
+                        drop(rtx.take());
 
-                    let (l, clean) = match cached_listing_row {
-                        Some((c, _t, l)) if c == prev_oid && !l.is_empty() => {
-                            (l, cached_listing_clean)
-                        }
-                        other => {
-                            let prev_tree = self.commit_tree_oid(prev_oid)?;
-                            match other {
-                                Some((_c, t, l)) if t == prev_tree && !l.is_empty() => {
-                                    (l, cached_listing_clean)
-                                }
-                                Some((_c, at_tree, l)) if !l.is_empty() => {
-                                    if let Some(diff_raw) = crate::gix_read::diff_trees_raw(
-                                        self.repo.root(),
-                                        Some(&at_tree),
-                                        &prev_tree,
-                                    ) && let Some(patched) =
-                                        Self::patch_tree_listing(&l, &diff_raw)
-                                    {
-                                        let clean = cached_listing_clean
-                                            && verify_diff_clean(&patched, &diff_raw);
-                                        (patched, clean)
-                                    } else {
-                                        match crate::gix_read::ls_tree_recursive(
+                        let (l, clean) = match cached_listing_row {
+                            Some((c, _t, l)) if c == prev_oid && !l.is_empty() => {
+                                (l, cached_listing_clean)
+                            }
+                            other => {
+                                let prev_tree = self.commit_tree_oid(prev_oid)?;
+                                match other {
+                                    Some((_c, t, l)) if t == prev_tree && !l.is_empty() => {
+                                        (l, cached_listing_clean)
+                                    }
+                                    Some((_c, at_tree, l)) if !l.is_empty() => {
+                                        if let Some(diff_raw) = crate::gix_read::diff_trees_raw(
                                             self.repo.root(),
+                                            Some(&at_tree),
                                             &prev_tree,
-                                        ) {
-                                            Some(l) => (l, false),
-                                            None => (
-                                                self.repo
-                                                    .git()
-                                                    .args([
-                                                        "ls-tree",
-                                                        "-r",
-                                                        "-z",
-                                                        "--full-tree",
-                                                        &prev_tree,
-                                                    ])
-                                                    .run()?,
-                                                false,
-                                            ),
+                                        ) && let Some(patched) =
+                                            Self::patch_tree_listing(&l, &diff_raw)
+                                        {
+                                            let clean = cached_listing_clean
+                                                && verify_diff_clean(&patched, &diff_raw);
+                                            (patched, clean)
+                                        } else {
+                                            match crate::gix_read::ls_tree_recursive(
+                                                self.repo.root(),
+                                                &prev_tree,
+                                            ) {
+                                                Some(l) => (l, false),
+                                                None => (
+                                                    self.repo
+                                                        .git()
+                                                        .args([
+                                                            "ls-tree",
+                                                            "-r",
+                                                            "-z",
+                                                            "--full-tree",
+                                                            &prev_tree,
+                                                        ])
+                                                        .run()?,
+                                                    false,
+                                                ),
+                                            }
                                         }
                                     }
+                                    _ => match crate::gix_read::ls_tree_recursive(
+                                        self.repo.root(),
+                                        &prev_tree,
+                                    ) {
+                                        Some(l) => (l, false),
+                                        None => (
+                                            self.repo
+                                                .git()
+                                                .args([
+                                                    "ls-tree",
+                                                    "-r",
+                                                    "-z",
+                                                    "--full-tree",
+                                                    &prev_tree,
+                                                ])
+                                                .run()?,
+                                            false,
+                                        ),
+                                    },
                                 }
-                                _ => match crate::gix_read::ls_tree_recursive(
-                                    self.repo.root(),
-                                    &prev_tree,
-                                ) {
-                                    Some(l) => (l, false),
-                                    None => (
-                                        self.repo
-                                            .git()
-                                            .args([
-                                                "ls-tree",
-                                                "-r",
-                                                "-z",
-                                                "--full-tree",
-                                                &prev_tree,
-                                            ])
-                                            .run()?,
-                                        false,
-                                    ),
-                                },
                             }
-                        }
+                        };
+                        (Some(l), None, clean)
                     };
-                    (Some(l), None, clean)
-                };
-                let prev_listing: &[u8] = prev_listing_borrowed
-                    .or(prev_listing_owned.as_deref())
-                    .unwrap_or(&[]);
+                    let prev_listing: &[u8] = prev_listing_borrowed
+                        .or(prev_listing_owned.as_deref())
+                        .unwrap_or(&[]);
 
-                let is_sha1 = prev_oid.len() == 40;
-                let est_entries = (prev_listing.len() / 160).max(64);
-                let mut prev_entries: Vec<(&[u8], &[u8])> = Vec::with_capacity(est_entries);
-                let mut prev_sorted = true;
-                let mut prev_path: &[u8] = b"";
+                    let is_sha1 = prev_oid.len() == 40;
+                    let est_entries = (prev_listing.len() / 160).max(64);
+                    let mut prev_entries: Vec<(&[u8], &[u8])> = Vec::with_capacity(est_entries);
+                    let mut prev_sorted = true;
+                    let mut prev_path: &[u8] = b"";
 
-                if prev_listing_clean {
-                    for (_mode, _kind, oid_bytes, raw_path) in iter_ls_tree(prev_listing) {
-                        if prev_sorted && !prev_entries.is_empty() && raw_path <= prev_path {
-                            prev_sorted = false;
+                    if prev_listing_clean {
+                        for (_mode, _kind, oid_bytes, raw_path) in iter_ls_tree(prev_listing) {
+                            if prev_sorted && !prev_entries.is_empty() && raw_path <= prev_path {
+                                prev_sorted = false;
+                            }
+                            prev_path = raw_path;
+                            prev_entries.push((raw_path, oid_bytes));
                         }
-                        prev_path = raw_path;
-                        prev_entries.push((raw_path, oid_bytes));
-                    }
-                } else {
-                    let mut parts: Vec<&str> = Vec::with_capacity(8);
-                    let mut key_buf = String::with_capacity(96);
-                    let mut target_base_cache: HashMap<(TargetType, String), String> =
-                        HashMap::new();
-                    for (mode, kind, oid_bytes, raw_path) in iter_ls_tree(prev_listing) {
-                        if kind != b"blob" || mode != b"100644" {
-                            return Ok(None);
-                        }
-                        let Ok(oid_str) = std::str::from_utf8(oid_bytes) else {
-                            return Ok(None);
-                        };
-                        if !is_oid(oid_str) {
-                            return Ok(None);
-                        }
-                        let Ok(p) = std::str::from_utf8(raw_path) else {
-                            return Ok(None);
-                        };
-                        if parse_canonical_tree_path_fast(p, &mut key_buf).is_some() {
-                            if git_meta_lib::types::validate_key(&key_buf).is_err() {
+                    } else {
+                        let mut parts: Vec<&str> = Vec::with_capacity(8);
+                        let mut key_buf = String::with_capacity(96);
+                        let mut target_base_cache: HashMap<(TargetType, String), String> =
+                            HashMap::new();
+                        for (mode, kind, oid_bytes, raw_path) in iter_ls_tree(prev_listing) {
+                            if kind != b"blob" || mode != b"100644" {
                                 return Ok(None);
                             }
-                        } else {
-                            parts.clear();
-                            parts.extend(p.split('/'));
-                            let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
+                            let Ok(oid_str) = std::str::from_utf8(oid_bytes) else {
                                 return Ok(None);
                             };
-                            if !valid_target(&ty, &value) {
+                            if !is_oid(oid_str) {
                                 return Ok(None);
                             }
-                            let Some(is_tomb) = classify_key_parts_into(key_parts, &mut key_buf)
-                            else {
+                            let Ok(p) = std::str::from_utf8(raw_path) else {
                                 return Ok(None);
                             };
-                            let rest = match strip_canonical_target_prefix(&ty, &value, p) {
-                                Some(r) => r,
-                                None => {
-                                    let base_str = target_base_cache
-                                        .entry((ty.clone(), value.clone()))
-                                        .or_insert_with(|| {
-                                            let target = Key {
-                                                target_type: ty.clone(),
-                                                target_value: value.clone(),
-                                                key: String::new(),
-                                            }
-                                            .to_target();
-                                            let mut s =
-                                                git_meta_lib::tree_paths::tree_base_path(&target);
-                                            s.push('/');
-                                            s
-                                        });
-                                    let Some(r) = p.strip_prefix(base_str.as_str()) else {
-                                        return Ok(None);
-                                    };
-                                    r
+                            if parse_canonical_tree_path_fast(p, &mut key_buf).is_some() {
+                                if git_meta_lib::types::validate_key(&key_buf).is_err() {
+                                    return Ok(None);
                                 }
-                            };
-                            let is_canon = if is_tomb {
-                                rest.strip_prefix("__tombstones/")
-                                    .and_then(|r| r.strip_suffix("/__deleted"))
-                                    .is_some_and(|seg| {
+                            } else {
+                                parts.clear();
+                                parts.extend(p.split('/'));
+                                let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
+                                    return Ok(None);
+                                };
+                                if !valid_target(&ty, &value) {
+                                    return Ok(None);
+                                }
+                                let Some(is_tomb) =
+                                    classify_key_parts_into(key_parts, &mut key_buf)
+                                else {
+                                    return Ok(None);
+                                };
+                                let rest = match strip_canonical_target_prefix(&ty, &value, p) {
+                                    Some(r) => r,
+                                    None => {
+                                        let base_str = target_base_cache
+                                            .entry((ty.clone(), value.clone()))
+                                            .or_insert_with(|| {
+                                                let target = Key {
+                                                    target_type: ty.clone(),
+                                                    target_value: value.clone(),
+                                                    key: String::new(),
+                                                }
+                                                .to_target();
+                                                let mut s =
+                                                    git_meta_lib::tree_paths::tree_base_path(
+                                                        &target,
+                                                    );
+                                                s.push('/');
+                                                s
+                                            });
+                                        let Some(r) = p.strip_prefix(base_str.as_str()) else {
+                                            return Ok(None);
+                                        };
+                                        r
+                                    }
+                                };
+                                let is_canon = if is_tomb {
+                                    rest.strip_prefix("__tombstones/")
+                                        .and_then(|r| r.strip_suffix("/__deleted"))
+                                        .is_some_and(|seg| {
+                                            matches_key_segments(seg, &key_buf)
+                                                && git_meta_lib::types::validate_key(&key_buf)
+                                                    .is_ok()
+                                        })
+                                } else {
+                                    rest.strip_suffix("/__value").is_some_and(|seg| {
                                         matches_key_segments(seg, &key_buf)
                                             && git_meta_lib::types::validate_key(&key_buf).is_ok()
                                     })
-                            } else {
-                                rest.strip_suffix("/__value").is_some_and(|seg| {
-                                    matches_key_segments(seg, &key_buf)
-                                        && git_meta_lib::types::validate_key(&key_buf).is_ok()
-                                })
-                            };
-                            if !is_canon {
-                                let target = Key {
-                                    target_type: ty.clone(),
-                                    target_value: value.clone(),
-                                    key: String::new(),
-                                }
-                                .to_target();
-                                let canonical = if is_tomb {
-                                    git_meta_lib::tree_paths::tombstone_path(&target, &key_buf).ok()
-                                } else {
-                                    git_meta_lib::tree_paths::tree_path(&target, &key_buf).ok()
                                 };
-                                if canonical.as_deref() != Some(p) {
+                                if !is_canon {
+                                    let target = Key {
+                                        target_type: ty.clone(),
+                                        target_value: value.clone(),
+                                        key: String::new(),
+                                    }
+                                    .to_target();
+                                    let canonical = if is_tomb {
+                                        git_meta_lib::tree_paths::tombstone_path(&target, &key_buf)
+                                            .ok()
+                                    } else {
+                                        git_meta_lib::tree_paths::tree_path(&target, &key_buf).ok()
+                                    };
+                                    if canonical.as_deref() != Some(p) {
+                                        return Ok(None);
+                                    }
+                                }
+                                if value.contains('\0') {
                                     return Ok(None);
                                 }
                             }
-                            if value.contains('\0') {
-                                return Ok(None);
+                            if prev_sorted && !prev_entries.is_empty() && raw_path <= prev_path {
+                                prev_sorted = false;
                             }
+                            prev_path = raw_path;
+                            prev_entries.push((raw_path, oid_bytes));
                         }
-                        if prev_sorted && !prev_entries.is_empty() && raw_path <= prev_path {
-                            prev_sorted = false;
-                        }
-                        prev_path = raw_path;
-                        prev_entries.push((raw_path, oid_bytes));
                     }
-                }
-                if !prev_sorted {
-                    prev_entries.sort_unstable_by_key(|e| e.0);
-                }
+                    if !prev_sorted {
+                        prev_entries.sort_unstable_by_key(|e| e.0);
+                    }
 
-                let mut seen = vec![false; prev_entries.len()];
-                let mut path_buf = String::with_capacity(144);
-                let mut vpath_buf = String::with_capacity(144);
-                let mut raw_buf = Vec::with_capacity(1024);
-                let mut tombstoned_vpaths: HashSet<String> = HashSet::new();
-                let mut tomb_hash_memo: HashMap<(i64, String), Option<String>> = HashMap::new();
+                    let mut seen = vec![false; prev_entries.len()];
+                    let mut path_buf = String::with_capacity(144);
+                    let mut vpath_buf = String::with_capacity(144);
+                    let mut raw_buf = Vec::with_capacity(1024);
+                    let mut tombstoned_vpaths: HashSet<String> = HashSet::new();
+                    let mut tomb_hash_memo: HashMap<(i64, String), Option<String>> = HashMap::new();
 
-                {
-                    let mut tstmt = db
+                    let scan_rtx = ReadTxGuard::new(&db);
+                    {
+                        let mut tstmt = db
                         .prepare_cached(
                             "SELECT target_type, target_value, key, email, timestamp FROM tombstones",
                         )
                         .map_err(|e| sql_err(&db_path, e))?;
-                    let mut trows = tstmt.query([]).map_err(|e| sql_err(&db_path, e))?;
-                    while let Some(r) = trows.next().map_err(|e| sql_err(&db_path, e))? {
-                        let tt_s = r
-                            .get_ref(0)
-                            .and_then(|v| Ok(v.as_str()?))
-                            .map_err(|e| sql_err(&db_path, e))?;
-                        let Ok(tt) = TargetType::from_str(tt_s) else {
-                            continue;
-                        };
-                        let tv = r
-                            .get_ref(1)
-                            .and_then(|v| Ok(v.as_str()?))
-                            .map_err(|e| sql_err(&db_path, e))?;
-                        if tv.contains('\0') {
-                            return Ok(None);
-                        }
-                        let key = r
-                            .get_ref(2)
-                            .and_then(|v| Ok(v.as_str()?))
-                            .map_err(|e| sql_err(&db_path, e))?;
-                        let email = r
-                            .get_ref(3)
-                            .and_then(|v| Ok(v.as_str()?))
-                            .map_err(|e| sql_err(&db_path, e))?;
-                        let timestamp: i64 = r.get(4).map_err(|e| sql_err(&db_path, e))?;
-                        let (dpath, vpath) =
-                            if format_canonical_tree_path_fast(&tt, tv, key, true, &mut path_buf)
-                                && format_canonical_tree_path_fast(
-                                    &tt,
-                                    tv,
-                                    key,
-                                    false,
-                                    &mut vpath_buf,
-                                )
-                            {
+                        let mut trows = tstmt.query([]).map_err(|e| sql_err(&db_path, e))?;
+                        while let Some(r) = trows.next().map_err(|e| sql_err(&db_path, e))? {
+                            let tt_s = r
+                                .get_ref(0)
+                                .and_then(|v| Ok(v.as_str()?))
+                                .map_err(|e| sql_err(&db_path, e))?;
+                            let Ok(tt) = TargetType::from_str(tt_s) else {
+                                continue;
+                            };
+                            let tv = r
+                                .get_ref(1)
+                                .and_then(|v| Ok(v.as_str()?))
+                                .map_err(|e| sql_err(&db_path, e))?;
+                            if tv.contains('\0') {
+                                return Ok(None);
+                            }
+                            let key = r
+                                .get_ref(2)
+                                .and_then(|v| Ok(v.as_str()?))
+                                .map_err(|e| sql_err(&db_path, e))?;
+                            let email = r
+                                .get_ref(3)
+                                .and_then(|v| Ok(v.as_str()?))
+                                .map_err(|e| sql_err(&db_path, e))?;
+                            let timestamp: i64 = r.get(4).map_err(|e| sql_err(&db_path, e))?;
+                            let (dpath, vpath) = if format_canonical_tree_path_fast(
+                                &tt,
+                                tv,
+                                key,
+                                true,
+                                &mut path_buf,
+                            ) && format_canonical_tree_path_fast(
+                                &tt,
+                                tv,
+                                key,
+                                false,
+                                &mut vpath_buf,
+                            ) {
                                 (path_buf.as_str(), vpath_buf.as_str())
                             } else {
                                 let Some((vp, dp)) = target_paths(&tt, tv, key) else {
@@ -20729,209 +21042,213 @@ impl<'a> AttestStore<'a> {
                                 vpath_buf = vp;
                                 (path_buf.as_str(), vpath_buf.as_str())
                             };
-                        tombstoned_vpaths.insert(vpath.to_owned());
-                        let t = Tombstone {
-                            email: email.to_owned(),
-                            timestamp,
-                        };
-                        if let Ok(idx) =
-                            prev_entries.binary_search_by_key(&dpath.as_bytes(), |e| e.0)
-                        {
-                            seen[idx] = true;
-                            let oid_bytes = prev_entries[idx].1;
-                            let same = if is_sha1 {
-                                let cached = tomb_hash_memo
-                                    .entry((t.timestamp, t.email.clone()))
-                                    .or_insert_with(|| tombstone_blob_id(&t, prev_oid));
-                                cached.as_deref().map(str::as_bytes) == Some(oid_bytes)
-                            } else {
-                                tombstone_blob_id(&t, prev_oid)
-                                    .as_deref()
-                                    .map(str::as_bytes)
-                                    == Some(oid_bytes)
+                            tombstoned_vpaths.insert(vpath.to_owned());
+                            let t = Tombstone {
+                                email: email.to_owned(),
+                                timestamp,
                             };
-                            if !same {
+                            if let Ok(idx) =
+                                prev_entries.binary_search_by_key(&dpath.as_bytes(), |e| e.0)
+                            {
+                                seen[idx] = true;
+                                let oid_bytes = prev_entries[idx].1;
+                                let same = if is_sha1 {
+                                    let cached = tomb_hash_memo
+                                        .entry((t.timestamp, t.email.clone()))
+                                        .or_insert_with(|| tombstone_blob_id(&t, prev_oid));
+                                    cached.as_deref().map(str::as_bytes) == Some(oid_bytes)
+                                } else {
+                                    tombstone_blob_id(&t, prev_oid)
+                                        .as_deref()
+                                        .map(str::as_bytes)
+                                        == Some(oid_bytes)
+                                };
+                                if !same {
+                                    let Ok(bytes) = serde_json::to_vec(&t) else {
+                                        return Ok(None);
+                                    };
+                                    by_bytes.push((dpath.to_owned(), bytes));
+                                }
+                            } else {
                                 let Ok(bytes) = serde_json::to_vec(&t) else {
                                     return Ok(None);
                                 };
                                 by_bytes.push((dpath.to_owned(), bytes));
                             }
-                        } else {
-                            let Ok(bytes) = serde_json::to_vec(&t) else {
-                                return Ok(None);
-                            };
-                            by_bytes.push((dpath.to_owned(), bytes));
                         }
                     }
-                }
 
-                {
-                    let mut stmt = db
+                    {
+                        let mut stmt = db
                         .prepare_cached(
                             "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
                              FROM metadata",
                         )
                         .map_err(|e| sql_err(&db_path, e))?;
-                    let mut rows = stmt.query([]).map_err(|e| sql_err(&db_path, e))?;
-                    while let Some(r) = rows.next().map_err(|e| sql_err(&db_path, e))? {
-                        let tt_s = r
-                            .get_ref(0)
-                            .and_then(|v| Ok(v.as_str()?))
-                            .map_err(|e| sql_err(&db_path, e))?;
-                        let Ok(tt) = TargetType::from_str(tt_s) else {
-                            return Ok(None);
-                        };
-                        let tv = r
-                            .get_ref(1)
-                            .and_then(|v| Ok(v.as_str()?))
-                            .map_err(|e| sql_err(&db_path, e))?;
-                        let key = r
-                            .get_ref(2)
-                            .and_then(|v| Ok(v.as_str()?))
-                            .map_err(|e| sql_err(&db_path, e))?;
-                        let value = r
-                            .get_ref(3)
-                            .and_then(|v| Ok(v.as_str()?))
-                            .map_err(|e| sql_err(&db_path, e))?;
-                        let vt = r
-                            .get_ref(4)
-                            .and_then(|v| Ok(v.as_str()?))
-                            .map_err(|e| sql_err(&db_path, e))?;
-                        let git_ref: i64 = r.get(5).map_err(|e| sql_err(&db_path, e))?;
-                        let promised: i64 = r.get(6).map_err(|e| sql_err(&db_path, e))?;
-                        if tv.contains('\0')
-                            || vt != "string"
-                            || (promised == 0 && git_ref != 0 && !is_oid(value))
-                        {
-                            return Ok(None);
-                        }
-                        let vpath = if format_canonical_tree_path_fast(
-                            &tt,
-                            tv,
-                            key,
-                            false,
-                            &mut path_buf,
-                        ) {
-                            path_buf.as_str()
-                        } else {
-                            let Some((vp, _)) = target_paths(&tt, tv, key) else {
+                        let mut rows = stmt.query([]).map_err(|e| sql_err(&db_path, e))?;
+                        while let Some(r) = rows.next().map_err(|e| sql_err(&db_path, e))? {
+                            let tt_s = r
+                                .get_ref(0)
+                                .and_then(|v| Ok(v.as_str()?))
+                                .map_err(|e| sql_err(&db_path, e))?;
+                            let Ok(tt) = TargetType::from_str(tt_s) else {
                                 return Ok(None);
                             };
-                            path_buf = vp;
-                            path_buf.as_str()
-                        };
-                        if let Ok(idx) =
-                            prev_entries.binary_search_by_key(&vpath.as_bytes(), |e| e.0)
-                        {
-                            seen[idx] = true;
-                            if promised == 0 {
-                                let oid_bytes = prev_entries[idx].1;
-                                if git_ref != 0 {
-                                    if value.as_bytes() != oid_bytes {
-                                        by_oid.push((vpath.to_owned(), value.to_owned()));
-                                    }
-                                } else {
-                                    let raw = unescape_json_string_slice(value, &mut raw_buf);
-                                    let same = is_sha1
-                                        && std::str::from_utf8(oid_bytes).ok().is_some_and(
-                                            |oid_str| {
-                                                gix::objs::compute_hash(
-                                                    gix::hash::Kind::Sha1,
-                                                    gix::objs::Kind::Blob,
-                                                    raw,
-                                                )
-                                                .ok()
-                                                .is_some_and(|id| oid_hex_eq(id, oid_str))
-                                            },
-                                        );
-                                    if !same {
-                                        by_bytes.push((vpath.to_owned(), raw.to_vec()));
-                                    }
-                                }
-                            }
-                        } else {
-                            if promised != 0 {
+                            let tv = r
+                                .get_ref(1)
+                                .and_then(|v| Ok(v.as_str()?))
+                                .map_err(|e| sql_err(&db_path, e))?;
+                            let key = r
+                                .get_ref(2)
+                                .and_then(|v| Ok(v.as_str()?))
+                                .map_err(|e| sql_err(&db_path, e))?;
+                            let value = r
+                                .get_ref(3)
+                                .and_then(|v| Ok(v.as_str()?))
+                                .map_err(|e| sql_err(&db_path, e))?;
+                            let vt = r
+                                .get_ref(4)
+                                .and_then(|v| Ok(v.as_str()?))
+                                .map_err(|e| sql_err(&db_path, e))?;
+                            let git_ref: i64 = r.get(5).map_err(|e| sql_err(&db_path, e))?;
+                            let promised: i64 = r.get(6).map_err(|e| sql_err(&db_path, e))?;
+                            if tv.contains('\0')
+                                || vt != "string"
+                                || (promised == 0 && git_ref != 0 && !is_oid(value))
+                            {
                                 return Ok(None);
                             }
-                            if git_ref != 0 {
-                                by_oid.push((vpath.to_owned(), value.to_owned()));
+                            let vpath = if format_canonical_tree_path_fast(
+                                &tt,
+                                tv,
+                                key,
+                                false,
+                                &mut path_buf,
+                            ) {
+                                path_buf.as_str()
                             } else {
-                                unescape_json_string_into(value, &mut raw_buf);
-                                by_bytes.push((vpath.to_owned(), raw_buf.clone()));
+                                let Some((vp, _)) = target_paths(&tt, tv, key) else {
+                                    return Ok(None);
+                                };
+                                path_buf = vp;
+                                path_buf.as_str()
+                            };
+                            if let Ok(idx) =
+                                prev_entries.binary_search_by_key(&vpath.as_bytes(), |e| e.0)
+                            {
+                                seen[idx] = true;
+                                if promised == 0 {
+                                    let oid_bytes = prev_entries[idx].1;
+                                    if git_ref != 0 {
+                                        if value.as_bytes() != oid_bytes {
+                                            by_oid.push((vpath.to_owned(), value.to_owned()));
+                                        }
+                                    } else {
+                                        let raw = unescape_json_string_slice(value, &mut raw_buf);
+                                        let same = is_sha1
+                                            && std::str::from_utf8(oid_bytes).ok().is_some_and(
+                                                |oid_str| {
+                                                    gix::objs::compute_hash(
+                                                        gix::hash::Kind::Sha1,
+                                                        gix::objs::Kind::Blob,
+                                                        raw,
+                                                    )
+                                                    .ok()
+                                                    .is_some_and(|id| oid_hex_eq(id, oid_str))
+                                                },
+                                            );
+                                        if !same {
+                                            by_bytes.push((vpath.to_owned(), raw.to_vec()));
+                                        }
+                                    }
+                                }
+                            } else {
+                                if promised != 0 {
+                                    return Ok(None);
+                                }
+                                if git_ref != 0 {
+                                    by_oid.push((vpath.to_owned(), value.to_owned()));
+                                } else {
+                                    unescape_json_string_into(value, &mut raw_buf);
+                                    by_bytes.push((vpath.to_owned(), raw_buf.clone()));
+                                }
                             }
                         }
                     }
-                }
-                drop(db);
+                    drop(scan_rtx);
+                    drop(rtx);
+                    drop(db);
 
-                for (idx, was_seen) in seen.iter().enumerate() {
-                    if *was_seen {
-                        continue;
+                    for (idx, was_seen) in seen.iter().enumerate() {
+                        if *was_seen {
+                            continue;
+                        }
+                        let raw_path = prev_entries[idx].0;
+                        let Ok(p) = std::str::from_utf8(raw_path) else {
+                            return Ok(None);
+                        };
+                        if raw_path.ends_with(b"/__deleted") || tombstoned_vpaths.contains(p) {
+                            removed.push(p.to_owned());
+                        } else {
+                            // Genuine value drop without a deletion record: fail closed.
+                            return Ok(None);
+                        }
                     }
-                    let raw_path = prev_entries[idx].0;
-                    let Ok(p) = std::str::from_utf8(raw_path) else {
-                        return Ok(None);
-                    };
-                    if raw_path.ends_with(b"/__deleted") || tombstoned_vpaths.contains(p) {
-                        removed.push(p.to_owned());
-                    } else {
-                        // Genuine value drop without a deletion record: fail closed.
-                        return Ok(None);
+                    by_oid.sort_by(|a, b| a.0.cmp(&b.0));
+                    by_bytes.sort_by(|a, b| a.0.cmp(&b.0));
+                    removed.sort();
+                    if by_oid.is_empty() && by_bytes.is_empty() && removed.is_empty() {
+                        return Ok(Some((0, now, None, log_rowid)));
                     }
+                    None
                 }
-                by_oid.sort_by(|a, b| a.0.cmp(&b.0));
-                by_bytes.sort_by(|a, b| a.0.cmp(&b.0));
-                removed.sort();
-                if by_oid.is_empty() && by_bytes.is_empty() && removed.is_empty() {
-                    return Ok(Some((0, now, None, log_rowid)));
-                }
-                None
-            }
-        } else {
-            deleted = Self::ro_all_tombstones(&db, &db_path)?
-                .into_iter()
-                .map(|(k, t)| ((k.target_type, k.target_value, k.key), t))
-                .collect();
-            // No commit yet: scan the whole metadata table once.
-            let mut keys = BTreeSet::new();
-            let mut stmt = db
+            } else {
+                deleted = Self::ro_all_tombstones(&db, &db_path)?
+                    .into_iter()
+                    .map(|(k, t)| ((k.target_type, k.target_value, k.key), t))
+                    .collect();
+                // No commit yet: scan the whole metadata table once.
+                let mut keys = BTreeSet::new();
+                let mut stmt = db
                 .prepare(
                     "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
                      FROM metadata",
                 )
                 .map_err(|e| sql_err(&db_path, e))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, i64>(6)?,
-                    ))
-                })
-                .map_err(|e| sql_err(&db_path, e))?;
-            for row in rows {
-                let (tt, tv, key, value, vt, git_ref, promised) =
-                    row.map_err(|e| sql_err(&db_path, e))?;
-                let Ok(tt) = TargetType::from_str(&tt) else {
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                        ))
+                    })
+                    .map_err(|e| sql_err(&db_path, e))?;
+                for row in rows {
+                    let (tt, tv, key, value, vt, git_ref, promised) =
+                        row.map_err(|e| sql_err(&db_path, e))?;
+                    let Ok(tt) = TargetType::from_str(&tt) else {
+                        return Ok(None);
+                    };
+                    let k = (tt, tv, key);
+                    keys.insert(k.clone());
+                    rows_map.insert(k, (value, vt, git_ref, promised));
+                }
+                drop(stmt);
+                drop(rtx);
+                drop(db);
+                for k in deleted.keys() {
+                    keys.insert(k.clone());
+                }
+                if keys.is_empty() {
                     return Ok(None);
-                };
-                let k = (tt, tv, key);
-                keys.insert(k.clone());
-                rows_map.insert(k, (value, vt, git_ref, promised));
+                }
+                Some(keys)
             }
-            drop(stmt);
-            drop(db);
-            for k in deleted.keys() {
-                keys.insert(k.clone());
-            }
-            if keys.is_empty() {
-                return Ok(None);
-            }
-            Some(keys)
         };
         if let Some(keys) = incremental_keys {
             let mut maybe_dropped_vpaths: Vec<String> = Vec::new();
@@ -21598,11 +21915,13 @@ impl<'a> AttestStore<'a> {
     /// Warnings about project-target settings that affect attestations for
     /// everyone who exchanges metadata with this repository.
     fn settings_warnings(&self, session: &mut Option<Session>, report: &mut Report) {
-        if let Ok(Some((db_path, ro))) = self.db_ro()
-            && !Self::ro_has_prune_rules(&ro, &db_path).unwrap_or(true)
-            && !Self::ro_has_filter_rules(&ro, &db_path).unwrap_or(true)
-        {
-            return;
+        if let Ok(Some((db_path, ro))) = self.db_ro() {
+            let _rtx = ReadTxGuard::new(&ro);
+            if !Self::ro_has_prune_rules(&ro, &db_path).unwrap_or(true)
+                && !Self::ro_has_filter_rules(&ro, &db_path).unwrap_or(true)
+            {
+                return;
+            }
         }
         let Ok(s) = self.ensure_session(session) else {
             return;
@@ -21888,10 +22207,21 @@ impl<'a> AttestStore<'a> {
             } else {
                 let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.complete_local_tree");
                 let t = std::time::Instant::now();
-                let need_local_listing = self.db_ro().ok().flatten().is_some_and(|(p, ro)| {
-                    Self::ro_last_materialized(&ro, &p).ok().flatten().is_none()
-                });
-                match self.complete_tree_deferred_with_listing(name, local, need_local_listing) {
+                let (need_local_listing, complete_hint) = match self.db_ro().ok().flatten() {
+                    Some((p, ro)) => {
+                        let _rtx = ReadTxGuard::new(&ro);
+                        let need = Self::ro_last_materialized(&ro, &p).ok().flatten().is_none();
+                        let complete = Self::complete_commits_on(&ro);
+                        (need, Some(complete))
+                    }
+                    None => (false, None),
+                };
+                match self.complete_tree_deferred_with_listing_known(
+                    name,
+                    local,
+                    need_local_listing,
+                    complete_hint,
+                ) {
                     Ok((true, listing)) => {
                         deferred_local_complete = Some(local.to_owned());
                         if let Some((tree, bytes)) = listing {
@@ -22042,17 +22372,62 @@ impl<'a> AttestStore<'a> {
         // it. On a brand-new clone (`!has_store_file()`), skip eager session
         // creation so `materialize_lazy` / `cover_local_ref` creates the WAL v6
         // schema and writes all rows in ONE bulk transaction + checkpoint.
-        let db_ready_before_session = self
-            .db_ro()?
-            .is_some_and(|(_, ro)| Self::db_schema_ready(&ro));
+        // Coalesce schema check, unserializable-row scan, emptiness check, and
+        // (when the remote tip is unchanged) cover/tombstone/pre-serialize
+        // checks into ONE `BEGIN DEFERRED` read transaction.
+        let raw_tip = if found { fetched_tip } else { None };
+        let unchanged = raw_tip.is_some() && (raw_tip == previous || raw_tip == local_initial);
+        let mut pre_covered_match: Option<bool> = None;
+        let mut pre_tombstone_ro: Option<(usize, Option<i64>)> = None;
+        let mut pre_serialize_snap: Option<PreSerializeSnapshot> = None;
+        let (db_ready_before_session, purge_rows, db_empty_before) =
+            if let Some((db_path, ro)) = self.db_ro()? {
+                let now_pre = now_ms().saturating_sub(1);
+                let _rtx = ReadTxGuard::new(&ro);
+                let ready = Self::db_schema_ready(&ro);
+                let purge_rows = if ready {
+                    let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.purge_pre");
+                    Self::purge_unserializable_rows_ro_on(&ro, &db_path)?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let empty = Self::store_is_empty_on(&ro, &db_path)?;
+                let store_empty_ro = local_initial.is_none() && empty;
+                if ready && purge_rows.0.is_empty() && purge_rows.1.is_empty() && unchanged {
+                    let covered_ok = match local_initial.as_deref() {
+                        Some(local) => {
+                            Self::covered_commit_ro_on(&ro).map(|c| c.as_deref() == Some(local))
+                        }
+                        None => Some(true),
+                    };
+                    pre_covered_match = covered_ok;
+                    if for_push {
+                        pre_tombstone_ro = Some(if store_empty_ro {
+                            (0usize, None)
+                        } else {
+                            Self::tombstone_count_and_min_ts_on(&ro, &db_path)?
+                        });
+                    }
+                    if !store_empty_ro && covered_ok == Some(true) {
+                        pre_serialize_snap = Some(Self::load_pre_serialize_snapshot_on(
+                            &ro,
+                            &db_path,
+                            local_initial.is_some(),
+                            now_pre,
+                        )?);
+                    }
+                }
+                (ready, purge_rows, empty)
+            } else {
+                (false, (Vec::new(), Vec::new()), true)
+            };
         if !db_ready_before_session && self.has_store_file() {
             Self::clear_ro_scope();
             let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.session_open");
             let _ = self.session()?;
         }
-        let purged = if db_ready_before_session {
-            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.purge_pre");
-            self.purge_unserializable_rows()?
+        let purged = if !purge_rows.0.is_empty() || !purge_rows.1.is_empty() {
+            self.delete_unserializable_rows(&purge_rows.0, &purge_rows.1)?
         } else {
             0
         };
@@ -22066,14 +22441,11 @@ impl<'a> AttestStore<'a> {
         let mut tip_snap: Option<TipKeys> = None;
         let mut deferred_listing: Option<(String, String, Vec<u8>)> = None;
         let mut deferred_listing_fresh = false;
-        let raw_tip = if found { fetched_tip } else { None };
-        let db_empty_before = self.store_is_empty()?;
         let store_empty = local_initial.is_none() && db_empty_before;
         // Also when the tip is the local metadata commit (this clone, or the
         // job whose cache it restored, pushed it): nothing to merge, so
         // nothing to list (2.7.24: the marker named the tip before that
         // push, and every CI plan listed the tip, 0.85 s).
-        let unchanged = raw_tip.is_some() && (raw_tip == previous || raw_tip == local_initial);
         if unchanged && let Some((c, _, _)) = preloaded_listing.take() {
             self.mark_complete(&c);
         }
@@ -22267,11 +22639,48 @@ impl<'a> AttestStore<'a> {
         // `push_impl` call `truncate_wal_if_nonempty()` before returning.
         let checkpoint_cover =
             (!found || unchanged || raw_tip.is_none()) && (store_empty || cold_ff.is_some());
-        let mut restored = if local_initial.is_none() || cold_ff.is_some() {
-            0
-        } else {
-            self.cover_local_ref(&mut session, name, &local_ref, checkpoint_cover)?
-        };
+        // On diverged rounds (where the post-fetch read transaction didn't
+        // pre-load cover/tombstone/serialize state), coalesce all three RO
+        // checks into ONE `ReadTxGuard` before any cover write or serialization.
+        if pre_covered_match.is_none()
+            && cold_ff.is_none()
+            && let Some((db_path, ro)) = self.db_ro()?
+        {
+            let now_pre = now_ms().saturating_sub(1);
+            let _rtx = ReadTxGuard::new(&ro);
+            let covered_ok = match local_initial.as_deref() {
+                Some(local) => Self::covered_commit_ro_on(&ro).map(|c| c.as_deref() == Some(local)),
+                None => Some(true),
+            };
+            pre_covered_match = covered_ok;
+            if for_push && pre_tombstone_ro.is_none() {
+                pre_tombstone_ro = Some(if store_empty {
+                    (0usize, None)
+                } else {
+                    Self::tombstone_count_and_min_ts_on(&ro, &db_path)?
+                });
+            }
+            if !store_empty && covered_ok == Some(true) && pre_serialize_snap.is_none() {
+                pre_serialize_snap = Some(Self::load_pre_serialize_snapshot_on(
+                    &ro,
+                    &db_path,
+                    local_initial.is_some(),
+                    now_pre,
+                )?);
+            }
+        }
+        let mut restored =
+            if local_initial.is_none() || cold_ff.is_some() || pre_covered_match == Some(true) {
+                0
+            } else {
+                let n = self.cover_local_ref(&mut session, name, &local_ref, checkpoint_cover)?;
+                if n > 0 {
+                    pre_tombstone_ro = None;
+                    pre_serialize_snap = None;
+                }
+                pre_covered_match = Some(true);
+                n
+            };
         step("cover the local ref", t);
         if restored > 0 {
             report.note(format!(
@@ -22288,6 +22697,8 @@ impl<'a> AttestStore<'a> {
         let (tombstone_count_ro, tombstone_min_ts_ro) = if for_push {
             if store_empty {
                 (0usize, None)
+            } else if let Some(cached) = pre_tombstone_ro {
+                cached
             } else {
                 self.tombstone_count_and_min_ts_ro()?
             }
@@ -22329,6 +22740,7 @@ impl<'a> AttestStore<'a> {
         let mut local_parent_is_tip = false;
         let mut pending_post_meta: Option<PendingPostSerializeMeta> = None;
         let mut deferred_local_covered: Option<String> = None;
+        let mut pre_serialize_settings_clean = false;
         let will_merge_hint = found
             && !side
             && !unchanged
@@ -22347,7 +22759,9 @@ impl<'a> AttestStore<'a> {
                 push_parent_override,
                 !found || unchanged,
                 will_merge_hint,
+                pre_serialize_snap,
             )?;
+            pre_serialize_settings_clean = outcome.settings_clean;
             pending_post_meta = outcome.pending_post_meta;
             if outcome.moved {
                 if let (Some(p), Some(now)) =
@@ -22358,7 +22772,13 @@ impl<'a> AttestStore<'a> {
                             p.used_fast
                                 && (p.local_complete_hint.as_deref() == Some(prev_oid)
                                     || self.known_complete(prev_oid)),
-                            self.covered_commit().as_deref() == Some(prev_oid),
+                            if pre_covered_match == Some(true)
+                                && local_initial.as_deref() == Some(prev_oid)
+                            {
+                                true
+                            } else {
+                                self.covered_commit().as_deref() == Some(prev_oid)
+                            },
                         ),
                         None => (
                             false,
@@ -22430,7 +22850,7 @@ impl<'a> AttestStore<'a> {
             self.flush_post_serialize_meta(p, !found || unchanged);
         }
         let mut cold_lazy_done = false;
-        let mut lazy_settings_clean = false;
+        let mut lazy_settings_clean = pre_serialize_settings_clean && (!found || materialized);
         let mut lazy_to_commit: Option<String> = None;
         let mut lazy_tombstone_count: Option<usize> = None;
         let mut lazy_tombstone_min_ts: Option<i64> = None;
@@ -22463,6 +22883,7 @@ impl<'a> AttestStore<'a> {
                 } else if let Some((_, del_m, del_o)) = &cold_ff {
                     (del_m.clone(), del_o.clone())
                 } else if let Some((db_path, ro)) = self.db_ro()? {
+                    let _rtx = ReadTxGuard::new(&ro);
                     (
                         manifest_roots_on(&db_path, &ro)?,
                         object_rows_on(&db_path, &ro)?
@@ -22586,6 +23007,7 @@ impl<'a> AttestStore<'a> {
                     serialized_at_local = Some((c.clone(), r));
                 }
                 if let Some((db_path, ro)) = self.db_ro()? {
+                    let _rtx = ReadTxGuard::new(&ro);
                     manifests_before = manifest_roots_on(&db_path, &ro)?;
                     objects_before = object_rows_on(&db_path, &ro)?
                         .into_iter()
@@ -24823,6 +25245,7 @@ impl<'a> AttestStore<'a> {
         // here on is newer than the merge and stays to be serialized.
         let now = now_ms();
         let (since, held, inline_max) = if let Some((db_path, ro)) = self.db_ro()? {
+            let rtx = ReadTxGuard::new(&ro);
             let db_since = Self::ro_last_materialized(&ro, &db_path)?;
             let since = match (db_since, serialized_since_hint) {
                 (Some(a), Some(b)) => Some(a.max(b.max(0))),
@@ -24834,7 +25257,10 @@ impl<'a> AttestStore<'a> {
             } else {
                 Self::ro_all_tombstones(&ro, &db_path)?
             };
-            let inline_max = if Self::ro_has_object_max_size_override(&ro, &db_path)? {
+            let has_override = Self::ro_has_object_max_size_override(&ro, &db_path)?;
+            drop(rtx);
+            drop(ro);
+            let inline_max = if has_override {
                 let s = self.ensure_session(session)?;
                 guarded("reading the store", || s.store().object_max_size())?
             } else {
