@@ -65,13 +65,14 @@ use crate::rails_probe::{
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy,
-    probe_script_meta_is_in_flight, rails_xdg_cache_dirs, rails_xdg_cache_roots_for_git_repo,
+    probe_script_meta_is_in_flight, rails_readonly_plan_snapshot_mode, rails_xdg_cache_dirs,
+    rails_xdg_cache_roots_for_git_repo, read_checked_cache_with_path_and_stat,
     read_probe_script_meta_cached, read_probe_script_meta_cached_with_roots_for_ruby,
     read_regular_file_with_stat, read_regular_file_with_stat_or_missing,
     read_shared_optional_file_cached, resolve_ruby_native_executable,
-    ruby_native_executable_is_in_flight, stat_fingerprints_batch_inflight,
-    try_deposit_coalesced_probe_script_for_ruby, verify_paths_exist_batched,
-    verify_relocatable_tracked_files_parallel,
+    resolve_ruby_native_executable_with_roots, ruby_native_executable_is_in_flight,
+    stat_fingerprints_batch_inflight, try_deposit_coalesced_probe_script_for_ruby,
+    verify_paths_exist_batched, verify_relocatable_tracked_files_parallel,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -1095,7 +1096,7 @@ fn resolve_explicit_collector_dir(
     };
 
     if let Some(cached_canon) = cached_ready {
-        if collector_ok(&cached_canon) {
+        if rails_readonly_plan_snapshot_mode() || collector_ok(&cached_canon) {
             return Ok(cached_canon);
         }
         // Underlying directory changed or removed: fail closed and re-resolve.
@@ -1510,6 +1511,9 @@ impl RailsAdapter {
         };
 
         if let Some((cached_st, names)) = cached_ready {
+            if rails_readonly_plan_snapshot_mode() {
+                return Some(names);
+            }
             let dir_stat = stat_fingerprint(self.project_dir.as_std_path())?;
             if !is_stat_racy(&dir_stat, now) && cached_st == dir_stat {
                 return Some(names);
@@ -2210,9 +2214,11 @@ impl RailsAdapter {
                 || any_base_ruby_flight_in_flight()))
         .then(|| self.read_project_light_files(&gemfile))
         .flatten();
-        let preloaded_ruby = (!cache_disabled)
-            .then(|| resolve_ruby_native_executable(&self.ruby, env))
-            .flatten();
+        let (preloaded_ruby, pending_ruby_exec_cache) = if !cache_disabled {
+            resolve_ruby_native_executable_with_roots(&self.ruby, env, cache_roots.as_deref())
+        } else {
+            (None, None)
+        };
         let (loaded, preloaded_probe, pending_probe_script_cache) = self
             .light_probe_file_with_cached_meta(cache_roots.as_deref(), preloaded_ruby.as_ref())?;
 
@@ -2256,9 +2262,14 @@ impl RailsAdapter {
                     )
                 })
         {
-            if let Some(probe_cache) = pending_probe_script_cache {
+            if pending_probe_script_cache.is_some() || pending_ruby_exec_cache.is_some() {
                 self.spawn_cache_write(move || {
-                    probe_cache.write();
+                    if let Some(ruby_exec_cache) = pending_ruby_exec_cache {
+                        ruby_exec_cache.write();
+                    }
+                    if let Some(probe_cache) = pending_probe_script_cache {
+                        probe_cache.write();
+                    }
                 });
             }
             return Ok(p);
@@ -2370,7 +2381,8 @@ impl RailsAdapter {
                 (probe_rem, pending_sqlite_cache, None)
             };
 
-        if pending_probe_script_cache.is_some()
+        if pending_ruby_exec_cache.is_some()
+            || pending_probe_script_cache.is_some()
             || pending_base_cache.is_some()
             || pending_sqlite_cache.is_some()
             || light_write_task.is_some()
@@ -2406,6 +2418,9 @@ impl RailsAdapter {
                         &raw_line,
                         &deps,
                     );
+                }
+                if let Some(ruby_exec_cache) = pending_ruby_exec_cache {
+                    ruby_exec_cache.write();
                 }
                 if let Some(probe_cache) = pending_probe_script_cache {
                     probe_cache.write();
@@ -4902,7 +4917,8 @@ fn read_rails_light_cache(
     gemfile: &Utf8Path,
     rails_app: bool,
 ) -> Option<Probe> {
-    let entry: RailsLightCacheEntry = read_checked_cache(dirs, key)?;
+    let (entry, _, _): (RailsLightCacheEntry, _, _) =
+        read_checked_cache_with_path_and_stat(dirs, key)?;
     let same_clone = entry.origin_project_dir == project_dir.as_str();
     if !same_clone && !entry.from_direct_probe {
         return None;
@@ -5955,6 +5971,19 @@ fn find_git_repo_from_canonical_shared(canonical_start: &Utf8Path) -> Option<Git
         std::sync::Condvar,
     )>;
     static INFLIGHT: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, FlightSlot>>> = OnceLock::new();
+    static SNAPSHOT: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, Option<GitRepo>>>> =
+        OnceLock::new();
+
+    if rails_readonly_plan_snapshot_mode()
+        && let Some(hit) = SNAPSHOT
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(canonical_start)
+            .cloned()
+    {
+        return hit;
+    }
 
     struct Cleanup {
         key: Utf8PathBuf,
@@ -6002,10 +6031,20 @@ fn find_git_repo_from_canonical_shared(canonical_start: &Utf8Path) -> Option<Git
     }
 
     let cleanup = Cleanup {
-        key,
+        key: key.clone(),
         slot: Arc::clone(&slot),
     };
     let computed = find_git_repo_from_canonical(canonical_start);
+    if rails_readonly_plan_snapshot_mode() {
+        let mut snap = SNAPSHOT
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if snap.len() >= 128 && !snap.contains_key(&key) {
+            snap.clear();
+        }
+        snap.insert(key, computed.clone());
+    }
     {
         let (lock, cv) = &*slot;
         let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -6024,6 +6063,19 @@ fn find_git_repo_with_raw_root_shared(start: &Utf8Path) -> (Option<GitRepo>, Opt
     type GitRootResult = (Option<GitRepo>, Option<Utf8PathBuf>);
     type FlightSlot = Arc<(std::sync::Mutex<Option<GitRootResult>>, std::sync::Condvar)>;
     static INFLIGHT: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, FlightSlot>>> = OnceLock::new();
+    static SNAPSHOT: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, GitRootResult>>> =
+        OnceLock::new();
+
+    if rails_readonly_plan_snapshot_mode()
+        && let Some(hit) = SNAPSHOT
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(start)
+            .cloned()
+    {
+        return hit;
+    }
 
     struct Cleanup {
         key: Utf8PathBuf,
@@ -6071,10 +6123,20 @@ fn find_git_repo_with_raw_root_shared(start: &Utf8Path) -> (Option<GitRepo>, Opt
     }
 
     let cleanup = Cleanup {
-        key,
+        key: key.clone(),
         slot: Arc::clone(&slot),
     };
     let computed = find_git_repo_with_raw_root(start);
+    if rails_readonly_plan_snapshot_mode() {
+        let mut snap = SNAPSHOT
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if snap.len() >= 128 && !snap.contains_key(&key) {
+            snap.clear();
+        }
+        snap.insert(key, computed.clone());
+    }
     {
         let (lock, cv) = &*slot;
         let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
