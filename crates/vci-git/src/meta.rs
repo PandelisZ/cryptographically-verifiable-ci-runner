@@ -1109,6 +1109,30 @@ struct DedupStamp<'s> {
 /// 2.8: the batch's writes are one transaction on `db`, opened by the
 /// first write and committed when the batch finishes (storing 1,200 units
 /// was 4,800 commits on two connections, 0.7 s, before).
+/// RAII wrapper around an advisory `flock`-locked `std::fs::File` that
+/// explicitly calls `File::unlock()` before closing the descriptor.
+///
+/// On Unix, a sibling thread spawning a subprocess (`fork`..`execve`) briefly
+/// duplicates open descriptors in the child process; relying on `close()` alone
+/// to drop an `flock` leaves the open file description locked until the child's
+/// `O_CLOEXEC` runs at `execve`, causing transient `WouldBlock` contention when
+/// the same process immediately re-acquires the lock (e.g. `fetch` followed by
+/// `hydrate_attestations` or parallel tests). Calling `unlock()` on `Drop`
+/// releases the kernel `flock` immediately across all duplicated descriptors.
+struct FileLock(std::fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+struct PreloadedLazyRo {
+    db_since: Option<i64>,
+    held: BTreeMap<Key, Tombstone>,
+    has_override: bool,
+}
+
 struct BatchConns {
     root: Utf8PathBuf,
     email: String,
@@ -1129,7 +1153,7 @@ struct BatchConns {
     /// `SESSION_LOCK` held across fresh-store schema creation and its initial
     /// durable checkpoint so concurrent openers never observe an uninitialized
     /// database.
-    session_lock: Option<std::fs::File>,
+    session_lock: Option<FileLock>,
     /// Sibling staged copy for bulk-remove batches on an idle warm DB:
     /// mutations run directly in `journal_mode = OFF; locking_mode = EXCLUSIVE`
     /// without WAL double-write, then publish atomically via
@@ -2986,7 +3010,7 @@ pub struct BatchGuard {
 
 /// Local metadata ref update deferred until the enclosing write batch commits.
 pub struct PendingLocalRef {
-    _lock: std::fs::File,
+    _lock: FileLock,
     local_ref: String,
     old: String,
     new: String,
@@ -9238,7 +9262,7 @@ impl<'a> AttestStore<'a> {
         Ok(true)
     }
 
-    fn lock_file(&self, path: Utf8PathBuf) -> Result<std::fs::File, GitError> {
+    fn lock_file(&self, path: Utf8PathBuf) -> Result<FileLock, GitError> {
         use std::io::Write as _;
         let mut lock = std::fs::OpenOptions::new()
             .create(true)
@@ -9312,7 +9336,7 @@ impl<'a> AttestStore<'a> {
         } else {
             crate::gix_read::refresh_repo_scope_refs(self.repo.root());
         }
-        Ok(lock)
+        Ok(FileLock(lock))
     }
 
     /// Open (creating if needed) the git-meta session.
@@ -9391,7 +9415,7 @@ impl<'a> AttestStore<'a> {
     /// Serializes fetches and pushes of one repository (all its worktrees:
     /// the metadata refs are shared), so two of them never race on
     /// `refs/<ns>/local/main` or the tracking ref.
-    fn exchange_lock(&self) -> Result<std::fs::File, GitError> {
+    fn exchange_lock(&self) -> Result<FileLock, GitError> {
         // The store directory is the common one; asked first, so that a
         // worktree's old store is taken over before this lock is held.
         self.lock_file(self.store_dir()?.join(EXCHANGE_LOCK))
@@ -12800,7 +12824,7 @@ impl<'a> AttestStore<'a> {
         rusqlite::Connection,
         tempfile::NamedTempFile,
         LiveDbStamp,
-        std::fs::File,
+        FileLock,
     )> {
         self.try_open_staged_warm_copy(
             STAGED_WARM_BATCH_MAX_DB_BYTES,
@@ -12822,7 +12846,7 @@ impl<'a> AttestStore<'a> {
         rusqlite::Connection,
         tempfile::NamedTempFile,
         LiveDbStamp,
-        std::fs::File,
+        FileLock,
     )> {
         let path = self.db_path().ok()?;
         if ro_scope_known_missing(&path) {
@@ -14138,7 +14162,7 @@ impl<'a> AttestStore<'a> {
         rusqlite::Connection,
         tempfile::NamedTempFile,
         LiveDbStamp,
-        std::fs::File,
+        FileLock,
     )> {
         None
     }
@@ -14153,13 +14177,13 @@ impl<'a> AttestStore<'a> {
         rusqlite::Connection,
         tempfile::NamedTempFile,
         LiveDbStamp,
-        std::fs::File,
+        FileLock,
     )> {
         None
     }
 
     /// Non-blocking acquire of `SESSION_LOCK` for staged warm-batch eligibility.
-    fn try_session_lock(&self) -> Option<std::fs::File> {
+    fn try_session_lock(&self) -> Option<FileLock> {
         let dir = self.store_dir().ok()?;
         let p = dir.join(SESSION_LOCK);
         let file = std::fs::OpenOptions::new()
@@ -14170,7 +14194,7 @@ impl<'a> AttestStore<'a> {
             .open(&p)
             .ok()?;
         file.try_lock().ok()?;
-        Some(file)
+        Some(FileLock(file))
     }
 
     /// Re-verify `dest` has not been modified or opened concurrently since
@@ -14366,15 +14390,7 @@ impl<'a> AttestStore<'a> {
     /// Open `git-meta.sqlite` for a bulk write transaction (`BatchGuard`).
     fn open_db_rw_for_bulk(
         &self,
-    ) -> Result<
-        (
-            Utf8PathBuf,
-            rusqlite::Connection,
-            bool,
-            Option<std::fs::File>,
-        ),
-        GitError,
-    > {
+    ) -> Result<(Utf8PathBuf, rusqlite::Connection, bool, Option<FileLock>), GitError> {
         let (path, db, needs_schema_init, _staged, lock) =
             self.open_db_rw_for_bulk_with_staging(false, 0)?;
         Ok((path, db, needs_schema_init, lock))
@@ -14401,7 +14417,7 @@ impl<'a> AttestStore<'a> {
             rusqlite::Connection,
             bool,
             Option<tempfile::NamedTempFile>,
-            Option<std::fs::File>,
+            Option<FileLock>,
         ),
         GitError,
     > {
@@ -22393,7 +22409,12 @@ impl<'a> AttestStore<'a> {
                 };
                 let empty = Self::store_is_empty_on(&ro, &db_path)?;
                 let store_empty_ro = local_initial.is_none() && empty;
-                if ready && purge_rows.0.is_empty() && purge_rows.1.is_empty() && unchanged {
+                if ready
+                    && purge_rows.0.is_empty()
+                    && purge_rows.1.is_empty()
+                    && !side
+                    && (unchanged || !empty)
+                {
                     let covered_ok = match local_initial.as_deref() {
                         Some(local) => {
                             Self::covered_commit_ro_on(&ro).map(|c| c.as_deref() == Some(local))
@@ -22877,6 +22898,7 @@ impl<'a> AttestStore<'a> {
                 .transpose()?;
             step("list the store's attestation keys", t);
             let t = std::time::Instant::now();
+            let mut preloaded_lazy_ro: Option<PreloadedLazyRo> = None;
             let (mut manifests_before, mut objects_before): (BTreeSet<String>, BTreeSet<String>) =
                 if side || store_empty {
                     (BTreeSet::new(), BTreeSet::new())
@@ -22884,13 +22906,22 @@ impl<'a> AttestStore<'a> {
                     (del_m.clone(), del_o.clone())
                 } else if let Some((db_path, ro)) = self.db_ro()? {
                     let _rtx = ReadTxGuard::new(&ro);
-                    (
-                        manifest_roots_on(&db_path, &ro)?,
-                        object_rows_on(&db_path, &ro)?
-                            .into_iter()
-                            .map(|r| object_key(r.kind, &r.id))
-                            .collect(),
-                    )
+                    let manifests = manifest_roots_on(&db_path, &ro)?;
+                    let objects = object_rows_on(&db_path, &ro)?
+                        .into_iter()
+                        .map(|r| object_key(r.kind, &r.id))
+                        .collect();
+                    if !full && tip_now.is_some() && tip_snap.is_some() {
+                        let db_since = Self::ro_last_materialized(&ro, &db_path)?;
+                        let held = Self::ro_all_tombstones(&ro, &db_path)?;
+                        let has_override = Self::ro_has_object_max_size_override(&ro, &db_path)?;
+                        preloaded_lazy_ro = Some(PreloadedLazyRo {
+                            db_since,
+                            held,
+                            has_override,
+                        });
+                    }
+                    (manifests, objects)
                 } else {
                     (BTreeSet::new(), BTreeSet::new())
                 };
@@ -22952,6 +22983,7 @@ impl<'a> AttestStore<'a> {
                         &last_fetched,
                         for_push && !side,
                         serialized_at_local.as_ref().map(|(c, r)| (c.as_str(), *r)),
+                        preloaded_lazy_ro.take(),
                         report,
                     ) {
                         Ok(m) => m,
@@ -23044,6 +23076,7 @@ impl<'a> AttestStore<'a> {
                             &last_fetched,
                             for_push && !side,
                             serialized_at_local.as_ref().map(|(c, r)| (c.as_str(), *r)),
+                            None,
                             report,
                         )
                         .unwrap_or(None);
@@ -23139,11 +23172,14 @@ impl<'a> AttestStore<'a> {
             // every live manifest/object blob in `tip` was just written as a
             // value (never tombstoned) and nothing existed beforehand to drop
             // (or for `cold_ff`, no manifest/object key was deleted between
-            // `local_initial` and `tip`).
-            let skip_restore = lazy.as_ref().is_some_and(|m| !m.merged)
+            // `local_initial` and `tip`). Likewise, when `materialize_lazy`
+            // verified zero tombstones remain in SQLite, neither restore scan
+            // can find any candidate tombstones.
+            let skip_restore = (lazy.as_ref().is_some_and(|m| !m.merged)
                 && (local_before.is_none() || cold_ff_active)
                 && manifests_before.is_empty()
-                && objects_before.is_empty();
+                && objects_before.is_empty())
+                || lazy.as_ref().and_then(|m| m.tombstone_count) == Some(0);
             let mut restored_refs = 0usize;
             if !side && !skip_restore {
                 let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.restore_referenced");
@@ -25238,13 +25274,32 @@ impl<'a> AttestStore<'a> {
         last_fetched: &[String],
         linear_parent_tip: bool,
         serialized_at_local: Option<(&str, i64)>,
+        preloaded_ro: Option<PreloadedLazyRo>,
         report: &mut Report,
     ) -> Result<Option<Materialized>, GitError> {
         let cold_from_empty = store_empty_hint || cold_ancestor_ff.is_some();
         // Taken before anything is read: a row another writer stores from
         // here on is newer than the merge and stays to be serialized.
         let now = now_ms();
-        let (since, held, inline_max) = if let Some((db_path, ro)) = self.db_ro()? {
+        let (since, held, inline_max) = if let Some(pre) = preloaded_ro {
+            let since = match (pre.db_since, serialized_since_hint) {
+                (Some(a), Some(b)) => Some(a.max(b.max(0))),
+                (None, Some(b)) => Some(b.max(0)),
+                (s, None) => s,
+            };
+            let held = if cold_from_empty {
+                BTreeMap::new()
+            } else {
+                pre.held
+            };
+            let inline_max = if pre.has_override {
+                let s = self.ensure_session(session)?;
+                guarded("reading the store", || s.store().object_max_size())?
+            } else {
+                git_meta_lib::types::GIT_REF_THRESHOLD
+            };
+            (since, held, inline_max)
+        } else if let Some((db_path, ro)) = self.db_ro()? {
             let rtx = ReadTxGuard::new(&ro);
             let db_since = Self::ro_last_materialized(&ro, &db_path)?;
             let since = match (db_since, serialized_since_hint) {
@@ -31277,6 +31332,7 @@ mod tests {
                 &[],
                 true,
                 Some((ser_commit.as_str(), r_ser)),
+                None,
                 &mut report,
             )
             .unwrap()

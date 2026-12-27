@@ -2057,3 +2057,126 @@ fn r1_folds_already_local_fallback_envelopes_so_r2_is_ro_noop_and_external_write
     );
     assert!(sf.list(Some(A)).unwrap().iter().all(|e| e.error.is_none()));
 }
+
+/// Regression test for the `exchange_lock` `waited_for_lock` -> `refresh_repo_scope`
+/// -> `open_isolated` stale-ODB bug covering both `hydrate_attestations`
+/// (`store_lazy.rs:779`) and `hydrate_units_with_objects`.
+#[test]
+fn hydrate_attestations_and_units_survive_waited_exchange_lock_refresh() {
+    let w = lazy_world(1);
+    publish(&w);
+
+    // Case 1: `hydrate_attestations` (`store_lazy.rs:779` path) after waiting on
+    // `vci-exchange.lock` so `lock_file` calls `refresh_repo_scope`.
+    let c1 = fresh_clone(&w, "waited-att");
+    let r1 = repo(&c1);
+    let s1 = AttestStore::new(&r1);
+    assert!(s1.fetch(Some("origin")).unwrap().found);
+    let lock_path = c1.join(".git/vci-exchange.lock");
+    let holder = {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        f.try_lock().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = f.unlock();
+        })
+    };
+    let h1 = s1.hydrate_attestations().unwrap();
+    holder.join().unwrap();
+    assert!(h1.fetched > 0, "expected blobs fetched: {h1:?}");
+    assert!(h1.resolved > 0, "expected rows resolved: {h1:?}");
+    assert_eq!(h1.unresolved, 0, "expected 0 unresolved after wait: {h1:?}");
+    assert!(
+        s1.list(None).unwrap().iter().all(|e| e.error.is_none()),
+        "all hydrated attestations must read cleanly after waited lock"
+    );
+
+    // Case 2: `hydrate_units_with_objects` after waiting on `vci-exchange.lock`.
+    let c2 = fresh_clone(&w, "waited-units");
+    let r2 = repo(&c2);
+    let s2 = AttestStore::new(&r2);
+    assert!(s2.fetch(Some("origin")).unwrap().found);
+    let lock_path2 = c2.join(".git/vci-exchange.lock");
+    let holder2 = {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path2)
+            .unwrap();
+        f.try_lock().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = f.unlock();
+        })
+    };
+    let h2 = s2
+        .hydrate_units_with_objects([A, B], |c| (0..c.len()).collect(), &BTreeSet::new())
+        .unwrap();
+    holder2.join().unwrap();
+    assert!(h2.fetched > 0, "expected blobs fetched: {h2:?}");
+    assert!(h2.resolved > 0, "expected rows resolved: {h2:?}");
+    assert_eq!(h2.unresolved, 0, "expected 0 unresolved after wait: {h2:?}");
+    for unit in [A, B] {
+        let entries = s2.list(Some(unit)).unwrap();
+        assert!(!entries.is_empty(), "expected entries for {unit}");
+        assert!(
+            entries.iter().all(|e| e.error.is_none()),
+            "all unit {unit} attestations must read cleanly after waited lock: {entries:?}"
+        );
+    }
+}
+
+/// Regression test for `FileLock::drop` explicit `unlock()`: concurrent child
+/// process spawning (`fork`..`execve`) on sibling threads must not pin
+/// `vci-exchange.lock` across `fetch` -> `hydrate_attestations` -> `push`.
+#[test]
+fn file_lock_releases_immediately_under_concurrent_child_process_spawn() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let w = lazy_world(1);
+    publish(&w);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut spawners = Vec::new();
+    for _ in 0..4 {
+        let stop = Arc::clone(&stop);
+        spawners.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::process::Command::new("git")
+                    .arg("--version")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }));
+    }
+
+    for i in 0..6 {
+        let c = fresh_clone(&w, &format!("spawn-race-{i}"));
+        let r = repo(&c);
+        let s = AttestStore::new(&r);
+        assert!(s.fetch(Some("origin")).unwrap().found);
+        let h = s.hydrate_attestations().unwrap();
+        assert_eq!(h.unresolved, 0, "iteration {i}: {h:?}");
+        assert!(
+            s.list(None).unwrap().iter().all(|e| e.error.is_none()),
+            "iteration {i}: expected all entries hydrated cleanly"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for t in spawners {
+        t.join().unwrap();
+    }
+}
