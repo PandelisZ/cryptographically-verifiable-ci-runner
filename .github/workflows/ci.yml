@@ -622,10 +622,13 @@ jobs:
             rm -f "$b" "${b}.d"
           done
           if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
+            scripts/ci-ws-cache.sh prune-ws --vci-git
             scripts/ci-ws-cache.sh save-manifest --vci-git
           fi
           rm -f "$json"
       - name: Start git store tests
+        env:
+          VCI_CACHE_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           git_ver=$(git --version)
@@ -637,8 +640,13 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-main-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
-            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_CACHE_SAVE:-0}" = "1" ]; then
+              renice -n 2 -p $$ >/dev/null 2>&1 || true
+              ionice -c 2 -n 4 -p $$ >/dev/null 2>&1 || true
+            else
+              sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+              ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            fi
             exec scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-main
           '
       # Save both the slim library workspace overlay and the immutable prebuilt
@@ -651,6 +659,8 @@ jobs:
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
           path: |
             target/debug/build/vci-core
@@ -668,6 +678,8 @@ jobs:
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
           path: target/debug/.vci-ci-git-main
           key: ${{ steps.bins-key.outputs.key }}
@@ -940,6 +952,8 @@ jobs:
           done
           rm -f "$json"
       - name: Start git store conformance tests
+        env:
+          VCI_CACHE_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           git_ver=$(git --version)
@@ -951,14 +965,21 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-conf-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
-            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_CACHE_SAVE:-0}" = "1" ]; then
+              renice -n 2 -p $$ >/dev/null 2>&1 || true
+              ionice -c 2 -n 4 -p $$ >/dev/null 2>&1 || true
+            else
+              sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+              ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            fi
             exec scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-conformance
           '
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
           path: target/debug/.vci-ci-git-conformance
           key: ${{ steps.bins-key.outputs.key }}
@@ -1216,6 +1237,8 @@ jobs:
           done
           rm -f "$json"
       - name: Start rewrite git store tests
+        env:
+          VCI_CACHE_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           git_ver=$(git --version)
@@ -1227,31 +1250,41 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-rewrite-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
-            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_CACHE_SAVE:-0}" = "1" ]; then
+              ionice -c 2 -n 4 -p $$ >/dev/null 2>&1 || true
+            else
+              sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+              ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            fi
             prebuilt_dir="target/debug/.vci-ci-git-rewrite"
             for req in store_rewrite_killed store_rewrite_stale_cache store_ref_damage store_history_rewrite store_robustness store store_worktrees hydrate_null_lm_prune_opt diverged_merge_opt prune_batch_and_push_io; do
               test -x "$prebuilt_dir/$req"
             done
             run_item() {
               local spec=$1
-              local out rc=0
+              local out start rc=0
               out=$(mktemp)
+              start=$(date +%s)
               # shellcheck disable=SC2086
               if [[ "$spec" == *"--test-threads="* ]]; then
                 "$prebuilt_dir/"$spec >"$out" 2>&1 || rc=$?
               else
                 "$prebuilt_dir/"$spec --test-threads=2 >"$out" 2>&1 || rc=$?
               fi
+              echo "ci-cargo-test: finish $spec status=$rc $(( $(date +%s) - start ))s" >>"$out"
               cat "$out"
               rm -f "$out"
               return "$rc"
             }
             export prebuilt_dir
             export -f run_item
+            # Launch all 4 independent tests of prune_batch_and_push_io and
+            # diverged_merge_opt at t=0 (--test-threads=4) so heavy fsync/SQLite
+            # tests like manifests_batch_matches_single_manifest_* start in wave 1
+            # instead of stretching the tail behind wave 1.
             printf "%s\0" \
-              "prune_batch_and_push_io" \
-              "diverged_merge_opt" \
+              "prune_batch_and_push_io --test-threads=4" \
+              "diverged_merge_opt --test-threads=4" \
               "store" \
               "store_robustness" \
               "store_rewrite_killed --skip killed_after" \
@@ -1268,6 +1301,8 @@ jobs:
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
           path: target/debug/.vci-ci-git-rewrite
           key: ${{ steps.bins-key.outputs.key }}
@@ -1527,6 +1562,8 @@ jobs:
           done
           rm -f "$json"
       - name: Start lazy git store tests
+        env:
+          VCI_CACHE_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           git_ver=$(git --version)
@@ -1538,8 +1575,12 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-lazy-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
-            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_CACHE_SAVE:-0}" = "1" ]; then
+              ionice -c 2 -n 4 -p $$ >/dev/null 2>&1 || true
+            else
+              sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+              ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            fi
             prebuilt_dir="target/debug/.vci-ci-git-lazy"
             for req in store_lazy store_drop_cost repo store_objects post_prune_serialize_precheck; do
               test -x "$prebuilt_dir/$req"
@@ -1583,6 +1624,8 @@ jobs:
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
           path: target/debug/.vci-ci-git-lazy
           key: ${{ steps.bins-key.outputs.key }}
@@ -3065,21 +3108,48 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL
         run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh --postgres-only
-      # Exact-hit prebuilt binary fast path: store_backends only executes
-      # target/debug/vci and go (never cargo/rustc), so when workspace sources
-      # and store_backends.rs are unchanged we restore the two binaries directly
-      # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
-      - name: Prepare prebuilt binary cache key
+      # Exact-hit prebuilt binary + Go overlay fast path: store_backends only
+      # executes target/debug/vci and go (never cargo/rustc), so when workspace
+      # sources, store_backends.rs, and Go overlay inputs are unchanged we
+      # restore target/debug/vci, the prebuilt harness, GOCACHE, and GOMODCACHE
+      # in a single restore and skip deps-cache, ws-cache, harness-go-cache,
+      # go-overlay-cache, and cargo compilation (5 restores -> 1 on bins-hit).
+      - name: Prepare prebuilt binary and Go overlay cache keys
         id: bins-key
-        run: >-
-          scripts/ci-ws-cache.sh bins-key store-cli-bins-v14
-          --harness-prefix store-cli-backends-harness-v1 >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          overlay_hash="${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
+          go_out=$(mktemp)
+          trap 'rm -f "$go_out"' EXIT
+          GITHUB_OUTPUT="$go_out" scripts/ci-setup-go.sh --overlay-hash "$overlay_hash"
+          go_ver=$(sed -n 's/^go_ver=//p' "$go_out" | head -n1)
+          gocache=$(sed -n 's/^gocache=//p' "$go_out" | head -n1)
+          gomodcache=$(sed -n 's/^gomodcache=//p' "$go_out" | head -n1)
+          go_overlay_key=$(sed -n 's/^key=//p' "$go_out" | head -n1)
+          go_overlay_restore_key=$(sed -n 's/^restore_key=//p' "$go_out" | head -n1)
+          bins_out=$(scripts/ci-ws-cache.sh bins-key store-cli-bins-v15 --harness-prefix store-cli-backends-harness-v1)
+          base_key=$(printf '%s\n' "$bins_out" | sed -n 's/^key=//p' | head -n1)
+          harness_key=$(printf '%s\n' "$bins_out" | sed -n 's/^harness_key=//p' | head -n1)
+          go_tag="${go_ver}-${overlay_hash:0:12}"
+          harness_go_key="store-cli-backends-go-v1-${harness_key#store-cli-backends-harness-v1-}-${go_tag}"
+          {
+            echo "key=${base_key}-${go_tag}"
+            echo "harness_key=${harness_key}"
+            echo "harness_go_key=${harness_go_key}"
+            echo "go_ver=${go_ver}"
+            echo "gocache=${gocache}"
+            echo "gomodcache=${gomodcache}"
+            echo "go_overlay_key=${go_overlay_key}"
+            echo "go_overlay_restore_key=${go_overlay_restore_key}"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
           path: |
             target/debug/vci
             target/debug/.vci-ci-store-backends
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
           key: ${{ steps.bins-key.outputs.key }}
       # Coalesce the minimal stable rustup toolchain and immutable third-party
       # debug dependencies into a single restore (store-cli-toolchain-deps-v1,
@@ -3232,35 +3302,37 @@ jobs:
             --config profile.dev.package.vci-git.codegen-units=64 \
             --config profile.dev.package.vci-core.codegen-units=64 \
             "${test_targets[@]}"
-      # Restore the prebuilt store_backends test harness (~7 MB) while cargo
-      # compiles target/debug/vci in the background (cargo never touches
-      # target/debug/.vci-ci-store-backends).
+      # Restore the prebuilt store_backends test harness (~7 MB) together with
+      # GOCACHE + GOMODCACHE (~23 MB) in a single overlapped restore while cargo
+      # compiles target/debug/vci in the background; fall back read-only to the
+      # split harness and go-overlay caches only on a combined-cache miss.
+      - uses: actions/cache/restore@v4
+        id: backends-harness-go-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target/debug/.vci-ci-store-backends
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
+          key: ${{ steps.bins-key.outputs.harness_go_key }}
       - uses: actions/cache/restore@v4
         id: backends-harness-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true'
         with:
           path: target/debug/.vci-ci-store-backends
           key: ${{ steps.bins-key.outputs.harness_key }}
-      # Select the runner's preinstalled Go (>=1.25.0) directly instead of
-      # running actions/setup-go@v5, and manage GOCACHE + GOMODCACHE explicitly
-      # keyed on the Go overlay sources so warm runs skip the phase-1 serial
-      # overlay warmup without triggering a concurrent stdlib rebuild stampede.
-      - name: Setup Go and overlay cache key
-        id: go-overlay-key
-        run: >-
-          scripts/ci-setup-go.sh
-          --overlay-hash "${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
       - uses: actions/cache/restore@v4
         id: go-overlay-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true'
         with:
           path: |
-            ${{ steps.go-overlay-key.outputs.gocache }}
-            ${{ steps.go-overlay-key.outputs.gomodcache }}
-          key: ${{ steps.go-overlay-key.outputs.key }}
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
+          key: ${{ steps.bins-key.outputs.go_overlay_key }}
           restore-keys: |
-            ${{ steps.go-overlay-key.outputs.restore_key }}
+            ${{ steps.bins-key.outputs.go_overlay_restore_key }}
       - name: Start warming Go modules and build cache
-        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: >-
           scripts/ci-bg.sh start go-warm --
           nice -n 10 scripts/ci-warm-gocache.sh --download-mods
@@ -3269,7 +3341,7 @@ jobs:
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_SAVE_WS_MANIFEST: ${{ github.event_name != 'pull_request' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
-          VCI_BACKENDS_HARNESS_HIT: ${{ steps.backends-harness-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_BACKENDS_HARNESS_HIT: ${{ (steps.backends-harness-go-cache.outputs.cache-hit == 'true' || steps.backends-harness-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait store-cli-compile
@@ -3332,7 +3404,7 @@ jobs:
           fi
           rm -f "$json"
       - name: Wait for Go build cache warmup
-        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait go-warm
       - name: Start stores end to end (SQLite, PostgreSQL, git-meta)
         # Run the 22 non-libsql tests of store_backends; store-cli-libsql runs
@@ -3340,12 +3412,12 @@ jobs:
         # a_shared_input_manifest_the_store_refuses_is_not_relied_on) and
         # store-cli-credential runs store_select in parallel so every test lands
         # in exactly one job. When main is saving store-cli-ws-v12
-        # (VCI_WS_SAVE=1), briefly yield at nice +4 so tar|zstdmt (-1) reads
-        # pagecache-hot artifacts and uploads in ~3-4 s inside the test window
-        # instead of starving until after tests finish.
+        # (VCI_WS_SAVE=1), yield gently at nice +1 / ionice 2 so tar|zstdmt (1)
+        # finishes in ~4 s inside the test window without letting pg_slow
+        # (-12) starve non_pg_heavy.
         env:
           VCI_PREBUILT_BINS: "1"
-          VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_GO_OVERLAY_WARM: ${{ (steps.bins-cache.outputs.cache-hit == 'true' || steps.backends-harness-go-cache.outputs.cache-hit == 'true' || steps.go-overlay-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_STORE_BACKENDS_TEMPLATE_DIR: ${{ runner.temp }}/vci-sb-tmpl
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
@@ -3353,13 +3425,13 @@ jobs:
         run: >-
           rm -rf "${VCI_STORE_BACKENDS_TEMPLATE_DIR}" &&
           scripts/ci-bg.sh start store-cli-tests -- bash -euo pipefail -c
-          'if [ "${VCI_WS_SAVE:-0}" = "1" ]; then renice -n 4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 4 -p $$ >/dev/null 2>&1 || true; else sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; fi; exec scripts/ci-cargo-test.sh --store-cli-lpt'
+          'if [ "${VCI_WS_SAVE:-0}" = "1" ]; then renice -n 1 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 2 -p $$ >/dev/null 2>&1 || true; else sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; fi; exec scripts/ci-cargo-test.sh --store-cli-lpt'
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "-1"
+          ZSTD_CLEVEL: "1"
         with:
           path: |
             target/debug/build/vci-*
@@ -3369,10 +3441,11 @@ jobs:
             target/debug/incremental/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
-      # store-cli-libsql owns saving the shared store-cli-bins-v14 and
-      # store-cli-go-overlay-v1 caches on main (it has no ws-cache save and
-      # finishes first), keeping duplicate zstd compression and cache-reserve
-      # contention off store-cli's 22-test critical path.
+      # store-cli-libsql owns saving the shared store-cli-bins-v15,
+      # store-cli-backends-go-v1, and store-cli-go-overlay-v1 caches on main
+      # (it has no ws-cache save and finishes first), keeping duplicate zstd
+      # compression and cache-reserve contention off store-cli's 22-test
+      # critical path.
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
         run: scripts/ci-bg.sh wait store-cli-tests
       - name: Prune workspace artifacts before saving store-cli deps cache
@@ -3422,19 +3495,45 @@ jobs:
             disown || true
           fi
       - uses: actions/checkout@v4
-      # Share store-cli's exact-hit prebuilt binary cache so unchanged workspace
-      # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
-      - name: Prepare prebuilt binary cache key
+      # Share store-cli's exact-hit prebuilt binary + Go overlay cache so
+      # unchanged workspace sources restore vci, harness, GOCACHE, and
+      # GOMODCACHE in 1 step and skip deps-cache + ws-cache + compile.
+      - name: Prepare prebuilt binary and Go overlay cache keys
         id: bins-key
-        run: >-
-          scripts/ci-ws-cache.sh bins-key store-cli-bins-v14
-          --harness-prefix store-cli-backends-harness-v1 >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          overlay_hash="${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
+          go_out=$(mktemp)
+          trap 'rm -f "$go_out"' EXIT
+          GITHUB_OUTPUT="$go_out" scripts/ci-setup-go.sh --overlay-hash "$overlay_hash"
+          go_ver=$(sed -n 's/^go_ver=//p' "$go_out" | head -n1)
+          gocache=$(sed -n 's/^gocache=//p' "$go_out" | head -n1)
+          gomodcache=$(sed -n 's/^gomodcache=//p' "$go_out" | head -n1)
+          go_overlay_key=$(sed -n 's/^key=//p' "$go_out" | head -n1)
+          go_overlay_restore_key=$(sed -n 's/^restore_key=//p' "$go_out" | head -n1)
+          bins_out=$(scripts/ci-ws-cache.sh bins-key store-cli-bins-v15 --harness-prefix store-cli-backends-harness-v1)
+          base_key=$(printf '%s\n' "$bins_out" | sed -n 's/^key=//p' | head -n1)
+          harness_key=$(printf '%s\n' "$bins_out" | sed -n 's/^harness_key=//p' | head -n1)
+          go_tag="${go_ver}-${overlay_hash:0:12}"
+          harness_go_key="store-cli-backends-go-v1-${harness_key#store-cli-backends-harness-v1-}-${go_tag}"
+          {
+            echo "key=${base_key}-${go_tag}"
+            echo "harness_key=${harness_key}"
+            echo "harness_go_key=${harness_go_key}"
+            echo "go_ver=${go_ver}"
+            echo "gocache=${gocache}"
+            echo "gomodcache=${gomodcache}"
+            echo "go_overlay_key=${go_overlay_key}"
+            echo "go_overlay_restore_key=${go_overlay_restore_key}"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
           path: |
             target/debug/vci
             target/debug/.vci-ci-store-backends
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
           key: ${{ steps.bins-key.outputs.key }}
       # Defer sqld download/untar until after bins-cache (and on bins-miss,
       # until after deps-cache + ws-cache inside the compile step below) so its
@@ -3592,30 +3691,35 @@ jobs:
             "${test_targets[@]}"
           scripts/ci-bg.sh start libsql-sqld -- \
             nice -n 10 ionice -c 3 scripts/ci-install-sqld.sh --start-shared "${{ runner.temp }}/vci-shared-sqld"
-      # Share store-cli's prebuilt store_backends test harness cache, overlapped
-      # behind the background target/debug/vci compile.
+      # Share store-cli's combined prebuilt harness + Go overlay cache,
+      # overlapped behind the background target/debug/vci compile.
+      - uses: actions/cache/restore@v4
+        id: backends-harness-go-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target/debug/.vci-ci-store-backends
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
+          key: ${{ steps.bins-key.outputs.harness_go_key }}
       - uses: actions/cache/restore@v4
         id: backends-harness-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true'
         with:
           path: target/debug/.vci-ci-store-backends
           key: ${{ steps.bins-key.outputs.harness_key }}
-      - name: Setup Go and overlay cache key
-        id: go-overlay-key
-        run: >-
-          scripts/ci-setup-go.sh
-          --overlay-hash "${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
       - uses: actions/cache/restore@v4
         id: go-overlay-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true'
         with:
           path: |
-            ${{ steps.go-overlay-key.outputs.gocache }}
-            ${{ steps.go-overlay-key.outputs.gomodcache }}
-          key: ${{ steps.go-overlay-key.outputs.key }}
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
+          key: ${{ steps.bins-key.outputs.go_overlay_key }}
           restore-keys: |
-            ${{ steps.go-overlay-key.outputs.restore_key }}
+            ${{ steps.bins-key.outputs.go_overlay_restore_key }}
       - name: Start warming Go modules and build cache
-        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: >-
           scripts/ci-bg.sh start go-warm --
           nice -n 10 scripts/ci-warm-gocache.sh --download-mods
@@ -3623,7 +3727,7 @@ jobs:
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_BACKENDS_HARNESS_HIT: ${{ steps.backends-harness-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_BACKENDS_HARNESS_HIT: ${{ (steps.backends-harness-go-cache.outputs.cache-hit == 'true' || steps.backends-harness-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait store-cli-compile
@@ -3678,16 +3782,17 @@ jobs:
             target/debug/deps/vci-*
           rm -f "$json"
       - name: Wait for Go build cache warmup
-        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait go-warm
-      # Start the 20 rebalanced libSQL tests in the background (reusing the
-      # shared sqld already started beside the compile) and overlap the slim
-      # prebuilt binary cache save behind test execution.
+      # Run the 20 rebalanced libSQL tests with uncontended 4 vCPUs (reusing the
+      # shared sqld already started beside the compile), then save the combined
+      # bins + Go overlay caches on main once GOCACHE/GOMODCACHE are quiescent
+      # and fully warmed (0 PR cache saves).
       - name: Start libSQL store end to end
         env:
           VCI_PREBUILT_BINS: "1"
           VCI_SHARED_SQLD_DIR: ${{ runner.temp }}/vci-shared-sqld
-          VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_GO_OVERLAY_WARM: ${{ (steps.bins-cache.outputs.cache-hit == 'true' || steps.backends-harness-go-cache.outputs.cache-hit == 'true' || steps.go-overlay-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_STORE_BACKENDS_TEMPLATE_DIR: ${{ runner.temp }}/vci-sb-tmpl
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
@@ -3702,33 +3807,44 @@ jobs:
           fi
           scripts/ci-bg.sh start store-cli-libsql-tests -- bash -euo pipefail -c \
             'sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-libsql-tests.sh'
+      - name: Wait for libSQL store end to end
+        run: scripts/ci-bg.sh wait store-cli-libsql-tests
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
-          path: target/debug/.vci-ci-store-backends
-          key: ${{ steps.bins-key.outputs.harness_key }}
+          path: |
+            target/debug/.vci-ci-store-backends
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
+          key: ${{ steps.bins-key.outputs.harness_go_key }}
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
           path: |
             target/debug/vci
             target/debug/.vci-ci-store-backends
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Wait for libSQL store end to end
-        run: scripts/ci-bg.sh wait store-cli-libsql-tests
       - uses: actions/cache/save@v4
-        if: success() && github.event_name != 'pull_request' && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-go-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
           path: |
-            ${{ steps.go-overlay-key.outputs.gocache }}
-            ${{ steps.go-overlay-key.outputs.gomodcache }}
-          key: ${{ steps.go-overlay-key.outputs.key }}
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
+          key: ${{ steps.bins-key.outputs.go_overlay_key }}
 
   # The credential and store-selection halves of the command-line store tests,
   # on their own job beside store-cli. These tests start a sqld that checks
@@ -3758,13 +3874,37 @@ jobs:
             disown || true
           fi
       - uses: actions/checkout@v4
-      # Exact-hit prebuilt binary fast path: store_credential, store_select,
-      # and libsql token tests only execute target/debug/vci, sqld, and go.
-      - name: Prepare prebuilt credential binary cache key
+      # Exact-hit prebuilt binary + Go overlay fast path: store_credential,
+      # store_select, and libsql token tests only execute target/debug/vci,
+      # sqld, and go (5 restores -> 1 on bins-hit).
+      - name: Prepare prebuilt credential binary and Go overlay cache keys
         id: bins-key
-        run: >-
-          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v13 --cred
-          --harness-prefix store-cli-cred-harnesses-v1 >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          overlay_hash="${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
+          go_out=$(mktemp)
+          trap 'rm -f "$go_out"' EXIT
+          GITHUB_OUTPUT="$go_out" scripts/ci-setup-go.sh --overlay-hash "$overlay_hash"
+          go_ver=$(sed -n 's/^go_ver=//p' "$go_out" | head -n1)
+          gocache=$(sed -n 's/^gocache=//p' "$go_out" | head -n1)
+          gomodcache=$(sed -n 's/^gomodcache=//p' "$go_out" | head -n1)
+          go_overlay_key=$(sed -n 's/^key=//p' "$go_out" | head -n1)
+          go_overlay_restore_key=$(sed -n 's/^restore_key=//p' "$go_out" | head -n1)
+          bins_out=$(scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v14 --cred --harness-prefix store-cli-cred-harnesses-v1)
+          base_key=$(printf '%s\n' "$bins_out" | sed -n 's/^key=//p' | head -n1)
+          harnesses_key=$(printf '%s\n' "$bins_out" | sed -n 's/^harnesses_key=//p' | head -n1)
+          go_tag="${go_ver}-${overlay_hash:0:12}"
+          harnesses_go_key="store-cli-cred-harnesses-go-v1-${harnesses_key#store-cli-cred-harnesses-v1-}-${go_tag}"
+          {
+            echo "key=${base_key}-${go_tag}"
+            echo "harnesses_key=${harnesses_key}"
+            echo "harnesses_go_key=${harnesses_go_key}"
+            echo "go_ver=${go_ver}"
+            echo "gocache=${gocache}"
+            echo "gomodcache=${gomodcache}"
+            echo "go_overlay_key=${go_overlay_key}"
+            echo "go_overlay_restore_key=${go_overlay_restore_key}"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3773,6 +3913,8 @@ jobs:
             target/debug/.vci-ci-cred-libsql
             target/debug/.vci-ci-cred-credential
             target/debug/.vci-ci-cred-select
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
           key: ${{ steps.bins-key.outputs.key }}
       # Defer sqld download/untar until after bins-cache (and on bins-miss,
       # until after deps-cache + ws-cache inside the compile step below) so its
@@ -3928,32 +4070,41 @@ jobs:
             "${test_targets[@]}"
           scripts/ci-bg.sh start libsql-sqld -- nice -n 10 ionice -c 3 scripts/ci-install-sqld.sh
       # Restore all three prebuilt test harnesses (libsql, store_credential,
-      # store_select) while cargo compiles target/debug/vci in the background.
+      # store_select) together with GOCACHE + GOMODCACHE in a single overlapped
+      # restore while cargo compiles target/debug/vci in the background; fall
+      # back read-only to the split harness and go-overlay caches only on miss.
       - uses: actions/cache/restore@v4
-        id: cred-harnesses-cache
+        id: cred-harnesses-go-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/.vci-ci-cred-libsql
             target/debug/.vci-ci-cred-credential
             target/debug/.vci-ci-cred-select
-          key: ${{ steps.bins-key.outputs.harnesses_key }}
-      - name: Setup Go and overlay cache key
-        id: go-overlay-key
-        run: >-
-          scripts/ci-setup-go.sh
-          --overlay-hash "${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
+          key: ${{ steps.bins-key.outputs.harnesses_go_key }}
       - uses: actions/cache/restore@v4
-        id: go-overlay-cache
+        id: cred-harnesses-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
         with:
           path: |
-            ${{ steps.go-overlay-key.outputs.gocache }}
-            ${{ steps.go-overlay-key.outputs.gomodcache }}
-          key: ${{ steps.go-overlay-key.outputs.key }}
+            target/debug/.vci-ci-cred-libsql
+            target/debug/.vci-ci-cred-credential
+            target/debug/.vci-ci-cred-select
+          key: ${{ steps.bins-key.outputs.harnesses_key }}
+      - uses: actions/cache/restore@v4
+        id: go-overlay-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
+          key: ${{ steps.bins-key.outputs.go_overlay_key }}
           restore-keys: |
-            ${{ steps.go-overlay-key.outputs.restore_key }}
+            ${{ steps.bins-key.outputs.go_overlay_restore_key }}
       - name: Start warming Go modules and build cache
-        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: >-
           scripts/ci-bg.sh start go-warm --
           nice -n 10 scripts/ci-warm-gocache.sh --download-mods
@@ -3961,7 +4112,7 @@ jobs:
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_CRED_HARNESSES_HIT: ${{ steps.cred-harnesses-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CRED_HARNESSES_HIT: ${{ (steps.cred-harnesses-go-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait credential-compile
@@ -4067,13 +4218,13 @@ jobs:
             target/debug/deps/vci-*
           rm -f "$json"
       - name: Wait for Go build cache warmup
-        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait go-warm
       - name: Start store selection and libSQL tokens against a server that checks them
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
-          VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_GO_OVERLAY_WARM: ${{ (steps.bins-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-go-cache.outputs.cache-hit == 'true' || steps.go-overlay-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           CARGO_TEST_CRED_REST_THREADS: "6"
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
@@ -4082,31 +4233,40 @@ jobs:
           scripts/ci-bg.sh wait libsql-sqld
           scripts/ci-bg.sh start credential-tests -- bash -euo pipefail -c \
             'sudo -n renice -n -2 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-cargo-test.sh --store-cli-cred-lpt'
+      # store-cli-libsql owns saving the shared store-cli-go-overlay-v1 cache
+      # on main; save the combined credential harnesses/bins + Go overlay caches
+      # on main after tests finish so GOCACHE/GOMODCACHE are quiescent and warmed.
+      - name: Wait for store selection and libSQL tokens against a server that checks them
+        run: scripts/ci-bg.sh wait credential-tests
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
           path: |
             target/debug/.vci-ci-cred-libsql
             target/debug/.vci-ci-cred-credential
             target/debug/.vci-ci-cred-select
-          key: ${{ steps.bins-key.outputs.harnesses_key }}
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
+          key: ${{ steps.bins-key.outputs.harnesses_go_key }}
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "-1"
         with:
           path: |
             target/debug/vci
             target/debug/.vci-ci-cred-libsql
             target/debug/.vci-ci-cred-credential
             target/debug/.vci-ci-cred-select
+            ${{ steps.bins-key.outputs.gocache }}
+            ${{ steps.bins-key.outputs.gomodcache }}
           key: ${{ steps.bins-key.outputs.key }}
-      # store-cli-libsql owns saving the shared store-cli-go-overlay-v1 cache
-      # on main, avoiding duplicate cache-reserve contention on this job's tail.
-      - name: Wait for store selection and libSQL tokens against a server that checks them
-        run: scripts/ci-bg.sh wait credential-tests
 
   # The temporary-PostgreSQL helper's own path: no server is given, so
   # vci_store_postgres::testkit starts a throwaway cluster with the runner's
