@@ -1159,7 +1159,7 @@ struct BatchConns {
     /// without WAL double-write, then publish atomically via
     /// [`AttestStore::publish_staged_warm_batch`] after re-verifying the live
     /// DB stamp and absence of `-wal`/`-shm` sidecars.
-    staged: Option<(tempfile::NamedTempFile, LiveDbStamp)>,
+    staged: Option<(tempfile::NamedTempFile, StagedLiveStamp)>,
     /// Original byte length of the live DB when this staged batch was created
     /// via live-row rebuild (`try_staged_live_row_remove_batch`), so
     /// `BatchGuard::finish_and_compact` can report `(before, after)` compaction
@@ -1398,27 +1398,72 @@ fn apply_sqlite_mmap(db: &rusqlite::Connection) {
 fn apply_sqlite_mmap(_db: &rusqlite::Connection) {}
 
 /// In-process record of OIDs verified to have landed in `.git/objects/pack`
-/// during `prefetch_ahead_notifying`, validated against the live pack-directory
-/// signature so `ensure_blobs_beside` / `ensure_blobs` can skip redundant
-/// pack `.idx` scans on the immediately following `hydrate_units_with_objects`.
+/// during `prefetch_ahead_notifying`, validated against either the exact
+/// newly-landed `.pack`/`.idx` stamps or the live pack-directory signature so
+/// `ensure_blobs_beside` / `ensure_blobs` can skip redundant pack `.idx` scans
+/// on the immediately following `hydrate_units_with_objects`.
 struct VerifiedPrefetchPack {
     common_dir: std::path::PathBuf,
     pack_sig: String,
+    landed_files: Vec<(std::path::PathBuf, crate::gix_read::FileStamp)>,
     oids: BTreeSet<String>,
 }
 
 static VERIFIED_PREFETCH_PACK: std::sync::Mutex<Option<VerifiedPrefetchPack>> =
     std::sync::Mutex::new(None);
 
+fn verified_prefetch_entry_still_valid(
+    common_dir: &std::path::Path,
+    expected_sig: &str,
+    landed_files: &[(std::path::PathBuf, crate::gix_read::FileStamp)],
+) -> bool {
+    if !landed_files.is_empty() {
+        return landed_files
+            .iter()
+            .all(|(p, expected)| crate::gix_read::file_stamp(p) == Some(*expected));
+    }
+    crate::gix_read::pack_dir_signature_for_common_dir(common_dir)
+        .is_some_and(|live| live == expected_sig)
+}
+
 fn record_verified_prefetch_pack(
     common_dir: &std::path::Path,
     pack_sig: String,
+    landed_idx_paths: &[std::path::PathBuf],
+    precomputed_stamps: &HashMap<std::path::PathBuf, crate::gix_read::FileStamp>,
     oids: BTreeSet<String>,
 ) {
+    let mut landed_files = Vec::with_capacity(landed_idx_paths.len().saturating_mul(2));
+    let mut all_stamped = !landed_idx_paths.is_empty();
+    for idx_path in landed_idx_paths {
+        let pack_path = idx_path.with_extension("pack");
+        let idx_st = precomputed_stamps
+            .get(idx_path)
+            .copied()
+            .or_else(|| crate::gix_read::file_stamp(idx_path));
+        let pack_st = precomputed_stamps
+            .get(&pack_path)
+            .copied()
+            .or_else(|| crate::gix_read::file_stamp(&pack_path));
+        match (idx_st, pack_st) {
+            (Some(idx_st), Some(pack_st)) => {
+                landed_files.push((idx_path.clone(), idx_st));
+                landed_files.push((pack_path, pack_st));
+            }
+            _ => {
+                all_stamped = false;
+                break;
+            }
+        }
+    }
+    if !all_stamped {
+        landed_files.clear();
+    }
     if let Ok(mut guard) = VERIFIED_PREFETCH_PACK.lock() {
         *guard = Some(VerifiedPrefetchPack {
             common_dir: common_dir.to_path_buf(),
             pack_sig,
+            landed_files,
             oids,
         });
     }
@@ -1428,7 +1473,7 @@ fn all_verified_in_prefetch_pack(common_dir: &std::path::Path, oids: &BTreeSet<S
     if oids.is_empty() {
         return true;
     }
-    let expected_sig = {
+    let (expected_sig, landed_files) = {
         let Ok(guard) = VERIFIED_PREFETCH_PACK.lock() else {
             return false;
         };
@@ -1438,10 +1483,9 @@ fn all_verified_in_prefetch_pack(common_dir: &std::path::Path, oids: &BTreeSet<S
         if entry.common_dir != common_dir || !oids.iter().all(|o| entry.oids.contains(o)) {
             return false;
         }
-        entry.pack_sig.clone()
+        (entry.pack_sig.clone(), entry.landed_files.clone())
     };
-    crate::gix_read::pack_dir_signature_for_common_dir(common_dir)
-        .is_some_and(|live| live == expected_sig)
+    verified_prefetch_entry_still_valid(common_dir, &expected_sig, &landed_files)
 }
 
 fn verified_in_prefetch_pack(
@@ -1451,7 +1495,7 @@ fn verified_in_prefetch_pack(
     if oids.is_empty() {
         return BTreeSet::new();
     }
-    let (expected_sig, matched) = {
+    let (expected_sig, landed_files, matched) = {
         let Ok(guard) = VERIFIED_PREFETCH_PACK.lock() else {
             return BTreeSet::new();
         };
@@ -1469,11 +1513,9 @@ fn verified_in_prefetch_pack(
         if matched.is_empty() {
             return BTreeSet::new();
         }
-        (entry.pack_sig.clone(), matched)
+        (entry.pack_sig.clone(), entry.landed_files.clone(), matched)
     };
-    if crate::gix_read::pack_dir_signature_for_common_dir(common_dir)
-        .is_some_and(|live| live == expected_sig)
-    {
+    if verified_prefetch_entry_still_valid(common_dir, &expected_sig, &landed_files) {
         matched
     } else {
         BTreeSet::new()
@@ -1481,7 +1523,7 @@ fn verified_in_prefetch_pack(
 }
 
 /// Verify `required` are all in the recorded prefetch pack AND partition
-/// `local_only` against the same pack under one lock + one pack-dir signature
+/// `local_only` against the same pack under one lock + one pack-validity
 /// check. Returns `Some(verified_local)` when every OID in `required` is
 /// verified, or `None` otherwise.
 fn verified_in_prefetch_pack_with_local(
@@ -1492,7 +1534,7 @@ fn verified_in_prefetch_pack_with_local(
     if required.is_empty() && local_only.is_empty() {
         return Some(BTreeSet::new());
     }
-    let (expected_sig, matched_local) = {
+    let (expected_sig, landed_files, matched_local) = {
         let guard = VERIFIED_PREFETCH_PACK.lock().ok()?;
         let entry = guard.as_ref()?;
         if entry.common_dir != common_dir || !required.iter().all(|o| entry.oids.contains(o)) {
@@ -1503,10 +1545,9 @@ fn verified_in_prefetch_pack_with_local(
             .filter(|o| entry.oids.contains(*o))
             .cloned()
             .collect();
-        (entry.pack_sig.clone(), matched)
+        (entry.pack_sig.clone(), entry.landed_files.clone(), matched)
     };
-    crate::gix_read::pack_dir_signature_for_common_dir(common_dir)
-        .is_some_and(|live| live == expected_sig)
+    verified_prefetch_entry_still_valid(common_dir, &expected_sig, &landed_files)
         .then_some(matched_local)
 }
 
@@ -1515,6 +1556,55 @@ struct LiveDbStamp {
     file_id: Option<(u64, u64)>,
     db_len: u64,
     db_change_counter: u32,
+}
+
+/// Keeps the `O_RDONLY` file handle of the live `git-meta.sqlite` open across
+/// staged copy/publish so post-copy and pre-rename verification checks
+/// `(dev, ino, len)` via `metadata(dest)` and the 4-byte SQLite change counter
+/// via `pread64(fd, 24)` without reopening the live DB file.
+struct StagedLiveStamp {
+    stamp: LiveDbStamp,
+    #[cfg(unix)]
+    live_file: Option<std::fs::File>,
+}
+
+impl StagedLiveStamp {
+    fn from_open_file(stamp: LiveDbStamp, file: std::fs::File) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                stamp,
+                live_file: Some(file),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            drop(file);
+            Self { stamp }
+        }
+    }
+
+    fn open(path: &Utf8Path) -> Option<Self> {
+        let mut file = std::fs::File::open(path.as_std_path()).ok()?;
+        let stamp = read_live_db_stamp_from_file(&mut file)?;
+        Some(Self::from_open_file(stamp, file))
+    }
+
+    fn matches(&self, path: &Utf8Path) -> bool {
+        #[cfg(unix)]
+        if let Some(ref file) = self.live_file {
+            let Ok(meta) = std::fs::metadata(path.as_std_path()) else {
+                return false;
+            };
+            if sqlite_file_id_from_meta(&meta) != self.stamp.file_id
+                || meta.len() != self.stamp.db_len
+            {
+                return false;
+            }
+            return read_sqlite_change_counter_at(file) == Some(self.stamp.db_change_counter);
+        }
+        read_live_db_stamp(path) == Some(self.stamp)
+    }
 }
 
 /// Scopes a single multi-query read operation into one `BEGIN DEFERRED` read
@@ -1542,20 +1632,37 @@ impl Drop for ReadTxGuard<'_> {
     }
 }
 
-fn read_live_db_stamp_from_file(file: &mut std::fs::File) -> Option<LiveDbStamp> {
+#[cfg(unix)]
+fn read_sqlite_change_counter_at(file: &std::fs::File) -> Option<u32> {
+    use std::os::unix::fs::FileExt as _;
+    let mut cc = [0u8; 4];
+    file.read_exact_at(&mut cc, 24).ok()?;
+    Some(u32::from_be_bytes(cc))
+}
+
+#[cfg(not(unix))]
+fn read_sqlite_change_counter_at(file: &mut std::fs::File) -> Option<u32> {
     use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(24)).ok()?;
+    let mut cc = [0u8; 4];
+    file.read_exact(&mut cc).ok()?;
+    Some(u32::from_be_bytes(cc))
+}
+
+fn read_live_db_stamp_from_file(file: &mut std::fs::File) -> Option<LiveDbStamp> {
     let meta = file.metadata().ok()?;
     let db_len = meta.len();
     if db_len < 28 {
         return None;
     }
-    file.seek(SeekFrom::Start(24)).ok()?;
-    let mut cc = [0u8; 4];
-    file.read_exact(&mut cc).ok()?;
+    #[cfg(unix)]
+    let db_change_counter = read_sqlite_change_counter_at(file)?;
+    #[cfg(not(unix))]
+    let db_change_counter = read_sqlite_change_counter_at(file)?;
     Some(LiveDbStamp {
         file_id: sqlite_file_id_from_meta(&meta),
         db_len,
-        db_change_counter: u32::from_be_bytes(cc),
+        db_change_counter,
     })
 }
 
@@ -1565,6 +1672,8 @@ fn read_live_db_stamp(path: &Utf8Path) -> Option<LiveDbStamp> {
 }
 
 type IncrementalPushCheck = (bool, Option<(String, BTreeSet<String>)>);
+type IndexedPrefetchPack = (HashSet<gix::ObjectId>, Option<std::path::PathBuf>);
+type V2PrefetchResult = Option<(HashSet<gix::ObjectId>, Vec<std::path::PathBuf>)>;
 
 fn matches_key_segments(seg_path: &str, key: &str) -> bool {
     seg_path.len() == key.len()
@@ -1773,8 +1882,11 @@ fn store_hydrate_state(path: &Utf8Path, read_epoch: HydrateEpoch, state: CachedH
 }
 
 fn hydrate_stamp_for_ro(db: &PooledRo) -> Option<(HydrateStamp, HydrateEpoch)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::io::Read as _;
     let epoch = hydrate_epoch_for(&db.path)?;
+    #[cfg(unix)]
+    let file = std::fs::File::open(db.path.as_std_path()).ok()?;
+    #[cfg(not(unix))]
     let mut file = std::fs::File::open(db.path.as_std_path()).ok()?;
     let meta = file.metadata().ok()?;
     let file_id = sqlite_file_id_from_meta(&meta);
@@ -1785,10 +1897,10 @@ fn hydrate_stamp_for_ro(db: &PooledRo) -> Option<(HydrateStamp, HydrateEpoch)> {
     if db_len < 28 {
         return None;
     }
-    file.seek(SeekFrom::Start(24)).ok()?;
-    let mut cc = [0u8; 4];
-    file.read_exact(&mut cc).ok()?;
-    let db_change_counter = u32::from_be_bytes(cc);
+    #[cfg(unix)]
+    let db_change_counter = read_sqlite_change_counter_at(&file)?;
+    #[cfg(not(unix))]
+    let db_change_counter = read_sqlite_change_counter_at(&mut file)?;
 
     let wal_path = format!("{}-wal", db.path);
     let wal_state = match std::fs::metadata(&wal_path) {
@@ -7106,6 +7218,14 @@ struct Materialized {
     /// Whether the post-materialize store contains any `meta:prune:*` row when
     /// already checked on the open tx.
     has_prune_rules: Option<bool>,
+    /// Deleted project `vci:manifest:*` tombstones with no live `metadata` row,
+    /// pre-queried on the open tx so `restore_referenced_manifests` skips
+    /// reopening a fresh pooled SQLite connection when none exist.
+    deleted_manifest_tombstones: Option<Vec<String>>,
+    /// Deleted project `vci:object:*` tombstones with no live `metadata` row,
+    /// pre-queried on the open tx so `restore_referenced_objects` skips
+    /// reopening a fresh pooled SQLite connection when none exist.
+    deleted_object_tombstones: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -10458,48 +10578,59 @@ impl<'a> AttestStore<'a> {
     }
 
     /// Download prefetch blobs: the early advertisement's connection when
-    /// that pack holds every wanted id, otherwise `git fetch`.
+    /// that pack holds every wanted id, otherwise protocol v2 / `git fetch`.
     ///
-    /// Returns `Ok(Some(n))` when every wanted object was verified in memory to
-    /// have landed inside the newly indexed packfile under
-    /// `<common_dir>/objects/pack` (avoiding redundant `.idx` scans and loose
-    /// `statx` probes in [`Self::prefetch_ahead_notifying`]), or `Ok(None)`
-    /// when a fallback path handled the download.
+    /// Returns `Ok(Some((n, idx_paths)))` when every new pack was indexed
+    /// in-process (giving the exact count `n` of wanted OIDs that landed in
+    /// the newly added packs and their `.idx` paths without re-scanning
+    /// `objects/pack` or `.idx`), or `Ok(None)` when a fallback path handled
+    /// the download (in which case `packs_before` was captured before the
+    /// fallback ran).
     fn fetch_prefetched_blobs(
         &self,
         remote: &str,
         oids: &[&String],
-        packs_before: &BTreeSet<Utf8PathBuf>,
-    ) -> Result<Option<usize>, GitError> {
-        if let Ok(indexed_oids) = self.fetch_blobs_advertised(remote, oids) {
-            if let Some(indexed) = indexed_oids {
-                let mut wanted_ids = BTreeSet::new();
-                let mut landed = 0usize;
-                let mut all_valid_hex = true;
-                for o in oids {
-                    if let Ok(id) = gix::ObjectId::from_hex(o.as_bytes()) {
-                        if wanted_ids.insert(id) && indexed.contains(&id) {
-                            landed += 1;
-                        }
-                    } else {
-                        all_valid_hex = false;
-                    }
-                }
-                if all_valid_hex && landed == wanted_ids.len() {
-                    return Ok(Some(landed));
+        packs_before: &mut Option<BTreeSet<Utf8PathBuf>>,
+    ) -> Result<Option<(usize, Vec<std::path::PathBuf>)>, GitError> {
+        let count_landed = |indexed: &HashSet<gix::ObjectId>| -> Option<usize> {
+            let mut wanted_ids = BTreeSet::new();
+            let mut landed = 0usize;
+            for o in oids {
+                let id = gix::ObjectId::from_hex(o.as_bytes()).ok()?;
+                if wanted_ids.insert(id) && indexed.contains(&id) {
+                    landed += 1;
                 }
             }
+            Some(landed)
+        };
+        if let Ok(indexed_oids) = self.fetch_blobs_advertised(remote, oids, packs_before) {
+            if let Some((indexed, idx_path)) = indexed_oids
+                && let Some(landed) = count_landed(&indexed)
+                && landed == oids.len()
+            {
+                return Ok(Some((landed, idx_path.into_iter().collect())));
+            }
             let wanted: BTreeSet<String> = oids.iter().map(|o| (*o).clone()).collect();
-            let landed = self.oids_in_new_packs(&wanted, packs_before).unwrap_or(0);
+            let before = packs_before.as_ref().cloned().unwrap_or_default();
+            let landed = self.oids_in_new_packs(&wanted, &before).unwrap_or(0);
             if landed == wanted.len() {
-                return Ok(Some(landed));
+                return Ok(Some((landed, Vec::new())));
             }
             let present = self.present(&wanted).map(|s| s.len()).unwrap_or(0);
             if present == wanted.len() {
                 return Ok(None);
             }
         }
-        self.fetch_blobs_unpacked(remote, oids, true)?;
+        if let Some(v2_res) = self.try_fetch_blobs_v2_returning_oids(remote, oids, packs_before) {
+            if let Some((indexed, idx_paths)) = v2_res
+                && let Some(landed) = count_landed(&indexed)
+            {
+                return Ok(Some((landed, idx_paths)));
+            }
+            return Ok(None);
+        }
+        packs_before.get_or_insert_with(|| self.pack_idx_paths().unwrap_or_default());
+        self.fetch_blobs_unpacked_git(remote, oids, true)?;
         Ok(None)
     }
 
@@ -10554,13 +10685,14 @@ impl<'a> AttestStore<'a> {
 
     /// Index the pack from the advertisement started by
     /// [`AttestStore::begin_prefetch_advertisement`]. Returns the set of
-    /// indexed object IDs when indexed in-process, or `None` when `git
-    /// index-pack` was used as fallback.
+    /// indexed object IDs and written `.idx` path when indexed in-process, or
+    /// `None` when `git index-pack` was used as fallback.
     fn fetch_blobs_advertised(
         &self,
         remote: &str,
         oids: &[&String],
-    ) -> Result<Option<HashSet<gix::ObjectId>>, GitError> {
+        packs_before: &mut Option<BTreeSet<Utf8PathBuf>>,
+    ) -> Result<Option<IndexedPrefetchPack>, GitError> {
         let Some(pending) = crate::fetch_blob::take(self.repo.root()) else {
             return Err(GitError::Meta(
                 "no blob advertisement is waiting".to_owned(),
@@ -10573,14 +10705,17 @@ impl<'a> AttestStore<'a> {
         // Downloaded promisor blobs are a re-fetchable local cache of objects
         // already durable on the remote; atomic rename into `objects/pack`
         // before `.idx` creation preserves consistency without an extra fsync.
-        if let Some(indexed) = crate::gix_read::index_self_contained_pack_returning_oids(
-            self.repo.root(),
-            &pack,
-            true,
-            false,
-        ) {
-            return Ok(Some(indexed));
+        if let Some((indexed, idx_path)) =
+            crate::gix_read::index_self_contained_pack_returning_oids_and_idx(
+                self.repo.root(),
+                &pack,
+                true,
+                false,
+            )
+        {
+            return Ok(Some((indexed, idx_path)));
         }
+        packs_before.get_or_insert_with(|| self.pack_idx_paths().unwrap_or_default());
         self.index_pack_bytes_git(&pack, true, false)?;
         Ok(None)
     }
@@ -10723,11 +10858,7 @@ impl<'a> AttestStore<'a> {
         all.extend(extra.iter().cloned());
         let fetch_started_at = std::time::Instant::now();
         let list: Vec<&String> = all.iter().collect();
-        let packs_before = if list.is_empty() {
-            BTreeSet::new()
-        } else {
-            self.pack_idx_paths().unwrap_or_default()
-        };
+        let mut packs_before: Option<BTreeSet<Utf8PathBuf>> = None;
         // Listing and the probes may start now: the remaining work is the
         // fetch itself, which is meant to overlap them.
         notify.armed = false;
@@ -10736,21 +10867,29 @@ impl<'a> AttestStore<'a> {
             (None, None)
         } else {
             VALUE_ROUND_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match self.fetch_prefetched_blobs(&remote, &list, &packs_before) {
+            match self.fetch_prefetched_blobs(&remote, &list, &mut packs_before) {
                 Ok(landed) => (landed, None),
                 Err(e) => (None, Some(e.to_string())),
             }
         };
-        let all_landed_in_new_pack = verified_landed.is_some_and(|n| n == all.len());
-        let fetched = match verified_landed {
-            Some(n) => n,
-            None => self.oids_in_new_packs(&all, &packs_before).unwrap_or(0),
+        let all_landed_in_new_pack = verified_landed
+            .as_ref()
+            .is_some_and(|(n, _)| *n == all.len());
+        let fetched = match verified_landed.as_ref() {
+            Some((n, _)) => *n,
+            None => self
+                .oids_in_new_packs(&all, &packs_before.unwrap_or_default())
+                .unwrap_or(0),
         };
+        let landed_idx_paths: Vec<std::path::PathBuf> =
+            verified_landed.map(|(_, paths)| paths).unwrap_or_default();
         let mut post_sig: Option<String> = None;
+        let mut post_stamps: HashMap<std::path::PathBuf, crate::gix_read::FileStamp> =
+            HashMap::new();
         if !list.is_empty() {
             if let Ok(store_dir) = self.store_dir()
-                && let Some((sig, pack_count)) =
-                    crate::gix_read::pack_dir_signature_and_count_for_common_dir(
+                && let Some((sig, pack_count, stamps)) =
+                    crate::gix_read::pack_dir_signature_and_stamps_for_common_dir(
                         store_dir.as_std_path(),
                     )
             {
@@ -10758,6 +10897,7 @@ impl<'a> AttestStore<'a> {
                     self.consolidate_packs();
                 } else {
                     post_sig = Some(sig);
+                    post_stamps = stamps;
                 }
             } else {
                 self.consolidate_packs();
@@ -10773,7 +10913,13 @@ impl<'a> AttestStore<'a> {
                 crate::gix_read::pack_dir_signature_for_common_dir(store_dir.as_std_path())
             })
         {
-            record_verified_prefetch_pack(store_dir.as_std_path(), sig, all.clone());
+            record_verified_prefetch_pack(
+                store_dir.as_std_path(),
+                sig,
+                &landed_idx_paths,
+                &post_stamps,
+                all.clone(),
+            );
         }
         if error.is_none()
             && prefetch_rest
@@ -12823,7 +12969,7 @@ impl<'a> AttestStore<'a> {
         Utf8PathBuf,
         rusqlite::Connection,
         tempfile::NamedTempFile,
-        LiveDbStamp,
+        StagedLiveStamp,
         FileLock,
     )> {
         self.try_open_staged_warm_copy(
@@ -12845,7 +12991,7 @@ impl<'a> AttestStore<'a> {
         Utf8PathBuf,
         rusqlite::Connection,
         tempfile::NamedTempFile,
-        LiveDbStamp,
+        StagedLiveStamp,
         FileLock,
     )> {
         let path = self.db_path().ok()?;
@@ -12935,6 +13081,7 @@ impl<'a> AttestStore<'a> {
             .ok()?;
         {
             use std::io::{Seek as _, SeekFrom, Write as _};
+            #[cfg(not(unix))]
             src.seek(SeekFrom::Start(0)).ok()?;
             std::io::copy(&mut src, tmp.as_file_mut()).ok()?;
             // Clear WAL header version bytes [18..20] (2,2 -> 1,1) on the
@@ -12945,9 +13092,9 @@ impl<'a> AttestStore<'a> {
             tmp.as_file_mut().seek(SeekFrom::Start(18)).ok()?;
             tmp.as_file_mut().write_all(&[1u8, 1u8]).ok()?;
         }
-        drop(src);
-        // Re-verify live DB was untouched during copy.
-        if read_live_db_stamp(&path) != Some(pre_stamp)
+        let staged_stamp = StagedLiveStamp::from_open_file(pre_stamp, src);
+        // Re-verify live DB was untouched during copy without reopening `path`.
+        if !staged_stamp.matches(&path)
             || std::path::Path::new(&wal_path).exists()
             || std::path::Path::new(&shm_path).exists()
         {
@@ -12968,7 +13115,7 @@ impl<'a> AttestStore<'a> {
         {
             return None;
         }
-        Some((path, db, tmp, pre_stamp, lock))
+        Some((path, db, tmp, staged_stamp, lock))
     }
 
     /// High-eviction staged live-row rebuild for bulk removals on an idle,
@@ -13090,8 +13237,8 @@ impl<'a> AttestStore<'a> {
                 return None;
             }
         }
-        let pre_stamp = read_live_db_stamp(&path)?;
-        pre_stamp.file_id?;
+        let pre_stamp = StagedLiveStamp::open(&path)?;
+        pre_stamp.stamp.file_id?;
 
         let mut src_uri = String::from("file:");
         for ch in path.as_str().chars() {
@@ -13771,8 +13918,8 @@ impl<'a> AttestStore<'a> {
                 return None;
             }
         }
-        let pre_stamp = read_live_db_stamp(&path)?;
-        pre_stamp.file_id?;
+        let pre_stamp = StagedLiveStamp::open(&path)?;
+        pre_stamp.stamp.file_id?;
 
         let mut src_uri = String::from("file:");
         for ch in path.as_str().chars() {
@@ -14161,7 +14308,7 @@ impl<'a> AttestStore<'a> {
         Utf8PathBuf,
         rusqlite::Connection,
         tempfile::NamedTempFile,
-        LiveDbStamp,
+        StagedLiveStamp,
         FileLock,
     )> {
         None
@@ -14176,7 +14323,7 @@ impl<'a> AttestStore<'a> {
         Utf8PathBuf,
         rusqlite::Connection,
         tempfile::NamedTempFile,
-        LiveDbStamp,
+        StagedLiveStamp,
         FileLock,
     )> {
         None
@@ -14205,16 +14352,17 @@ impl<'a> AttestStore<'a> {
         db: rusqlite::Connection,
         tmp: tempfile::NamedTempFile,
         dest: &Utf8Path,
-        pre_stamp: LiveDbStamp,
+        pre_stamp: StagedLiveStamp,
         sync: bool,
     ) -> Result<(), GitError> {
         let wal_path = format!("{dest}-wal");
         let shm_path = format!("{dest}-shm");
         for attempt in 0..10 {
-            let stamp_ok = read_live_db_stamp(dest) == Some(pre_stamp);
+            let stamp_ok = pre_stamp.matches(dest);
             let wal_exists = std::path::Path::new(&wal_path).exists();
             let shm_exists = std::path::Path::new(&shm_path).exists();
             if stamp_ok && !wal_exists && !shm_exists {
+                drop(pre_stamp);
                 return Self::publish_staged_wal_db(db, tmp, dest, sync);
             }
             if !stamp_ok || std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) || attempt == 9
@@ -14245,7 +14393,7 @@ impl<'a> AttestStore<'a> {
         db: rusqlite::Connection,
         mut tmp: tempfile::NamedTempFile,
         dest: &Utf8Path,
-        pre_stamp: LiveDbStamp,
+        pre_stamp: StagedLiveStamp,
         sync: bool,
     ) -> Result<(), GitError> {
         use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -14288,10 +14436,11 @@ impl<'a> AttestStore<'a> {
         let wal_path = format!("{dest}-wal");
         let shm_path = format!("{dest}-shm");
         for attempt in 0..10 {
-            let stamp_ok = read_live_db_stamp(dest) == Some(pre_stamp);
+            let stamp_ok = pre_stamp.matches(dest);
             let wal_exists = std::path::Path::new(&wal_path).exists();
             let shm_exists = std::path::Path::new(&shm_path).exists();
             if stamp_ok && !wal_exists && !shm_exists {
+                drop(pre_stamp);
                 tmp.persist(dest.as_std_path())
                     .map_err(|e| GitError::Store(format!("installing {dest}: {}", e.error)))?;
                 invalidate_hydrate_cache(Some(dest));
@@ -16992,6 +17141,80 @@ impl<'a> AttestStore<'a> {
         .is_some()
     }
 
+    /// Like [`Self::try_fetch_blobs_v2`], additionally collecting every object
+    /// ID and `.idx` path indexed in-process so `prefetch_ahead_notifying` can
+    /// verify landing counts and pack residency without re-scanning
+    /// `objects/pack` or re-reading `.idx`.
+    ///
+    /// Returns `None` if protocol v2 declined and `git fetch` must run,
+    /// `Some(Some((oids, idx_paths)))` when every received pack was indexed
+    /// in-process, or `Some(None)` when at least one pack fell back to
+    /// `git index-pack` (after capturing `packs_before`).
+    fn try_fetch_blobs_v2_returning_oids(
+        &self,
+        remote: &str,
+        oids: &[&String],
+        packs_before: &mut Option<BTreeSet<Utf8PathBuf>>,
+    ) -> Option<V2PrefetchResult> {
+        if oids.is_empty() {
+            return Some(Some((HashSet::new(), Vec::new())));
+        }
+        let Ok(Some(remote_url)) = self.remote_url(remote) else {
+            return None;
+        };
+        let oid_strs: Vec<&str> = oids.iter().map(|o| o.as_str()).collect();
+        let mut ensure_promisor = || self.ensure_no_lazy_fetch_remote();
+        let state = std::sync::Mutex::new((
+            HashSet::<gix::ObjectId>::new(),
+            Vec::<std::path::PathBuf>::new(),
+            false,
+            packs_before.take(),
+        ));
+        let index_pack = |pack: &[u8], promisor: bool| {
+            if let Some((pack_oids, idx_path)) =
+                crate::gix_read::index_self_contained_pack_returning_oids_and_idx(
+                    self.repo.root(),
+                    pack,
+                    promisor,
+                    false,
+                )
+            {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.0.extend(pack_oids);
+                if let Some(p) = idx_path {
+                    st.1.push(p);
+                }
+                return Ok(());
+            }
+            {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.2 = true;
+                st.3.get_or_insert_with(|| self.pack_idx_paths().unwrap_or_default());
+            }
+            self.index_pack_bytes_git(pack, promisor, false)
+        };
+        let ok = crate::fetch_v2::try_fetch_blobs(
+            self.repo.root(),
+            remote,
+            &remote_url,
+            &oid_strs,
+            &mut ensure_promisor,
+            &index_pack,
+        )
+        .is_some();
+        let (indexed, idx_paths, used_git_fallback, captured_before) =
+            state.into_inner().unwrap_or_else(|e| e.into_inner());
+        *packs_before = captured_before;
+        if !ok {
+            return None;
+        }
+        if used_git_fallback {
+            Some(None)
+        } else {
+            Some(Some((indexed, idx_paths)))
+        }
+    }
+
     /// Download the blobs `oids` from `remote` as a blobless clone fetches a
     /// value it reads (`git fetch --filter=blob:none --stdin`, in batches).
     fn fetch_blobs(&self, remote: &str, oids: &[&String]) -> Result<(), GitError> {
@@ -17138,6 +17361,15 @@ impl<'a> AttestStore<'a> {
         if self.try_fetch_blobs_v2(remote, oids) {
             return Ok(());
         }
+        self.fetch_blobs_unpacked_git(remote, oids, retry)
+    }
+
+    fn fetch_blobs_unpacked_git(
+        &self,
+        remote: &str,
+        oids: &[&String],
+        retry: bool,
+    ) -> Result<(), GitError> {
         // Several `git fetch` processes at once (since 2.1.11): the server
         // packs each want list on its own, so a plan's 8,000 values come in
         // a quarter of the time with four connections. VCI_FETCH_JOBS sets
@@ -20790,7 +21022,6 @@ impl<'a> AttestStore<'a> {
                         && !l.is_empty()
                     {
                         let clean = Self::is_listing_marked_clean(&db, t);
-                        drop(rtx.take());
                         (None, Some(l), clean)
                     } else {
                         let cached_listing_row: Option<(String, String, Vec<u8>)> = db
@@ -20803,7 +21034,6 @@ impl<'a> AttestStore<'a> {
                         let cached_listing_clean = cached_listing_row
                             .as_ref()
                             .is_some_and(|(_, t, _)| Self::is_listing_marked_clean(&db, t));
-                        drop(rtx.take());
 
                         let (l, clean) = match cached_listing_row {
                             Some((c, _t, l)) if c == prev_oid && !l.is_empty() => {
@@ -20832,19 +21062,22 @@ impl<'a> AttestStore<'a> {
                                                 &prev_tree,
                                             ) {
                                                 Some(l) => (l, false),
-                                                None => (
-                                                    self.repo
-                                                        .git()
-                                                        .args([
-                                                            "ls-tree",
-                                                            "-r",
-                                                            "-z",
-                                                            "--full-tree",
-                                                            &prev_tree,
-                                                        ])
-                                                        .run()?,
-                                                    false,
-                                                ),
+                                                None => {
+                                                    drop(rtx.take());
+                                                    (
+                                                        self.repo
+                                                            .git()
+                                                            .args([
+                                                                "ls-tree",
+                                                                "-r",
+                                                                "-z",
+                                                                "--full-tree",
+                                                                &prev_tree,
+                                                            ])
+                                                            .run()?,
+                                                        false,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -20853,19 +21086,22 @@ impl<'a> AttestStore<'a> {
                                         &prev_tree,
                                     ) {
                                         Some(l) => (l, false),
-                                        None => (
-                                            self.repo
-                                                .git()
-                                                .args([
-                                                    "ls-tree",
-                                                    "-r",
-                                                    "-z",
-                                                    "--full-tree",
-                                                    &prev_tree,
-                                                ])
-                                                .run()?,
-                                            false,
-                                        ),
+                                        None => {
+                                            drop(rtx.take());
+                                            (
+                                                self.repo
+                                                    .git()
+                                                    .args([
+                                                        "ls-tree",
+                                                        "-r",
+                                                        "-z",
+                                                        "--full-tree",
+                                                        &prev_tree,
+                                                    ])
+                                                    .run()?,
+                                                false,
+                                            )
+                                        }
                                     },
                                 }
                             }
@@ -21004,7 +21240,7 @@ impl<'a> AttestStore<'a> {
                     let mut tombstoned_vpaths: HashSet<String> = HashSet::new();
                     let mut tomb_hash_memo: HashMap<(i64, String), Option<String>> = HashMap::new();
 
-                    let scan_rtx = ReadTxGuard::new(&db);
+                    let scan_rtx = rtx.take().unwrap_or_else(|| ReadTxGuard::new(&db));
                     {
                         let mut tstmt = db
                         .prepare_cached(
@@ -23189,6 +23425,8 @@ impl<'a> AttestStore<'a> {
                     &manifests_before,
                     local_before.as_deref(),
                     tip_snap.as_ref(),
+                    lazy.as_ref()
+                        .and_then(|m| m.deleted_manifest_tombstones.as_deref()),
                 )?;
                 restored_refs += back;
                 if back > 0 {
@@ -23202,6 +23440,8 @@ impl<'a> AttestStore<'a> {
                     &objects_before,
                     local_before.as_deref(),
                     tip_snap.as_ref(),
+                    lazy.as_ref()
+                        .and_then(|m| m.deleted_object_tombstones.as_deref()),
                 )?;
                 restored_refs += back;
                 if back > 0 {
@@ -25478,6 +25718,20 @@ impl<'a> AttestStore<'a> {
                     .flatten(),
                 has_filter_rules: None,
                 has_prune_rules: None,
+                deleted_manifest_tombstones: (up_to_date
+                    && !held.keys().any(|k| {
+                        k.target_type == TargetType::Project
+                            && k.target_value.is_empty()
+                            && parse_manifest_key(&k.key).is_some()
+                    }))
+                .then(Vec::new),
+                deleted_object_tombstones: (up_to_date
+                    && !held.keys().any(|k| {
+                        k.target_type == TargetType::Project
+                            && k.target_value.is_empty()
+                            && parse_object_key(&k.key).is_some()
+                    }))
+                .then(Vec::new),
             }));
         }
         let (from_commit, mut to_commit, merged) = if cold_ancestor_ff.is_some() {
@@ -25566,6 +25820,20 @@ impl<'a> AttestStore<'a> {
                     .flatten(),
                 has_filter_rules: None,
                 has_prune_rules: None,
+                deleted_manifest_tombstones: (up_to_date
+                    && !held.keys().any(|k| {
+                        k.target_type == TargetType::Project
+                            && k.target_value.is_empty()
+                            && parse_manifest_key(&k.key).is_some()
+                    }))
+                .then(Vec::new),
+                deleted_object_tombstones: (up_to_date
+                    && !held.keys().any(|k| {
+                        k.target_type == TargetType::Project
+                            && k.target_value.is_empty()
+                            && parse_object_key(&k.key).is_some()
+                    }))
+                .then(Vec::new),
             }));
         }
         let merged_snap;
@@ -25859,6 +26127,20 @@ impl<'a> AttestStore<'a> {
                     .flatten(),
                 has_filter_rules: None,
                 has_prune_rules: None,
+                deleted_manifest_tombstones: (up_to_date
+                    && !held.keys().any(|k| {
+                        k.target_type == TargetType::Project
+                            && k.target_value.is_empty()
+                            && parse_manifest_key(&k.key).is_some()
+                    }))
+                .then(Vec::new),
+                deleted_object_tombstones: (up_to_date
+                    && !held.keys().any(|k| {
+                        k.target_type == TargetType::Project
+                            && k.target_value.is_empty()
+                            && parse_object_key(&k.key).is_some()
+                    }))
+                .then(Vec::new),
             }));
         }
 
@@ -25869,6 +26151,8 @@ impl<'a> AttestStore<'a> {
         let mut tx_tombstone_stats: Option<(usize, Option<i64>)> = None;
         let mut tx_has_filter_rules: Option<bool> = None;
         let mut tx_has_prune_rules: Option<bool> = None;
+        let mut tx_deleted_manifest_tombstones: Option<Vec<String>> = None;
+        let mut tx_deleted_object_tombstones: Option<Vec<String>> = None;
         let mut records: Option<Records> = None;
         let mut tombstones_count = 0usize;
         let mut restamped_count = 0usize;
@@ -26339,6 +26623,57 @@ impl<'a> AttestStore<'a> {
                                     )
                                     .and_then(|mut s| s.query_row([], |r| r.get::<_, bool>(0)))
                                     .ok();
+                                if tx_tombstone_stats.map(|(c, _)| c) == Some(0) {
+                                    tx_deleted_manifest_tombstones = Some(Vec::new());
+                                    tx_deleted_object_tombstones = Some(Vec::new());
+                                } else {
+                                    let manifest_lo = format!("{MANIFEST_PREFIX}:");
+                                    let manifest_hi = format!("{MANIFEST_PREFIX};");
+                                    let object_lo = format!("{OBJECT_PREFIX}:");
+                                    let object_hi = format!("{OBJECT_PREFIX};");
+                                    if let Ok(mut stmt) = tx.prepare_cached(
+                                        "SELECT t.key FROM tombstones t \
+                                         WHERE t.tombstone_type = 'metadata' \
+                                           AND t.target_type = 'project' \
+                                           AND t.target_value = '' \
+                                           AND ((t.key >= ?1 AND t.key < ?2) \
+                                                OR (t.key >= ?3 AND t.key < ?4)) \
+                                           AND NOT EXISTS (SELECT 1 FROM metadata m \
+                                             WHERE m.target_type = 'project' \
+                                               AND m.target_value = '' AND m.key = t.key)",
+                                    ) && let Ok(rows) = stmt.query_map(
+                                        rusqlite::params![
+                                            manifest_lo,
+                                            manifest_hi,
+                                            object_lo,
+                                            object_hi
+                                        ],
+                                        |r| r.get::<_, String>(0),
+                                    ) {
+                                        let mut manifests = Vec::new();
+                                        let mut objects = Vec::new();
+                                        let mut all_ok = true;
+                                        for row in rows {
+                                            match row {
+                                                Ok(k) => {
+                                                    if parse_manifest_key(&k).is_some() {
+                                                        manifests.push(k);
+                                                    } else if parse_object_key(&k).is_some() {
+                                                        objects.push(k);
+                                                    }
+                                                }
+                                                Err(_) => {
+                                                    all_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if all_ok {
+                                            tx_deleted_manifest_tombstones = Some(manifests);
+                                            tx_deleted_object_tombstones = Some(objects);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -26500,6 +26835,8 @@ impl<'a> AttestStore<'a> {
             tombstone_min_ts: tx_tombstone_stats.and_then(|(_, m)| m),
             has_filter_rules: tx_has_filter_rules,
             has_prune_rules: tx_has_prune_rules,
+            deleted_manifest_tombstones: tx_deleted_manifest_tombstones,
+            deleted_object_tombstones: tx_deleted_object_tombstones,
         }))
     }
 
@@ -27408,6 +27745,7 @@ impl<'a> AttestStore<'a> {
         before: &BTreeSet<String>,
         local_before: Option<&str>,
         tip_keys: Option<&TipKeys>,
+        preloaded_deleted: Option<&[String]>,
     ) -> Result<usize, GitError> {
         let timed = vci_core::metrics::on();
         let mut t = std::time::Instant::now();
@@ -27424,9 +27762,20 @@ impl<'a> AttestStore<'a> {
             return Ok(0);
         }
         // Range-scan only deleted project manifest tombstones that have no live
-        // row in `metadata`, avoiding `Session::open()` and full tombstone scans.
+        // row in `metadata`, avoiding `Session::open()` and full tombstone scans
+        // (and avoiding reopening SQLite at all when `materialize_lazy` already
+        // captured them on its open write transaction).
         let mut candidates = BTreeSet::new();
-        if let Some((db_path, ro)) = self.db_ro()? {
+        if let Some(deleted_keys) = preloaded_deleted {
+            for key in deleted_keys {
+                if let Some(r) = parse_manifest_key(key)
+                    && (before.contains(r)
+                        || tip_keys.is_some_and(|tk| tk.manifest_blob(r).is_some()))
+                {
+                    candidates.insert(r.to_owned());
+                }
+            }
+        } else if let Some((db_path, ro)) = self.db_ro()? {
             let prefix = format!("{MANIFEST_PREFIX}:");
             let upper = format!("{MANIFEST_PREFIX};");
             let mut stmt = ro
@@ -27573,12 +27922,23 @@ impl<'a> AttestStore<'a> {
         before: &BTreeSet<String>,
         local_before: Option<&str>,
         tip_keys: Option<&TipKeys>,
+        preloaded_deleted: Option<&[String]>,
     ) -> Result<usize, GitError> {
         if before.is_empty() && tip_keys.is_none() {
             return Ok(0);
         }
         let mut candidates: BTreeMap<String, (ObjectKind, String)> = BTreeMap::new();
-        if let Some((db_path, ro)) = self.db_ro()? {
+        if let Some(deleted_keys) = preloaded_deleted {
+            for key in deleted_keys {
+                if (before.contains(key)
+                    || tip_keys.is_some_and(|tk| tk.object_blob(key).is_some()))
+                    && let Some((kind, id)) = parse_object_key(key)
+                    && kind != ObjectKind::State
+                {
+                    candidates.insert(key.clone(), (kind, id.to_owned()));
+                }
+            }
+        } else if let Some((db_path, ro)) = self.db_ro()? {
             let prefix = format!("{OBJECT_PREFIX}:");
             let upper = format!("{OBJECT_PREFIX};");
             let mut stmt = ro
@@ -31340,6 +31700,56 @@ mod tests {
         assert!(
             !m.up_to_date,
             "concurrent metadata_log write after r_ser MUST force up_to_date = false (fail closed)"
+        );
+    }
+
+    #[test]
+    fn staged_live_stamp_detects_in_place_counter_rename_and_len_changes() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(tmp.path().join("git-meta.sqlite")).unwrap();
+        let mut hdr = vec![0u8; 4096];
+        hdr[..16].copy_from_slice(b"SQLite format 3\0");
+        hdr[24..28].copy_from_slice(&42u32.to_be_bytes());
+        std::fs::write(&path, &hdr).unwrap();
+
+        let guard = StagedLiveStamp::open(&path).expect("open staged live stamp");
+        assert!(guard.matches(&path), "untouched file must match");
+
+        // Same-tick in-place SQLite change-counter bump must fail closed even
+        // though `(dev, ino, len)` are unchanged.
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start(24)).unwrap();
+            f.write_all(&43u32.to_be_bytes()).unwrap();
+        }
+        assert!(
+            !guard.matches(&path),
+            "in-place change-counter bump must fail closed"
+        );
+
+        // Fresh guard sees new counter, then fails closed on length change.
+        let guard2 = StagedLiveStamp::open(&path).expect("reopen staged live stamp");
+        assert!(guard2.matches(&path));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(&[0u8; 64]).unwrap();
+        }
+        assert!(!guard2.matches(&path), "length change must fail closed");
+
+        // Fresh guard fails closed on atomic rename replacement even with identical bytes.
+        let guard3 = StagedLiveStamp::open(&path).expect("reopen staged live stamp 3");
+        assert!(guard3.matches(&path));
+        let replacement = tmp.path().join("replacement.sqlite");
+        std::fs::write(&replacement, std::fs::read(&path).unwrap()).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(
+            !guard3.matches(&path),
+            "atomic rename replacement must fail closed"
         );
     }
 }
