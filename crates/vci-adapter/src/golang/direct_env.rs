@@ -108,6 +108,7 @@ fn is_executable_regular_file(path: &Path) -> bool {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn resolve_executable_in_path(
     program: &OsStr,
     path_env: Option<&OsStr>,
@@ -157,18 +158,13 @@ fn find_cc_on_path(cc: &str, path_env: Option<&OsStr>) -> Result<bool, &'static 
     Ok(false)
 }
 
-/// Verify that `bin` is a native executable matching `(host_goos, host_goarch)`.
+/// Verify that `hdr` is a native executable header matching `(host_goos, host_goarch)`.
 /// Rejects shell scripts, fat/universal binaries, and cross-arch (e.g. Rosetta) binaries.
-fn verify_native_go_binary_arch(
-    bin: &Path,
+fn verify_native_go_binary_header(
+    hdr: &[u8; 20],
     host_goos: &str,
     host_goarch: &str,
 ) -> Result<(), &'static str> {
-    let mut f = std::fs::File::open(bin).map_err(|_| "cannot open go binary")?;
-    let mut hdr = [0u8; 20];
-    f.read_exact(&mut hdr)
-        .map_err(|_| "go binary shorter than header")?;
-
     if host_goos == "darwin" {
         let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         if magic != 0xFEED_FACF {
@@ -212,12 +208,102 @@ fn verify_native_go_binary_arch(
     Ok(())
 }
 
-fn read_regular_non_symlink_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| "stat failed")?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("not a regular non-symlink file");
+#[cfg(not(target_os = "linux"))]
+fn verify_native_go_binary_arch(
+    bin: &Path,
+    host_goos: &str,
+    host_goarch: &str,
+) -> Result<(), &'static str> {
+    let mut f = std::fs::File::open(bin).map_err(|_| "cannot open go binary")?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr)
+        .map_err(|_| "go binary shorter than header")?;
+    verify_native_go_binary_header(&hdr, host_goos, host_goarch)
+}
+
+#[cfg(target_os = "linux")]
+fn try_open_exec_file_linux(path: &Path) -> Option<(std::fs::File, std::os::fd::RawFd)> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is NUL-terminated; symlinks are intentionally followed
+    // to match `$PATH` execution semantics, and `/proc/self/fd` recovers the
+    // canonical target without walking parent components.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
     }
-    std::fs::read(path).map_err(|_| "read failed")
+    // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return None;
+    }
+    Some((file, fd))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_and_verify_go_binary_linux(
+    program: &OsStr,
+    path_env: Option<&OsStr>,
+    host_goos: &str,
+    host_goarch: &str,
+) -> Result<(PathBuf, PathBuf), &'static str> {
+    let p = Path::new(program);
+    let ps = program.to_string_lossy();
+    let (resolved_bin, mut file, fd) = if ps.contains('/') || ps.contains('\\') {
+        if !p.is_absolute() {
+            return Err("relative go binary path");
+        }
+        let (file, fd) = try_open_exec_file_linux(p).ok_or("go binary not executable")?;
+        (p.to_path_buf(), file, fd)
+    } else {
+        let path_env = path_env.ok_or("PATH unset")?;
+        if path_env.is_empty() {
+            return Err("PATH empty");
+        }
+        let mut found = None;
+        for dir in std::env::split_paths(path_env) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                return Err("empty or relative PATH entry");
+            }
+            let cand = dir.join(p);
+            if let Some((file, fd)) = try_open_exec_file_linux(&cand) {
+                found = Some((cand, file, fd));
+                break;
+            }
+        }
+        found.ok_or("go binary not found on PATH")?
+    };
+
+    if looks_like_go_shim(&resolved_bin) {
+        return Err("go binary looks like a shim");
+    }
+    let canon_bin = match super::readlink_proc_fd_linux(fd) {
+        Some(canon) => canon,
+        None => crate::cache_util::canonicalize_path_cached(&resolved_bin)
+            .map_err(|_| "canonicalize go failed")?,
+    };
+    if looks_like_go_shim(&canon_bin) {
+        return Err("canonical go binary looks like a shim");
+    }
+    let mut hdr = [0u8; 20];
+    file.read_exact(&mut hdr)
+        .map_err(|_| "go binary shorter than header")?;
+    verify_native_go_binary_header(&hdr, host_goos, host_goarch)?;
+    Ok((resolved_bin, canon_bin))
+}
+
+fn read_regular_non_symlink_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
+    super::read_regular_non_symlink_bytes(path)
 }
 
 fn parse_go_const_rhs(rhs: &str) -> Result<String, &'static str> {
@@ -626,16 +712,27 @@ pub(crate) fn try_direct_go_env(
     };
     let gomod_text = std::str::from_utf8(gomod_bytes).map_err(|_| "non-utf8 go.mod")?;
 
-    // Resolve <go_bin> -> canonical <goroot>/bin/go.
-    let resolved_bin = resolve_executable_in_path(go_bin, scanned.path.as_deref())?;
-    if looks_like_go_shim(&resolved_bin) {
-        return Err("go binary looks like a shim");
-    }
-    let canon_bin = crate::cache_util::canonicalize_path_cached(&resolved_bin)
-        .map_err(|_| "canonicalize go failed")?;
-    if looks_like_go_shim(&canon_bin) {
-        return Err("canonical go binary looks like a shim");
-    }
+    // Resolve <go_bin> -> canonical <goroot>/bin/go and verify native arch.
+    #[cfg(target_os = "linux")]
+    let (_resolved_bin, canon_bin) = resolve_and_verify_go_binary_linux(
+        go_bin,
+        scanned.path.as_deref(),
+        host_goos,
+        host_goarch,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let (resolved_bin, canon_bin) = {
+        let resolved_bin = resolve_executable_in_path(go_bin, scanned.path.as_deref())?;
+        if looks_like_go_shim(&resolved_bin) {
+            return Err("go binary looks like a shim");
+        }
+        let canon_bin = crate::cache_util::canonicalize_path_cached(&resolved_bin)
+            .map_err(|_| "canonicalize go failed")?;
+        if looks_like_go_shim(&canon_bin) {
+            return Err("canonical go binary looks like a shim");
+        }
+        (resolved_bin, canon_bin)
+    };
     if canon_bin.file_name() != Some(OsStr::new("go")) {
         return Err("canonical go binary is not named go");
     }
@@ -675,6 +772,7 @@ pub(crate) fn try_direct_go_env(
         return Err("/usr/local/go symlink aliases GOROOT");
     }
 
+    #[cfg(not(target_os = "linux"))]
     verify_native_go_binary_arch(&canon_bin, host_goos, host_goarch)?;
 
     let tool_dir = goroot_std
@@ -750,14 +848,13 @@ pub(crate) fn try_direct_go_env(
 
     // Read & validate <goroot>/go.env (and keep its SHA-256 for GoRootCheck).
     let go_env_path = goroot_std.join("go.env");
-    let goroot_go_env_sha256 = match std::fs::symlink_metadata(&go_env_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-            let bytes = std::fs::read(&go_env_path).map_err(|_| "cannot read GOROOT/go.env")?;
+    let goroot_go_env_sha256 = match super::read_regular_non_symlink_with_stat(&go_env_path) {
+        Err(super::RegularReadErr::NotFound) => None,
+        Ok((_, bytes)) => {
             validate_goroot_go_env(&bytes, scanned.gotoolchain_set)?;
             Some(hex::encode(Sha256::digest(&bytes)))
         }
-        _ => return Err("GOROOT/go.env is irregular or symlink"),
+        Err(_) => return Err("GOROOT/go.env is irregular or symlink"),
     };
 
     // Derive CGO_ENABLED (cmd/go/internal/cfg/cfg.go: explicit "0"/"1" overrides default).
