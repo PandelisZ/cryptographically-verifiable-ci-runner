@@ -5865,7 +5865,13 @@ fn probe_cargo_home_configs_at(
     entries
 }
 
-type ValueFlightSlot<V> = Arc<(Mutex<Option<V>>, Condvar)>;
+enum ValueFlightState<V> {
+    Running,
+    Ready(V),
+    Aborted,
+}
+
+type ValueFlightSlot<V> = Arc<(Mutex<ValueFlightState<V>>, Condvar)>;
 
 /// Generic in-flight coalescer so concurrent Cargo adapter threads probing the
 /// same shared filesystem path (`.cargo` ancestors, `$CARGO_HOME/config{.toml}`,
@@ -5882,36 +5888,38 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> ValueSingleFlight<K, V> {
         }
     }
 
+    #[cfg(test)]
+    fn waiter_count(&self, key: &K) -> usize {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .map_or(0, |slot| Arc::strong_count(slot).saturating_sub(1))
+    }
+
     fn run_or_wait(&self, key: K, compute: impl FnOnce() -> V) -> V {
         let waiter = {
             let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = guard.get(&key) {
                 Some(Arc::clone(slot))
             } else {
-                guard.insert(key.clone(), Arc::new((Mutex::new(None), Condvar::new())));
+                guard.insert(
+                    key.clone(),
+                    Arc::new((Mutex::new(ValueFlightState::Running), Condvar::new())),
+                );
                 None
             }
         };
         if let Some(slot) = waiter {
             let (m, cv) = &*slot;
-            let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
-            while done.is_none() {
-                // Only exit early if the leader exited abnormally (removed key
-                // without writing a value).
-                let still_inflight = self
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&key)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &slot));
-                if !still_inflight && done.is_none() {
-                    break;
-                }
-                done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+            let mut state = m.lock().unwrap_or_else(|e| e.into_inner());
+            while matches!(*state, ValueFlightState::Running) {
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            if let Some(val) = done.as_ref() {
+            if let ValueFlightState::Ready(val) = &*state {
                 return val.clone();
             }
+            drop(state);
             return compute();
         }
 
@@ -5934,9 +5942,9 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> ValueSingleFlight<K, V> {
                     && Arc::strong_count(&slot) > 1
                 {
                     let (m, cv) = &*slot;
-                    let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
-                    *done = Some(value.clone());
-                    drop(done);
+                    let mut state = m.lock().unwrap_or_else(|e| e.into_inner());
+                    *state = ValueFlightState::Ready(value.clone());
+                    drop(state);
                     cv.notify_all();
                 }
                 value
@@ -5955,8 +5963,9 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> ValueSingleFlight<K, V> {
                     && Arc::strong_count(&slot) > 1
                 {
                     let (m, cv) = &*slot;
-                    let _done = m.lock().unwrap_or_else(|e| e.into_inner());
-                    drop(_done);
+                    let mut state = m.lock().unwrap_or_else(|e| e.into_inner());
+                    *state = ValueFlightState::Aborted;
+                    drop(state);
                     cv.notify_all();
                 }
             }
@@ -14342,9 +14351,16 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                     })
                 })
                 .collect();
-            // Give waiters a moment to register on the in-flight slot before
-            // releasing the leader.
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            // Wait deterministically until all 3 waiters have attached to the
+            // in-flight slot before releasing the leader.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while sf.waiter_count(&"shared".to_owned()) < 3 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for singleflight waiters to attach"
+                );
+                std::thread::yield_now();
+            }
             release.wait();
             assert_eq!(leader.join().unwrap(), 99);
             for w in waiters {
@@ -14368,7 +14384,14 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             });
             started_p.wait();
             let waiter = s.spawn(|| sf.run_or_wait("panic-key".to_owned(), || 777));
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while sf.waiter_count(&"panic-key".to_owned()) < 1 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for panic-recovery waiter to attach"
+                );
+                std::thread::yield_now();
+            }
             release_p.wait();
             leader.join().unwrap();
             assert_eq!(waiter.join().unwrap(), 777);
@@ -15272,7 +15295,36 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             Some(vars)
         };
 
-        let env_a = make_env(&xdg_a, &[]);
+        // Isolate `RUSTUP_HOME` for wave A so parallel `cargo::tests::*` sharing
+        // the host's real `RUSTUP_HOME` cannot hold an overlapping `WaveScope`
+        // that legitimately retains host `direct_toolchain_core` / `rustup_settings`
+        // entries across wave A's drop.
+        let base_env = make_env(&xdg_a, &[]);
+        let Some(host_rustup_home) = rustup_home(&base_env) else {
+            return;
+        };
+        let Ok(host_toolchains) = std::fs::canonicalize(host_rustup_home.join("toolchains")) else {
+            return;
+        };
+        if !host_toolchains.is_dir() {
+            return;
+        }
+        let rustup_a = root.join("rustup-a");
+        std::fs::create_dir_all(&rustup_a).unwrap();
+        std::os::unix::fs::symlink(&host_toolchains, rustup_a.join("toolchains")).unwrap();
+        let host_settings = host_rustup_home.join("settings.toml");
+        if host_settings.is_file() {
+            std::fs::copy(&host_settings, rustup_a.join("settings.toml")).unwrap();
+        }
+
+        let make_env_a = |xdg: &Utf8Path, extra: &[(&str, &str)]| -> ChildEnv {
+            let mut merged: Vec<(&str, &str)> = Vec::with_capacity(extra.len() + 1);
+            merged.push(("RUSTUP_HOME", rustup_a.as_str()));
+            merged.extend_from_slice(extra);
+            make_env(xdg, &merged)
+        };
+
+        let env_a = make_env_a(&xdg_a, &[]);
         let env_b = make_env(&xdg_b, &[("RUSTUP_HOME", fake_rustup_b.as_str())]);
 
         // Seed `cargo-direct-versions-v1` once on `xdg_a` via a cold probe.
@@ -15355,6 +15407,9 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "4 concurrent + 1 staggered warm read must run rustup proof stat validation exactly once"
             );
             assert!(cargo_probe_wave().contains_direct_versions_read(&dv_dir));
+            let rh_a = rustup_home(&env_a).unwrap();
+            assert!(cargo_probe_wave().contains_direct_toolchain_core(&rh_a.join("toolchains")));
+            assert!(cargo_probe_wave().contains_rustup_settings(&rh_a.join("settings.toml")));
 
             // Mutated PrecomputedDirStats must NEVER falsely hit the wave cache.
             if let Some(mut bad_pre) = d_extra.dir_stats.clone() {
@@ -15374,7 +15429,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
             // Env overrides (`VCI_CARGO_PROBE_CACHE=0`, `RUSTC_WRAPPER`, alternate `XDG_CACHE_HOME`)
             // must not reuse `xdg_a`'s cached entry.
-            let env_disabled = make_env(&xdg_a, &[("VCI_CARGO_PROBE_CACHE", "0")]);
+            let env_disabled = make_env_a(&xdg_a, &[("VCI_CARGO_PROBE_CACHE", "0")]);
             let ctx_disabled = a_extra.shared_ctx(&env_disabled);
             assert!(
                 a_extra
@@ -15382,7 +15437,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                     .is_none(),
                 "VCI_CARGO_PROBE_CACHE=0 must bypass wave-memoized direct versions"
             );
-            let env_wrapper = make_env(&xdg_a, &[("RUSTC_WRAPPER", "echo")]);
+            let env_wrapper = make_env_a(&xdg_a, &[("RUSTC_WRAPPER", "echo")]);
             let ctx_wrapper = a_extra.shared_ctx(&env_wrapper);
             assert!(
                 a_extra
@@ -15392,7 +15447,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             );
             let xdg_other = root.join("xdg-other");
             std::fs::create_dir_all(&xdg_other).unwrap();
-            let env_other = make_env(&xdg_other, &[]);
+            let env_other = make_env_a(&xdg_other, &[]);
             let ctx_other = a_extra.shared_ctx(&env_other);
             assert!(
                 a_extra
