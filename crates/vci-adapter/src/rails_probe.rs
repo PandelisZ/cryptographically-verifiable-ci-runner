@@ -45,7 +45,7 @@ use crate::vitest::apply_env;
 const DIRECT_PROBE_ENV: &str = "VCI_RAILS_DIRECT_PROBE";
 const NATIVE_DIRECT_PROBE_ENV: &str = "VCI_RAILS_NATIVE_PROBE";
 const FAST_BUNDLE_ENV: &str = "VCI_RAILS_FAST_BUNDLE";
-const RAILS_BASE_RUBY_CACHE_BUCKET: &str = "rails-base-ruby-v1";
+pub(crate) const RAILS_BASE_RUBY_CACHE_BUCKET: &str = "rails-base-ruby-v1";
 const RAILS_LD_CACHE_BUCKET: &str = "rails-ld-cache-v1";
 const RAILS_RBCONFIG_CACHE_BUCKET: &str = "rails-rbconfig-v1";
 const RAILS_SQLITE3_DSO_CACHE_BUCKET: &str = "rails-sqlite3-dso-v1";
@@ -1484,6 +1484,93 @@ pub(crate) fn read_regular_file_with_stat_or_missing(
     let st = stat_fingerprint_from_meta(&meta);
     let buf = read_regular_file_bytes_sized(&mut f, len, None).ok()??;
     Some(Some((st, buf)))
+}
+
+/// Like [`read_regular_file_with_stat`], also returning whether `path`'s leaf
+/// component is guaranteed not to be a symlink (`O_NOFOLLOW` single-open on
+/// Unix; `symlink_metadata` check on non-Unix).
+pub(crate) fn read_regular_file_with_stat_nonsymlink_pub(
+    path: &Path,
+) -> Option<(StatFingerprint, Vec<u8>, bool)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let (mut f, is_non_symlink) = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(f) => (f, true),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                (std::fs::File::open(path).ok()?, false)
+            }
+            Err(_) => return None,
+        };
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let len = meta.len();
+        let st = stat_fingerprint_from_meta(&meta);
+        let buf = read_regular_file_bytes_sized(&mut f, len, None).ok()??;
+        Some((st, buf, is_non_symlink))
+    }
+    #[cfg(not(unix))]
+    {
+        let is_non_symlink = std::fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink());
+        let (st, buf) = read_regular_file_with_stat(path)?;
+        Some((st, buf, is_non_symlink))
+    }
+}
+
+/// Like [`read_regular_file_with_stat_or_missing`], also returning whether
+/// `path`'s leaf component is guaranteed not to be a symlink in a single
+/// `O_NOFOLLOW` open on Unix.
+pub(crate) fn read_regular_file_with_stat_or_missing_nonsymlink(
+    path: &Path,
+) -> Option<Option<(StatFingerprint, Vec<u8>, bool)>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let (mut f, is_non_symlink) = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(f) => (f, true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => match std::fs::File::open(path) {
+                Ok(f) => (f, false),
+                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => return Some(None),
+                Err(_) => return None,
+            },
+            Err(_) => return None,
+        };
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let len = meta.len();
+        let st = stat_fingerprint_from_meta(&meta);
+        let buf = read_regular_file_bytes_sized(&mut f, len, None).ok()??;
+        Some(Some((st, buf, is_non_symlink)))
+    }
+    #[cfg(not(unix))]
+    {
+        match read_regular_file_with_stat_or_missing(path)? {
+            Some((st, buf)) => {
+                let is_non_symlink = std::fs::symlink_metadata(path)
+                    .ok()
+                    .is_some_and(|m| !m.file_type().is_symlink());
+                Some(Some((st, buf, is_non_symlink)))
+            }
+            None => Some(None),
+        }
+    }
 }
 
 /// Process-wide singleflight + stat-validated cache for `vci_probe.rb` bytes +
@@ -13632,6 +13719,120 @@ mod native_ruby_elf {
         Some(PathBuf::from(replaced))
     }
 
+    type CanonEntry = (PathBuf, bool, Option<StatFingerprint>);
+
+    /// Bounded, thread-safe canonicalization pool shared across sibling probes
+    /// in the same wave (via `BaseRubyFlightEntry`) and across single-shot
+    /// read-only `vci plan` / `vci explain` snapshots. Locks are NEVER held
+    /// across filesystem syscalls so concurrent siblings never contend on I/O.
+    pub(super) struct SharedCanonPool {
+        entries: Mutex<HashMap<PathBuf, CanonEntry>>,
+        rpath_dir_names: Mutex<HashMap<PathBuf, Option<std::collections::HashSet<OsString>>>>,
+        #[cfg(test)]
+        pub(super) shared_entry_hits: std::sync::atomic::AtomicUsize,
+        #[cfg(test)]
+        pub(super) shared_rpath_hits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SharedCanonPool {
+        const MAX_ENTRIES: usize = 512;
+        const MAX_RPATH_DIRS: usize = 128;
+
+        pub(super) fn new() -> Self {
+            Self {
+                entries: Mutex::new(HashMap::new()),
+                rpath_dir_names: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                shared_entry_hits: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                shared_rpath_hits: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        pub(super) fn for_plan_wave() -> Arc<Self> {
+            if rails_readonly_plan_snapshot_mode() {
+                static SNAPSHOT_POOL: OnceLock<Arc<SharedCanonPool>> = OnceLock::new();
+                Arc::clone(SNAPSHOT_POOL.get_or_init(|| Arc::new(SharedCanonPool::new())))
+            } else {
+                Arc::new(Self::new())
+            }
+        }
+
+        fn get_entry(&self, path: &Path) -> Option<CanonEntry> {
+            let hit = self
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(path)
+                .cloned();
+            #[cfg(test)]
+            if hit.is_some() {
+                self.shared_entry_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            hit
+        }
+
+        fn insert_entry(&self, path: PathBuf, val: CanonEntry) {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() < Self::MAX_ENTRIES || g.contains_key(&path) {
+                g.insert(path, val);
+            }
+        }
+
+        fn insert_canonical_ancestors(&self, dir: &Path) {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for anc in dir.ancestors() {
+                if anc.as_os_str().is_empty() || anc == Path::new("/") {
+                    continue;
+                }
+                if g.contains_key(anc) {
+                    break;
+                }
+                if g.len() >= Self::MAX_ENTRIES {
+                    break;
+                }
+                let p = anc.to_path_buf();
+                g.insert(p.clone(), (p, false, None));
+            }
+        }
+
+        fn insert_dir_mappings(&self, mappings: &[(PathBuf, PathBuf)]) {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for (raw, canon) in mappings {
+                if g.len() < Self::MAX_ENTRIES || g.contains_key(raw) {
+                    g.insert(raw.clone(), (canon.clone(), false, None));
+                }
+                if g.len() < Self::MAX_ENTRIES || g.contains_key(canon) {
+                    g.insert(canon.clone(), (canon.clone(), false, None));
+                }
+            }
+        }
+
+        fn get_rpath_dir(&self, dir: &Path) -> Option<Option<std::collections::HashSet<OsString>>> {
+            let hit = self
+                .rpath_dir_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(dir)
+                .cloned();
+            #[cfg(test)]
+            if hit.is_some() {
+                self.shared_rpath_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            hit
+        }
+
+        fn insert_rpath_dir(&self, dir: PathBuf, val: Option<std::collections::HashSet<OsString>>) {
+            let mut g = self
+                .rpath_dir_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if g.len() < Self::MAX_RPATH_DIRS || g.contains_key(&dir) {
+                g.insert(dir, val);
+            }
+        }
+    }
+
     /// Recursive ancestor-caching path canonicalizer used during native ELF
     /// dependency resolution. Pre-seeding canonical roots (Ruby prefix,
     /// `project_dir`, `repo_root`) avoids repeated `readlink` syscalls on
@@ -13639,10 +13840,13 @@ mod native_ruby_elf {
     /// `canonicalize()` double-`statx` pairs.
     pub(super) struct CanonCache {
         /// path -> (canonical_path, is_regular_file, stat_of_canonical_target)
-        entries: HashMap<PathBuf, (PathBuf, bool, Option<StatFingerprint>)>,
+        entries: HashMap<PathBuf, CanonEntry>,
         /// Cached directory filenames for `RPATH`/`RUNPATH` dirs so repeated
         /// `DT_NEEDED` probes avoid per-soname `ENOENT` `statx` calls.
         rpath_dir_names: HashMap<PathBuf, Option<std::collections::HashSet<OsString>>>,
+        /// Optional cross-thread wave pool for sharing cold canonicalization
+        /// results across concurrent sibling probes (`rails` + `rspec`).
+        shared: Option<Arc<SharedCanonPool>>,
     }
 
     impl CanonCache {
@@ -13652,7 +13856,34 @@ mod native_ruby_elf {
             Self {
                 entries,
                 rpath_dir_names: HashMap::new(),
+                shared: None,
             }
+        }
+
+        pub(super) fn with_shared(shared: Arc<SharedCanonPool>) -> Self {
+            let mut c = Self::new();
+            c.shared = Some(shared);
+            c
+        }
+
+        fn lookup_entry(&mut self, path: &Path) -> Option<CanonEntry> {
+            if let Some(hit) = self.entries.get(path) {
+                return Some(hit.clone());
+            }
+            if let Some(ref pool) = self.shared
+                && let Some(hit) = pool.get_entry(path)
+            {
+                self.entries.insert(path.to_path_buf(), hit.clone());
+                return Some(hit);
+            }
+            None
+        }
+
+        fn store_entry(&mut self, path: PathBuf, val: CanonEntry) {
+            if let Some(ref pool) = self.shared {
+                pool.insert_entry(path.clone(), val.clone());
+            }
+            self.entries.insert(path, val);
         }
 
         pub(super) fn rpath_dir_contains(&mut self, dir: &Path, name: &str) -> bool {
@@ -13663,50 +13894,61 @@ mod native_ruby_elf {
                         .is_some_and(|(canon, is_file, _)| !is_file && canon == p)
                 });
             let mut seeded_canon = false;
-            let entry = self
-                .rpath_dir_names
-                .entry(dir.to_path_buf())
-                .or_insert_with(|| {
-                    #[cfg(target_os = "linux")]
-                    {
-                        let raw = if parent_is_canonical {
-                            if let Some(m) = read_dir_kinds_nofollow(dir) {
-                                seeded_canon = true;
-                                m
+            if !self.rpath_dir_names.contains_key(dir) {
+                if let Some(ref pool) = self.shared
+                    && let Some(shared_entry) = pool.get_rpath_dir(dir)
+                {
+                    self.rpath_dir_names.insert(dir.to_path_buf(), shared_entry);
+                } else {
+                    let computed = {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let raw = if parent_is_canonical {
+                                if let Some(m) = read_dir_kinds_nofollow(dir) {
+                                    seeded_canon = true;
+                                    Some(m)
+                                } else {
+                                    read_dir_kinds(dir)
+                                }
                             } else {
-                                read_dir_kinds(dir)?
-                            }
-                        } else {
-                            read_dir_kinds(dir)?
-                        };
-                        let mut set = std::collections::HashSet::with_capacity(raw.len());
-                        for (k, _) in raw {
-                            set.insert(k);
-                        }
-                        Some(set)
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        let _ = (parent_is_canonical, &mut seeded_canon);
-                        let rd = std::fs::read_dir(dir).ok()?;
-                        let mut set = std::collections::HashSet::new();
-                        for item in rd {
-                            let Ok(de) = item else {
-                                return None;
+                                read_dir_kinds(dir)
                             };
-                            set.insert(de.file_name());
+                            raw.map(|m| {
+                                let mut set = std::collections::HashSet::with_capacity(m.len());
+                                for (k, _) in m {
+                                    set.insert(k);
+                                }
+                                set
+                            })
                         }
-                        Some(set)
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = (parent_is_canonical, &mut seeded_canon);
+                            std::fs::read_dir(dir).ok().and_then(|rd| {
+                                let mut set = std::collections::HashSet::new();
+                                for item in rd {
+                                    let Ok(de) = item else {
+                                        return None;
+                                    };
+                                    set.insert(de.file_name());
+                                }
+                                Some(set)
+                            })
+                        }
+                    };
+                    if let Some(ref pool) = self.shared {
+                        pool.insert_rpath_dir(dir.to_path_buf(), computed.clone());
                     }
-                });
-            let contains = match entry {
+                    self.rpath_dir_names.insert(dir.to_path_buf(), computed);
+                }
+            }
+            let contains = match self.rpath_dir_names.get(dir).and_then(|opt| opt.as_ref()) {
                 Some(set) => set.contains(OsStr::new(name)),
                 // Fail open to direct `statx` when `read_dir` cannot list `dir`.
                 None => true,
             };
             if seeded_canon {
-                self.entries
-                    .insert(dir.to_path_buf(), (dir.to_path_buf(), false, None));
+                self.store_entry(dir.to_path_buf(), (dir.to_path_buf(), false, None));
             }
             contains
         }
@@ -13714,9 +13956,13 @@ mod native_ruby_elf {
         pub(super) fn seed_canonical_dir(&mut self, dir: &Path) {
             for anc in dir.ancestors() {
                 if !anc.as_os_str().is_empty() {
-                    self.entries
-                        .insert(anc.to_path_buf(), (anc.to_path_buf(), false, None));
+                    let p = anc.to_path_buf();
+                    let val = (p.clone(), false, None);
+                    self.entries.insert(p, val);
                 }
+            }
+            if let Some(ref pool) = self.shared {
+                pool.insert_canonical_ancestors(dir);
             }
         }
 
@@ -13726,6 +13972,9 @@ mod native_ruby_elf {
                     .insert(raw.clone(), (canon.clone(), false, None));
                 self.entries
                     .insert(canon.clone(), (canon.clone(), false, None));
+            }
+            if let Some(ref pool) = self.shared {
+                pool.insert_dir_mappings(mappings);
             }
         }
 
@@ -13751,7 +14000,13 @@ mod native_ruby_elf {
         /// Return the cached [`StatFingerprint`] of an already-canonicalized
         /// regular file from this cache without issuing a redundant `statx`.
         pub(super) fn cached_stat(&self, path: &Path) -> Option<StatFingerprint> {
-            self.entries.get(path).and_then(|(_, _, st)| st.clone())
+            if let Some((_, _, st)) = self.entries.get(path) {
+                return st.clone();
+            }
+            self.shared
+                .as_ref()
+                .and_then(|p| p.get_entry(path))
+                .and_then(|(_, _, st)| st)
         }
 
         /// Canonicalize `path` and verify the resolved target is a regular file
@@ -13772,8 +14027,8 @@ mod native_ruby_elf {
             path: &Path,
             try_claim_open: impl Fn(&Path) -> Option<G>,
         ) -> Option<(PathBuf, Option<(std::fs::File, StatFingerprint, usize, G)>)> {
-            if let Some((canon, is_file, _)) = self.entries.get(path) {
-                return is_file.then(|| (canon.clone(), None));
+            if let Some((canon, is_file, _)) = self.lookup_entry(path) {
+                return is_file.then(|| (canon, None));
             }
             if !path.is_absolute()
                 || (path != Path::new("/") && path.as_os_str().as_encoded_bytes().ends_with(b"/"))
@@ -13797,19 +14052,19 @@ mod native_ruby_elf {
                     return None;
                 }
                 let cand = canon_parent.join(name);
-                if let Some(res) = self.entries.get(&cand).cloned() {
-                    self.entries.insert(path.to_path_buf(), res.clone());
+                if let Some(res) = self.lookup_entry(&cand) {
+                    self.store_entry(path.to_path_buf(), res.clone());
                     for link in visited_links {
-                        self.entries.insert(link, res.clone());
+                        self.store_entry(link, res.clone());
                     }
                     return res.1.then_some((res.0, None));
                 }
                 let Some(claim) = try_claim_open(&cand) else {
                     let canon = self.canonicalize_file(&cand)?;
                     if let Some(res) = self.entries.get(&canon).cloned() {
-                        self.entries.insert(path.to_path_buf(), res.clone());
+                        self.store_entry(path.to_path_buf(), res.clone());
                         for link in visited_links {
-                            self.entries.insert(link, res.clone());
+                            self.store_entry(link, res.clone());
                         }
                     }
                     return Some((canon, None));
@@ -13827,10 +14082,10 @@ mod native_ruby_elf {
                         let st = stat_fingerprint_from_meta_unix(&meta);
                         let file_len = usize::try_from(meta.len()).ok()?;
                         let res = (cand.clone(), true, Some(st.clone()));
-                        self.entries.insert(cand.clone(), res.clone());
-                        self.entries.insert(path.to_path_buf(), res.clone());
+                        self.store_entry(cand.clone(), res.clone());
+                        self.store_entry(path.to_path_buf(), res.clone());
                         for link in visited_links {
-                            self.entries.insert(link, res.clone());
+                            self.store_entry(link, res.clone());
                         }
                         return Some((cand, Some((file, st, file_len, claim))));
                     }
@@ -13850,27 +14105,20 @@ mod native_ruby_elf {
             None
         }
 
-        fn canonicalize_fallback(
-            &mut self,
-            path: &Path,
-        ) -> Option<(PathBuf, bool, Option<StatFingerprint>)> {
+        fn canonicalize_fallback(&mut self, path: &Path) -> Option<CanonEntry> {
             let canon = std::fs::canonicalize(path).ok()?;
             let meta = std::fs::metadata(&canon).ok()?;
             let is_file = meta.is_file();
             let st = is_file.then(|| stat_fingerprint_from_meta_unix(&meta));
             let res = (canon.clone(), is_file, st);
-            self.entries.insert(path.to_path_buf(), res.clone());
-            self.entries.insert(canon, res.clone());
+            self.store_entry(path.to_path_buf(), res.clone());
+            self.store_entry(canon, res.clone());
             Some(res)
         }
 
-        fn canonicalize_inner(
-            &mut self,
-            path: &Path,
-            depth: u8,
-        ) -> Option<(PathBuf, bool, Option<StatFingerprint>)> {
-            if let Some(hit) = self.entries.get(path) {
-                return Some(hit.clone());
+        fn canonicalize_inner(&mut self, path: &Path, depth: u8) -> Option<CanonEntry> {
+            if let Some(hit) = self.lookup_entry(path) {
+                return Some(hit);
             }
             if depth > 32
                 || !path.is_absolute()
@@ -13888,7 +14136,7 @@ mod native_ruby_elf {
                     if res.1 {
                         return None;
                     }
-                    self.entries.insert(path.to_path_buf(), res.clone());
+                    self.store_entry(path.to_path_buf(), res.clone());
                     Some(res)
                 }
                 Component::ParentDir => {
@@ -13903,7 +14151,7 @@ mod native_ruby_elf {
                         .unwrap_or_else(|| Path::new("/"))
                         .to_path_buf();
                     let res = (popped, false, None);
-                    self.entries.insert(path.to_path_buf(), res.clone());
+                    self.store_entry(path.to_path_buf(), res.clone());
                     Some(res)
                 }
                 Component::Normal(name) => {
@@ -13914,9 +14162,8 @@ mod native_ruby_elf {
                         return None;
                     }
                     let probe = canon_parent.join(name);
-                    if let Some(hit) = self.entries.get(&probe) {
-                        let res = hit.clone();
-                        self.entries.insert(path.to_path_buf(), res.clone());
+                    if let Some(res) = self.lookup_entry(&probe) {
+                        self.store_entry(path.to_path_buf(), res.clone());
                         return Some(res);
                     }
                     let lmeta = std::fs::symlink_metadata(&probe).ok()?;
@@ -13925,8 +14172,8 @@ mod native_ruby_elf {
                         let is_file = ft.is_file();
                         let st = is_file.then(|| stat_fingerprint_from_meta_unix(&lmeta));
                         let res = (probe.clone(), is_file, st);
-                        self.entries.insert(probe, res.clone());
-                        self.entries.insert(path.to_path_buf(), res.clone());
+                        self.store_entry(probe, res.clone());
+                        self.store_entry(path.to_path_buf(), res.clone());
                         return Some(res);
                     }
                     let target = std::fs::read_link(&probe).ok()?;
@@ -13936,8 +14183,8 @@ mod native_ruby_elf {
                         canon_parent.join(target)
                     };
                     let res = self.canonicalize_inner(&next, depth + 1)?;
-                    self.entries.insert(probe, res.clone());
-                    self.entries.insert(path.to_path_buf(), res.clone());
+                    self.store_entry(probe, res.clone());
+                    self.store_entry(path.to_path_buf(), res.clone());
                     Some(res)
                 }
                 Component::Prefix(_) => self.canonicalize_fallback(path),
@@ -15710,7 +15957,11 @@ mod native_ruby_elf {
         cache_disabled: bool,
         dso_flight: Option<&BaseRubyFlightEntry>,
     ) -> Result<(BaseRubyResolved, Option<PendingRbConfigCache>), &'static str> {
-        let mut canon_cache = CanonCache::new();
+        let mut canon_cache = if let Some(flight) = dso_flight {
+            CanonCache::with_shared(Arc::clone(&flight.shared_canon))
+        } else {
+            CanonCache::with_shared(SharedCanonPool::for_plan_wave())
+        };
         let ruby_path = Path::new(&ruby_bin.canonical_path);
         let Some(ruby_bin_dir) = ruby_path.parent() else {
             return Err("ruby_path_parent");
@@ -18264,9 +18515,13 @@ mod native_ruby_elf {
         hint_api_ver: &str,
         hint_minor_ver: &str,
         existing_sqlite_cache_dirs: &[Utf8PathBuf],
+        shared_canon: Option<&Arc<SharedCanonPool>>,
     ) -> Option<SpecSqliteOutcome> {
         const HINT_ARCH: &str = "x86_64-linux";
-        let mut canon_cache = CanonCache::new();
+        let mut canon_cache = match shared_canon {
+            Some(pool) => CanonCache::with_shared(Arc::clone(pool)),
+            None => CanonCache::new(),
+        };
         if project_dir_canonical {
             canon_cache.seed_canonical_dir(project_dir);
             if repo_root != project_dir && project_dir.starts_with(repo_root) {
@@ -18375,6 +18630,7 @@ mod native_ruby_elf {
     fn run_speculative_work_with_memo(
         args: &SpeculativeWorkArgs<'_>,
         dir_memo: Option<&mut DirKindsMemo>,
+        shared_canon: Option<&Arc<SharedCanonPool>>,
     ) -> Option<SpeculativeWorkResult> {
         // Speculative probing only runs for vendored/path bundles where the
         // gem root does not depend on Ruby's `default_gem_dir`.
@@ -18393,6 +18649,7 @@ mod native_ruby_elf {
                 args.hint_api_ver,
                 args.hint_minor_ver,
                 args.existing_sqlite_cache_dirs,
+                shared_canon,
             )
             .map(|(res, stats)| {
                 precomputed_stats.extend(stats);
@@ -18430,10 +18687,6 @@ mod native_ruby_elf {
             bundle_work,
             precomputed_stats,
         })
-    }
-
-    fn run_speculative_work(args: &SpeculativeWorkArgs<'_>) -> Option<SpeculativeWorkResult> {
-        run_speculative_work_with_memo(args, None)
     }
 
     pub(super) enum BaseRubyFlightState {
@@ -18594,6 +18847,7 @@ mod native_ruby_elf {
         psych_work_available: std::sync::atomic::AtomicBool,
         dso_work: Mutex<Option<Arc<BaseDsoWork>>>,
         dso_work_available: std::sync::atomic::AtomicBool,
+        shared_canon: Arc<SharedCanonPool>,
     }
 
     impl BaseRubyFlightEntry {
@@ -18607,6 +18861,7 @@ mod native_ruby_elf {
                 psych_work_available: std::sync::atomic::AtomicBool::new(false),
                 dso_work: Mutex::new(None),
                 dso_work_available: std::sync::atomic::AtomicBool::new(false),
+                shared_canon: SharedCanonPool::for_plan_wave(),
             }
         }
 
@@ -18670,7 +18925,7 @@ mod native_ruby_elf {
                 slot: &self.psych_work,
                 done: false,
             };
-            let mut local_canon = CanonCache::new();
+            let mut local_canon = CanonCache::with_shared(Arc::clone(&self.shared_canon));
             local_canon.seed_canonical_dir(&inp.ruby_bin_dir);
             let mut local_ld = LdCacheResolver::new(
                 &inp.ld_path,
@@ -18837,81 +19092,6 @@ mod native_ruby_elf {
         }
     }
 
-    /// Run project-local speculative work (`sqlite3_native.so` resolution/ELF,
-    /// `Gemfile.lock` reachable specs, `vendor/bundle` verification, and
-    /// `tzinfo` resolution) BEFORE entering `try_probe` / blocking on the
-    /// shared base-Ruby singleflight condvar when another thread (`rails`) is
-    /// already probing the shared base Ruby.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub(super) fn run_pre_singleflight_speculative_work(
-        input: &DirectProbeInput<'_>,
-        bundle_cfg: &BundleConfig,
-        sqlite_autoreq: bool,
-        sqlite_candidates: &str,
-        skip_db: bool,
-        ruby_version_hint: Option<(&str, &str)>,
-        spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
-        project_dir_canonical: bool,
-        light_cache_dirs: Option<&[Utf8PathBuf]>,
-        light_cache_parent_exists: Option<&[bool]>,
-        light_cache_roots: Option<&RailsExternalCacheRoots>,
-    ) -> (
-        Option<SpeculativeWorkResult>,
-        Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)>,
-    ) {
-        if !any_base_ruby_flight_in_flight()
-            || !input.rails_app
-            || !skip_db
-            || native_direct_probe_disabled(input.env)
-        {
-            return (None, None);
-        }
-        if bundle_cfg.path.is_none() || (!sqlite_autoreq && spec_inputs.is_none()) {
-            return (None, None);
-        }
-        let Some((hint_api_ver, hint_minor_ver)) = ruby_version_hint else {
-            return (None, None);
-        };
-        let sqlite_cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
-        let sqlite_dirs = if sqlite_autoreq && !sqlite_cache_disabled {
-            let pair = if let Some(roots) = light_cache_roots {
-                roots.lazy_dirs_for_bucket(RAILS_SQLITE3_DSO_CACHE_BUCKET)
-            } else {
-                sibling_rails_cache_dirs_with_existing(
-                    light_cache_dirs,
-                    light_cache_parent_exists,
-                    input.project_dir,
-                    input.raw_project_dir,
-                    input.env,
-                    RAILS_SQLITE3_DSO_CACHE_BUCKET,
-                )
-            };
-            Some(pair)
-        } else {
-            None
-        };
-        let empty_dirs: &[Utf8PathBuf] = &[];
-        let existing_sqlite_cache_dirs = sqlite_dirs
-            .as_ref()
-            .map(|(_, e)| e.as_slice())
-            .unwrap_or(empty_dirs);
-        let args = SpeculativeWorkArgs {
-            project_dir: input.project_dir,
-            repo_root: input.repo_root,
-            project_dir_canonical,
-            rails_app: input.rails_app,
-            bundle_cfg,
-            sqlite_autoreq,
-            sqlite_candidates,
-            env: input.env,
-            hint_api_ver,
-            hint_minor_ver,
-            spec_inputs,
-            existing_sqlite_cache_dirs,
-        };
-        (run_speculative_work(&args), sqlite_dirs)
-    }
-
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn resolve_base_ruby_cached(
         input: &DirectProbeInput<'_>,
@@ -18921,13 +19101,13 @@ mod native_ruby_elf {
         light_cache_parent_exists: Option<&[bool]>,
         light_cache_roots: Option<&RailsExternalCacheRoots>,
         spec_args: Option<&SpeculativeWorkArgs<'_>>,
-        pre_spec: Option<SpeculativeWorkResult>,
     ) -> Result<
         (
             Arc<BaseRubyResolved>,
             Option<PendingBaseRubyCache>,
             &'static str,
             Option<SpeculativeWorkResult>,
+            Arc<SharedCanonPool>,
         ),
         &'static str,
     > {
@@ -18948,10 +19128,11 @@ mod native_ruby_elf {
             }
         };
         if cache_disabled {
+            let shared_canon = SharedCanonPool::for_plan_wave();
             let mut ld_resolver =
                 LdCacheResolver::new(ld_cache_path, ld_so_cache_stat, &[], &[], true);
             let (resolved, _) = probe_base_ruby(ruby_bin, &mut ld_resolver, &[], &[], true, None)?;
-            return Ok((Arc::new(resolved), None, "hit_elf", pre_spec));
+            return Ok((Arc::new(resolved), None, "hit_elf", None, shared_canon));
         }
 
         let cache_key = base_ruby_cache_key(ruby_bin);
@@ -18986,7 +19167,13 @@ mod native_ruby_elf {
 
         if let Some(ready) = already_ready {
             if verify_base_ruby_resolved_on_disk(&ready) {
-                return Ok((ready, None, "hit_inproc", pre_spec));
+                return Ok((
+                    ready,
+                    None,
+                    "hit_inproc",
+                    None,
+                    Arc::clone(&slot.shared_canon),
+                ));
             }
             // Underlying rbconfig.rb or base .so changed in-process: fail closed and re-probe.
             let (ld_write_dirs, ld_existing_dirs) = resolve_bucket_dirs(RAILS_LD_CACHE_BUCKET);
@@ -19040,22 +19227,37 @@ mod native_ruby_elf {
             let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             *st = BaseRubyFlightState::Ready(Arc::clone(&resolved));
             slot.cv.notify_all();
-            return Ok((resolved, pending, "hit_elf", pre_spec));
+            return Ok((
+                resolved,
+                pending,
+                "hit_elf",
+                None,
+                Arc::clone(&slot.shared_canon),
+            ));
         }
 
         if !is_owner {
             // Overlap our own sqlite3 ELF probe + vendored gemspec verification
-            // with the owner thread's `probe_base_ruby` instead of blocking idle
-            // on the condvar (if not already completed pre-singleflight).
+            // with the owner thread's `probe_base_ruby` inside the native-probe
+            // span while sharing both `DirKindsMemo` and `slot.shared_canon`.
             let mut dir_memo = DirKindsMemo::new();
-            let spec = pre_spec.or_else(|| {
-                spec_args.and_then(|a| run_speculative_work_with_memo(a, Some(&mut dir_memo)))
+            let spec = spec_args.and_then(|a| {
+                run_speculative_work_with_memo(a, Some(&mut dir_memo), Some(&slot.shared_canon))
             });
+            // Prioritize critical-path base-Ruby work (`psych` / base DSOs)
+            // that `probe_base_ruby` directly awaits before stealing the
+            // owner's post-base `SpeculativeWork` (`sqlite3` + `vendor/bundle`).
+            if slot.psych_work_available.load(Ordering::Acquire) {
+                slot.help_psych_work();
+            }
+            if slot.dso_work_available.load(Ordering::Acquire) {
+                slot.help_drain_dso_work();
+            }
             // If the owner is still inside cold `probe_base_ruby`, steal and
             // execute the owner's independent `SpeculativeWork` (`sqlite3` +
             // `vendor/bundle` + `tzinfo`) on this already-existing thread
             // instead of sitting idle in `cv.wait` (zero extra OS threads, and
-            // reuses `dir_memo` when both projects share an external bundle).
+            // reuses `dir_memo` + `slot.shared_canon` across sibling projects).
             let stolen_owner_args = {
                 let st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
                 if matches!(*st, BaseRubyFlightState::InFlight) {
@@ -19085,7 +19287,11 @@ mod native_ruby_elf {
                     done: false,
                 };
                 let borrowed = owner_args.as_borrowed();
-                let owner_res = run_speculative_work_with_memo(&borrowed, Some(&mut dir_memo));
+                let owner_res = run_speculative_work_with_memo(
+                    &borrowed,
+                    Some(&mut dir_memo),
+                    Some(&slot.shared_canon),
+                );
                 {
                     let mut ost = slot
                         .owner_spec
@@ -19122,7 +19328,13 @@ mod native_ruby_elf {
                 st = slot.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             if let BaseRubyFlightState::Ready(r) = &*st {
-                return Ok((Arc::clone(r), None, "hit_inproc", spec));
+                return Ok((
+                    Arc::clone(r),
+                    None,
+                    "hit_inproc",
+                    spec,
+                    Arc::clone(&slot.shared_canon),
+                ));
             }
             return Err("base_ruby_flight_failed");
         }
@@ -19143,7 +19355,7 @@ mod native_ruby_elf {
         if let Some(hit) = base_hit {
             let arc = Arc::new(hit);
             guard.complete(Some(Arc::clone(&arc)));
-            return Ok((arc, None, "hit_cache", pre_spec));
+            return Ok((arc, None, "hit_cache", None, Arc::clone(&slot.shared_canon)));
         }
         let cache_dirs = if let Some(roots) = light_cache_roots {
             roots.write_dirs(RAILS_BASE_RUBY_CACHE_BUCKET)
@@ -19153,9 +19365,7 @@ mod native_ruby_elf {
 
         // Publish our independent `SpeculativeWork` so an idle concurrent
         // sibling waiter can overlap it with our cold `probe_base_ruby` pass.
-        let published_owner_spec = if pre_spec.is_none()
-            && let Some(sa) = spec_args
-        {
+        let published_owner_spec = if let Some(sa) = spec_args {
             let mut ost = slot
                 .owner_spec
                 .state
@@ -19230,7 +19440,7 @@ mod native_ruby_elf {
                 }
             }
         } else {
-            pre_spec
+            None
         };
 
         let base_payload = (!cache_dirs.is_empty()).then(|| PendingBaseRubyPayload {
@@ -19246,7 +19456,13 @@ mod native_ruby_elf {
             probe_script_path: Some(input.loaded.as_std_path().to_path_buf()),
         });
         let pending = PendingBaseRubyCache::from_parts(base_payload, pending_ld, pending_rbconfig);
-        Ok((resolved, pending, "hit_elf", owner_spec_res))
+        Ok((
+            resolved,
+            pending,
+            "hit_elf",
+            owner_spec_res,
+            Arc::clone(&slot.shared_canon),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -19263,8 +19479,6 @@ mod native_ruby_elf {
         light_cache_dirs: Option<&[Utf8PathBuf]>,
         light_cache_parent_exists: Option<&[bool]>,
         light_cache_roots: Option<&RailsExternalCacheRoots>,
-        pre_spec: Option<SpeculativeWorkResult>,
-        pre_sqlite_dirs: Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)>,
     ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
         let _s = vci_core::span!(
             info,
@@ -19308,24 +19522,23 @@ mod native_ruby_elf {
         };
 
         let sqlite_cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
-        let (sqlite_cache_dirs, existing_sqlite_cache_dirs) = if let Some(dirs) = pre_sqlite_dirs {
-            dirs
-        } else if sqlite_autoreq && !sqlite_cache_disabled {
-            if let Some(roots) = light_cache_roots {
-                roots.lazy_dirs_for_bucket(RAILS_SQLITE3_DSO_CACHE_BUCKET)
+        let (sqlite_cache_dirs, existing_sqlite_cache_dirs) =
+            if sqlite_autoreq && !sqlite_cache_disabled {
+                if let Some(roots) = light_cache_roots {
+                    roots.lazy_dirs_for_bucket(RAILS_SQLITE3_DSO_CACHE_BUCKET)
+                } else {
+                    sibling_rails_cache_dirs_with_existing(
+                        light_cache_dirs,
+                        light_cache_parent_exists,
+                        input.project_dir,
+                        input.raw_project_dir,
+                        input.env,
+                        RAILS_SQLITE3_DSO_CACHE_BUCKET,
+                    )
+                }
             } else {
-                sibling_rails_cache_dirs_with_existing(
-                    light_cache_dirs,
-                    light_cache_parent_exists,
-                    input.project_dir,
-                    input.raw_project_dir,
-                    input.env,
-                    RAILS_SQLITE3_DSO_CACHE_BUCKET,
-                )
-            }
-        } else {
-            (Vec::new(), Vec::new())
-        };
+                (Vec::new(), Vec::new())
+            };
 
         let spec_args = if (sqlite_autoreq || spec_inputs.is_some())
             && bundle_cfg.path.is_some()
@@ -19349,7 +19562,7 @@ mod native_ruby_elf {
             None
         };
 
-        let (base_resolved, mut pending_base_cache, base_outcome, speculative_work) =
+        let (base_resolved, mut pending_base_cache, base_outcome, speculative_work, shared_canon) =
             match resolve_base_ruby_cached(
                 input,
                 ruby_bin,
@@ -19358,7 +19571,6 @@ mod native_ruby_elf {
                 light_cache_parent_exists,
                 light_cache_roots,
                 spec_args.as_ref(),
-                pre_spec,
             ) {
                 Ok(ok) => ok,
                 Err(_reason) => fallback!(_reason),
@@ -19398,7 +19610,7 @@ mod native_ruby_elf {
         let mut sqlite_canon_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
 
         if sqlite_autoreq {
-            let mut canon_cache = CanonCache::new();
+            let mut canon_cache = CanonCache::with_shared(shared_canon);
             if project_dir_canonical {
                 canon_cache.seed_canonical_dir(input.project_dir.as_std_path());
                 if input.repo_root != input.project_dir
@@ -19986,19 +20198,6 @@ fn try_native_direct_ruby(
 ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        let (pre_spec, pre_sqlite_dirs) = native_ruby_elf::run_pre_singleflight_speculative_work(
-            input,
-            bundle_cfg,
-            sqlite_autoreq,
-            sqlite_candidates,
-            skip_db,
-            ruby_version_hint,
-            spec_inputs,
-            project_dir_canonical,
-            light_cache_dirs,
-            light_cache_parent_exists,
-            light_cache_roots,
-        );
         native_ruby_elf::try_probe(
             input,
             ruby_bin,
@@ -20012,8 +20211,6 @@ fn try_native_direct_ruby(
             light_cache_dirs,
             light_cache_parent_exists,
             light_cache_roots,
-            pre_spec,
-            pre_sqlite_dirs,
         )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -29248,5 +29445,84 @@ end
         LdSoCache::try_prewarm_if_unclaimed(&copy, &st2);
         assert!(LdSoCache::loaded_in_memory(&copy, &st2).is_some());
         assert_eq!(ld_so_cache_disk_read_count(&copy) - before, 2);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn shared_canon_pool_shares_entries_and_rpath_across_concurrent_siblings() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Barrier;
+
+        use native_ruby_elf::{CanonCache, SharedCanonPool};
+
+        let td = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(td.path()).unwrap();
+        let real_lib = root.join("real/lib");
+        std::fs::create_dir_all(&real_lib).unwrap();
+        let so_real = real_lib.join("libdemo.so.1");
+        std::fs::write(&so_real, b"ELF-dummy").unwrap();
+        let link_dir = root.join("link_lib");
+        symlink(&real_lib, &link_dir).unwrap();
+        let link_so = link_dir.join("libdemo.so");
+        symlink(&so_real, &link_so).unwrap();
+
+        let pool = Arc::new(SharedCanonPool::new());
+        // Warm shared pool from sibling 1, then verify sibling 2 hits shared entries + rpath.
+        let mut c1 = CanonCache::with_shared(Arc::clone(&pool));
+        assert!(c1.rpath_dir_contains(&real_lib, "libdemo.so.1"));
+        assert!(!c1.rpath_dir_contains(&real_lib, "nonexistent.so"));
+        let (canon1, st1) = c1.canonicalize_with_stat(&link_so).expect("canon1");
+        assert_eq!(canon1, so_real);
+        assert!(st1.is_some());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let results: Vec<_> = std::thread::scope(|s| {
+            let h1 = {
+                let p = Arc::clone(&pool);
+                let b = Arc::clone(&barrier);
+                let rl = real_lib.clone();
+                let ls = link_so.clone();
+                s.spawn(move || {
+                    let mut cc = CanonCache::with_shared(p);
+                    b.wait();
+                    let has = cc.rpath_dir_contains(&rl, "libdemo.so.1");
+                    let (c, st) = cc.canonicalize_with_stat(&ls).expect("t1 canon");
+                    (has, c, st)
+                })
+            };
+            let h2 = {
+                let p = Arc::clone(&pool);
+                let b = Arc::clone(&barrier);
+                let rl = real_lib.clone();
+                let ls = link_so.clone();
+                s.spawn(move || {
+                    let mut cc = CanonCache::with_shared(p);
+                    b.wait();
+                    let has = cc.rpath_dir_contains(&rl, "libdemo.so.1");
+                    let (c, st) = cc.canonicalize_with_stat(&ls).expect("t2 canon");
+                    (has, c, st)
+                })
+            };
+            vec![h1.join().unwrap(), h2.join().unwrap()]
+        });
+
+        for (has, c, st) in results {
+            assert!(has);
+            assert_eq!(c, so_real);
+            assert_eq!(st, st1);
+        }
+        assert!(
+            pool.shared_entry_hits.load(Ordering::Relaxed) >= 2,
+            "concurrent siblings must hit shared canonicalization entries"
+        );
+        assert!(
+            pool.shared_rpath_hits.load(Ordering::Relaxed) >= 2,
+            "concurrent siblings must hit shared rpath directory listings"
+        );
+
+        // Fresh wave pool under #[cfg(test)] must be isolated (zero stale cross-wave hits).
+        let fresh_pool = SharedCanonPool::for_plan_wave();
+        assert_eq!(fresh_pool.shared_entry_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(fresh_pool.shared_rpath_hits.load(Ordering::Relaxed), 0);
     }
 }
