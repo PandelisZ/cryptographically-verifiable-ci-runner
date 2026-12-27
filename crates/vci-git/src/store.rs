@@ -1027,12 +1027,7 @@ impl AttestationStore for GitMetaStore {
     }
 
     fn list_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
-        self.with_reader(|r| {
-            test_ids
-                .iter()
-                .map(|id| r.candidates_reading(id, |_| false))
-                .collect()
-        })
+        self.with_reader(|r| r.candidates_reading_batch(test_ids, |_| false))
     }
 
     fn list_all(&self) -> Result<Vec<StoredEnvelope>, StoreError> {
@@ -1276,29 +1271,7 @@ impl AttestationStore for GitMetaStore {
             Ok((keys, stale_links))
         }) {
             Some(res) => res?,
-            None => self.with_reader(|r| {
-                let keys: Vec<String> = r
-                    .object_rows()?
-                    .iter()
-                    .filter(|row| row.kind == ObjectKind::State && row.put_at < cutoff)
-                    .map(|row| object_key(row.kind, &row.id))
-                    .collect();
-                let links = r.run_state_keys(&all_links_prefix)?;
-                let stale_links = if links.is_empty() {
-                    Vec::new()
-                } else {
-                    let runs = r.attestation_hints()?;
-                    links
-                        .into_iter()
-                        .filter(|k| {
-                            vci_store::parse_run_state_key(k).is_some_and(|(_, h, _)| {
-                                !runs.contains(&vci_store::hint_segment(&h))
-                            })
-                        })
-                        .collect()
-                };
-                Ok((keys, stale_links))
-            })?,
+            None => self.with_reader(|r| r.prune_state_snapshot(cutoff, &all_links_prefix))?,
         };
         let total_writes = keys.len() + stale_links.len();
         if total_writes == 0 {
@@ -1348,16 +1321,19 @@ impl AttestationStore for GitMetaStore {
         if distinct.is_empty() {
             return Ok(vec![None; runs.len()]);
         }
+        let distinct_vec: Vec<&str> = distinct.into_iter().collect();
         let found: BTreeMap<&str, Option<String>> = self.with_reader(|r| {
-            distinct
+            let batches = r.run_state_keys_batch(&distinct_vec)?;
+            Ok(distinct_vec
                 .iter()
-                .map(|p| {
-                    let state = r.run_state_keys(p)?.into_iter().find_map(|k| {
+                .zip(batches)
+                .map(|(&p, keys)| {
+                    let state = keys.into_iter().find_map(|k| {
                         vci_store::parse_run_state_key(&k).map(|(_, _, s)| s.to_owned())
                     });
-                    Ok((*p, state))
+                    (p, state)
                 })
-                .collect()
+                .collect())
         })?;
         Ok(prefixes
             .iter()
@@ -1385,11 +1361,7 @@ impl AttestationStore for GitMetaStore {
             return Ok(vec![Vec::new(); records.len()]);
         }
         let (state_links, object_links) = self
-            .with_reader(|r| {
-                let state = r.run_state_keys(&format!("{}:", vci_store::RUN_STATE_PREFIX))?;
-                let objs = r.run_object_links()?;
-                Ok((state, objs))
-            })
+            .with_reader(|r| r.run_links_snapshot(&format!("{}:", vci_store::RUN_STATE_PREFIX)))
             .unwrap_or_default();
         let mut by_hint: BTreeMap<String, Vec<(ObjectKind, String)>> = BTreeMap::new();
         for k in &state_links {
@@ -1514,18 +1486,20 @@ impl AttestationStore for GitMetaStore {
         let ttl = i64::try_from(state_older_than.as_secs()).unwrap_or(i64::MAX);
         let grace_secs = crate::gc::run_grace_secs();
         let legacy_reads_max = crate::gc::legacy_reads_max();
-        if let Some(clean) =
-            self.with_reader(|r| r.check_gc_clean(now_secs, ttl, grace_secs, legacy_reads_max))?
-        {
-            if vci_core::metrics::on() {
-                vci_core::timing_line!(
-                    "collect objects: clean gate: {:.2}s (0 objects, 0 state objects, 0 links to remove)",
-                    (now_ms() - began) as f64 / 1000.0,
-                );
+        let (keys, db_snap) = match self.with_reader(|r| {
+            r.check_gc_clean_or_keys(now_secs, ttl, grace_secs, legacy_reads_max)
+        })? {
+            crate::meta::GcCleanOrKeys::Clean(clean) => {
+                if vci_core::metrics::on() {
+                    vci_core::timing_line!(
+                        "collect objects: clean gate: {:.2}s (0 objects, 0 state objects, 0 links to remove)",
+                        (now_ms() - began) as f64 / 1000.0,
+                    );
+                }
+                return Ok(clean);
             }
-            return Ok(clean);
-        }
-        let (keys, db_snap) = self.with_reader(Reader::gc_keys_with_snapshot)?;
+            crate::meta::GcCleanOrKeys::Keys(keys, snap) => (keys, snap),
+        };
         let d = crate::gc::decide(&keys, now_secs, ttl, grace_secs, |legacy| {
             let wanted: BTreeSet<&str> = legacy.iter().copied().collect();
             if let Ok(Some(done)) = self.scan_rows_cached(
@@ -1682,12 +1656,7 @@ impl AttestationStore for GitMetaStore {
     /// scan of every row plus a `git cat-file` per call: supersession calls
     /// this once per unit from worker threads.
     fn read_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
-        let mut units = self.with_reader(|r| {
-            test_ids
-                .iter()
-                .map(|id| r.candidates_reading(id, |_| true))
-                .collect::<Result<Vec<_>, _>>()
-        })?;
+        let mut units = self.with_reader(|r| r.candidates_reading_batch(test_ids, |_| true))?;
         units.iter_mut().flatten().for_each(settle);
         Ok(units)
     }
