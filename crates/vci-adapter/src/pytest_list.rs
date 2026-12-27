@@ -72,10 +72,105 @@ struct ReadDirCache {
 }
 
 impl ReadDirCache {
+    #[cfg(target_os = "linux")]
+    fn scan_entries_linux(dir: &Utf8Path) -> Vec<CachedDirEntry> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let Ok(c_path) = CString::new(dir.as_std_path().as_os_str().as_bytes()) else {
+            return Vec::new();
+        };
+        // Follow symlinks on `dir` itself (matching `Utf8Path::read_dir_utf8`)
+        // while avoiding glibc `opendir`'s extra `fstat` and 32 KiB allocation.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Vec::new();
+        }
+        // SAFETY: `fd` is a freshly opened owned descriptor closed on drop.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut aligned_buf = [0u64; 2048];
+        let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+        let buf_len = aligned_buf.len() * std::mem::size_of::<u64>();
+        let mut entries = Vec::new();
+
+        loop {
+            // SAFETY: `file` holds a valid open directory fd and `aligned_buf`
+            // is writable for `buf_len` bytes.
+            let nread =
+                unsafe { libc::syscall(libc::SYS_getdents64, file.as_raw_fd(), buf_ptr, buf_len) };
+            if nread < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if nread == 0 {
+                break;
+            }
+            let Ok(total) = usize::try_from(nread) else {
+                break;
+            };
+            if total > buf_len {
+                break;
+            }
+            // SAFETY: kernel wrote `total` initialized bytes into `aligned_buf`.
+            let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
+            let mut pos = 0usize;
+            while pos + 19 <= total {
+                let reclen = usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
+                if reclen < 19 || pos + reclen > total {
+                    break;
+                }
+                let d_type = bytes[pos + 18];
+                let raw_name = &bytes[pos + 19..pos + reclen];
+                let name_end = raw_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(raw_name.len());
+                let name_bytes = &raw_name[..name_end];
+                pos += reclen;
+
+                if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
+                    continue;
+                }
+                let Ok(name) = std::str::from_utf8(name_bytes) else {
+                    continue;
+                };
+                let kind = match d_type {
+                    libc::DT_DIR => DirEntryKind::Dir,
+                    libc::DT_REG => DirEntryKind::File,
+                    libc::DT_LNK => DirEntryKind::SymlinkOrUnknown,
+                    libc::DT_UNKNOWN => match std::fs::symlink_metadata(dir.join(name)) {
+                        Ok(m) if m.file_type().is_symlink() => DirEntryKind::SymlinkOrUnknown,
+                        Ok(m) if m.file_type().is_dir() => DirEntryKind::Dir,
+                        Ok(m) if m.file_type().is_file() => DirEntryKind::File,
+                        _ => DirEntryKind::SymlinkOrUnknown,
+                    },
+                    _ => DirEntryKind::SymlinkOrUnknown,
+                };
+                entries.push(CachedDirEntry {
+                    name: name.to_owned(),
+                    kind,
+                });
+            }
+        }
+        entries
+    }
+
     fn entries(&mut self, dir: &Utf8Path) -> Arc<[CachedDirEntry]> {
         if let Some(cached) = self.dirs.get(dir) {
             return Arc::clone(cached);
         }
+        #[cfg(target_os = "linux")]
+        let mut entries = Self::scan_entries_linux(dir);
+        #[cfg(not(target_os = "linux"))]
         let mut entries: Vec<CachedDirEntry> = match dir.read_dir_utf8() {
             Ok(rd) => rd
                 .filter_map(Result::ok)
