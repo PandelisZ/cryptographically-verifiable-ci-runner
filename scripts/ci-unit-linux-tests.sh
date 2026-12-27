@@ -27,7 +27,11 @@ out_cargo_rest=$(mktemp)
 out_adapter_rest=$(mktemp)
 out_core=$(mktemp)
 tmp_gomodcache=""
+p_boost=""
 cleanup() {
+  if [ -n "$p_boost" ]; then
+    kill "$p_boost" 2>/dev/null || true
+  fi
   rm -f "$out_nodetest" "$out_golang_deps" "$out_golang_rest" "$out_cargo_receipt" "$out_cargo_rest" "$out_adapter_rest" "$out_core"
   if [ -n "$tmp_gomodcache" ] && [ -d "$tmp_gomodcache" ]; then
     chmod -R u+w "$tmp_gomodcache" 2>/dev/null || true
@@ -76,25 +80,23 @@ if command -v go >/dev/null 2>&1; then
   export GOMAXPROCS="${GOMAXPROCS:-1}"
 fi
 
-# Keep all seven disjoint test buckets ahead of overlapped actions/cache/save@v4
-# tar/zstd workers (nice 0) on non-ws-save runs; when main is saving the large
-# unit-linux-ws incremental archive (VCI_WS_SAVE=1), yield briefly so the
-# foreground tar|zstdmt burst reads pagecache-hot artifacts and begins its
-# network upload in ~1-2 s instead of starving behind 26 test threads until
-# after all seven buckets finish.
+# Keep all seven disjoint test buckets ahead of background I/O on non-save runs;
+# when main is saving unit-linux-ws-bin-v8 (VCI_WS_SAVE=1), yield gently at
+# nice +2 / ionice 3 only during the brief tar|zstdmt (-1) compression burst,
+# then restore full test priority once archive upload begins so the tail shards
+# are not starved across the whole test window.
 if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
-  renice -n 4 -p $$ >/dev/null 2>&1 || true
-  ionice -c 2 -n 4 -p $$ >/dev/null 2>&1 || true
+  renice -n 2 -p $$ >/dev/null 2>&1 || true
+  ionice -c 2 -n 3 -p $$ >/dev/null 2>&1 || true
 else
   sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
   ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
 fi
 
 # Prioritize the longest buckets (golang::tests::go_deps_, cargo::receipt::,
-# and nodetest::) on 4 vCPU, give adapter_rest/core/cargo_rest enough worker
-# threads so they do not trail behind golang_deps, and cap nested cargo build
-# jobs inside the cargo:: test buckets so subprocess rustc waves do not thrash
-# 4 vCPU.
+# vci-core, and cargo::) on 4 vCPU, give vci-core 5 threads at nice +1 so it
+# never trails behind golang_deps, and cap nested cargo build jobs inside the
+# cargo:: test buckets so subprocess rustc waves do not thrash 4 vCPU.
 nice -n 2 "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
 "$adapter_bin" golang::tests::go_deps_ --skip nodetest:: --test-threads=5 >"$out_golang_deps" 2>&1 &
@@ -105,10 +107,44 @@ CARGO_BUILD_JOBS=2 "$adapter_bin" cargo::receipt:: --skip nodetest:: --skip gola
 p_cargo_receipt=$!
 CARGO_BUILD_JOBS=2 nice -n 1 "$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=3 >"$out_cargo_rest" 2>&1 &
 p_cargo_rest=$!
-nice -n 2 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=4 >"$out_adapter_rest" 2>&1 &
+nice -n 3 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=4 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
-nice -n 4 "$core_bin" --test-threads=4 >"$out_core" 2>&1 &
+nice -n 1 "$core_bin" --test-threads=5 >"$out_core" 2>&1 &
 p_core=$!
+
+if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
+  (
+    boost_tree() {
+      local prio=$1
+      shift
+      local pids=() p c
+      for p in "$@"; do
+        if kill -0 "$p" 2>/dev/null; then
+          pids+=("$p")
+          for c in $(pgrep -P "$p" 2>/dev/null || true); do
+            pids+=("$c")
+          done
+        fi
+      done
+      if [ "${#pids[@]}" -gt 0 ]; then
+        sudo -n renice -n "$prio" -p "${pids[@]}" >/dev/null 2>&1 || true
+        ionice -c 2 -n 0 -p "${pids[@]}" >/dev/null 2>&1 || true
+      fi
+    }
+    sleep 1.0
+    for _ in $(seq 1 12); do
+      if ! pgrep -x zstd >/dev/null 2>&1 && ! pgrep -x zstdmt >/dev/null 2>&1 && ! pgrep -x tar >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.25
+    done
+    boost_tree -5 "$p_golang_deps" "$p_cargo_receipt"
+    boost_tree -4 "$p_core" "$p_cargo_rest"
+    boost_tree -3 "$p_nodetest"
+    boost_tree -2 "$p_golang_rest" "$p_adapter_rest"
+  ) &
+  p_boost=$!
+fi
 
 fail=0
 wait "$p_core" || fail=1
