@@ -25103,6 +25103,7 @@ impl<'a> AttestStore<'a> {
 
     pub fn compact_store(&self) -> Result<Compacted, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "compact_store");
+        let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
         let mut out = Compacted::default();
         // Fast path on a read-only connection: skip opening a RW connection
         // (and its WAL close-checkpoint) when no `metadata_log` rows qualify,
@@ -25112,18 +25113,22 @@ impl<'a> AttestStore<'a> {
             return Ok(out);
         };
         let e_ro = |err| sql_err(&path, err);
-        let has_old_log = if let Some(m) = Self::compact_log_floor(&path, &ro)? {
-            let cutoff = m.min(now_ms() - 24 * 60 * 60 * 1000);
-            ro.query_row(
-                "SELECT EXISTS (SELECT 1 FROM metadata_log WHERE timestamp < ?1)",
-                [cutoff],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(e_ro)?
-        } else {
-            false
+        let (has_old_log, needs_vacuum) = {
+            let _rtx = ReadTxGuard::new(&ro);
+            let has_old_log = if let Some(m) = Self::compact_log_floor(&path, &ro)? {
+                let cutoff = m.min(now_ms() - 24 * 60 * 60 * 1000);
+                ro.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM metadata_log WHERE timestamp < ?1)",
+                    [cutoff],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(e_ro)?
+            } else {
+                false
+            };
+            let needs_vacuum = sqlite_vacuum_plan(&ro).map_err(e_ro)?.is_some();
+            (has_old_log, needs_vacuum)
         };
-        let needs_vacuum = sqlite_vacuum_plan(&ro).map_err(e_ro)?.is_some();
         let wal_empty = std::fs::metadata(format!("{path}-wal")).is_ok_and(|m| m.len() == 0)
             || !std::path::Path::new(&format!("{path}-wal")).exists();
         drop(ro);

@@ -632,3 +632,135 @@ fn ref_cache_and_config_invalidation_across_local_push_and_remote_edits() {
     git(&bare1, &["fsck", "--full", "--no-dangling"]);
     git(&bare2, &["fsck", "--full", "--no-dangling"]);
 }
+
+#[test]
+fn resolve_missing_refs_pseudorefs_and_live_trees_under_racily_clean_dot_git() {
+    let tmp = TempDir::new().unwrap();
+    let root = utf8(&tmp);
+    git(&root, &["init", "-q", "-b", "main"]);
+    write(&root, "f.txt", "v1\n");
+    git(&root, &["add", "f.txt"]);
+    git(&root, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&root, &["rev-parse", "HEAD"]);
+    write(&root, "f.txt", "v2\n");
+    git(&root, &["commit", "-q", "-am", "c2"]);
+    let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+    // Create 64 branches + pack half so `live_trees` exercises both loose and packed refs.
+    for i in 0..32 {
+        git(&root, &["update-ref", &format!("refs/heads/p-{i:02}"), &c1]);
+    }
+    git(&root, &["pack-refs", "--all"]);
+    for i in 0..32 {
+        git(&root, &["update-ref", &format!("refs/heads/l-{i:02}"), &c2]);
+    }
+    // Create a root-level uppercase pseudoref (`ORIG_HEAD`) directly in `.git/`
+    // (also keeps `.git` mtime freshly touched / racily-clean).
+    std::fs::write(root.join(".git/ORIG_HEAD"), format!("{c1}\n")).unwrap();
+
+    let repo = open_repo(&root);
+    assert!(repo.resolve("origin/HEAD").is_err());
+    assert!(repo.resolve("origin/main").is_err());
+    assert!(repo.resolve("origin/master").is_err());
+    assert_eq!(repo.resolve("ORIG_HEAD").unwrap(), c1);
+    assert_eq!(repo.resolve("main").unwrap(), c2);
+
+    // Update `ORIG_HEAD` -> must reflect immediately without stale caching.
+    std::fs::write(root.join(".git/ORIG_HEAD"), format!("{c2}\n")).unwrap();
+    assert_eq!(repo.resolve("ORIG_HEAD").unwrap(), c2);
+
+    let trees = repo.live_trees().unwrap();
+    let t1 = git(&root, &["rev-parse", &format!("{c1}^{{tree}}")]);
+    let t2 = git(&root, &["rev-parse", &format!("{c2}^{{tree}}")]);
+    assert!(trees.contains(&t1));
+    assert!(trees.contains(&t2));
+    assert_eq!(trees.len(), 2);
+
+    // Exercise `AttestStore::compact_store` under racily-clean `.git` + ReadTxGuard.
+    let store = AttestStore::new(&repo);
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+    store
+        .put_hinted("pkg/a", SIGNER, &hex64(1), Some(&hint), br#"{"n":1}"#)
+        .unwrap();
+    let _ = store.compact_store().unwrap();
+    assert_db_clean(&root);
+    git(&root, &["fsck", "--full", "--no-dangling"]);
+    assert!(vci_git::available_parallelism_cached() >= 1);
+}
+
+#[test]
+fn direct_local_fetch_and_push_without_allow_filter_falls_back_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let bare = utf8(&tmp).join("bare.git");
+    let clone_a = utf8(&tmp).join("clone-a");
+    let clone_b = utf8(&tmp).join("clone-b");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-q"]);
+    // Explicitly disable `uploadpack.allowFilter` so `direct_local_fetch_pack`
+    // short-circuits immediately on `inspect_local_repo_fast` without invoking
+    // `gix::open_opts`, while `push` and `fetch` still complete with full parity.
+    git(&bare, &["config", "uploadpack.allowFilter", "false"]);
+
+    for dir in [&clone_a, &clone_b] {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["remote", "add", "origin", bare.as_str()]);
+        write(dir, "code.txt", "hello\n");
+        git(dir, &["add", "code.txt"]);
+        git(dir, &["commit", "-q", "-m", "init"]);
+    }
+
+    let repo_a = open_repo(&clone_a);
+    let store_a = AttestStore::new(&repo_a);
+    let repo_b = open_repo(&clone_b);
+    let store_b = AttestStore::new(&repo_b);
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+
+    for i in 0..8 {
+        store_a
+            .put_hinted(
+                &format!("pkg/u{i}"),
+                SIGNER,
+                &hex64(10 + i),
+                Some(&hint),
+                format!(r#"{{"i":{i}}}"#).as_bytes(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store_b.list(None).unwrap().len(), 8);
+
+    // Second incremental push (exercises loose-object fanout mask + known_absent
+    // and direct_local_fetch_pack short-circuit on UpToDate / existing remote).
+    for i in 8..16 {
+        store_a
+            .put_hinted(
+                &format!("pkg/u{i}"),
+                SIGNER,
+                &hex64(10 + i),
+                Some(&hint),
+                format!(r#"{{"i":{i}}}"#).as_bytes(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store_b.list(None).unwrap().len(), 16);
+
+    assert_db_clean(&clone_a);
+    assert_db_clean(&clone_b);
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+}

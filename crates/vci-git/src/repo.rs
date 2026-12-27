@@ -514,6 +514,18 @@ impl Repo {
     /// pushed; nor does a remote's `HEAD`.
     pub fn live_trees(&self) -> Result<BTreeSet<String>, GitError> {
         let namesakes = self.branch_namesakes()?;
+        if let Some(git_dir) = self.git_dir.get()
+            && let Some(linked) = self.linked_common.get()
+        {
+            let common_dir = linked.as_deref().unwrap_or(git_dir);
+            if let Some(trees) = gix_read::live_trees_direct(
+                git_dir.as_std_path(),
+                common_dir.as_std_path(),
+                &namesakes,
+            ) {
+                return Ok(trees);
+            }
+        }
         if let Some(trees) = self
             .gix_repo()
             .and_then(|r| gix_read::live_trees_in_repo(&r, &namesakes))
@@ -769,12 +781,12 @@ impl Repo {
             && let Some(linked) = self.linked_common.get()
         {
             let common_dir = linked.as_deref().unwrap_or(git_dir);
-            if let Some(oid) = gix_read::resolve_commit_direct(
+            if let Some(res) = gix_read::resolve_commit_direct(
                 git_dir.as_std_path(),
                 common_dir.as_std_path(),
                 rev,
             ) {
-                return Ok(oid);
+                return res.map_err(|()| GitError::UnknownRevision(rev.to_owned()));
             }
         }
         if let Some(res) = self
