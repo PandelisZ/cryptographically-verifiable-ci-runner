@@ -1585,7 +1585,7 @@ impl CargoAdapter {
         }
     }
 
-    fn spawn_cache_write(&self, work: impl FnOnce() + Send + 'static) {
+    pub(super) fn spawn_cache_write(&self, work: impl FnOnce() + Send + 'static) {
         self.bg_cache_writer.enqueue(work);
     }
 
@@ -4156,10 +4156,11 @@ impl RunCtx {
     }
 }
 
-const CARGO_PROBE_CACHE_ENV: &str = "VCI_CARGO_PROBE_CACHE";
+pub(super) const CARGO_PROBE_CACHE_ENV: &str = "VCI_CARGO_PROBE_CACHE";
 const CARGO_PROBE_CACHE_BUCKET: &str = "cargo-probe-v2";
 const CARGO_DIRECT_TC_CACHE_BUCKET: &str = "cargo-direct-tc-v1";
 const CARGO_DIRECT_VERSIONS_CACHE_BUCKET: &str = "cargo-direct-versions-v1";
+pub(super) const CARGO_DIRECT_WORKSPACE_CACHE_BUCKET: &str = "cargo-direct-workspace-v1";
 const CARGO_WORKSPACE_CACHE_BUCKET: &str = "cargo-workspace-v2";
 const CARGO_PROXY_ENV_CACHE_BUCKET: &str = "cargo-proxy-env-v2";
 const CARGO_CRATE_TREE_CACHE_BUCKET: &str = "cargo-crate-tree-v1";
@@ -4519,14 +4520,14 @@ fn has_shims_component(path: &Path) -> bool {
     })
 }
 
-fn now_unix_timespec() -> Option<(i64, u32)> {
+pub(super) fn now_unix_timespec() -> Option<(i64, u32)> {
     let dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
     Some((i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos()))
 }
 
-fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) -> bool {
+pub(super) fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) -> bool {
     let m = (st.mtime_sec, st.mtime_nsec);
     let c = (st.ctime_sec, st.ctime_nsec);
     let latest = if m >= c { m } else { c };
@@ -8051,12 +8052,12 @@ impl SharedEnvCtx {
             .as_deref()
     }
 
-    fn primary_xdg_cache_root(&self, env: &ChildEnv) -> Option<&Utf8Path> {
+    pub(super) fn primary_xdg_cache_root(&self, env: &ChildEnv) -> Option<&Utf8Path> {
         self.explicit_xdg_cache_root(env)
             .or_else(|| self.default_user_cache_root(env))
     }
 
-    fn git_common_cache_root(&self) -> Option<&Utf8Path> {
+    pub(super) fn git_common_cache_root(&self) -> Option<&Utf8Path> {
         self.git_common_root
             .get_or_init(|| {
                 let root = self
@@ -8098,7 +8099,12 @@ impl SharedEnvCtx {
         }
     }
 
-    fn cache_dirs(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
+    pub(super) fn cache_dirs(
+        &self,
+        env: &ChildEnv,
+        bucket: &str,
+        portable: bool,
+    ) -> Vec<Utf8PathBuf> {
         let roots = self.cache_roots_for(env, portable);
         roots
             .iter()
@@ -8150,7 +8156,7 @@ impl SharedEnvCtx {
     /// Check a single cache `root`/`bucket` directory, sharing probes across
     /// concurrent workspaces in the active wave and deferring `statx(root)`
     /// until a second bucket is actually probed against `root`.
-    fn cache_dir_existing_for_root(
+    pub(super) fn cache_dir_existing_for_root(
         &self,
         root: &Utf8Path,
         bucket: &'static str,
