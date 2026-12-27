@@ -42,7 +42,7 @@ enum ConfigRefTarget {
     Missing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum AncestorProbeSet {
     RubyVersion,
     PythonProject,
@@ -134,32 +134,38 @@ impl<'a> Collector<'a> {
                 #[cfg(unix)]
                 {
                     let std_path = abs.as_std_path();
-                    match std::fs::symlink_metadata(std_path) {
-                        Ok(lmeta) if lmeta.file_type().is_file() => {
-                            let fp = dir_stat_cache::FileFingerprint::from_meta(&lmeta);
-                            if fp.is_racy(self.dir_cache.now_sec()) {
-                                self.obs_cacheable = false;
-                            } else {
-                                self.record_direct_file_dep(std_path.to_path_buf(), fp);
+                    if let Some(cached_exists) =
+                        self.dir_cache.lookup_loaded_parent_exists(std_path)
+                    {
+                        cached_exists
+                    } else {
+                        match std::fs::symlink_metadata(std_path) {
+                            Ok(lmeta) if lmeta.file_type().is_file() => {
+                                let fp = dir_stat_cache::FileFingerprint::from_meta(&lmeta);
+                                if fp.is_racy(self.dir_cache.now_sec()) {
+                                    self.obs_cacheable = false;
+                                } else {
+                                    self.record_direct_file_dep(std_path.to_path_buf(), fp);
+                                }
+                                true
                             }
-                            true
-                        }
-                        Ok(lmeta) if !lmeta.file_type().is_symlink() => {
-                            self.obs_cacheable = false;
-                            true
-                        }
-                        Ok(_) => {
-                            // Symlink: fail closed to live `exists()` and never cache.
-                            self.obs_cacheable = false;
-                            abs.exists()
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            self.obs_cacheable = false;
-                            false
-                        }
-                        Err(_) => {
-                            self.obs_cacheable = false;
-                            abs.exists()
+                            Ok(lmeta) if !lmeta.file_type().is_symlink() => {
+                                self.obs_cacheable = false;
+                                true
+                            }
+                            Ok(_) => {
+                                // Symlink: fail closed to live `exists()` and never cache.
+                                self.obs_cacheable = false;
+                                abs.exists()
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                self.obs_cacheable = false;
+                                false
+                            }
+                            Err(_) => {
+                                self.obs_cacheable = false;
+                                abs.exists()
+                            }
                         }
                     }
                 }
@@ -193,10 +199,20 @@ impl<'a> Collector<'a> {
         #[cfg(unix)]
         {
             let snap_mode = self.dir_cache.snapshot_mode();
-            if let Some((fp, racy)) = self.dir_cache.dir_meta(dir.as_std_path())
-                && (!racy || snap_mode)
+            if snap_mode
                 && let Some(cached) =
-                    dir_stat_cache::lookup_ancestor_set(self.repo_root, dir, set, fp, snap_mode)
+                    dir_stat_cache::lookup_ancestor_set(self.repo_root, dir, set, None, true)
+            {
+                for (rp, obs) in cached.iter() {
+                    self.out.insert(rp.clone(), *obs);
+                }
+                return Ok(());
+            }
+            if !snap_mode
+                && let Some((fp, racy)) = self.dir_cache.dir_meta(dir.as_std_path())
+                && !racy
+                && let Some(cached) =
+                    dir_stat_cache::lookup_ancestor_set(self.repo_root, dir, set, fp, false)
             {
                 for (rp, obs) in cached.iter() {
                     self.out.insert(rp.clone(), *obs);
@@ -325,38 +341,14 @@ impl<'a> Collector<'a> {
     }
 
     fn observe_if_parent_cached(&mut self, abs: &Utf8Path) -> Result<bool> {
-        #[cfg(unix)]
-        let known = match (abs.parent(), abs.file_name()) {
-            (Some(parent), Some(name)) if self.dir_cache.has_dir(parent.as_std_path()) => {
-                self.dir_cache.exists_entry(parent.as_std_path(), name)
-            }
-            (Some(parent), Some(name)) if self.dir_cache.snapshot_mode() => {
-                match dir_stat_cache::lookup_loaded_dir_entry_mode(
-                    parent.as_std_path(),
-                    name,
-                    self.dir_cache.now_sec(),
-                    true,
-                ) {
-                    Some(None) => Some(false),
-                    Some(Some(
-                        dir_stat_cache::EntryKind::RegularFile
-                        | dir_stat_cache::EntryKind::Directory,
-                    )) => Some(true),
-                    Some(Some(dir_stat_cache::EntryKind::Other)) | None => None,
-                }
-            }
-            _ => None,
-        };
-        #[cfg(not(unix))]
-        let known = None;
-        self.observe_with_exists(abs, known)
+        self.observe_with_exists(abs, None)
     }
 
     fn path_exists_if_parent_cached(&mut self, abs: &Utf8Path) -> bool {
         #[cfg(unix)]
-        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
-            && self.dir_cache.has_dir(parent.as_std_path())
-            && let Some(exists) = self.dir_cache.exists_entry(parent.as_std_path(), name)
+        if let Some(exists) = self
+            .dir_cache
+            .lookup_loaded_parent_exists(abs.as_std_path())
         {
             return exists;
         }
@@ -369,18 +361,24 @@ impl<'a> Collector<'a> {
 
     fn is_file_cached(&mut self, abs: &Utf8Path, load_parent: bool) -> bool {
         #[cfg(unix)]
-        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
-            && (load_parent || self.dir_cache.has_dir(parent.as_std_path()))
-            && let Some(entry) = self.dir_cache.entry_kind(parent.as_std_path(), name)
         {
-            match entry {
-                Some(dir_stat_cache::EntryKind::RegularFile) => return true,
-                Some(dir_stat_cache::EntryKind::Directory) | None => return false,
-                Some(dir_stat_cache::EntryKind::Other) => {}
+            let entry = if load_parent {
+                match (abs.parent(), abs.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        self.dir_cache.entry_kind(parent.as_std_path(), name)
+                    }
+                    _ => None,
+                }
+            } else {
+                self.dir_cache.lookup_loaded_parent_kind(abs.as_std_path())
+            };
+            if let Some(entry) = entry {
+                match entry {
+                    Some(dir_stat_cache::EntryKind::RegularFile) => return true,
+                    Some(dir_stat_cache::EntryKind::Directory) | None => return false,
+                    Some(dir_stat_cache::EntryKind::Other) => {}
+                }
             }
-        }
-        #[cfg(unix)]
-        {
             self.obs_cacheable = false;
         }
         #[cfg(not(unix))]
@@ -390,10 +388,7 @@ impl<'a> Collector<'a> {
 
     fn is_dir_cached(&mut self, abs: &Utf8Path) -> bool {
         #[cfg(unix)]
-        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
-            && self.dir_cache.has_dir(parent.as_std_path())
-            && let Some(entry) = self.dir_cache.entry_kind(parent.as_std_path(), name)
-        {
+        if let Some(entry) = self.dir_cache.lookup_loaded_parent_kind(abs.as_std_path()) {
             match entry {
                 Some(dir_stat_cache::EntryKind::Directory) => return true,
                 Some(dir_stat_cache::EntryKind::RegularFile) | None => return false,
@@ -992,10 +987,10 @@ pub(crate) fn cached_dir_entry_if_loaded(
 
 #[cfg(unix)]
 mod dir_stat_cache {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, OnceLock, RwLock};
+    use std::sync::{Arc, Condvar, Mutex, RwLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use anyhow::{Context, Result};
@@ -1003,7 +998,7 @@ mod dir_stat_cache {
     use vci_core::{Observation, RepoPath};
 
     use super::AncestorProbeSet;
-    pub(super) use crate::externals::file_cache::{DirFingerprint, FileFingerprint, Singleflight};
+    pub(super) use crate::externals::file_cache::{DirFingerprint, FileFingerprint};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum EntryKind {
@@ -1012,13 +1007,134 @@ mod dir_stat_cache {
         Other,
     }
 
-    pub(crate) type DirSnapshot = Arc<HashMap<OsString, EntryKind>>;
-    type CacheMap = HashMap<PathBuf, (Option<DirFingerprint>, DirSnapshot)>;
-    type FileListCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<[String]>)>;
-    type DirSingleflight = Singleflight<(PathBuf, DirFingerprint), DirSnapshot>;
-    type PlanDirSingleflight = Singleflight<PathBuf, (Option<DirFingerprint>, DirSnapshot)>;
-    type ColdLiveDirSingleflight = Singleflight<PathBuf, (DirFingerprint, DirSnapshot)>;
-    type FileListSingleflight = Singleflight<(PathBuf, FileFingerprint), Arc<[String]>>;
+    /// Compact, sorted directory listing backed by a single contiguous slice.
+    ///
+    /// Replaces `HashMap<OsString, EntryKind>` so per-thread `read_dir` calls
+    /// never invoke `getrandom(2)` for `RandomState` seeding or pay SipHash /
+    /// bucket-allocation overhead on small directories, while preserving
+    /// `O(log n)` binary-search lookups.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct DirEntries(Box<[(OsString, EntryKind)]>);
+
+    impl DirEntries {
+        pub(super) fn from_vec(mut entries: Vec<(OsString, EntryKind)>) -> Self {
+            if entries.len() > 1 {
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                entries.dedup_by(|a, b| a.0 == b.0);
+            }
+            Self(entries.into_boxed_slice())
+        }
+
+        pub(crate) fn get(&self, name: &OsStr) -> Option<&EntryKind> {
+            self.0
+                .binary_search_by(|(k, _)| k.as_os_str().cmp(name))
+                .ok()
+                .map(|idx| &self.0[idx].1)
+        }
+
+        pub(crate) fn keys(&self) -> impl Iterator<Item = &OsStr> {
+            self.0.iter().map(|(k, _)| k.as_os_str())
+        }
+
+        pub(crate) fn iter(&self) -> impl Iterator<Item = (&OsStr, &EntryKind)> {
+            self.0.iter().map(|(k, v)| (k.as_os_str(), v))
+        }
+
+        #[cfg(test)]
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    type SfSlot<V> = Arc<(Mutex<Option<Option<V>>>, Condvar)>;
+
+    /// Panic-safe singleflight backed by a tiny `Vec` so `dir_stat_cache`
+    /// never initializes a `HashMap` (`getrandom` syscall) or requires `Ord`
+    /// on fingerprint keys.
+    pub(super) struct LocalSingleflight<K, V> {
+        inflight: Mutex<Vec<(K, SfSlot<V>)>>,
+    }
+
+    impl<K: Eq + Clone, V: Clone> LocalSingleflight<K, V> {
+        const fn new() -> Self {
+            Self {
+                inflight: Mutex::new(Vec::new()),
+            }
+        }
+
+        pub(super) fn run_or_wait<F, L>(&self, key: K, lookup_cache: L, compute: F) -> Option<V>
+        where
+            L: Fn() -> Option<V>,
+            F: FnOnce() -> Option<V>,
+        {
+            let slot = {
+                let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(hit) = lookup_cache() {
+                    return Some(hit);
+                }
+                if let Some((_, existing)) = g.iter().find(|(k, _)| *k == key) {
+                    let wait_slot = Arc::clone(existing);
+                    drop(g);
+                    let mut st = wait_slot.0.lock().unwrap_or_else(|p| p.into_inner());
+                    while st.is_none() {
+                        st = wait_slot.1.wait(st).unwrap_or_else(|p| p.into_inner());
+                    }
+                    return st.clone().flatten();
+                }
+                let s: SfSlot<V> = Arc::new((Mutex::new(None), Condvar::new()));
+                g.push((key.clone(), Arc::clone(&s)));
+                s
+            };
+
+            struct Guard<'a, K: Eq, V> {
+                sf: &'a LocalSingleflight<K, V>,
+                key: Option<K>,
+                slot: SfSlot<V>,
+                done: bool,
+            }
+
+            impl<K: Eq, V> Drop for Guard<'_, K, V> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        if let Some(k) = self.key.take() {
+                            let mut g = self.sf.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Some(pos) = g.iter().position(|(existing, _)| *existing == k) {
+                                g.swap_remove(pos);
+                            }
+                        }
+                        *self.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(None);
+                        self.slot.1.notify_all();
+                    }
+                }
+            }
+
+            let mut guard = Guard {
+                sf: self,
+                key: Some(key),
+                slot,
+                done: false,
+            };
+            let result = compute();
+            if let Some(k) = guard.key.take() {
+                let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(pos) = g.iter().position(|(existing, _)| *existing == k) {
+                    g.swap_remove(pos);
+                }
+            }
+            *guard.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
+            guard.slot.1.notify_all();
+            guard.done = true;
+            result
+        }
+    }
+
+    pub(crate) type DirSnapshot = Arc<DirEntries>;
+    type CacheMap = BTreeMap<PathBuf, (Option<DirFingerprint>, DirSnapshot)>;
+    type FileListCacheMap = BTreeMap<PathBuf, (FileFingerprint, Arc<[String]>)>;
+    type DirSingleflight = LocalSingleflight<(PathBuf, DirFingerprint), DirSnapshot>;
+    type PlanDirSingleflight = LocalSingleflight<PathBuf, (Option<DirFingerprint>, DirSnapshot)>;
+    type ColdLiveDirSingleflight = LocalSingleflight<PathBuf, (DirFingerprint, DirSnapshot)>;
+    type FileListSingleflight = LocalSingleflight<(PathBuf, FileFingerprint), Arc<[String]>>;
 
     const MAX_CACHE_ENTRIES: usize = 256;
 
@@ -1035,7 +1151,7 @@ mod dir_stat_cache {
         }
         #[cfg(not(test))]
         {
-            static MODE: OnceLock<bool> = OnceLock::new();
+            static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *MODE.get_or_init(|| {
                 if std::env::var_os("VCI_PLAN_RECHECK").as_deref() == Some(OsStr::new("1")) {
                     return false;
@@ -1067,43 +1183,43 @@ mod dir_stat_cache {
     }
 
     fn cache() -> &'static RwLock<CacheMap> {
-        static CACHE: OnceLock<RwLock<CacheMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        static CACHE: RwLock<CacheMap> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn dir_sf() -> &'static DirSingleflight {
-        static SF: OnceLock<DirSingleflight> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: DirSingleflight = LocalSingleflight::new();
+        &SF
     }
 
     fn plan_dir_sf() -> &'static PlanDirSingleflight {
-        static SF: OnceLock<PlanDirSingleflight> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: PlanDirSingleflight = LocalSingleflight::new();
+        &SF
     }
 
     fn cold_live_dir_sf() -> &'static ColdLiveDirSingleflight {
-        static SF: OnceLock<ColdLiveDirSingleflight> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: ColdLiveDirSingleflight = LocalSingleflight::new();
+        &SF
     }
 
     fn config_refs_cache() -> &'static RwLock<FileListCacheMap> {
-        static CACHE: OnceLock<RwLock<FileListCacheMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        static CACHE: RwLock<FileListCacheMap> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn config_refs_sf() -> &'static FileListSingleflight {
-        static SF: OnceLock<FileListSingleflight> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: FileListSingleflight = LocalSingleflight::new();
+        &SF
     }
 
     fn tsconfig_cache() -> &'static RwLock<FileListCacheMap> {
-        static CACHE: OnceLock<RwLock<FileListCacheMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        static CACHE: RwLock<FileListCacheMap> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn tsconfig_sf() -> &'static FileListSingleflight {
-        static SF: OnceLock<FileListSingleflight> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: FileListSingleflight = LocalSingleflight::new();
+        &SF
     }
 
     pub(super) fn read_file_to_string_with_meta(
@@ -1429,7 +1545,7 @@ mod dir_stat_cache {
             fn syscall(number: c_long, ...) -> c_long;
         }
 
-        let mut map = HashMap::new();
+        let mut entries = Vec::new();
         let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
         let buf_len = std::mem::size_of::<[u64; 512]>();
@@ -1487,10 +1603,10 @@ mod dir_stat_cache {
                     },
                     _ => EntryKind::Other,
                 };
-                map.insert(os_name.to_os_string(), kind);
+                entries.push((os_name.to_os_string(), kind));
             }
         }
-        Some(Arc::new(map))
+        Some(Arc::new(DirEntries::from_vec(entries)))
     }
 
     /// Snapshot-mode directory listing: open with `O_DIRECTORY | O_NOFOLLOW`
@@ -1590,7 +1706,7 @@ mod dir_stat_cache {
             return None;
         }
         let rd = std::fs::read_dir(dir).ok()?;
-        let mut map = HashMap::new();
+        let mut entries = Vec::new();
         for ent in rd {
             let ent = ent.ok()?;
             let kind = match ent.file_type() {
@@ -1599,9 +1715,9 @@ mod dir_stat_cache {
                 Ok(ft) if ft.is_file() => EntryKind::RegularFile,
                 _ => EntryKind::Other,
             };
-            map.insert(ent.file_name(), kind);
+            entries.push((ent.file_name(), kind));
         }
-        Some((fp, racy, Arc::new(map)))
+        Some((fp, racy, Arc::new(DirEntries::from_vec(entries))))
     }
 
     #[cfg(not(all(
@@ -1615,7 +1731,7 @@ mod dir_stat_cache {
         }
         let fp = DirFingerprint::from_meta(&lmeta);
         let rd = std::fs::read_dir(dir).ok()?;
-        let mut map = HashMap::new();
+        let mut entries = Vec::new();
         for ent in rd {
             let ent = ent.ok()?;
             let kind = match ent.file_type() {
@@ -1624,9 +1740,9 @@ mod dir_stat_cache {
                 Ok(ft) if ft.is_file() => EntryKind::RegularFile,
                 _ => EntryKind::Other,
             };
-            map.insert(ent.file_name(), kind);
+            entries.push((ent.file_name(), kind));
         }
-        Some((fp, Arc::new(map)))
+        Some((fp, Arc::new(DirEntries::from_vec(entries))))
     }
 
     /// Return a live-stat-validated directory listing of `dir` when `dir` is a
@@ -1687,16 +1803,16 @@ mod dir_stat_cache {
             fp.ctime_sec,
             fp.ctime_nsec,
         )?;
-        let mut map = HashMap::with_capacity(entries.len());
+        let mut out = Vec::with_capacity(entries.len());
         for (name, tag) in entries.iter() {
             let kind = match tag {
                 0 => EntryKind::RegularFile,
                 1 => EntryKind::Directory,
                 _ => EntryKind::Other,
             };
-            map.insert(OsString::from(name), kind);
+            out.push((OsString::from(name), kind));
         }
-        Some(Arc::new(map))
+        Some(Arc::new(DirEntries::from_vec(out)))
     }
 
     pub(super) fn listing_meta_at_opts_mode(
@@ -1825,10 +1941,10 @@ mod dir_stat_cache {
     type AncestorCacheKey = (Utf8PathBuf, Utf8PathBuf, AncestorProbeSet);
     type AncestorCacheVal = (Option<DirFingerprint>, Arc<[(RepoPath, Observation)]>);
 
-    fn ancestor_cache() -> &'static RwLock<HashMap<AncestorCacheKey, AncestorCacheVal>> {
-        static CACHE: OnceLock<RwLock<HashMap<AncestorCacheKey, AncestorCacheVal>>> =
-            OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    fn ancestor_cache() -> &'static RwLock<BTreeMap<AncestorCacheKey, AncestorCacheVal>> {
+        static CACHE: RwLock<BTreeMap<AncestorCacheKey, AncestorCacheVal>> =
+            RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     pub(super) fn lookup_ancestor_set(
@@ -1862,7 +1978,7 @@ mod dir_stat_cache {
         }
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub(super) enum ObsCacheKey {
         Rails {
             repo_root: Utf8PathBuf,
@@ -1906,17 +2022,17 @@ mod dir_stat_cache {
         pub(super) test_dir_has_snapshots_entry: bool,
     }
 
-    fn observations_cache() -> &'static RwLock<HashMap<ObsCacheKey, Arc<CachedObservations>>> {
-        static CACHE: OnceLock<RwLock<HashMap<ObsCacheKey, Arc<CachedObservations>>>> =
-            OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    fn observations_cache() -> &'static RwLock<BTreeMap<ObsCacheKey, Arc<CachedObservations>>> {
+        static CACHE: RwLock<BTreeMap<ObsCacheKey, Arc<CachedObservations>>> =
+            RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
-    type ObsSingleflight = Singleflight<(ObsCacheKey, i64), Arc<CachedObservations>>;
+    type ObsSingleflight = LocalSingleflight<(ObsCacheKey, i64), Arc<CachedObservations>>;
 
     pub(super) fn obs_sf() -> &'static ObsSingleflight {
-        static SF: OnceLock<ObsSingleflight> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: ObsSingleflight = LocalSingleflight::new();
+        &SF
     }
 
     pub(super) fn lookup_observations_entry_mode(
@@ -2089,6 +2205,53 @@ mod dir_stat_cache {
             }
             let snap = self.get_or_load(dir, false)?;
             Some(snap.get(OsStr::new(name)).copied())
+        }
+
+        /// Look up `path`'s entry kind from an already-loaded parent directory
+        /// snapshot (in this `LocalDirCache` or, in read-only `snapshot_mode`,
+        /// imported from the process-wide `dir_stat_cache`) with zero filesystem
+        /// syscalls. Returns `None` if the parent is not loaded or `path` has no
+        /// valid basename.
+        pub(super) fn lookup_loaded_parent_kind(
+            &mut self,
+            path: &Path,
+        ) -> Option<Option<EntryKind>> {
+            let parent = path.parent()?;
+            let name = path.file_name()?;
+            if name.is_empty() || name == OsStr::new(".") || name == OsStr::new("..") {
+                return None;
+            }
+            if let Some(idx) = self.entries.iter().position(|(p, _)| p.as_path() == parent) {
+                let (_, _, snap) = self.entries[idx].1.as_ref()?;
+                return Some(snap.get(name).copied());
+            }
+            if self.snapshot_mode {
+                let cached = cache().read().ok().and_then(|g| {
+                    g.get(parent).map(|(fp, snap)| {
+                        (
+                            *fp,
+                            fp.is_none_or(|f| f.is_racy(self.now_sec)),
+                            Arc::clone(snap),
+                        )
+                    })
+                })?;
+                let kind = cached.2.get(name).copied();
+                self.entries.push((parent.to_path_buf(), Some(cached)));
+                return Some(kind);
+            }
+            None
+        }
+
+        /// Resolve whether `path` exists from an already-loaded parent directory
+        /// snapshot without issuing any filesystem syscalls. Fails closed
+        /// (`None`) on symlinks / special files (`EntryKind::Other`) or unloaded
+        /// parents so callers fall back to live `symlink_metadata` / `exists()`.
+        pub(super) fn lookup_loaded_parent_exists(&mut self, path: &Path) -> Option<bool> {
+            match self.lookup_loaded_parent_kind(path)? {
+                None => Some(false),
+                Some(EntryKind::RegularFile | EntryKind::Directory) => Some(true),
+                Some(EntryKind::Other) => None,
+            }
         }
 
         pub(super) fn exists_entry(&mut self, dir: &Path, name: &str) -> Option<bool> {
@@ -4503,5 +4666,213 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sorted_dir_entries_lookup_miss_dedup_symlinks_and_racy_fail_closed() {
+        use std::ffi::{OsStr, OsString};
+
+        let empty = dir_stat_cache::DirEntries::from_vec(Vec::new());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.get(OsStr::new("anything")), None);
+        assert_eq!(empty.keys().count(), 0);
+        assert_eq!(empty.iter().count(), 0);
+
+        // Unsorted + duplicate entries sort deterministically and support
+        // binary-search hits/misses across boundary positions.
+        let entries = dir_stat_cache::DirEntries::from_vec(vec![
+            (OsString::from("zeta.txt"), EntryKind::RegularFile),
+            (OsString::from("alpha"), EntryKind::Directory),
+            (OsString::from("mid_link"), EntryKind::Other),
+            (OsString::from("alpha"), EntryKind::Directory),
+            (OsString::from("beta.rs"), EntryKind::RegularFile),
+        ]);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries.keys().collect::<Vec<_>>(),
+            vec![
+                OsStr::new("alpha"),
+                OsStr::new("beta.rs"),
+                OsStr::new("mid_link"),
+                OsStr::new("zeta.txt"),
+            ]
+        );
+        assert_eq!(
+            entries.get(OsStr::new("alpha")),
+            Some(&EntryKind::Directory)
+        );
+        assert_eq!(
+            entries.get(OsStr::new("beta.rs")),
+            Some(&EntryKind::RegularFile)
+        );
+        assert_eq!(entries.get(OsStr::new("mid_link")), Some(&EntryKind::Other));
+        assert_eq!(
+            entries.get(OsStr::new("zeta.txt")),
+            Some(&EntryKind::RegularFile)
+        );
+        for miss in ["000", "alpha0", "gamma", "zzz"] {
+            assert_eq!(entries.get(OsStr::new(miss)), None, "miss {miss}");
+        }
+
+        // Verify on-disk racy-mtime fail-closed and symlink classification.
+        let (_t, root) = tmp_repo();
+        let dir = root.join("sorted_disk");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        write(&dir, "a.txt", "a");
+        write(&dir, "z.txt", "z");
+        std::os::unix::fs::symlink(dir.join("a.txt"), dir.join("sym_ok")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("sym_bad")).unwrap();
+
+        let now = dir_stat_cache::now_unix_secs();
+        let future = now.saturating_add(3600);
+        assert!(
+            dir_stat_cache::read_dir_with_fp_direct_checked(dir.as_std_path(), now, true).is_none(),
+            "racy directory must fail closed when skip_racy_read_dir=true"
+        );
+        let (fp, racy_now, _) =
+            dir_stat_cache::read_dir_with_fp_direct_checked(dir.as_std_path(), now, false).unwrap();
+        assert!(racy_now);
+        assert!(fp.is_racy(now));
+        assert!(!fp.is_racy(future));
+
+        let (fp_f, racy_f, snap) =
+            dir_stat_cache::read_dir_with_fp_direct_checked(dir.as_std_path(), future, true)
+                .unwrap();
+        assert!(!racy_f);
+        assert_eq!(fp_f, fp);
+        assert_eq!(snap.get(OsStr::new("a.txt")), Some(&EntryKind::RegularFile));
+        assert_eq!(snap.get(OsStr::new("sub")), Some(&EntryKind::Directory));
+        assert_eq!(snap.get(OsStr::new("sym_ok")), Some(&EntryKind::Other));
+        assert_eq!(snap.get(OsStr::new("sym_bad")), Some(&EntryKind::Other));
+        assert_eq!(snap.get(OsStr::new("nope")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observe_with_exists_reuses_parent_snapshot_and_fails_closed_on_symlinks_and_racy() {
+        let (_t, root) = tmp_repo();
+        let dir = root.join("parent_reuse");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        write(&dir, "present.txt", "hello");
+        std::os::unix::fs::symlink(dir.join("present.txt"), dir.join("sym_valid")).unwrap();
+        std::os::unix::fs::symlink(dir.join("no_such_target"), dir.join("sym_dangling")).unwrap();
+
+        let now = dir_stat_cache::now_unix_secs();
+        let future = now.saturating_add(3600);
+
+        // 1. In snapshot_mode, once `dir` is loaded into `dir_stat_cache`,
+        //    a fresh `Collector`'s `observe_with_exists(path, None)` reuses the
+        //    cached parent snapshot with 0 FS syscalls, while symlinks still
+        //    fail closed to live `exists()`.
+        let _ = dir_stat_cache::listing_meta_at_opts_mode(
+            dir.as_std_path(),
+            future,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        // Mutate disk behind the snapshot cache to prove 0-syscall reuse for
+        // regular files/absences AND live fallback for symlinks.
+        std::fs::remove_file(dir.join("present.txt")).unwrap();
+        write(&dir, "created_later.txt", "new");
+        let live_target = root.join("live_sym_target.txt");
+        std::fs::write(&live_target, "ok").unwrap();
+        std::fs::remove_file(dir.join("sym_valid")).unwrap();
+        std::os::unix::fs::symlink(&live_target, dir.join("sym_valid")).unwrap();
+
+        let mut c_snap = Collector::new_at_mode(&root, future, false, true);
+        assert!(c_snap.observe(&dir.join("present.txt")).unwrap());
+        assert!(!c_snap.observe(&dir.join("created_later.txt")).unwrap());
+        assert!(c_snap.observe(&dir.join("sub")).unwrap());
+        assert!(c_snap.obs_cacheable);
+        // Symlinks MUST fail closed to live `exists()` and flip `obs_cacheable = false`.
+        assert!(c_snap.observe(&dir.join("sym_valid")).unwrap());
+        assert!(!c_snap.obs_cacheable);
+        assert!(!c_snap.observe(&dir.join("sym_dangling")).unwrap());
+
+        // 2. In live mode (`snapshot_mode = false`), an unloaded parent does NOT
+        //    blindly trust the snapshot-only global entry; it sees live disk state.
+        let mut c_live = Collector::new_at_mode(&root, future, false, false);
+        assert!(!c_live.observe(&dir.join("present.txt")).unwrap());
+        assert!(c_live.observe(&dir.join("created_later.txt")).unwrap());
+        assert_eq!(c_live.direct_file_deps.len(), 1);
+
+        // 3. In live mode with a racy parent loaded locally, `all_non_racy_dir_fps`
+        //    must stay `None` (fail closed against cross-call caching).
+        let mut c_racy = Collector::new_at_mode(&root, now, false, false);
+        assert!(
+            c_racy
+                .observe_in_dir(&dir, "created_later.txt", None)
+                .unwrap()
+        );
+        assert!(c_racy.observe(&dir.join("sub")).unwrap());
+        assert!(c_racy.dir_cache.all_non_racy_dir_fps().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_stat_cache_concurrent_parallel_safety() {
+        let (_t, root) = tmp_repo();
+        let dirs: Vec<Utf8PathBuf> = (0..4)
+            .map(|i| {
+                let d = root.join(format!("par_{i}"));
+                std::fs::create_dir_all(d.join("sub")).unwrap();
+                for j in 0..24 {
+                    write(&d, &format!("f_{j:02}.txt"), "v");
+                }
+                std::os::unix::fs::symlink(d.join("f_00.txt"), d.join("sym.txt")).unwrap();
+                d
+            })
+            .collect();
+        let future = dir_stat_cache::now_unix_secs().saturating_add(3600);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+
+        let snaps: Vec<Vec<dir_stat_cache::DirSnapshot>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|tid| {
+                    let b = Arc::clone(&barrier);
+                    let dirs_ref = &dirs;
+                    s.spawn(move || {
+                        b.wait();
+                        let snap_mode = tid % 2 == 0;
+                        dirs_ref
+                            .iter()
+                            .map(|d| {
+                                let (_, _, snap) = dir_stat_cache::listing_meta_at_opts_mode(
+                                    d.as_std_path(),
+                                    future,
+                                    false,
+                                    false,
+                                    snap_mode,
+                                )
+                                .unwrap();
+                                assert_eq!(
+                                    snap.get(std::ffi::OsStr::new("f_23.txt")),
+                                    Some(&EntryKind::RegularFile)
+                                );
+                                assert_eq!(
+                                    snap.get(std::ffi::OsStr::new("sub")),
+                                    Some(&EntryKind::Directory)
+                                );
+                                assert_eq!(
+                                    snap.get(std::ffi::OsStr::new("sym.txt")),
+                                    Some(&EntryKind::Other)
+                                );
+                                assert_eq!(snap.get(std::ffi::OsStr::new("absent")), None);
+                                snap
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for worker in &snaps[1..] {
+            for (a, b) in worker.iter().zip(snaps[0].iter()) {
+                assert_eq!(**a, **b);
+            }
+        }
     }
 }

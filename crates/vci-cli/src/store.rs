@@ -175,14 +175,13 @@ fn common_dir(git_dir: &Path) -> PathBuf {
 
 /// Process-wide memoized CPU count (`std::thread::available_parallelism()`).
 ///
-/// On Linux cgroup v2, each uncached call walks `/proc/self/cgroup` and every
-/// ancestor `/sys/fs/cgroup/.../cpu.max` (~28 syscalls). Memoizing once per
-/// short-lived CLI process avoids repeating that walk across
-/// [`open_context`] and [`crate::metrics::write`] while keeping `VCI_JOBS`
+/// Delegates to [`vci_git::available_parallelism_cached`] so `vci-cli` and
+/// `vci-git` share a single `OnceLock` instead of running two separate Linux
+/// cgroup v2 `/proc/self/cgroup` + ancestor `/sys/fs/cgroup/.../cpu.max` walks
+/// (~28 syscalls each) in the same process, while keeping `VCI_JOBS`
 /// overrides dynamic in [`jobs`].
 pub(crate) fn available_parallelism() -> usize {
-    static CPUS: OnceLock<usize> = OnceLock::new();
-    *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    vci_git::available_parallelism_cached()
 }
 
 /// `VCI_JOBS`, else one per CPU: how many threads use the store at once.
@@ -1166,16 +1165,28 @@ mod tests {
         assert!(expected >= 1);
         let first = available_parallelism();
         assert_eq!(first, expected);
-        // Concurrent readers always observe the exact memoized value.
-        let results: Vec<usize> = std::thread::scope(|s| {
+        assert_eq!(first, vci_git::available_parallelism_cached());
+        // Concurrent readers across both crates always observe the exact shared value.
+        let results: Vec<(usize, usize)> = std::thread::scope(|s| {
             (0..8)
-                .map(|_| s.spawn(available_parallelism))
+                .map(|_| {
+                    s.spawn(|| {
+                        (
+                            available_parallelism(),
+                            vci_git::available_parallelism_cached(),
+                        )
+                    })
+                })
                 .collect::<Vec<_>>()
                 .into_iter()
                 .map(|h| h.join().unwrap())
                 .collect()
         });
-        assert!(results.iter().all(|&n| n == expected));
+        assert!(
+            results
+                .iter()
+                .all(|&(cli_n, git_n)| cli_n == expected && git_n == expected)
+        );
 
         // `VCI_JOBS` overrides remain dynamic on every call while invalid/unset
         // values fall back to the memoized CPU count.
