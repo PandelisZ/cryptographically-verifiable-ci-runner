@@ -2034,27 +2034,46 @@ fn clear_odb_and_packed_caches_for_common_dir(common_dir: &Path) {
 
 fn clear_odb_cache_for_root(target: &Path) {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    let push_dir = |dirs: &mut Vec<std::path::PathBuf>, d: std::path::PathBuf| {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
     {
         let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
         for e in shared.iter().filter(|e| e.root == target) {
-            if !dirs.contains(&e.common_dir) {
-                dirs.push(e.common_dir.clone());
-            }
-            if !dirs.contains(&e.git_dir) {
-                dirs.push(e.git_dir.clone());
-            }
+            push_dir(&mut dirs, e.common_dir.clone());
+            push_dir(&mut dirs, e.git_dir.clone());
         }
     }
     ISOLATED_REPO_CACHE.with(|cell| {
         for e in cell.borrow().iter().filter(|e| e.root == target) {
-            if !dirs.contains(&e.common_dir) {
-                dirs.push(e.common_dir.clone());
-            }
-            if !dirs.contains(&e.git_dir) {
-                dirs.push(e.git_dir.clone());
+            push_dir(&mut dirs, e.common_dir.clone());
+            push_dir(&mut dirs, e.git_dir.clone());
+        }
+    });
+    REPO_SCOPE.with(|cell| {
+        if let Ok(scopes) = cell.try_borrow() {
+            for e in scopes.iter().filter(|e| e.root == target) {
+                if let Some(cd) = e.common_dir.as_ref() {
+                    push_dir(&mut dirs, cd.clone());
+                }
+                if let Some(gd) = e.git_dir.as_ref() {
+                    push_dir(&mut dirs, gd.clone());
+                }
             }
         }
     });
+    if dirs.is_empty() {
+        if let Some((gd, cd)) = resolve_git_dirs_fast(target) {
+            push_dir(&mut dirs, cd);
+            push_dir(&mut dirs, gd);
+        } else {
+            push_dir(&mut dirs, target.join(".git"));
+        }
+    } else {
+        push_dir(&mut dirs, target.join(".git"));
+    }
     if !dirs.is_empty() {
         {
             let mut cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3082,7 +3101,7 @@ impl DirectPackOdb {
         });
         let (packs, refreshed, packs_known) = match from_scope {
             Some(scoped) => (scoped, false, true),
-            None => (open_cached_packs(&objects_dir), true, true),
+            None => (open_cached_packs(&objects_dir), false, true),
         };
         Some(Self {
             common_dir,
@@ -6066,7 +6085,7 @@ pub(crate) fn present_objects<'a>(
         && common_dir_is_sha1(&common_dir)
     {
         let objects_dir = common_dir.join("objects");
-        let (mut packs, mut packs_fresh) = (open_cached_packs(&objects_dir), true);
+        let (mut packs, mut packs_fresh) = (open_cached_packs(&objects_dir), false);
         for o in oids {
             let Ok(id) = gix::ObjectId::from_hex(o.as_bytes()) else {
                 continue;
@@ -6425,7 +6444,7 @@ pub(crate) fn present_sizes_and_read_small(
         && common_dir_is_sha1(&common_dir)
     {
         let objects_dir = common_dir.join("objects");
-        let (mut packs, mut packs_fresh) = (open_cached_packs(&objects_dir), true);
+        let (mut packs, mut packs_fresh) = (open_cached_packs(&objects_dir), false);
         let mut inflate = gix::zlib::Decompress::new();
         let mut sizes = BTreeMap::new();
         let mut small = BTreeMap::new();
