@@ -11,6 +11,7 @@
 #   scripts/ci-otel-build.sh prune-deps
 #   scripts/ci-otel-build.sh start
 #   scripts/ci-otel-build.sh wait
+#   scripts/ci-otel-build.sh prune-ws
 #   scripts/ci-otel-build.sh save-manifest
 #   scripts/ci-otel-build.sh pre-smoke
 #   scripts/ci-otel-build.sh smoke <otelcol-dir>
@@ -387,6 +388,98 @@ print(
 PY
 }
 
+prune_ws() {
+  python3 - <<'PY'
+import glob, os, shutil
+
+removed = 0
+bytes_freed = 0
+
+def dir_size_and_mtime(path):
+    total = 0
+    newest = 0
+    for dp, _, fns in os.walk(path):
+        for fn in fns:
+            full = os.path.join(dp, fn)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            total += st.st_size
+            if st.st_mtime_ns > newest:
+                newest = st.st_mtime_ns
+    if newest == 0:
+        try:
+            newest = os.lstat(path).st_mtime_ns
+        except OSError:
+            newest = 0
+    return total, newest
+
+def rm_tree(path):
+    global removed, bytes_freed
+    sz, _ = dir_size_and_mtime(path)
+    shutil.rmtree(path, ignore_errors=True)
+    removed += 1
+    bytes_freed += sz
+
+# Keep only the newest crate dir and single newest completed session dir per
+# incremental crate (vci-adapter, vci-git, and the vci binary crate of vci-cli)
+# so otel-ws-bin-v12 never accumulates stale incremental generations.
+for prefix in ("vci_adapter", "vci_git", "vci"):
+    crate_dirs = sorted(
+        d for d in glob.glob(f"target/release/incremental/{prefix}-*")
+        if os.path.isdir(d)
+    )
+    if len(crate_dirs) > 1:
+        ranked = sorted(crate_dirs, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
+        for stale in ranked[1:]:
+            rm_tree(stale)
+        crate_dirs = ranked[:1]
+    for crate_dir in crate_dirs:
+        for working in glob.glob(os.path.join(crate_dir, "*-working")):
+            if os.path.isdir(working):
+                rm_tree(working)
+        sessions = sorted(
+            d for d in glob.glob(os.path.join(crate_dir, "s-*"))
+            if os.path.isdir(d) and not d.endswith("-working")
+        )
+        kept_lock = None
+        if len(sessions) > 1:
+            ranked_s = sorted(sessions, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
+            for stale in ranked_s[1:]:
+                rm_tree(stale)
+            sessions = ranked_s[:1]
+        if sessions:
+            parts = os.path.basename(sessions[0]).split("-")
+            if len(parts) >= 3:
+                kept_lock = "-".join(parts[:3]) + ".lock"
+        for lock_path in glob.glob(os.path.join(crate_dir, "s-*.lock")):
+            if kept_lock is None or os.path.basename(lock_path) != kept_lock:
+                try:
+                    os.unlink(lock_path)
+                except OSError:
+                    pass
+
+# Keep only the newest libvci_*.rlib build-dir hash per workspace library crate.
+for crate_dir in sorted(glob.glob("target/release/build/vci-*")):
+    if os.path.basename(crate_dir) == "vci-cli" or not os.path.isdir(crate_dir):
+        continue
+    lib_hashes = []
+    for entry in sorted(os.listdir(crate_dir)):
+        sub = os.path.join(crate_dir, entry)
+        out_dir = os.path.join(sub, "out")
+        if os.path.isdir(out_dir) and glob.glob(os.path.join(out_dir, "libvci_*.rlib")):
+            lib_hashes.append(sub)
+    if len(lib_hashes) > 1:
+        ranked = sorted(lib_hashes, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
+        for stale in ranked[1:]:
+            rm_tree(stale)
+
+if removed:
+    print(f"ci-otel-build: pruned {removed} stale ws dir(s) ({bytes_freed / (1024 * 1024):.1f} MiB)")
+PY
+}
+
 save_manifest() {
   python3 - "$MANIFEST" <<'PY'
 import glob, hashlib, os, subprocess, sys
@@ -536,8 +629,9 @@ start() {
   # incomplete.
   nohup bash -c '
     set +e
-    sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+    sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true
     ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+    export CARGO_INCREMENTAL=1
     status_file=$1
     log_file=$2
     offline=$3
@@ -603,6 +697,7 @@ wait_done() {
     target/release/deps/vci-*
   test -x target/release/vci
   if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
+    prune_ws
     save_manifest
   fi
 }
@@ -807,11 +902,12 @@ case "$cmd" in
   prune-deps) prune_deps ;;
   start) start ;;
   wait) wait_done ;;
+  prune-ws) prune_ws ;;
   save-manifest) save_manifest ;;
   pre-smoke) shift; pre_smoke "$@" ;;
   smoke) shift; smoke "$@" ;;
   *)
-    echo "usage: scripts/ci-otel-build.sh bins-key|demo-key|prepare-cache|clean-ws|prune-deps|start|wait|save-manifest|pre-smoke|smoke" >&2
+    echo "usage: scripts/ci-otel-build.sh bins-key|demo-key|prepare-cache|clean-ws|prune-deps|start|wait|prune-ws|save-manifest|pre-smoke|smoke" >&2
     exit 2
     ;;
 esac
