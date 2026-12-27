@@ -37,7 +37,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -600,6 +600,97 @@ enum SeededCanon {
     Fallback,
 }
 
+#[cfg(target_os = "linux")]
+fn linux_readlink_proc_fd(fd: std::os::fd::RawFd) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let proc_link = format!("/proc/self/fd/{fd}");
+    let canon = std::fs::read_link(&proc_link).ok()?;
+    let bytes = canon.as_os_str().as_bytes();
+    if !canon.is_absolute() || bytes.ends_with(b" (deleted)") || bytes.starts_with(b"/proc/") {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Fast Linux canonicalize + stat using `O_PATH | O_CLOEXEC` + `fstat` +
+/// `readlink("/proc/self/fd/<fd>")`. Resolves symlinks in the kernel dcache in
+/// 4 syscalls without touching any file page (`mincore == 0` guaranteed).
+/// Returns `None` when `/proc` is unavailable or the path cannot be safely
+/// resolved via `O_PATH`, allowing callers to fall back to standard walks.
+#[cfg(target_os = "linux")]
+fn linux_opath_canon_and_stat(
+    path: &Path,
+) -> Option<std::io::Result<(PathBuf, StatFingerprint, bool)>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if !path.is_absolute() {
+        return None;
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_PATH | O_CLOEXEC`
+    // obtains a path descriptor without opening file contents or paging ELF.
+    let fd = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Some(Err(err));
+        }
+        return None;
+    }
+    // SAFETY: `fd` is a freshly opened owned descriptor closed on drop.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().ok()?;
+    let canon = linux_readlink_proc_fd(file.as_raw_fd())?;
+    let is_dir = meta.file_type().is_dir();
+    let fp = stat_fingerprint_from_meta(&meta);
+    Some(Ok((canon, fp, is_dir)))
+}
+
+/// Fast Linux single-open canonicalize + stat for regular files (binaries such
+/// as `uv` and `python3.14`), collapsing `canonicalize` + `open` + `fstat` into
+/// `openat(O_RDONLY|O_NONBLOCK|O_CLOEXEC)` + `fstat` + `readlink(/proc/self/fd)`.
+#[cfg(target_os = "linux")]
+fn linux_open_regular_canon_and_stat(
+    original: &Path,
+) -> Option<(std::fs::File, std::fs::Metadata, PathBuf)> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if !original.is_absolute() {
+        return None;
+    }
+    let c_path = CString::new(original.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_NONBLOCK` ensures a
+    // FIFO never blocks and `meta.is_file()` rejects non-regular files below.
+    let fd = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a freshly opened owned descriptor closed on drop.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canon = linux_readlink_proc_fd(file.as_raw_fd())?;
+    Some((file, meta, canon))
+}
+
 #[derive(Debug, Default)]
 struct CanonCache {
     entries: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -611,8 +702,28 @@ struct CanonCache {
 
 impl CanonCache {
     fn seed_canonical(&self, canon: &Path) {
+        self.seed_canonical_with_dir(canon, false);
+    }
+
+    fn seed_canonical_dir(&self, canon: &Path) {
+        self.seed_canonical_with_dir(canon, true);
+    }
+
+    fn seed_canonical_with_dir(&self, canon: &Path, leaf_is_dir: bool) {
         if let Ok(mut map) = self.entries.lock() {
             Self::insert_canonical_ancestors(&mut map, canon);
+        }
+        if let Ok(mut dirs) = self.known_real_dirs.lock() {
+            let mut it = canon.ancestors();
+            if !leaf_is_dir {
+                let _ = it.next();
+            }
+            for anc in it {
+                if dirs.contains(anc) {
+                    break;
+                }
+                dirs.insert(anc.to_path_buf());
+            }
         }
     }
 
@@ -637,7 +748,6 @@ impl CanonCache {
         self.canonicalize_with_leaf_stat(path).map(|(p, _)| p)
     }
 
-    /// Canonicalize `path` and, when the leaf component was freshly statted as
     /// Resolve `path` via `CanonCache`, returning `(canonical_path, leaf_stat)`.
     /// When the fast seeded walk observes `NotFound` for a trailing component,
     /// verified ancestor prefixes are still persisted into `self.entries` and
@@ -650,11 +760,6 @@ impl CanonCache {
             if let Some(hit) = map.get(path) {
                 return Ok((hit.clone(), None));
             }
-            // Fast path: when `path` is an absolute normalized path under an
-            // already-seeded canonical ancestor with 1..=10 trailing components,
-            // resolve only those trailing components via `symlink_metadata` +
-            // `read_link` when targets already land in seeded canonical paths
-            // (avoiding glibc `realpath()`'s full-prefix `readlink` walk).
             let mut real_dirs = Vec::new();
             match Self::try_canonicalize_from_seeded(&map, path, &mut real_dirs) {
                 SeededCanon::Ok {
@@ -662,8 +767,8 @@ impl CanonCache {
                     leaf_stat,
                 } => {
                     drop(map);
+                    self.seed_canonical(&fast);
                     if let Ok(mut map) = self.entries.lock() {
-                        Self::insert_canonical_ancestors(&mut map, &fast);
                         map.insert(path.to_path_buf(), fast.clone());
                     }
                     if !real_dirs.is_empty()
@@ -688,9 +793,18 @@ impl CanonCache {
                 SeededCanon::Fallback => {}
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(res) = linux_opath_canon_and_stat(path) {
+            let (canon, fp, is_dir) = res?;
+            self.seed_canonical_with_dir(&canon, is_dir);
+            if let Ok(mut map) = self.entries.lock() {
+                map.insert(path.to_path_buf(), canon.clone());
+            }
+            return Ok((canon, Some(fp)));
+        }
         let canon = std::fs::canonicalize(path)?;
+        self.seed_canonical(&canon);
         if let Ok(mut map) = self.entries.lock() {
-            Self::insert_canonical_ancestors(&mut map, &canon);
             map.insert(path.to_path_buf(), canon.clone());
         }
         Ok((canon, None))
@@ -767,7 +881,7 @@ impl CanonCache {
                 return SeededCanon::Fallback;
             }
             tail.push(name);
-            if tail.len() > 10 {
+            if tail.len() > 10 || (cfg!(target_os = "linux") && depth > 0 && tail.len() > 2) {
                 return SeededCanon::Fallback;
             }
             if let Some(hit) = map.get(parent) {
@@ -779,6 +893,10 @@ impl CanonCache {
         let Some(mut cur) = base_canon else {
             return SeededCanon::Fallback;
         };
+        #[cfg(target_os = "linux")]
+        if cur.parent().is_none() && tail.len() > 2 {
+            return SeededCanon::Fallback;
+        }
         let mut leaf_stat = None;
         let total = tail.len();
         for (idx, name) in tail.into_iter().rev().enumerate() {
@@ -843,6 +961,25 @@ impl CanonCache {
                         };
                     }
                     SeededCanon::Fallback => {}
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(res) = linux_opath_canon_and_stat(&resolved) {
+                    match res {
+                        Ok((canon, fp, is_dir)) => {
+                            if is_dir {
+                                real_dirs.push(canon.clone());
+                            }
+                            cur = canon;
+                            leaf_stat = is_last.then_some(fp);
+                            continue;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            return SeededCanon::NotFound {
+                                deepest_existing: parent_existing,
+                            };
+                        }
+                        Err(_) => return SeededCanon::Fallback,
+                    }
                 }
                 let Ok(canon) = std::fs::canonicalize(&resolved) else {
                     return SeededCanon::Fallback;
@@ -1142,16 +1279,128 @@ fn advise_file_willneed(file: &std::fs::File, offset: u64, len: u64) {
     }
 }
 
-fn native_binary_identity_file_and_edges_resolved(
+/// Deferred cold `uv` probe: verifies on the critical path that `uv` is a
+/// real native binary (non-shim, valid ELF/Mach-O/MZ magic in page 0) without
+/// reading the 59.98 MB tail page or hashing 8 KiB synchronously. The
+/// background cache writer calls [`ColdUvProbe::into_identity`] using the
+/// already-open file descriptor to finish `edge_sha256` off the critical path.
+enum ColdUvProbe {
+    Full(NativeBinaryIdentity),
+    DeferredTail {
+        canonical: PathBuf,
+        stat: StatFingerprint,
+        file: std::fs::File,
+        head: Vec<u8>,
+    },
+}
+
+impl ColdUvProbe {
+    fn into_identity(self) -> Option<NativeBinaryIdentity> {
+        match self {
+            Self::Full(id) => Some(id),
+            Self::DeferredTail {
+                canonical,
+                stat,
+                mut file,
+                head,
+            } => {
+                let meta = file.metadata().ok()?;
+                if !meta.is_file() || stat_fingerprint_from_meta(&meta) != stat {
+                    return None;
+                }
+                const EDGE: usize = 4096;
+                let file_len = meta.len();
+                let mut h = Sha256::new();
+                h.update(&head);
+                if file_len > EDGE as u64 {
+                    let mut tail = vec![0u8; EDGE];
+                    let off = file_len - EDGE as u64;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::FileExt as _;
+                        let _ = &mut file;
+                        file.read_exact_at(&mut tail, off).ok()?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        use std::io::{Seek as _, SeekFrom};
+                        file.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
+                        file.read_exact(&mut tail).ok()?;
+                    }
+                    h.update(&tail);
+                }
+                Some(NativeBinaryIdentity {
+                    canonical_path: canonical.to_string_lossy().into_owned(),
+                    stat,
+                    edge_sha256: hex::encode(h.finalize()),
+                })
+            }
+        }
+    }
+}
+
+fn probe_native_binary_head_only(
     original: &Path,
-    canonical: PathBuf,
-) -> Option<(NativeBinaryIdentity, std::fs::File, ElfFileEdges)> {
+    canon_cache: Option<&CanonCache>,
+) -> Option<(PathBuf, StatFingerprint, std::fs::File, Vec<u8>)> {
+    #[cfg(target_os = "linux")]
+    let (mut f, meta, canonical) = match linux_open_regular_canon_and_stat(original) {
+        Some(triple) => triple,
+        None => {
+            let canonical = canonicalize_cached(canon_cache, original).ok()?;
+            let f = std::fs::File::open(&canonical).ok()?;
+            let meta = f.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            (f, meta, canonical)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (mut f, meta, canonical) = {
+        let canonical = canonicalize_cached(canon_cache, original).ok()?;
+        let f = std::fs::File::open(&canonical).ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        (f, meta, canonical)
+    };
     if looks_like_shim_path(original, &canonical) {
         return None;
     }
-    let f = std::fs::File::open(&canonical).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() {
+    if let Some(cc) = canon_cache {
+        cc.seed_canonical(&canonical);
+    }
+    let stat = stat_fingerprint_from_meta(&meta);
+    let file_len = meta.len();
+    const EDGE: usize = 4096;
+    #[cfg(target_os = "linux")]
+    advise_file_random(&f, file_len);
+    let mut head = vec![0u8; EDGE.min(file_len as usize)];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        let _ = &mut f;
+        f.read_exact_at(&mut head, 0).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        f.read_exact(&mut head).ok()?;
+    }
+    if !is_native_binary_magic_bytes(&head) {
+        return None;
+    }
+    Some((canonical, stat, f, head))
+}
+
+fn native_binary_identity_from_open_file(
+    original: &Path,
+    canonical: PathBuf,
+    f: std::fs::File,
+    meta: std::fs::Metadata,
+) -> Option<(NativeBinaryIdentity, std::fs::File, ElfFileEdges)> {
+    if looks_like_shim_path(original, &canonical) || !meta.is_file() {
         return None;
     }
     let stat = stat_fingerprint_from_meta(&meta);
@@ -1215,11 +1464,33 @@ fn native_binary_identity_file_and_edges_resolved(
     ))
 }
 
+fn native_binary_identity_file_and_edges_resolved(
+    original: &Path,
+    canonical: PathBuf,
+) -> Option<(NativeBinaryIdentity, std::fs::File, ElfFileEdges)> {
+    if looks_like_shim_path(original, &canonical) {
+        return None;
+    }
+    let f = std::fs::File::open(&canonical).ok()?;
+    let meta = f.metadata().ok()?;
+    native_binary_identity_from_open_file(original, canonical, f, meta)
+}
+
 fn native_binary_identity_file_and_edges(
     original: &Path,
     canon_cache: Option<&CanonCache>,
 ) -> Option<(NativeBinaryIdentity, std::fs::File, ElfFileEdges)> {
+    #[cfg(target_os = "linux")]
+    if let Some((f, meta, canonical)) = linux_open_regular_canon_and_stat(original) {
+        if let Some(cc) = canon_cache {
+            cc.seed_canonical(&canonical);
+        }
+        return native_binary_identity_from_open_file(original, canonical, f, meta);
+    }
     let canonical = canonicalize_cached(canon_cache, original).ok()?;
+    if let Some(cc) = canon_cache {
+        cc.seed_canonical(&canonical);
+    }
     native_binary_identity_file_and_edges_resolved(original, canonical)
 }
 
@@ -1284,19 +1555,6 @@ where
 {
     for_each_dir_entry_no_symlink_inner(dir, max_entries, true, on_entry)?
         .ok_or(FastReadDirError::Io)
-}
-
-#[cfg(target_os = "linux")]
-fn for_each_dir_entry_no_symlink_no_stat<F>(
-    dir: &Path,
-    max_entries: Option<usize>,
-    on_entry: F,
-) -> Result<(), FastReadDirError>
-where
-    F: FnMut(&[u8], FastDirEntryType) -> Result<(), FastReadDirError>,
-{
-    let _ = for_each_dir_entry_no_symlink_inner(dir, max_entries, false, on_entry)?;
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1584,14 +1842,19 @@ fn lookup_config_dir_cached(
     cache: &Mutex<HashMap<Utf8PathBuf, CachedConfigDir>>,
     dir: &Utf8Path,
 ) -> Option<ConfigDirPresence> {
-    // Fast path when `dir` is already in `cache`: 1 `stat_non_symlink` validates
-    // freshness and skips `openat`/`getdents64` completely on hits.
-    if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(dir).cloned()
-    {
-        drop(guard);
+    // Fast path when `dir` is already in `cache` or the active probe wave:
+    // 1 `stat_non_symlink` validates freshness and skips `openat`/`getdents64`.
+    let candidate = cache
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(dir).cloned())
+        .or_else(|| pytest_probe_wave().get_config_dir(dir));
+    if let Some(cached) = candidate {
         let cur_stat = stat_non_symlink(dir.as_std_path())?;
         if cached.dir_stat == cur_stat {
+            if let Ok(mut guard) = cache.lock() {
+                guard.entry(dir.to_owned()).or_insert(cached.clone());
+            }
             return Some(cached.presence);
         }
     }
@@ -1654,18 +1917,812 @@ fn lookup_config_dir_cached(
         }
         (cur_stat, presence)
     };
+    let entry = CachedConfigDir {
+        dir_stat: cur_stat.clone(),
+        presence,
+    };
+    pytest_probe_wave().insert_config_dir(dir, entry.clone());
     let is_non_racy =
         current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&cur_stat, now));
     if is_non_racy && let Ok(mut guard) = cache.lock() {
-        guard.insert(
-            dir.to_owned(),
-            CachedConfigDir {
-                dir_stat: cur_stat,
-                presence,
-            },
-        );
+        guard.insert(dir.to_owned(), entry);
     }
     Some(presence)
+}
+
+/// Fingerprint of environment variables that affect `uv` config / managed
+/// Python directory discovery.
+fn uv_config_env_fingerprint(uv: &OsStr, env: &ChildEnv) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-pytest-wave-uv-cfg-v1\0");
+    let uv_bytes = os_bytes(uv);
+    h.update((uv_bytes.len() as u64).to_le_bytes());
+    h.update(&uv_bytes);
+    h.update(b"\0");
+    hash_pytest_probe_env(&mut h, env);
+    hash_env_matching(&mut h, env, |k| {
+        matches!(
+            k,
+            "APPDATA" | "LOCALAPPDATA" | "USERPROFILE" | "XDG_CONFIG_DIRS"
+        )
+    });
+    hex::encode(h.finalize())
+}
+
+/// Fingerprint of environment variables that affect direct `.venv` & stdlib
+/// verification (including cache-disable and pure-Rust toggle flags).
+fn direct_venv_wave_env_fingerprint(uv: &OsStr, env: &ChildEnv) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-pytest-wave-venv-v1\0");
+    let uv_bytes = os_bytes(uv);
+    h.update((uv_bytes.len() as u64).to_le_bytes());
+    h.update(&uv_bytes);
+    h.update(b"\0");
+    h.update([
+        u8::from(probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE")),
+        u8::from(direct_venv_probe_disabled(env)),
+        u8::from(pure_rust_venv_probe_disabled(env)),
+        u8::from(pure_rust_elf_disabled(env)),
+    ]);
+    hash_env_matching(&mut h, env, |k| {
+        matches!(
+            k,
+            "PATH"
+                | "HOME"
+                | "XDG_CONFIG_HOME"
+                | "XDG_DATA_HOME"
+                | "XDG_CACHE_HOME"
+                | "VIRTUAL_ENV"
+                | "CONDA_PREFIX"
+                | "CONDA_DEFAULT_ENV"
+                | "PYTHONHOME"
+                | "PYTHONPATH"
+                | "PYTHONSTARTUP"
+                | "PYTHONUSERBASE"
+                | "PYTHONNOUSERSITE"
+                | "PYTHONSAFEPATH"
+                | "PYTHONWARNINGS"
+        ) || k.starts_with("UV_")
+    });
+    hex::encode(h.finalize())
+}
+
+/// Fresh canonicalize + stat that intentionally bypasses per-adapter
+/// `CanonCache` so symlink target swaps on `.venv/bin/python` or `uv` are
+/// always detected during wave validation.
+fn fresh_canon_and_stat(path: &Path) -> Option<(PathBuf, StatFingerprint)> {
+    #[cfg(target_os = "linux")]
+    if let Some(res) = linux_opath_canon_and_stat(path) {
+        return res.ok().map(|(canon, fp, _)| (canon, fp));
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    let st = stat_fingerprint(&canon)?;
+    Some((canon, st))
+}
+
+struct PytestWaveScope {
+    id: u64,
+    project_dir: Utf8PathBuf,
+    raw_project_dir: Utf8PathBuf,
+    uv: OsString,
+    path_env: Option<OsString>,
+    uv_config_env_fp: String,
+    direct_venv_env_fp: String,
+}
+
+#[derive(Clone)]
+struct WaveUvProbe {
+    resolved: PathBuf,
+    canonical: PathBuf,
+    stat: StatFingerprint,
+    native_id: Option<NativeBinaryIdentity>,
+}
+
+impl WaveUvProbe {
+    fn is_valid_live(&self) -> bool {
+        if looks_like_shim_path(&self.resolved, &self.canonical) {
+            return false;
+        }
+        if self.resolved == self.canonical {
+            return stat_fingerprint(&self.canonical).as_ref() == Some(&self.stat);
+        }
+        match fresh_canon_and_stat(&self.resolved) {
+            Some((canon, st)) => canon == self.canonical && st == self.stat,
+            None => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WaveAncestorUvConfig {
+    dir_stat: StatFingerprint,
+    uv_toml_absent: bool,
+    pyproject_clean: bool,
+    pyproject_stat: Option<StatFingerprint>,
+}
+
+impl WaveAncestorUvConfig {
+    fn is_valid_live(&self, dir: &Utf8Path) -> bool {
+        if stat_non_symlink(dir.as_std_path()).as_ref() != Some(&self.dir_stat) {
+            return false;
+        }
+        if let Some(ref exp_st) = self.pyproject_stat
+            && stat_non_symlink(dir.join("pyproject.toml").as_std_path()).as_ref() != Some(exp_st)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StdlibProbeKey {
+    canon_exe: PathBuf,
+    py_ver: (u32, u32, u32),
+    base_lib_dir: Utf8PathBuf,
+    pure_rust_elf_disabled: bool,
+}
+
+#[derive(Clone)]
+struct WaveStdlibProbe {
+    py_bin_stat: StatFingerprint,
+    py_bin_edge_sha256: String,
+    base_lib_dir_stat: StatFingerprint,
+    lib_dynload_stat: StatFingerprint,
+    zip_path: Utf8PathBuf,
+    patchlevel_path: PathBuf,
+    patchlevel_stat: StatFingerprint,
+    sysconfigdata_path: PathBuf,
+    sysconfigdata_stat: StatFingerprint,
+    base_interp: ResolvedBaseInterp,
+    precomputed_fps: BTreeMap<String, PrecomputedDirFingerprint>,
+    #[cfg(target_os = "linux")]
+    live_info: Option<PythonElfLiveInfo>,
+}
+
+impl WaveStdlibProbe {
+    fn is_valid_live(&self, py_bin: &NativeBinaryIdentity, base_lib_dir: &Utf8Path) -> bool {
+        if py_bin.stat != self.py_bin_stat || py_bin.edge_sha256 != self.py_bin_edge_sha256 {
+            return false;
+        }
+        if stat_non_symlink(base_lib_dir.as_std_path()).as_ref() != Some(&self.base_lib_dir_stat) {
+            return false;
+        }
+        let lib_dynload = base_lib_dir.join("lib-dynload");
+        if stat_non_symlink(lib_dynload.as_std_path()).as_ref() != Some(&self.lib_dynload_stat) {
+            return false;
+        }
+        if !matches!(
+            std::fs::symlink_metadata(self.zip_path.as_std_path()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return false;
+        }
+        if stat_non_symlink(&self.patchlevel_path).as_ref() != Some(&self.patchlevel_stat) {
+            return false;
+        }
+        if stat_non_symlink(&self.sysconfigdata_path).as_ref() != Some(&self.sysconfigdata_stat) {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VenvProbeKey {
+    project_dir: Utf8PathBuf,
+    uv: OsString,
+    direct_venv_env_fp: String,
+    inline_metadata_for_digest: bool,
+}
+
+#[derive(Clone)]
+struct WaveVenvProbe {
+    venv_raw: Utf8PathBuf,
+    venv_lstat: StatFingerprint,
+    venv_is_real_dir: bool,
+    verified: VerifiedDirectVenv,
+    py_bin: NativeBinaryIdentity,
+    pyvenv_cfg_bytes: Arc<Vec<u8>>,
+    pyvenv_cfg_stat: StatFingerprint,
+    pyvenv_strict: Option<Arc<BTreeMap<String, String>>>,
+    pyproject_stat: StatFingerprint,
+    uv_lock_stat: StatFingerprint,
+    python_version_stat: Option<StatFingerprint>,
+    site_scan: Arc<ScannedSitePackages>,
+}
+
+impl WaveVenvProbe {
+    fn is_valid_live(&self, project_dir: &Utf8Path, require_pytest_script: bool) -> bool {
+        let Ok(venv_lmeta) = std::fs::symlink_metadata(self.venv_raw.as_std_path()) else {
+            return false;
+        };
+        if stat_fingerprint_from_meta(&venv_lmeta) != self.venv_lstat {
+            return false;
+        }
+        if !self.venv_is_real_dir {
+            let Ok(cur_canon) = std::fs::canonicalize(self.venv_raw.as_std_path()) else {
+                return false;
+            };
+            if cur_canon != self.verified.canon_venv.as_std_path() {
+                return false;
+            }
+        }
+        if stat_non_symlink(self.verified.canon_venv.join("pyvenv.cfg").as_std_path()).as_ref()
+            != Some(&self.pyvenv_cfg_stat)
+        {
+            return false;
+        }
+        let Some((py_canon, py_stat)) = fresh_canon_and_stat(self.verified.py_exe.as_std_path())
+        else {
+            return false;
+        };
+        if looks_like_shim_path(self.verified.py_exe.as_std_path(), &py_canon)
+            || py_canon.to_string_lossy() != self.py_bin.canonical_path
+            || py_stat != self.py_bin.stat
+        {
+            return false;
+        }
+        if stat_non_symlink(project_dir.join("pyproject.toml").as_std_path()).as_ref()
+            != Some(&self.pyproject_stat)
+        {
+            return false;
+        }
+        if stat_non_symlink(project_dir.join("uv.lock").as_std_path()).as_ref()
+            != Some(&self.uv_lock_stat)
+        {
+            return false;
+        }
+        let pin_path = project_dir.join(".python-version");
+        match &self.python_version_stat {
+            Some(exp) => {
+                if stat_non_symlink(pin_path.as_std_path()).as_ref() != Some(exp) {
+                    return false;
+                }
+            }
+            None => {
+                if !matches!(
+                    std::fs::symlink_metadata(pin_path.as_std_path()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    return false;
+                }
+            }
+        }
+        if let Some(ref exp_lib) = self.site_scan.lib_dir_stat
+            && stat_non_symlink(self.verified.canon_venv.join("lib").as_std_path()).as_ref()
+                != Some(exp_lib)
+        {
+            return false;
+        }
+        if let Some(ref exp_sp) = self.site_scan.site_packages_stat
+            && stat_non_symlink(self.verified.site_packages.as_std_path()).as_ref() != Some(exp_sp)
+        {
+            return false;
+        }
+        for (child_path, exp_stat) in &self.site_scan.site_child_stats {
+            if stat_non_symlink(Path::new(child_path)).as_ref() != Some(exp_stat) {
+                return false;
+            }
+        }
+        !require_pytest_script
+            || pytest_console_script_valid(self.verified.pytest_script.as_std_path())
+    }
+}
+
+struct StdlibFlight {
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl StdlibFlight {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.ready.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.ready.notify_all();
+    }
+}
+
+struct StdlibFlightGuard {
+    key: StdlibProbeKey,
+    flight: Arc<StdlibFlight>,
+}
+
+impl Drop for StdlibFlightGuard {
+    fn drop(&mut self) {
+        pytest_probe_wave().finish_stdlib_flight(&self.key, &self.flight);
+    }
+}
+
+#[derive(Clone)]
+struct WaveUvPythonDir {
+    dir: Option<String>,
+    project_dir_stat: StatFingerprint,
+    pyproject_stat: Option<StatFingerprint>,
+    managed_dir_stat: Option<StatFingerprint>,
+}
+
+impl WaveUvPythonDir {
+    fn capture(project_dir: &Utf8Path, dir: Option<String>) -> Option<Self> {
+        let project_dir_stat = stat_non_symlink(project_dir.as_std_path())?;
+        let pyproject_path = project_dir.join("pyproject.toml");
+        let pyproject_stat = match std::fs::symlink_metadata(pyproject_path.as_std_path()) {
+            Ok(m) if !m.file_type().is_symlink() => Some(stat_fingerprint_from_meta(&m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return None,
+        };
+        let managed_dir_stat = match dir.as_deref() {
+            Some(d) => Some(stat_fingerprint(Path::new(d))?),
+            None => None,
+        };
+        Some(Self {
+            dir,
+            project_dir_stat,
+            pyproject_stat,
+            managed_dir_stat,
+        })
+    }
+
+    fn is_valid_live(&self, project_dir: &Utf8Path) -> bool {
+        if stat_non_symlink(project_dir.as_std_path()).as_ref() != Some(&self.project_dir_stat) {
+            return false;
+        }
+        let pyproject_path = project_dir.join("pyproject.toml");
+        let cur_pyproj = match std::fs::symlink_metadata(pyproject_path.as_std_path()) {
+            Ok(m) if !m.file_type().is_symlink() => Some(stat_fingerprint_from_meta(&m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return false,
+        };
+        if cur_pyproj != self.pyproject_stat {
+            return false;
+        }
+        match (self.dir.as_deref(), self.managed_dir_stat.as_ref()) {
+            (Some(d), Some(exp)) => stat_fingerprint(Path::new(d)).as_ref() == Some(exp),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PytestProbeWaveState {
+    next_id: u64,
+    active_scopes: Vec<PytestWaveScope>,
+    uv_probes: HashMap<(OsString, Option<OsString>), WaveUvProbe>,
+    uv_system_config_clean: HashMap<String, bool>,
+    uv_ancestor_configs: HashMap<Utf8PathBuf, WaveAncestorUvConfig>,
+    uv_python_dirs: HashMap<(OsString, String, Utf8PathBuf), WaveUvPythonDir>,
+    config_dirs: HashMap<Utf8PathBuf, CachedConfigDir>,
+    vci_cache_roots: HashMap<Utf8PathBuf, (Option<StatFingerprint>, VciRootScanState)>,
+    stdlib_probes: HashMap<StdlibProbeKey, WaveStdlibProbe>,
+    venv_probes: HashMap<VenvProbeKey, WaveVenvProbe>,
+}
+
+impl PytestProbeWaveState {
+    fn evict_unowned(&mut self) {
+        if self.active_scopes.is_empty() {
+            self.uv_probes.clear();
+            self.uv_system_config_clean.clear();
+            self.uv_ancestor_configs.clear();
+            self.uv_python_dirs.clear();
+            self.config_dirs.clear();
+            self.vci_cache_roots.clear();
+            self.stdlib_probes.clear();
+            self.venv_probes.clear();
+            return;
+        }
+        let scopes = &self.active_scopes;
+        self.uv_probes
+            .retain(|(uv, path), _| scopes.iter().any(|s| s.uv == *uv && s.path_env == *path));
+        self.uv_system_config_clean
+            .retain(|fp, _| scopes.iter().any(|s| s.uv_config_env_fp == *fp));
+        self.uv_ancestor_configs
+            .retain(|dir, _| scopes.iter().any(|s| s.project_dir.starts_with(dir)));
+        self.uv_python_dirs.retain(|(uv, fp, proj), _| {
+            scopes
+                .iter()
+                .any(|s| s.uv == *uv && s.uv_config_env_fp == *fp && s.project_dir == *proj)
+        });
+        self.config_dirs.retain(|dir, _| {
+            scopes
+                .iter()
+                .any(|s| s.project_dir.starts_with(dir) || s.raw_project_dir.starts_with(dir))
+        });
+        self.venv_probes.retain(|k, _| {
+            scopes.iter().any(|s| {
+                s.project_dir == k.project_dir
+                    && s.uv == k.uv
+                    && s.direct_venv_env_fp == k.direct_venv_env_fp
+            })
+        });
+    }
+}
+
+/// Scope-refcounted in-process `(venv, uv, stdlib)` probe & toolchain context
+/// shared across `list_test_files`, `run_probe`, `warnings`, direct-venv runs,
+/// and sibling Python projects inside one `vci plan`/`vci run` wave. Every
+/// entry is both live-stat-validated on lookup and strictly evicted when its
+/// owning [`PytestWaveGuard`] drops.
+struct PytestProbeWave {
+    state: RwLock<PytestProbeWaveState>,
+    stdlib_flights: Mutex<HashMap<StdlibProbeKey, Arc<StdlibFlight>>>,
+}
+
+impl PytestProbeWave {
+    fn new() -> Self {
+        Self {
+            state: RwLock::new(PytestProbeWaveState::default()),
+            stdlib_flights: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, PytestProbeWaveState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, PytestProbeWaveState> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn enter(
+        &self,
+        project_dir: &Utf8Path,
+        raw_project_dir: &Utf8Path,
+        uv: &OsStr,
+        env: &ChildEnv,
+    ) -> PytestWaveGuard {
+        let scope = PytestWaveScope {
+            id: 0,
+            project_dir: project_dir.to_owned(),
+            raw_project_dir: raw_project_dir.to_owned(),
+            uv: uv.to_os_string(),
+            path_env: env_var(env, "PATH"),
+            uv_config_env_fp: uv_config_env_fingerprint(uv, env),
+            direct_venv_env_fp: direct_venv_wave_env_fingerprint(uv, env),
+        };
+        let mut st = self.write();
+        st.next_id = st.next_id.wrapping_add(1);
+        let id = st.next_id;
+        st.active_scopes.push(PytestWaveScope { id, ..scope });
+        PytestWaveGuard { id }
+    }
+
+    fn exit(&self, id: u64) {
+        let mut st = self.write();
+        if let Some(pos) = st.active_scopes.iter().position(|s| s.id == id) {
+            st.active_scopes.swap_remove(pos);
+        }
+        st.evict_unowned();
+    }
+
+    fn is_active(&self) -> bool {
+        !self.read().active_scopes.is_empty()
+    }
+
+    fn scope_count(&self) -> usize {
+        self.read().active_scopes.len()
+    }
+
+    fn get_uv_probe(&self, uv: &OsStr, path_env: &Option<OsString>) -> Option<WaveUvProbe> {
+        let candidate = {
+            let st = self.read();
+            if st.active_scopes.is_empty() {
+                return None;
+            }
+            st.uv_probes
+                .get(&(uv.to_os_string(), path_env.clone()))
+                .cloned()?
+        };
+        if candidate.is_valid_live() {
+            return Some(candidate);
+        }
+        let mut st = self.write();
+        st.uv_probes.remove(&(uv.to_os_string(), path_env.clone()));
+        None
+    }
+
+    fn insert_uv_probe(&self, uv: &OsStr, path_env: &Option<OsString>, probe: WaveUvProbe) {
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.uv == uv && s.path_env == *path_env)
+        {
+            let key = (uv.to_os_string(), path_env.clone());
+            // Preserve an already-computed `native_id` for the same stat when
+            // merging a head-only or path-only probe.
+            let merged = match st.uv_probes.get(&key) {
+                Some(prev)
+                    if prev.canonical == probe.canonical
+                        && prev.stat == probe.stat
+                        && probe.native_id.is_none()
+                        && prev.native_id.is_some() =>
+                {
+                    WaveUvProbe {
+                        native_id: prev.native_id.clone(),
+                        ..probe
+                    }
+                }
+                _ => probe,
+            };
+            st.uv_probes.insert(key, merged);
+        }
+    }
+
+    fn get_uv_system_config_clean(&self, env_fp: &str) -> Option<bool> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.uv_system_config_clean.get(env_fp).copied())
+            .flatten()
+    }
+
+    fn insert_uv_system_config_clean(&self, env_fp: &str, clean: bool) {
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.uv_config_env_fp == env_fp)
+        {
+            st.uv_system_config_clean.insert(env_fp.to_owned(), clean);
+        }
+    }
+
+    fn get_uv_ancestor_config(&self, dir: &Utf8Path) -> Option<WaveAncestorUvConfig> {
+        let candidate = {
+            let st = self.read();
+            if st.active_scopes.is_empty() {
+                return None;
+            }
+            st.uv_ancestor_configs.get(dir).cloned()?
+        };
+        if candidate.is_valid_live(dir) {
+            return Some(candidate);
+        }
+        let mut st = self.write();
+        st.uv_ancestor_configs.remove(dir);
+        None
+    }
+
+    fn insert_uv_ancestor_config(&self, dir: &Utf8Path, entry: WaveAncestorUvConfig) {
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.project_dir.starts_with(dir))
+        {
+            st.uv_ancestor_configs.insert(dir.to_owned(), entry);
+        }
+    }
+
+    fn get_uv_python_dir(
+        &self,
+        uv: &OsStr,
+        env_fp: &str,
+        project_dir: &Utf8Path,
+    ) -> Option<Option<String>> {
+        let key = (uv.to_os_string(), env_fp.to_owned(), project_dir.to_owned());
+        let candidate = {
+            let st = self.read();
+            if st.active_scopes.is_empty() {
+                return None;
+            }
+            st.uv_python_dirs.get(&key).cloned()
+        }?;
+        if candidate.is_valid_live(project_dir) {
+            return Some(candidate.dir);
+        }
+        let mut st = self.write();
+        st.uv_python_dirs.remove(&key);
+        None
+    }
+
+    fn insert_uv_python_dir(
+        &self,
+        uv: &OsStr,
+        env_fp: &str,
+        project_dir: &Utf8Path,
+        dir: Option<String>,
+    ) {
+        let Some(entry) = WaveUvPythonDir::capture(project_dir, dir) else {
+            return;
+        };
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.uv == uv && s.uv_config_env_fp == env_fp && s.project_dir == project_dir)
+        {
+            st.uv_python_dirs.insert(
+                (uv.to_os_string(), env_fp.to_owned(), project_dir.to_owned()),
+                entry,
+            );
+        }
+    }
+
+    fn get_config_dir(&self, dir: &Utf8Path) -> Option<CachedConfigDir> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.config_dirs.get(dir).cloned())
+            .flatten()
+    }
+
+    fn insert_config_dir(&self, dir: &Utf8Path, entry: CachedConfigDir) {
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.project_dir.starts_with(dir) || s.raw_project_dir.starts_with(dir))
+        {
+            st.config_dirs.insert(dir.to_owned(), entry);
+        }
+    }
+
+    fn get_vci_cache_root(&self, vci_dir: &Utf8Path) -> Option<VciRootScanState> {
+        let (cached_stat, cached_state) = {
+            let st = self.read();
+            if st.active_scopes.is_empty() {
+                return None;
+            }
+            st.vci_cache_roots.get(vci_dir).cloned()?
+        };
+        let live_ok = match cached_stat {
+            None => matches!(
+                std::fs::symlink_metadata(vci_dir.as_std_path()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+            Some(exp) => stat_non_symlink(vci_dir.as_std_path()).as_ref() == Some(&exp),
+        };
+        if live_ok {
+            return Some(cached_state);
+        }
+        let mut st = self.write();
+        st.vci_cache_roots.remove(vci_dir);
+        None
+    }
+
+    fn insert_vci_cache_root(
+        &self,
+        vci_dir: &Utf8Path,
+        dir_stat: Option<StatFingerprint>,
+        state: VciRootScanState,
+    ) {
+        let mut st = self.write();
+        if !st.active_scopes.is_empty() {
+            st.vci_cache_roots
+                .insert(vci_dir.to_owned(), (dir_stat, state));
+        }
+    }
+
+    fn get_stdlib_probe(
+        &self,
+        key: &StdlibProbeKey,
+        py_bin: &NativeBinaryIdentity,
+        base_lib_dir: &Utf8Path,
+    ) -> Option<WaveStdlibProbe> {
+        let candidate = {
+            let st = self.read();
+            if st.active_scopes.is_empty() {
+                return None;
+            }
+            st.stdlib_probes.get(key).cloned()?
+        };
+        if candidate.is_valid_live(py_bin, base_lib_dir) {
+            return Some(candidate);
+        }
+        let mut st = self.write();
+        st.stdlib_probes.remove(key);
+        None
+    }
+
+    fn insert_stdlib_probe(&self, key: StdlibProbeKey, probe: WaveStdlibProbe) {
+        let mut st = self.write();
+        if !st.active_scopes.is_empty() {
+            st.stdlib_probes.insert(key, probe);
+        }
+    }
+
+    fn begin_stdlib_flight(
+        &self,
+        key: &StdlibProbeKey,
+    ) -> Result<StdlibFlightGuard, Arc<StdlibFlight>> {
+        let mut flights = self
+            .stdlib_flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = flights.get(key) {
+            return Err(Arc::clone(existing));
+        }
+        let flight = Arc::new(StdlibFlight::new());
+        flights.insert(key.clone(), Arc::clone(&flight));
+        Ok(StdlibFlightGuard {
+            key: key.clone(),
+            flight,
+        })
+    }
+
+    fn finish_stdlib_flight(&self, key: &StdlibProbeKey, flight: &Arc<StdlibFlight>) {
+        {
+            let mut flights = self
+                .stdlib_flights
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if flights.get(key).is_some_and(|cur| Arc::ptr_eq(cur, flight)) {
+                flights.remove(key);
+            }
+        }
+        flight.finish();
+    }
+
+    fn get_venv_probe(
+        &self,
+        key: &VenvProbeKey,
+        require_pytest_script: bool,
+    ) -> Option<WaveVenvProbe> {
+        let candidate = {
+            let st = self.read();
+            if st.active_scopes.is_empty() {
+                return None;
+            }
+            st.venv_probes.get(key).cloned()?
+        };
+        if candidate.is_valid_live(&key.project_dir, require_pytest_script) {
+            return Some(candidate);
+        }
+        let mut st = self.write();
+        st.venv_probes.remove(key);
+        None
+    }
+
+    fn insert_venv_probe(&self, key: VenvProbeKey, probe: WaveVenvProbe) {
+        let mut st = self.write();
+        if st.active_scopes.iter().any(|s| {
+            s.project_dir == key.project_dir
+                && s.uv == key.uv
+                && s.direct_venv_env_fp == key.direct_venv_env_fp
+        }) {
+            st.venv_probes.insert(key, probe);
+        }
+    }
+}
+
+fn pytest_probe_wave() -> &'static PytestProbeWave {
+    static WAVE: OnceLock<PytestProbeWave> = OnceLock::new();
+    WAVE.get_or_init(PytestProbeWave::new)
+}
+
+struct PytestWaveGuard {
+    id: u64,
+}
+
+impl PytestWaveGuard {
+    fn enter(
+        project_dir: &Utf8Path,
+        raw_project_dir: &Utf8Path,
+        uv: &OsStr,
+        env: &ChildEnv,
+    ) -> Self {
+        pytest_probe_wave().enter(project_dir, raw_project_dir, uv, env)
+    }
+}
+
+impl Drop for PytestWaveGuard {
+    fn drop(&mut self) {
+        pytest_probe_wave().exit(self.id);
+    }
 }
 
 /// The pytest adapter.
@@ -1828,9 +2885,18 @@ impl PytestAdapter {
                 .map_or_else(|| project_dir.to_owned(), |d| d.join(project_dir))
         };
         let canon_cache = Arc::new(CanonCache::default());
-        let project_dir = match canon_cache.canonicalize_utf8(&raw_project_dir) {
-            Ok(c) => c,
-            Err(_) => raw_project_dir.clone(),
+        let project_dir = match crate::cache_util::canonicalize_utf8_cached(&raw_project_dir) {
+            Ok(c) => {
+                canon_cache.seed_canonical_dir(c.as_std_path());
+                c
+            }
+            Err(_) => match canon_cache.canonicalize_utf8(&raw_project_dir) {
+                Ok(c) => {
+                    canon_cache.seed_canonical_dir(c.as_std_path());
+                    c
+                }
+                Err(_) => raw_project_dir.clone(),
+            },
         };
         let uv = std::env::var_os(UV_ENV)
             .filter(|v| !v.is_empty())
@@ -2009,16 +3075,13 @@ impl PytestAdapter {
                     Some(Some(root)) => {
                         if self.git_dir_is_real_dir.load(Ordering::Acquire) {
                             let git_dir = root.join(".git");
-                            match std::fs::read_to_string(git_dir.join("commondir")) {
-                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                    self.canon_cache.seed_canonical(root.as_std_path());
-                                    return Some(GitRepo {
-                                        root: root.clone(),
-                                        raw_root: root.clone(),
-                                        common_dir: git_dir,
-                                    });
-                                }
-                                _ => {}
+                            if crate::cache_util::read_git_commondir_cached(&git_dir).is_none() {
+                                self.canon_cache.seed_canonical_dir(root.as_std_path());
+                                return Some(GitRepo {
+                                    root: root.clone(),
+                                    raw_root: root.clone(),
+                                    common_dir: git_dir,
+                                });
                             }
                         }
                         root.as_path()
@@ -2314,33 +3377,115 @@ impl PytestAdapter {
         {
             return Some(cached_id.clone());
         }
-        // Reuse an already-resolved `(resolved, canon)` path from `uv_path_memo`
-        // for the same `PATH` so we never re-scan `$PATH` when upgrading from
-        // a stat-cache lookup to a full `NativeBinaryIdentity`.
-        let id = if let Some((resolved, canon)) = self.lookup_uv_paths_memo(&path_val)
-            && !looks_like_shim_path(&resolved, &canon)
-            && let Some((id, _, _)) =
-                native_binary_identity_file_and_edges(&resolved, Some(&self.canon_cache))
+        if let Some(wave_uv) = pytest_probe_wave().get_uv_probe(&self.uv, &path_val)
+            && let Some(id) = wave_uv.native_id
         {
-            id
-        } else {
-            let resolved = resolve_executable_path(&self.uv, env)?;
-            let (id, _, _) =
-                native_binary_identity_file_and_edges(&resolved, Some(&self.canon_cache))?;
-            id
-        };
+            self.canon_cache.seed_canonical(&wave_uv.canonical);
+            if let Ok(mut guard) = self.native_uv_memo.lock() {
+                *guard = Some((path_val.clone(), Some(id.clone())));
+            }
+            if let Ok(mut pguard) = self.uv_path_memo.lock() {
+                *pguard = Some((path_val, wave_uv.resolved, wave_uv.canonical));
+            }
+            return Some(id);
+        }
+        // Reuse an already-resolved `(resolved, canon)` path from `uv_path_memo`
+        // or the active wave for the same `PATH` so we never re-scan `$PATH`
+        // when upgrading from a stat-cache lookup to a full `NativeBinaryIdentity`.
+        let (resolved, id) =
+            if let Some((resolved, canon)) = self.lookup_uv_paths_memo(&path_val).or_else(|| {
+                pytest_probe_wave()
+                    .get_uv_probe(&self.uv, &path_val)
+                    .map(|w| (w.resolved, w.canonical))
+            }) && !looks_like_shim_path(&resolved, &canon)
+                && let Some((id, _, _)) =
+                    native_binary_identity_file_and_edges(&resolved, Some(&self.canon_cache))
+            {
+                (resolved, id)
+            } else {
+                let resolved = resolve_executable_path(&self.uv, env)?;
+                let (id, _, _) =
+                    native_binary_identity_file_and_edges(&resolved, Some(&self.canon_cache))?;
+                (resolved, id)
+            };
         let canon = PathBuf::from(&id.canonical_path);
         self.canon_cache.seed_canonical(&canon);
+        pytest_probe_wave().insert_uv_probe(
+            &self.uv,
+            &path_val,
+            WaveUvProbe {
+                resolved: resolved.clone(),
+                canonical: canon.clone(),
+                stat: id.stat.clone(),
+                native_id: Some(id.clone()),
+            },
+        );
         if let Ok(mut guard) = self.native_uv_memo.lock() {
             *guard = Some((path_val.clone(), Some(id.clone())));
         }
         if let Ok(mut pguard) = self.uv_path_memo.lock() {
             let needs_seed = pguard.as_ref().is_none_or(|(p, _, _)| *p != path_val);
             if needs_seed {
-                *pguard = Some((path_val, canon.clone(), canon));
+                *pguard = Some((path_val, resolved, canon));
             }
         }
         Some(id)
+    }
+
+    /// Cold-path native `uv` probe: verifies on the critical path that `uv` is
+    /// a non-shim native binary (ELF/Mach-O/MZ magic in page 0) without reading
+    /// its 59.98 MB tail page or computing `edge_sha256` synchronously. Reuses
+    /// any already-resolved wave or adapter `NativeBinaryIdentity` when present.
+    fn probe_native_uv_cold(&self, env: &ChildEnv) -> Option<ColdUvProbe> {
+        let path_val = env_var(env, "PATH");
+        if let Ok(guard) = self.native_uv_memo.lock()
+            && let Some((ref cached_path, Some(ref cached_id))) = *guard
+            && *cached_path == path_val
+            && stat_fingerprint(Path::new(&cached_id.canonical_path)).as_ref()
+                == Some(&cached_id.stat)
+        {
+            return Some(ColdUvProbe::Full(cached_id.clone()));
+        }
+        let wave_hit = pytest_probe_wave().get_uv_probe(&self.uv, &path_val);
+        if let Some(ref w) = wave_hit
+            && let Some(ref id) = w.native_id
+        {
+            self.canon_cache.seed_canonical(&w.canonical);
+            if let Ok(mut guard) = self.native_uv_memo.lock() {
+                *guard = Some((path_val.clone(), Some(id.clone())));
+            }
+            if let Ok(mut pguard) = self.uv_path_memo.lock() {
+                *pguard = Some((path_val, w.resolved.clone(), w.canonical.clone()));
+            }
+            return Some(ColdUvProbe::Full(id.clone()));
+        }
+        let resolved = self
+            .lookup_uv_paths_memo(&path_val)
+            .map(|(r, _)| r)
+            .or_else(|| wave_hit.map(|w| w.resolved))
+            .or_else(|| resolve_executable_path(&self.uv, env))?;
+        let (canonical, stat, file, head) =
+            probe_native_binary_head_only(&resolved, Some(&self.canon_cache))?;
+        self.record_verified_native_uv(env);
+        pytest_probe_wave().insert_uv_probe(
+            &self.uv,
+            &path_val,
+            WaveUvProbe {
+                resolved: resolved.clone(),
+                canonical: canonical.clone(),
+                stat: stat.clone(),
+                native_id: None,
+            },
+        );
+        if let Ok(mut pguard) = self.uv_path_memo.lock() {
+            *pguard = Some((path_val, resolved, canonical.clone()));
+        }
+        Some(ColdUvProbe::DeferredTail {
+            canonical,
+            stat,
+            file,
+            head,
+        })
     }
 
     fn lookup_uv_paths_memo(&self, path_val: &Option<OsString>) -> Option<(PathBuf, PathBuf)> {
@@ -2364,6 +3509,17 @@ impl PytestAdapter {
         if let Some((r, c)) = self.lookup_uv_paths_memo(&path_val) {
             return Some((r, c, None));
         }
+        if let Some(wave_uv) = pytest_probe_wave().get_uv_probe(&self.uv, &path_val) {
+            self.canon_cache.seed_canonical(&wave_uv.canonical);
+            if let Ok(mut guard) = self.uv_path_memo.lock() {
+                *guard = Some((
+                    path_val,
+                    wave_uv.resolved.clone(),
+                    wave_uv.canonical.clone(),
+                ));
+            }
+            return Some((wave_uv.resolved, wave_uv.canonical, Some(wave_uv.stat)));
+        }
         let resolved = resolve_executable_path(&self.uv, env)?;
         let (canon, leaf_stat) = self
             .canon_cache
@@ -2371,6 +3527,18 @@ impl PytestAdapter {
             .ok()?;
         if looks_like_shim_path(&resolved, &canon) {
             return None;
+        }
+        if let Some(ref st) = leaf_stat {
+            pytest_probe_wave().insert_uv_probe(
+                &self.uv,
+                &path_val,
+                WaveUvProbe {
+                    resolved: resolved.clone(),
+                    canonical: canon.clone(),
+                    stat: st.clone(),
+                    native_id: None,
+                },
+            );
         }
         if let Ok(mut guard) = self.uv_path_memo.lock() {
             *guard = Some((path_val, resolved.clone(), canon.clone()));
@@ -2459,6 +3627,7 @@ impl PytestAdapter {
     }
 
     fn run_probe(&self, env: &ChildEnv) -> Result<EnvProbe, AdapterError> {
+        let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
         let (git_root, probe_dir_presences) = self.git_root_with_presences();
         let raw_git_repo = self.raw_git_repo();
         let cache_enabled = !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE");
@@ -2642,15 +3811,19 @@ impl PytestAdapter {
         let deferred_probe_keys = cache_keys.is_none()
             && cache_enabled
             && (!portable_dirs.is_empty() || !local_dirs.is_empty());
-        let cold_uv_bin = if cache_keys.is_none() {
-            self.resolve_native_uv(env)
+        let cold_uv_probe = if cache_keys.is_none() {
+            self.probe_native_uv_cold(env)
         } else {
             None
         };
-        let known_uv_bin = cache_keys
-            .as_ref()
-            .map(|k| &k.uv_bin)
-            .or(cold_uv_bin.as_ref());
+        let known_uv_bin =
+            cache_keys
+                .as_ref()
+                .map(|k| &k.uv_bin)
+                .or(match cold_uv_probe.as_ref() {
+                    Some(ColdUvProbe::Full(id)) => Some(id),
+                    _ => None,
+                });
         let preloaded_inputs = cache_keys
             .as_ref()
             .and_then(|k| k.preloaded_inputs.as_ref());
@@ -2661,17 +3834,7 @@ impl PytestAdapter {
             Option<NativeBinaryIdentity>,
             Option<PrecomputedProbeWriteData>,
         );
-        let run_cold_probe = |preloaded_pyproject: Option<LoadedPyproject>| -> Result<ColdProbeOutcome, AdapterError> {
-            if let Some((probe, line, deps, py_bin, precomputed)) = self.try_direct_venv_probe_full(
-                env,
-                known_uv_bin,
-                preloaded_inputs,
-                &external_roots,
-                Some(&probe_dir_presences),
-                preloaded_pyproject,
-            ) {
-                return Ok((probe, line, Some(deps), py_bin, Some(precomputed)));
-            }
+        let run_uv_fallback_probe = || -> Result<ColdProbeOutcome, AdapterError> {
             let tmp = tempfile::Builder::new().prefix("vci-probe-").tempdir()?;
             let script = utf8_tmp(&tmp)?.join("vci_probe.py");
             std::fs::write(&script, PROBE_SCRIPT)?;
@@ -2708,27 +3871,89 @@ impl PytestAdapter {
                 }
             }
         };
-        // Avoid spawning a worker thread when the pure-Rust `uv python dir`
-        // fast path resolves inline (~0.02 ms); only overlap on a scoped
-        // thread when we would otherwise shell out to `uv python dir`.
+        // Run the pure-Rust direct `.venv` probe first so `.venv/bin/python`
+        // seeds `canon_cache` for `uv/python/...` and `pyproject.toml` before
+        // checking `uv_python_dir` (eliminating redundant `statx` walks on
+        // `~/.local/share/uv/python`, `cpython-*`, and `pyproject.toml`). Only
+        // fall back to overlapping `uv run` with `uv python dir` on a scoped
+        // thread when the direct probe cannot prove parity.
         let mut fast_uv_config_clean = false;
-        let (probe_res, managed_dir) = if let Some((fast_managed, fast_pyproject)) = self
-            .fast_path_uv_python_dir_with_presences(
+        let (probe_res, managed_dir) = if let Some((probe, line, deps, py_bin, precomputed)) = self
+            .try_direct_venv_probe_full(
                 env,
                 known_uv_bin,
-                git_root.as_deref(),
+                preloaded_inputs,
+                &external_roots,
                 Some(&probe_dir_presences),
+                None,
             ) {
+            let stop = git_repo
+                .map(|g| g.root.clone())
+                .unwrap_or_else(|| self.project_dir.clone());
+            // `verify_direct_venv_inner_with_hints` already verified `uv.toml`
+            // is absent inside `stop`, `$XDG_CONFIG_HOME/uv/uv.toml`, and
+            // `$HOME/.config/uv/uv.toml`. If ancestor dirs inside `stop` also
+            // have no `pyproject.toml` and project `pyproject.toml` has no
+            // `python-install-dir`, mark `stop` clean so `fast_path_uv_python_dir`
+            // skips re-checking those paths.
+            let stop_pyprojects_clean = {
+                let mut ancestors_ok = true;
+                for dir in self.project_dir.ancestors() {
+                    if dir != self.project_dir.as_path()
+                        && !probe_dir_presences
+                            .get(dir)
+                            .is_some_and(|p| p.get("pyproject.toml").is_none())
+                    {
+                        ancestors_ok = false;
+                        break;
+                    }
+                    if dir == stop.as_path() {
+                        break;
+                    }
+                }
+                ancestors_ok
+                    && self.snapshot_project_pyproject().is_some_and(|loaded| {
+                        !loaded
+                            .bytes
+                            .windows("python-install-dir".len())
+                            .any(|w| w == b"python-install-dir")
+                    })
+            };
+            if stop_pyprojects_clean {
+                self.record_uv_config_clean(env, stop);
+            }
+            let managed = if let Some((fast_managed, _)) = self
+                .fast_path_uv_python_dir_with_presences(
+                    env,
+                    known_uv_bin,
+                    git_root.as_deref(),
+                    Some(&probe_dir_presences),
+                ) {
+                fast_uv_config_clean = true;
+                Some(fast_managed)
+            } else {
+                self.uv_python_dir_with_uv_bin(env, known_uv_bin)
+            };
+            (
+                Ok((probe, line, Some(deps), py_bin, Some(precomputed))),
+                managed,
+            )
+        } else if let Some((fast_managed, _)) = self.fast_path_uv_python_dir_with_presences(
+            env,
+            known_uv_bin,
+            git_root.as_deref(),
+            Some(&probe_dir_presences),
+        ) {
             let stop = git_repo
                 .map(|g| g.root.clone())
                 .unwrap_or_else(|| self.project_dir.clone());
             self.record_uv_config_clean(env, stop);
             fast_uv_config_clean = true;
-            (run_cold_probe(fast_pyproject), Some(fast_managed))
+            (run_uv_fallback_probe(), Some(fast_managed))
         } else {
             std::thread::scope(|s| {
                 let uv_dir_handle = s.spawn(|| self.uv_python_dir_with_uv_bin(env, known_uv_bin));
-                let res = run_cold_probe(None);
+                let res = run_uv_fallback_probe();
                 let managed = uv_dir_handle.join().ok().flatten();
                 (res, managed)
             })
@@ -2771,12 +3996,13 @@ impl PytestAdapter {
                         .copied()
                         .or_else(|| lookup_config_dir_cached(&config_dir_cache, dir))
                 };
+                let bg_uv_bin = cold_uv_probe.and_then(ColdUvProbe::into_identity);
                 let resolved_keys = if has_probe_cache_write
                     && (!portable_dirs.is_empty() || !local_dirs.is_empty())
                     && deps_opt.is_some()
                 {
                     cache_keys.or_else(|| {
-                        let uv_bin = cold_uv_bin?;
+                        let uv_bin = bg_uv_bin.clone()?;
                         let loaded_pyproject = bg_pyproject.or_else(|| {
                             let pyproject = project_dir.join("pyproject.toml");
                             let (bytes, stat) =
@@ -2919,6 +4145,12 @@ impl PytestAdapter {
                 if !embedded_direct_venv_written
                     && let Some((mut task, venv)) = deferred_direct_venv_for_fallback
                 {
+                    if task.uv_bin.is_none() {
+                        task.uv_bin = resolved_keys
+                            .as_ref()
+                            .map(|k| k.uv_bin.clone())
+                            .or(bg_uv_bin);
+                    }
                     if let Some(pre) = resolved_keys
                         .as_ref()
                         .and_then(|k| k.preloaded_inputs.as_ref())
@@ -3247,6 +4479,12 @@ impl PytestAdapter {
 
     fn store_uv_python_dir_memo(&self, env: &ChildEnv, dir: Option<String>) {
         let key = self.uv_python_dir_memo_key(env);
+        pytest_probe_wave().insert_uv_python_dir(
+            &self.uv,
+            &uv_config_env_fingerprint(&self.uv, env),
+            &self.project_dir,
+            dir.clone(),
+        );
         if let Ok(mut guard) = self.uv_python_dir_memo.lock() {
             *guard = Some((key, dir));
         }
@@ -3254,10 +4492,18 @@ impl PytestAdapter {
 
     fn lookup_uv_python_dir_memo(&self, env: &ChildEnv) -> Option<Option<String>> {
         let key = self.uv_python_dir_memo_key(env);
-        let guard = self.uv_python_dir_memo.lock().ok()?;
-        guard
-            .as_ref()
-            .and_then(|(k, v)| (k == &key).then(|| v.clone()))
+        if let Ok(guard) = self.uv_python_dir_memo.lock()
+            && let Some(hit) = guard
+                .as_ref()
+                .and_then(|(k, v)| (k == &key).then(|| v.clone()))
+        {
+            return Some(hit);
+        }
+        pytest_probe_wave().get_uv_python_dir(
+            &self.uv,
+            &uv_config_env_fingerprint(&self.uv, env),
+            &self.project_dir,
+        )
     }
 
     /// Fail-closed no-spawn fast-path for `uv python dir` on Unix when standard
@@ -3316,39 +4562,59 @@ impl PytestAdapter {
             )
         };
 
-        if !is_absent(Path::new("/etc/uv/uv.toml")) {
-            return None;
-        }
-        #[cfg(target_os = "macos")]
+        let env_fp = uv_config_env_fingerprint(&self.uv, env);
+        let has_custom_xdg_config_dirs =
+            env_var(env, "XDG_CONFIG_DIRS").is_some_and(|v| !v.is_empty());
+        let sys_clean = match (!has_custom_xdg_config_dirs)
+            .then(|| pytest_probe_wave().get_uv_system_config_clean(&env_fp))
+            .flatten()
         {
-            if !is_absent(Path::new("/Library/Application Support/uv/uv.toml")) {
-                return None;
-            }
-            if let Some(home) = env_var(env, "HOME").filter(|v| !v.is_empty())
-                && !is_absent(
-                    &PathBuf::from(home)
-                        .join("Library")
-                        .join("Application Support")
-                        .join("uv")
-                        .join("uv.toml"),
-                )
-            {
-                return None;
-            }
-        }
-        match env_var(env, "XDG_CONFIG_DIRS").filter(|v| !v.is_empty()) {
-            Some(dirs) => {
-                for dir in std::env::split_paths(&dirs) {
-                    if !dir.as_os_str().is_empty() && !is_absent(&dir.join("uv").join("uv.toml")) {
-                        return None;
+            Some(clean) => clean,
+            None => {
+                let mut clean = is_absent(Path::new("/etc/uv/uv.toml"));
+                #[cfg(target_os = "macos")]
+                if clean {
+                    clean = is_absent(Path::new("/Library/Application Support/uv/uv.toml"));
+                    if clean
+                        && let Some(home) = env_var(env, "HOME").filter(|v| !v.is_empty())
+                        && !is_absent(
+                            &PathBuf::from(home)
+                                .join("Library")
+                                .join("Application Support")
+                                .join("uv")
+                                .join("uv.toml"),
+                        )
+                    {
+                        clean = false;
                     }
                 }
-            }
-            None => {
-                if !is_absent(Path::new("/etc/xdg/uv/uv.toml")) {
-                    return None;
+                if clean {
+                    match env_var(env, "XDG_CONFIG_DIRS").filter(|v| !v.is_empty()) {
+                        Some(dirs) => {
+                            for dir in std::env::split_paths(&dirs) {
+                                if !dir.as_os_str().is_empty()
+                                    && !is_absent(&dir.join("uv").join("uv.toml"))
+                                {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            if !is_absent(Path::new("/etc/xdg/uv/uv.toml")) {
+                                clean = false;
+                            }
+                        }
+                    }
                 }
+                if !has_custom_xdg_config_dirs {
+                    pytest_probe_wave().insert_uv_system_config_clean(&env_fp, clean);
+                }
+                clean
             }
+        };
+        if !sys_clean {
+            return None;
         }
         let clean_stop = self.lookup_uv_config_clean_stop_root(env);
         if clean_stop.is_none() {
@@ -3383,7 +4649,8 @@ impl PytestAdapter {
             // Only scan config dirs inside the repository tree (which are small
             // and shared with `list_test_files` / `collect_direct_venv_optional_paths`).
             // Ancestors strictly above `repo_root` (e.g. `/tmp`, `/home`, `/`)
-            // are checked with 2 direct `symlink_metadata` calls instead of `read_dir`.
+            // are checked with 2 direct `symlink_metadata` calls and shared
+            // via stat-validated `PytestProbeWave` ancestor records.
             let dir_pres = if let Some(hit) = dir_presences.and_then(|m| m.get(dir).copied()) {
                 Some(hit)
             } else if dir.starts_with(repo_root) {
@@ -3415,8 +4682,57 @@ impl PytestAdapter {
                         }
                     }
                 }
-            } else if !is_absent(dir.join("uv.toml").as_std_path()) {
-                return None;
+            } else {
+                if let Some(anc_hit) = pytest_probe_wave().get_uv_ancestor_config(dir) {
+                    if !anc_hit.uv_toml_absent || !anc_hit.pyproject_clean {
+                        return None;
+                    }
+                    continue;
+                }
+                let record_ancestor = pytest_probe_wave().scope_count() > 1;
+                let uv_absent = is_absent(dir.join("uv.toml").as_std_path());
+                if !uv_absent {
+                    if record_ancestor && let Some(dir_stat) = stat_non_symlink(dir.as_std_path()) {
+                        pytest_probe_wave().insert_uv_ancestor_config(
+                            dir,
+                            WaveAncestorUvConfig {
+                                dir_stat,
+                                uv_toml_absent: false,
+                                pyproject_clean: true,
+                                pyproject_stat: None,
+                            },
+                        );
+                    }
+                    return None;
+                }
+                let pyproj = dir.join("pyproject.toml");
+                let (pyproject_clean, pyproject_stat) =
+                    match std::fs::symlink_metadata(pyproj.as_std_path()) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, None),
+                        Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file() => {
+                            let bytes = std::fs::read(pyproj.as_std_path()).ok()?;
+                            let clean = !bytes
+                                .windows("python-install-dir".len())
+                                .any(|w| w == b"python-install-dir");
+                            (clean, Some(stat_fingerprint_from_meta(&m)))
+                        }
+                        _ => (false, None),
+                    };
+                if record_ancestor && let Some(dir_stat) = stat_non_symlink(dir.as_std_path()) {
+                    pytest_probe_wave().insert_uv_ancestor_config(
+                        dir,
+                        WaveAncestorUvConfig {
+                            dir_stat,
+                            uv_toml_absent: true,
+                            pyproject_clean,
+                            pyproject_stat,
+                        },
+                    );
+                }
+                if !pyproject_clean {
+                    return None;
+                }
+                continue;
             }
             let pyproj = dir.join("pyproject.toml");
             match std::fs::symlink_metadata(pyproj.as_std_path()) {
@@ -3892,6 +5208,7 @@ impl PytestAdapter {
 
     /// Warnings about the interpreter (printed by `vci run`).
     fn interpreter_warnings(&self, env: &ChildEnv) -> Vec<String> {
+        let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
         let Ok(p) = self.probe(env) else {
             return vec![];
         };
@@ -6440,9 +7757,13 @@ impl PytestAdapter {
         env: &ChildEnv,
         require_pytest_script: bool,
     ) -> Option<VerifiedDirectVenv> {
+        let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
         let (verified, _extras, write_task) =
             self.verify_direct_venv_inner(env, require_pytest_script, None, None, None)?;
-        if let Some(task) = write_task {
+        if let Some(mut task) = write_task {
+            if task.uv_bin.is_none() {
+                task.uv_bin = self.resolve_native_uv(env);
+            }
             let lookup = |dir: &Utf8Path| self.lookup_config_dir(dir);
             task.execute(
                 &self.project_dir,
@@ -6599,13 +7920,10 @@ impl PytestAdapter {
             }
         }
 
-        let owned_uv_bin;
-        let uv_bin = match known_uv_bin {
-            Some(b) => b,
-            None => {
-                owned_uv_bin = self.resolve_native_uv(env)?;
-                &owned_uv_bin
-            }
+        let uv_bin_opt: Option<NativeBinaryIdentity> = match known_uv_bin {
+            Some(b) => Some(b.clone()),
+            None if self.has_verified_native_uv(env) => None,
+            None => Some(self.resolve_native_uv(env)?),
         };
 
         let config_clean = match preloaded {
@@ -6630,11 +7948,53 @@ impl PytestAdapter {
             return None;
         }
 
+        let inline_metadata_for_digest =
+            !require_pytest_script && !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE");
+        let venv_wave_key = pytest_probe_wave().is_active().then(|| VenvProbeKey {
+            project_dir: self.project_dir.clone(),
+            uv: self.uv.clone(),
+            direct_venv_env_fp: direct_venv_wave_env_fingerprint(&self.uv, env),
+            inline_metadata_for_digest,
+        });
+        if let Some(ref wkey) = venv_wave_key
+            && let Some(hit) = pytest_probe_wave().get_venv_probe(wkey, require_pytest_script)
+        {
+            self.canon_cache
+                .seed_canonical(Path::new(&hit.py_bin.canonical_path));
+            if hit.venv_is_real_dir {
+                self.canon_cache
+                    .seed_canonical_dir(hit.verified.canon_venv.as_std_path());
+            }
+            let mut verified = hit.verified;
+            if !defer_base_lib_dir_check
+                && verified
+                    .base_lib_dir
+                    .as_ref()
+                    .is_some_and(|p| !p.as_std_path().is_dir())
+            {
+                verified.base_lib_dir = None;
+            }
+            let extras = VerifiedDirectVenvExtras {
+                py_bin: hit.py_bin,
+                py_file: None,
+                py_edges: None,
+                cached_python_elf: None,
+                pyvenv_cfg_bytes: (*hit.pyvenv_cfg_bytes).clone(),
+                pyvenv_cfg_stat: Some(hit.pyvenv_cfg_stat),
+                pyvenv_strict: hit.pyvenv_strict.map(|s| (*s).clone()),
+                venv_is_real_dir: hit.venv_is_real_dir,
+                cache_key,
+                site_scan: (*hit.site_scan).clone(),
+            };
+            return Some((verified, Some(extras), None));
+        }
+
         let venv_raw = self.project_dir.join(".venv");
         let venv_lmeta = std::fs::symlink_metadata(venv_raw.as_std_path()).ok()?;
+        let venv_lstat = stat_fingerprint_from_meta(&venv_lmeta);
         let (canon_venv, venv_is_real_dir) = if venv_lmeta.file_type().is_dir() {
-            self.canon_cache.seed_canonical(venv_raw.as_std_path());
-            (venv_raw, true)
+            self.canon_cache.seed_canonical_dir(venv_raw.as_std_path());
+            (venv_raw.clone(), true)
         } else if venv_lmeta.file_type().is_symlink() {
             if !venv_raw.is_dir() {
                 return None;
@@ -6671,17 +8031,19 @@ impl PytestAdapter {
         let py_ver_str = pyvenv.get("version_info")?;
         let py_ver = parse_py_version_3(py_ver_str)?;
         let home = pyvenv.get("home").filter(|v| !v.is_empty())?;
-        if !python_preference_matches_home(env, home, Some(&self.canon_cache)) {
-            return None;
-        }
+        let mut python_version_stat: Option<Option<StatFingerprint>> = None;
         let pin_ok = if let Some(p) = preloaded {
             python_version_pin_matches_bytes(p.python_version_bytes.as_deref(), py_ver_str)
         } else {
             match self.load_project_python_version() {
-                Ok(LoadedPythonVersion::Present { bytes, .. }) => {
+                Ok(LoadedPythonVersion::Present { bytes, stat }) => {
+                    python_version_stat = stat.map(Some);
                     python_version_pin_matches_bytes(Some(&bytes), py_ver_str)
                 }
-                Ok(LoadedPythonVersion::Absent) => true,
+                Ok(LoadedPythonVersion::Absent) => {
+                    python_version_stat = Some(None);
+                    true
+                }
                 Err(_) => python_version_pin_matches(&self.project_dir, py_ver_str, None),
             }
         };
@@ -6717,6 +8079,9 @@ impl PytestAdapter {
         );
         self.canon_cache
             .seed_canonical(Path::new(&py_bin.canonical_path));
+        if !python_preference_matches_home(env, home, Some(&self.canon_cache)) {
+            return None;
+        }
 
         if require_pytest_script && !pytest_console_script_valid(pytest_script.as_std_path()) {
             return None;
@@ -6742,8 +8107,6 @@ impl PytestAdapter {
             loaded_uv_lock.as_ref(),
             uv_lock_seed_ctx,
         )?;
-        let inline_metadata_for_digest =
-            !require_pytest_script && !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE");
         let site_scan = read_exact_venv_site_packages_detailed_with_options(
             &canon_venv,
             py_ver,
@@ -6769,6 +8132,38 @@ impl PytestAdapter {
             base_lib_dir,
             expected_dists,
         };
+        let resolved_pyproject_stat = preloaded
+            .and_then(|p| p.pyproject_stat.clone())
+            .or_else(|| loaded_pyproject.as_ref().and_then(|p| p.stat.clone()));
+        let resolved_uv_lock_stat = preloaded
+            .and_then(|p| p.uv_lock_stat.clone())
+            .or_else(|| loaded_uv_lock.as_ref().and_then(|l| l.stat.clone()));
+        if let Some(wkey) = venv_wave_key
+            && let (Some(cfg_st), Some(pyp_st), Some(lock_st), Some(pin_st)) = (
+                pyvenv_cfg_stat.clone(),
+                resolved_pyproject_stat.clone(),
+                resolved_uv_lock_stat.clone(),
+                python_version_stat,
+            )
+        {
+            pytest_probe_wave().insert_venv_probe(
+                wkey,
+                WaveVenvProbe {
+                    venv_raw,
+                    venv_lstat,
+                    venv_is_real_dir,
+                    verified: verified.clone(),
+                    py_bin: py_bin.clone(),
+                    pyvenv_cfg_bytes: Arc::new(pyvenv_cfg_bytes.clone()),
+                    pyvenv_cfg_stat: cfg_st,
+                    pyvenv_strict: pyvenv_strict.clone().map(Arc::new),
+                    pyproject_stat: pyp_st,
+                    uv_lock_stat: lock_st,
+                    python_version_stat: pin_st,
+                    site_scan: Arc::new(site_scan.clone()),
+                },
+            );
+        }
         let write_task = if let Some(ref key) = cache_key
             && !cache_dirs.is_empty()
         {
@@ -6777,15 +8172,11 @@ impl PytestAdapter {
                 key: key.clone(),
                 require_pytest_script,
                 py_ver,
-                uv_bin: uv_bin.clone(),
+                uv_bin: uv_bin_opt,
                 py_bin: py_bin.clone(),
                 pyvenv_cfg_stat: pyvenv_cfg_stat.clone(),
-                pyproject_stat: preloaded
-                    .and_then(|p| p.pyproject_stat.clone())
-                    .or_else(|| loaded_pyproject.as_ref().and_then(|p| p.stat.clone())),
-                uv_lock_stat: preloaded
-                    .and_then(|p| p.uv_lock_stat.clone())
-                    .or_else(|| loaded_uv_lock.as_ref().and_then(|l| l.stat.clone())),
+                pyproject_stat: resolved_pyproject_stat,
+                uv_lock_stat: resolved_uv_lock_stat,
                 optional_paths: preloaded.and_then(|p| p.direct_venv_optional_paths.clone()),
                 lib_dir_stat: site_scan.lib_dir_stat.clone(),
                 site_packages_stat: site_scan.site_packages_stat.clone(),
@@ -6825,6 +8216,7 @@ impl PytestAdapter {
     }
 
     fn verified_direct_venv_for_run(&self, env: &ChildEnv) -> Option<VerifiedDirectVenv> {
+        let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
         if direct_venv_run_disabled(env) {
             return None;
         }
@@ -7051,15 +8443,20 @@ impl PytestAdapter {
         // subprocess so the probe starts immediately after verification.
         let git_repo = self.git_repo();
         let config_lookup = |dir: &Utf8Path| self.lookup_config_dir(dir);
+        let venv_ref = &venv;
+        let config_lookup_ref = &config_lookup;
         let out = std::thread::scope(|s| {
-            let cache_handle = pending_write_task.map(|task| {
-                s.spawn(|| {
+            let cache_handle = pending_write_task.map(|mut task| {
+                s.spawn(move || {
+                    if task.uv_bin.is_none() {
+                        task.uv_bin = self.resolve_native_uv(env);
+                    }
                     task.execute(
                         &self.project_dir,
                         git_repo,
                         env,
-                        &venv,
-                        Some(&config_lookup),
+                        venv_ref,
+                        Some(config_lookup_ref),
                         false,
                     )
                 })
@@ -8195,7 +9592,7 @@ struct DirectVenvCacheWriteTask {
     key: String,
     require_pytest_script: bool,
     py_ver: (u32, u32, u32),
-    uv_bin: NativeBinaryIdentity,
+    uv_bin: Option<NativeBinaryIdentity>,
     py_bin: NativeBinaryIdentity,
     pyvenv_cfg_stat: Option<StatFingerprint>,
     pyproject_stat: Option<StatFingerprint>,
@@ -8216,6 +9613,9 @@ impl DirectVenvCacheWriteTask {
         config_dir_lookup: Option<ConfigDirLookup<'_>>,
         known_user_uv_config_absent: bool,
     ) {
+        let Some(uv_bin) = self.uv_bin else {
+            return;
+        };
         write_direct_venv_cache_with_git(
             &self.dirs,
             &self.key,
@@ -8224,7 +9624,7 @@ impl DirectVenvCacheWriteTask {
             env,
             self.require_pytest_script,
             self.py_ver,
-            &self.uv_bin,
+            &uv_bin,
             &self.py_bin,
             verified,
             self.pyvenv_cfg_stat,
@@ -10285,6 +11685,7 @@ struct PrecomputedProbeWriteData {
     deferred_direct_venv: Option<DeferredDirectVenvCacheWrites>,
 }
 
+#[derive(Clone)]
 struct ScannedSitePackages {
     site_packages: Utf8PathBuf,
     installed: BTreeMap<String, Vec<String>>,
@@ -10824,12 +12225,17 @@ impl PytestVciRoot {
 
     fn scan_state(&self) -> &VciRootScanState {
         self.state.get_or_init(|| {
+            if let Some(hit) = pytest_probe_wave().get_vci_cache_root(&self.vci_dir) {
+                return hit;
+            }
+            let record_wave = pytest_probe_wave().scope_count() > 1;
             #[cfg(target_os = "linux")]
             {
                 let mut slots = [CacheBucketEntryState::Absent; 6];
-                match for_each_dir_entry_no_symlink_no_stat(
+                let res = for_each_dir_entry_no_symlink_inner(
                     self.vci_dir.as_std_path(),
                     Some(128),
+                    record_wave,
                     |raw_name, mut etype| {
                         let Ok(name) = std::str::from_utf8(raw_name) else {
                             return Ok(());
@@ -10849,9 +12255,29 @@ impl PytestVciRoot {
                         };
                         Ok(())
                     },
-                ) {
-                    Ok(()) => VciRootScanState::Scanned(slots),
-                    Err(FastReadDirError::NotFound) => VciRootScanState::Absent,
+                );
+                match res {
+                    Ok(dir_stat) => {
+                        let state = VciRootScanState::Scanned(slots);
+                        if record_wave && let Some(st) = dir_stat {
+                            pytest_probe_wave().insert_vci_cache_root(
+                                &self.vci_dir,
+                                Some(st),
+                                state.clone(),
+                            );
+                        }
+                        state
+                    }
+                    Err(FastReadDirError::NotFound) => {
+                        if record_wave {
+                            pytest_probe_wave().insert_vci_cache_root(
+                                &self.vci_dir,
+                                None,
+                                VciRootScanState::Absent,
+                            );
+                        }
+                        VciRootScanState::Absent
+                    }
                     Err(_) => VciRootScanState::Fallback,
                 }
             }
@@ -10860,6 +12286,13 @@ impl PytestVciRoot {
                 let meta = match std::fs::symlink_metadata(self.vci_dir.as_std_path()) {
                     Ok(m) => m,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if record_wave {
+                            pytest_probe_wave().insert_vci_cache_root(
+                                &self.vci_dir,
+                                None,
+                                VciRootScanState::Absent,
+                            );
+                        }
                         return VciRootScanState::Absent;
                     }
                     Err(_) => return VciRootScanState::Fallback,
@@ -10892,7 +12325,15 @@ impl PytestVciRoot {
                         _ => CacheBucketEntryState::SymlinkOrOther,
                     };
                 }
-                VciRootScanState::Scanned(slots)
+                let state = VciRootScanState::Scanned(slots);
+                if record_wave {
+                    pytest_probe_wave().insert_vci_cache_root(
+                        &self.vci_dir,
+                        Some(stat_fingerprint_from_meta(&meta)),
+                        state.clone(),
+                    );
+                }
+                state
             }
         })
     }
@@ -11310,18 +12751,26 @@ fn resolve_python_binary_with_elf_cache(
     canon_cache: Option<&CanonCache>,
     existing_elf_dirs: &[Utf8PathBuf],
 ) -> Option<ResolvedPythonBinary> {
-    let canonical = canonicalize_cached(canon_cache, original).ok()?;
-    if looks_like_shim_path(original, &canonical) {
-        return None;
-    }
     if cfg!(unix)
         && !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE")
         && !existing_elf_dirs.is_empty()
         && let Some(now) = current_unix_time()
-        && let Ok(meta) = std::fs::metadata(&canonical)
-        && meta.is_file()
     {
-        let st = stat_fingerprint_from_meta(&meta);
+        let (canonical, leaf_stat) =
+            canonicalize_with_leaf_stat_cached(canon_cache, original).ok()?;
+        if looks_like_shim_path(original, &canonical) {
+            return None;
+        }
+        let st = match leaf_stat {
+            Some(st) => st,
+            None => {
+                let meta = std::fs::metadata(&canonical).ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                stat_fingerprint_from_meta(&meta)
+            }
+        };
         if let Some(entry) = read_python_elf_cache_by_stat(existing_elf_dirs, &canonical, &st, now)
         {
             let identity = NativeBinaryIdentity {
@@ -11336,8 +12785,16 @@ fn resolve_python_binary_with_elf_cache(
                 cached_elf: Some(entry),
             });
         }
+        let (identity, f, edges) =
+            native_binary_identity_file_and_edges_resolved(original, canonical)?;
+        return Some(ResolvedPythonBinary {
+            identity,
+            file: Some(f),
+            edges: Some(edges),
+            cached_elf: None,
+        });
     }
-    let (identity, f, edges) = native_binary_identity_file_and_edges_resolved(original, canonical)?;
+    let (identity, f, edges) = native_binary_identity_file_and_edges(original, canon_cache)?;
     Some(ResolvedPythonBinary {
         identity,
         file: Some(f),
@@ -14309,6 +15766,36 @@ fn inspect_linux_elf_base_interp(
     if pure_rust_elf_disabled(env) {
         return None;
     }
+    let wave = pytest_probe_wave();
+    let wave_key = wave.is_active().then(|| StdlibProbeKey {
+        canon_exe: PathBuf::from(&py_bin.canonical_path),
+        py_ver,
+        base_lib_dir: base_lib_dir.to_owned(),
+        pure_rust_elf_disabled: false,
+    });
+    let mut _flight_guard: Option<StdlibFlightGuard> = None;
+    if let Some(ref wkey) = wave_key {
+        if let Some(hit) = wave.get_stdlib_probe(wkey, py_bin, base_lib_dir) {
+            return Some((hit.base_interp, hit.precomputed_fps, hit.live_info));
+        }
+        loop {
+            match wave.begin_stdlib_flight(wkey) {
+                Ok(guard) => {
+                    if let Some(hit) = wave.get_stdlib_probe(wkey, py_bin, base_lib_dir) {
+                        return Some((hit.base_interp, hit.precomputed_fps, hit.live_info));
+                    }
+                    _flight_guard = Some(guard);
+                    break;
+                }
+                Err(in_flight) => {
+                    in_flight.wait();
+                    if let Some(hit) = wave.get_stdlib_probe(wkey, py_bin, base_lib_dir) {
+                        return Some((hit.base_interp, hit.precomputed_fps, hit.live_info));
+                    }
+                }
+            }
+        }
+    }
     let zip_path = base_prefix
         .join("lib")
         .join(format!("python{}{}.zip", py_ver.0, py_ver.1));
@@ -14342,7 +15829,7 @@ fn inspect_linux_elf_base_interp(
 
     // Fast path: stat-validated XDG `python-elf-v1` hit skips reading
     // `patchlevel.h`, `_sysconfigdata`, and `python3.14` completely (0 ELF pages).
-    let (libs, live_info) = if let Some(entry) = cached_python_elf
+    let (libs, live_info, pl_sc_stats) = if let Some(entry) = cached_python_elf
         && let Some(now) = current_unix_time()
         && let Some(cached_libs) = python_elf_entry_matches_live(
             entry,
@@ -14353,7 +15840,11 @@ fn inspect_linux_elf_base_interp(
             &sysconfigdata_path,
             now,
         ) {
-        (cached_libs.to_owned(), None)
+        let stats = entry
+            .patchlevel_stat
+            .clone()
+            .zip(entry.sysconfigdata_stat.clone());
+        (cached_libs.to_owned(), None, stats)
     } else {
         let (pl_path, pl_stat) = verify_patchlevel_header_stat(base_prefix, py_ver, py_ver_str)?;
         let sc_stat = verify_linux_sysconfigdata_file_stat(&sysconfigdata_path, py_ver)?;
@@ -14391,6 +15882,7 @@ fn inspect_linux_elf_base_interp(
                 .ok()
                 .map(|()| sha256_bytes_hex(&head))
         };
+        let stats = Some((pl_stat.clone(), sc_stat.clone()));
         let live = head_sha256
             .zip(sysconfigdata_path.to_str())
             .zip(pl_path.to_str())
@@ -14403,39 +15895,66 @@ fn inspect_linux_elf_base_interp(
                 patchlevel_path: pl_str.to_owned(),
                 patchlevel_stat: pl_stat,
             });
-        (libs, live)
+        (libs, live, stats)
     };
 
+    let base_lib_dir_stat = base_lib_fp
+        .stat_check
+        .as_ref()
+        .and_then(|c| c.dir_stat.clone());
+    let lib_dynload_stat = lib_dynload_fp
+        .stat_check
+        .as_ref()
+        .and_then(|c| c.dir_stat.clone());
     let mut precomputed_fps = BTreeMap::new();
     precomputed_fps.insert(base_lib_dir.as_str().to_owned(), base_lib_fp);
     precomputed_fps.insert(lib_dynload.as_str().to_owned(), lib_dynload_fp);
-    Some((
-        ResolvedBaseInterp {
-            python: py_ver_str.to_owned(),
-            implementation: "cpython".to_owned(),
-            libs,
-            base_prefix: base_prefix.as_str().to_owned(),
-            cache_tag: format!("cpython-{}{}", py_ver.0, py_ver.1),
-            executable: py_bin.canonical_path.clone(),
-            base_sys_path: vec![
-                PytestSysPathDep {
-                    path: zip_path.as_str().to_owned(),
-                    kind: "absent".to_owned(),
-                },
-                PytestSysPathDep {
-                    path: base_lib_dir.as_str().to_owned(),
-                    kind: "dir".to_owned(),
-                },
-                PytestSysPathDep {
-                    path: lib_dynload.as_str().to_owned(),
-                    kind: "dir".to_owned(),
-                },
-            ],
-            ext_files: Vec::new(),
-        },
-        precomputed_fps,
-        live_info,
-    ))
+    let resolved = ResolvedBaseInterp {
+        python: py_ver_str.to_owned(),
+        implementation: "cpython".to_owned(),
+        libs,
+        base_prefix: base_prefix.as_str().to_owned(),
+        cache_tag: format!("cpython-{}{}", py_ver.0, py_ver.1),
+        executable: py_bin.canonical_path.clone(),
+        base_sys_path: vec![
+            PytestSysPathDep {
+                path: zip_path.as_str().to_owned(),
+                kind: "absent".to_owned(),
+            },
+            PytestSysPathDep {
+                path: base_lib_dir.as_str().to_owned(),
+                kind: "dir".to_owned(),
+            },
+            PytestSysPathDep {
+                path: lib_dynload.as_str().to_owned(),
+                kind: "dir".to_owned(),
+            },
+        ],
+        ext_files: Vec::new(),
+    };
+    if let Some(wkey) = wave_key
+        && let (Some(bl_stat), Some(ld_stat), Some((pl_stat, sc_stat))) =
+            (base_lib_dir_stat, lib_dynload_stat, pl_sc_stats)
+    {
+        wave.insert_stdlib_probe(
+            wkey,
+            WaveStdlibProbe {
+                py_bin_stat: py_bin.stat.clone(),
+                py_bin_edge_sha256: py_bin.edge_sha256.clone(),
+                base_lib_dir_stat: bl_stat,
+                lib_dynload_stat: ld_stat,
+                zip_path,
+                patchlevel_path: patchlevel_path.into_std_path_buf(),
+                patchlevel_stat: pl_stat,
+                sysconfigdata_path,
+                sysconfigdata_stat: sc_stat,
+                base_interp: resolved.clone(),
+                precomputed_fps: precomputed_fps.clone(),
+                live_info: live_info.clone(),
+            },
+        );
+    }
+    Some((resolved, precomputed_fps, live_info))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -17079,6 +18598,7 @@ impl Adapter for PytestAdapter {
     /// configuration it cannot read (or does not follow, such as
     /// `--pyargs`) is an error, which makes `vci plan` run everything.
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
         let addopts: Option<String> = match env {
             Some(vars) => vars
                 .iter()
@@ -24804,5 +26324,646 @@ dependencies = [
             .is_none(),
             "METADATA mutation must invalidate coalesced direct_venv stat hit"
         );
+    }
+
+    #[test]
+    fn pytest_wave_evicts_all_state_on_scope_drop_and_isolates_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let proj_a = base.join("svc-a");
+        let proj_b = base.join("svc-b");
+        let bin_dir = base.join("bin");
+        let vci_dir = base.join("xdg").join("vci");
+        let stdlib_dir = base.join("py314").join("lib").join("python3.14");
+        let dynload_dir = stdlib_dir.join("lib-dynload");
+        let inc_dir = base.join("py314").join("include").join("python3.14");
+        for d in [&proj_a, &proj_b, &bin_dir, &vci_dir, &dynload_dir, &inc_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let fake_uv = bin_dir.join("uv");
+        std::fs::write(&fake_uv, b"\x7fELF-fake-uv").unwrap();
+        let patchlevel = inc_dir.join("patchlevel.h");
+        std::fs::write(&patchlevel, "#define PY_VERSION \"3.14.4\"\n").unwrap();
+        let sysconfig = stdlib_dir.join("_sysconfigdata__linux_x86_64-linux-gnu.py");
+        std::fs::write(&sysconfig, "build_time_vars = {}\n").unwrap();
+        let fake_py = base.join("py314").join("bin").join("python3.14");
+        std::fs::create_dir_all(fake_py.parent().unwrap()).unwrap();
+        std::fs::write(&fake_py, b"\x7fELF-fake-py").unwrap();
+
+        let env_a: ChildEnv = Some(vec![("PATH".into(), bin_dir.as_str().into())]);
+        let env_b: ChildEnv = Some(vec![("PATH".into(), bin_dir.as_str().into())]);
+
+        let wave = PytestProbeWave::new();
+        let guard_a = wave.enter(&proj_a, &proj_a, OsStr::new("uv"), &env_a);
+        let id_a = guard_a.id;
+        std::mem::forget(guard_a);
+        let guard_b = wave.enter(&proj_b, &proj_b, OsStr::new("uv"), &env_b);
+        let id_b = guard_b.id;
+        std::mem::forget(guard_b);
+        assert_eq!(wave.scope_count(), 2);
+
+        let path_val = env_var(&env_a, "PATH");
+        let uv_fp_a = uv_config_env_fingerprint(OsStr::new("uv"), &env_a);
+        wave.insert_uv_probe(
+            OsStr::new("uv"),
+            &path_val,
+            WaveUvProbe {
+                resolved: fake_uv.as_std_path().to_path_buf(),
+                canonical: fake_uv.as_std_path().to_path_buf(),
+                stat: stat_fingerprint(fake_uv.as_std_path()).unwrap(),
+                native_id: None,
+            },
+        );
+        wave.insert_uv_system_config_clean(&uv_fp_a, true);
+        wave.insert_uv_ancestor_config(
+            &base,
+            WaveAncestorUvConfig {
+                dir_stat: stat_non_symlink(base.as_std_path()).unwrap(),
+                uv_toml_absent: true,
+                pyproject_clean: true,
+                pyproject_stat: None,
+            },
+        );
+        wave.insert_uv_python_dir(OsStr::new("uv"), &uv_fp_a, &proj_a, Some(base.to_string()));
+        wave.insert_uv_python_dir(OsStr::new("uv"), &uv_fp_a, &proj_b, Some(base.to_string()));
+        wave.insert_config_dir(
+            &proj_a,
+            CachedConfigDir {
+                dir_stat: stat_non_symlink(proj_a.as_std_path()).unwrap(),
+                presence: ConfigDirPresence::default(),
+            },
+        );
+        wave.insert_config_dir(
+            &base,
+            CachedConfigDir {
+                dir_stat: stat_non_symlink(base.as_std_path()).unwrap(),
+                presence: ConfigDirPresence::default(),
+            },
+        );
+        wave.insert_vci_cache_root(
+            &vci_dir,
+            stat_non_symlink(vci_dir.as_std_path()),
+            VciRootScanState::Absent,
+        );
+        let py_id = NativeBinaryIdentity {
+            canonical_path: fake_py.to_string(),
+            stat: stat_fingerprint(fake_py.as_std_path()).unwrap(),
+            edge_sha256: "edge-py".to_owned(),
+        };
+        let stdlib_key = StdlibProbeKey {
+            canon_exe: fake_py.as_std_path().to_path_buf(),
+            py_ver: (3, 14, 4),
+            base_lib_dir: stdlib_dir.clone(),
+            pure_rust_elf_disabled: false,
+        };
+        wave.insert_stdlib_probe(
+            stdlib_key.clone(),
+            WaveStdlibProbe {
+                py_bin_stat: py_id.stat.clone(),
+                py_bin_edge_sha256: py_id.edge_sha256.clone(),
+                base_lib_dir_stat: stat_non_symlink(stdlib_dir.as_std_path()).unwrap(),
+                lib_dynload_stat: stat_non_symlink(dynload_dir.as_std_path()).unwrap(),
+                zip_path: base.join("py314").join("lib").join("python314.zip"),
+                patchlevel_path: patchlevel.as_std_path().to_path_buf(),
+                patchlevel_stat: stat_non_symlink(patchlevel.as_std_path()).unwrap(),
+                sysconfigdata_path: sysconfig.as_std_path().to_path_buf(),
+                sysconfigdata_stat: stat_non_symlink(sysconfig.as_std_path()).unwrap(),
+                base_interp: ResolvedBaseInterp {
+                    python: "3.14.4".to_owned(),
+                    implementation: "cpython".to_owned(),
+                    libs: "sqlite3=3.50.4;openssl=OpenSSL 3.5.6".to_owned(),
+                    base_prefix: base.join("py314").to_string(),
+                    cache_tag: "cpython-314".to_owned(),
+                    executable: fake_py.to_string(),
+                    base_sys_path: Vec::new(),
+                    ext_files: Vec::new(),
+                },
+                precomputed_fps: BTreeMap::new(),
+                #[cfg(target_os = "linux")]
+                live_info: None,
+            },
+        );
+
+        assert!(wave.get_uv_probe(OsStr::new("uv"), &path_val).is_some());
+        assert_eq!(wave.get_uv_system_config_clean(&uv_fp_a), Some(true));
+        assert!(wave.get_uv_ancestor_config(&base).is_some());
+        assert!(
+            wave.get_uv_python_dir(OsStr::new("uv"), &uv_fp_a, &proj_a)
+                .is_some()
+        );
+        assert!(wave.get_config_dir(&proj_a).is_some());
+        assert!(wave.get_vci_cache_root(&vci_dir).is_some());
+        assert!(
+            wave.get_stdlib_probe(&stdlib_key, &py_id, &stdlib_dir)
+                .is_some()
+        );
+
+        // Leaving scope A evicts entries exclusive to A (`proj_a`), while
+        // preserving shared entries (`base`, `uv`, `stdlib`, `proj_b`) owned by B.
+        wave.exit(id_a);
+        assert_eq!(wave.scope_count(), 1);
+        assert!(wave.get_config_dir(&proj_a).is_none());
+        assert!(
+            wave.get_uv_python_dir(OsStr::new("uv"), &uv_fp_a, &proj_a)
+                .is_none()
+        );
+        assert!(wave.get_config_dir(&base).is_some());
+        assert!(
+            wave.get_uv_python_dir(OsStr::new("uv"), &uv_fp_a, &proj_b)
+                .is_some()
+        );
+        assert!(wave.get_uv_probe(OsStr::new("uv"), &path_val).is_some());
+        assert!(
+            wave.get_stdlib_probe(&stdlib_key, &py_id, &stdlib_dir)
+                .is_some()
+        );
+
+        // Leaving the last scope clears every wave map completely.
+        wave.exit(id_b);
+        assert_eq!(wave.scope_count(), 0);
+        let st = wave.read();
+        assert!(st.uv_probes.is_empty());
+        assert!(st.uv_system_config_clean.is_empty());
+        assert!(st.uv_ancestor_configs.is_empty());
+        assert!(st.uv_python_dirs.is_empty());
+        assert!(st.config_dirs.is_empty());
+        assert!(st.vci_cache_roots.is_empty());
+        assert!(st.stdlib_probes.is_empty());
+        assert!(st.venv_probes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_wave_invalidates_uv_stdlib_and_symlinked_moved_venv_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let proj = base.join("app");
+        let bin_dir = base.join("bin");
+        let venv_a = base.join("venv-a");
+        let venv_b = base.join("venv-b");
+        let py_root_a = base.join("py-a");
+        let py_root_b = base.join("py-b");
+        for root in [&py_root_a, &py_root_b] {
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            std::fs::create_dir_all(root.join("lib/python3.14/lib-dynload")).unwrap();
+            std::fs::create_dir_all(root.join("include/python3.14")).unwrap();
+            std::fs::write(
+                root.join("include/python3.14/patchlevel.h"),
+                "#define PY_VERSION \"3.14.4\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("lib/python3.14/_sysconfigdata__linux_x86_64-linux-gnu.py"),
+                "build_time_vars = {}\n",
+            )
+            .unwrap();
+        }
+        let py_exe_a = py_root_a.join("bin/python3.14");
+        let py_exe_b = py_root_b.join("bin/python3.14");
+        std::fs::write(&py_exe_a, b"\x7fELF-python-a").unwrap();
+        std::fs::write(&py_exe_b, b"\x7fELF-python-b-different-size").unwrap();
+
+        for (v, py_exe) in [(&venv_a, &py_exe_a), (&venv_b, &py_exe_b)] {
+            std::fs::create_dir_all(v.join("bin")).unwrap();
+            std::fs::create_dir_all(v.join("lib/python3.14/site-packages/pytest-9.1.1.dist-info"))
+                .unwrap();
+            std::fs::write(
+                v.join("pyvenv.cfg"),
+                format!(
+                    "home = {}\nversion_info = 3.14.4\ninclude-system-site-packages = false\n",
+                    py_exe.parent().unwrap()
+                ),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(py_exe, v.join("bin/python")).unwrap();
+            std::fs::write(
+                v.join("bin/pytest"),
+                format!(
+                    "#!{}\nimport sys\nfrom pytest import console_main\nif __name__ == '__main__':\n    sys.exit(console_main())\n",
+                    v.join("bin/python")
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                v.join("lib/python3.14/site-packages/pytest-9.1.1.dist-info/METADATA"),
+                "Name: pytest\nVersion: 9.1.1\n",
+            )
+            .unwrap();
+        }
+
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        std::fs::write(proj.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(proj.join(".python-version"), "3.14.4\n").unwrap();
+        let venv_link = proj.join(".venv");
+        std::os::unix::fs::symlink(&venv_a, &venv_link).unwrap();
+
+        let fake_uv = bin_dir.join("uv");
+        std::fs::write(&fake_uv, b"\x7fELF-uv-v1").unwrap();
+
+        let env: ChildEnv = Some(vec![("PATH".into(), bin_dir.as_str().into())]);
+        let wave = PytestProbeWave::new();
+        let guard = wave.enter(&proj, &proj, OsStr::new("uv"), &env);
+        let scope_id = guard.id;
+        std::mem::forget(guard);
+
+        // 1. `uv` binary size mutation invalidates `WaveUvProbe` live.
+        let path_val = env_var(&env, "PATH");
+        wave.insert_uv_probe(
+            OsStr::new("uv"),
+            &path_val,
+            WaveUvProbe {
+                resolved: fake_uv.as_std_path().to_path_buf(),
+                canonical: fake_uv.as_std_path().to_path_buf(),
+                stat: stat_fingerprint(fake_uv.as_std_path()).unwrap(),
+                native_id: None,
+            },
+        );
+        assert!(wave.get_uv_probe(OsStr::new("uv"), &path_val).is_some());
+        std::fs::write(&fake_uv, b"\x7fELF-uv-v2-upgraded").unwrap();
+        assert!(
+            wave.get_uv_probe(OsStr::new("uv"), &path_val).is_none(),
+            "mutating uv binary must invalidate WaveUvProbe live"
+        );
+
+        // 2. Stdlib mutation (`patchlevel.h`, or creating `python314.zip`)
+        //    invalidates `WaveStdlibProbe` live.
+        let stdlib_dir = py_root_a.join("lib/python3.14");
+        let dynload_dir = stdlib_dir.join("lib-dynload");
+        let patchlevel = py_root_a.join("include/python3.14/patchlevel.h");
+        let sysconfig = stdlib_dir.join("_sysconfigdata__linux_x86_64-linux-gnu.py");
+        let py_id = NativeBinaryIdentity {
+            canonical_path: py_exe_a.to_string(),
+            stat: stat_fingerprint(py_exe_a.as_std_path()).unwrap(),
+            edge_sha256: "edge-a".to_owned(),
+        };
+        let stdlib_key = StdlibProbeKey {
+            canon_exe: py_exe_a.as_std_path().to_path_buf(),
+            py_ver: (3, 14, 4),
+            base_lib_dir: stdlib_dir.clone(),
+            pure_rust_elf_disabled: false,
+        };
+        let make_stdlib = || WaveStdlibProbe {
+            py_bin_stat: py_id.stat.clone(),
+            py_bin_edge_sha256: py_id.edge_sha256.clone(),
+            base_lib_dir_stat: stat_non_symlink(stdlib_dir.as_std_path()).unwrap(),
+            lib_dynload_stat: stat_non_symlink(dynload_dir.as_std_path()).unwrap(),
+            zip_path: py_root_a.join("lib/python314.zip"),
+            patchlevel_path: patchlevel.as_std_path().to_path_buf(),
+            patchlevel_stat: stat_non_symlink(patchlevel.as_std_path()).unwrap(),
+            sysconfigdata_path: sysconfig.as_std_path().to_path_buf(),
+            sysconfigdata_stat: stat_non_symlink(sysconfig.as_std_path()).unwrap(),
+            base_interp: ResolvedBaseInterp {
+                python: "3.14.4".to_owned(),
+                implementation: "cpython".to_owned(),
+                libs: "sqlite3=3.50.4;openssl=OpenSSL 3.5.6".to_owned(),
+                base_prefix: py_root_a.to_string(),
+                cache_tag: "cpython-314".to_owned(),
+                executable: py_exe_a.to_string(),
+                base_sys_path: Vec::new(),
+                ext_files: Vec::new(),
+            },
+            precomputed_fps: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            live_info: None,
+        };
+        wave.insert_stdlib_probe(stdlib_key.clone(), make_stdlib());
+        assert!(
+            wave.get_stdlib_probe(&stdlib_key, &py_id, &stdlib_dir)
+                .is_some()
+        );
+        std::fs::write(&patchlevel, "#define PY_VERSION \"3.14.5-mutated\"\n").unwrap();
+        assert!(
+            wave.get_stdlib_probe(&stdlib_key, &py_id, &stdlib_dir)
+                .is_none(),
+            "mutating patchlevel.h must invalidate WaveStdlibProbe live"
+        );
+        wave.insert_stdlib_probe(stdlib_key.clone(), make_stdlib());
+        std::fs::write(py_root_a.join("lib/python314.zip"), b"PK\x05\x06").unwrap();
+        assert!(
+            wave.get_stdlib_probe(&stdlib_key, &py_id, &stdlib_dir)
+                .is_none(),
+            "creating python314.zip must invalidate WaveStdlibProbe live"
+        );
+
+        // 3. `WaveVenvProbe` invalidates on `uv.lock` edit, `.venv/bin/python`
+        //    symlink repoint, AND `.venv` symlink move (`venv-a -> venv-b`).
+        let venv_key = VenvProbeKey {
+            project_dir: proj.clone(),
+            uv: OsString::from("uv"),
+            direct_venv_env_fp: direct_venv_wave_env_fingerprint(OsStr::new("uv"), &env),
+            inline_metadata_for_digest: true,
+        };
+        let capture_venv_probe = || {
+            let canon_venv =
+                Utf8PathBuf::from_path_buf(std::fs::canonicalize(&venv_link).unwrap()).unwrap();
+            let site_pkgs = canon_venv.join("lib/python3.14/site-packages");
+            let dist_meta = site_pkgs.join("pytest-9.1.1.dist-info/METADATA");
+            let py_link = canon_venv.join("bin/python");
+            let (py_canon, py_stat) = fresh_canon_and_stat(py_link.as_std_path()).unwrap();
+            let pyvenv_bytes = std::fs::read(canon_venv.join("pyvenv.cfg")).unwrap();
+            WaveVenvProbe {
+                venv_raw: venv_link.clone(),
+                venv_lstat: stat_fingerprint_from_meta(
+                    &std::fs::symlink_metadata(&venv_link).unwrap(),
+                ),
+                venv_is_real_dir: false,
+                verified: VerifiedDirectVenv {
+                    canon_venv: canon_venv.clone(),
+                    bin_dir: canon_venv.join("bin"),
+                    py_exe: py_link,
+                    pytest_script: canon_venv.join("bin/pytest"),
+                    pyvenv_home: py_root_a.join("bin").to_string(),
+                    site_packages: site_pkgs.clone(),
+                    base_lib_dir: Some(stdlib_dir.clone()),
+                    expected_dists: BTreeMap::new(),
+                },
+                py_bin: NativeBinaryIdentity {
+                    canonical_path: py_canon.to_string_lossy().into_owned(),
+                    stat: py_stat,
+                    edge_sha256: "edge-py".to_owned(),
+                },
+                pyvenv_cfg_bytes: Arc::new(pyvenv_bytes),
+                pyvenv_cfg_stat: stat_non_symlink(canon_venv.join("pyvenv.cfg").as_std_path())
+                    .unwrap(),
+                pyvenv_strict: None,
+                pyproject_stat: stat_non_symlink(proj.join("pyproject.toml").as_std_path())
+                    .unwrap(),
+                uv_lock_stat: stat_non_symlink(proj.join("uv.lock").as_std_path()).unwrap(),
+                python_version_stat: Some(
+                    stat_non_symlink(proj.join(".python-version").as_std_path()).unwrap(),
+                ),
+                site_scan: Arc::new(ScannedSitePackages {
+                    site_packages: site_pkgs.clone(),
+                    installed: BTreeMap::new(),
+                    lib_dir_stat: stat_non_symlink(canon_venv.join("lib").as_std_path()),
+                    site_packages_stat: stat_non_symlink(site_pkgs.as_std_path()),
+                    site_child_stats: vec![(
+                        dist_meta.to_string(),
+                        stat_non_symlink(dist_meta.as_std_path()).unwrap(),
+                    )],
+                    dir_fp: PrecomputedDirFingerprint::from_site_entries(
+                        Vec::new(),
+                        None,
+                        Vec::new(),
+                        true,
+                    ),
+                }),
+            }
+        };
+
+        wave.insert_venv_probe(venv_key.clone(), capture_venv_probe());
+        assert!(wave.get_venv_probe(&venv_key, true).is_some());
+
+        // 3a. Mutate `uv.lock` size -> must invalidate immediately.
+        std::fs::write(proj.join("uv.lock"), "version = 1\n# modified lockfile\n").unwrap();
+        assert!(
+            wave.get_venv_probe(&venv_key, true).is_none(),
+            "mutating uv.lock must invalidate WaveVenvProbe live"
+        );
+
+        // 3b. Repoint `.venv/bin/python` symlink -> must invalidate immediately.
+        wave.insert_venv_probe(venv_key.clone(), capture_venv_probe());
+        assert!(wave.get_venv_probe(&venv_key, true).is_some());
+        std::fs::remove_file(venv_a.join("bin/python")).unwrap();
+        std::os::unix::fs::symlink(&py_exe_b, venv_a.join("bin/python")).unwrap();
+        assert!(
+            wave.get_venv_probe(&venv_key, true).is_none(),
+            "repointing .venv/bin/python symlink must invalidate WaveVenvProbe live"
+        );
+
+        // 3c. Repoint symlinked `.venv` from `venv-a` to `venv-b` -> must invalidate immediately.
+        wave.insert_venv_probe(venv_key.clone(), capture_venv_probe());
+        assert!(wave.get_venv_probe(&venv_key, true).is_some());
+        std::fs::remove_file(&venv_link).unwrap();
+        std::os::unix::fs::symlink(&venv_b, &venv_link).unwrap();
+        assert!(
+            wave.get_venv_probe(&venv_key, true).is_none(),
+            "repointing symlinked .venv to moved venv must invalidate WaveVenvProbe live"
+        );
+
+        // 4. `WaveUvPythonDir` invalidates on `pyproject.toml` mutation.
+        let uv_fp = uv_config_env_fingerprint(OsStr::new("uv"), &env);
+        wave.insert_uv_python_dir(OsStr::new("uv"), &uv_fp, &proj, Some(base.to_string()));
+        assert!(
+            wave.get_uv_python_dir(OsStr::new("uv"), &uv_fp, &proj)
+                .is_some()
+        );
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"app\"\n[tool.uv]\npython-install-dir = \"/tmp/custom\"\n",
+        )
+        .unwrap();
+        assert!(
+            wave.get_uv_python_dir(OsStr::new("uv"), &uv_fp, &proj)
+                .is_none(),
+            "mutating pyproject.toml must invalidate WaveUvPythonDir live"
+        );
+
+        wave.exit(scope_id);
+    }
+
+    #[test]
+    fn pytest_wave_env_overrides_isolate_fingerprints_and_xdg_config_dirs() {
+        let base_env: ChildEnv = Some(vec![
+            ("PATH".into(), "/usr/bin".into()),
+            ("HOME".into(), "/tmp/home-a".into()),
+        ]);
+        let base_uv_fp = uv_config_env_fingerprint(OsStr::new("uv"), &base_env);
+        let base_venv_fp = direct_venv_wave_env_fingerprint(OsStr::new("uv"), &base_env);
+
+        for (k, v) in [
+            ("PATH", "/custom/bin"),
+            ("UV_PYTHON_PREFERENCE", "only-system"),
+            ("UV_PYTHON_INSTALL_DIR", "/tmp/custom-py"),
+            ("UV_CONFIG_FILE", "/tmp/custom-uv.toml"),
+            ("VIRTUAL_ENV", "/tmp/other-venv"),
+            ("VCI_PYTEST_PROBE_CACHE", "0"),
+            ("VCI_PROBE_CACHE", "0"),
+        ] {
+            let mut vars = base_env.clone().unwrap();
+            if let Some(slot) = vars.iter_mut().find(|(ek, _)| ek == k) {
+                slot.1 = v.into();
+            } else {
+                vars.push((k.into(), v.into()));
+            }
+            let override_env: ChildEnv = Some(vars);
+            let venv_fp = direct_venv_wave_env_fingerprint(OsStr::new("uv"), &override_env);
+            assert_ne!(
+                base_venv_fp, venv_fp,
+                "env override {k}={v} must produce a distinct wave venv fingerprint"
+            );
+            if matches!(
+                k,
+                "PATH" | "UV_PYTHON_PREFERENCE" | "UV_PYTHON_INSTALL_DIR" | "UV_CONFIG_FILE"
+            ) {
+                let uv_fp = uv_config_env_fingerprint(OsStr::new("uv"), &override_env);
+                assert_ne!(
+                    base_uv_fp, uv_fp,
+                    "env override {k}={v} must produce a distinct wave uv-config fingerprint"
+                );
+            }
+        }
+
+        // Verify custom `XDG_CONFIG_DIRS` is checked live even inside an active wave.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let proj = root.join("proj");
+        let xdg_cfg = root.join("xdg-cfg");
+        let xdg_data = root.join("xdg-data");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+        std::fs::create_dir_all(xdg_data.join("uv/python")).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("XDG_CONFIG_DIRS".into(), xdg_cfg.as_str().into()),
+            ("XDG_DATA_HOME".into(), xdg_data.as_str().into()),
+            ("HOME".into(), root.as_str().into()),
+        ]);
+        let adapter = PytestAdapter::new(&proj);
+        let _wave = PytestWaveGuard::enter(
+            &adapter.project_dir,
+            &adapter.raw_project_dir,
+            &adapter.uv,
+            &env,
+        );
+        let fake_uv_id = NativeBinaryIdentity {
+            canonical_path: "/usr/bin/uv".to_owned(),
+            stat: stat_non_symlink(proj.as_std_path()).unwrap(),
+            edge_sha256: "fake".to_owned(),
+        };
+        let first = adapter.fast_path_uv_python_dir(&env, Some(&fake_uv_id));
+        assert_eq!(first.as_deref(), Some(xdg_data.join("uv/python").as_str()));
+
+        // Creating `<XDG_CONFIG_DIRS>/uv/uv.toml` inside the active wave must
+        // immediately disable the fast-path (returning `None`).
+        std::fs::create_dir_all(xdg_cfg.join("uv")).unwrap();
+        std::fs::write(
+            xdg_cfg.join("uv/uv.toml"),
+            "python-install-dir = \"/tmp/override\"\n",
+        )
+        .unwrap();
+        assert!(
+            adapter
+                .fast_path_uv_python_dir(&env, Some(&fake_uv_id))
+                .is_none(),
+            "creating uv.toml under XDG_CONFIG_DIRS must invalidate fast_path_uv_python_dir live"
+        );
+    }
+
+    #[test]
+    fn pytest_wave_stdlib_singleflight_deduplicates_concurrent_leaders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let stdlib_dir = base.join("lib/python3.14");
+        let dynload_dir = stdlib_dir.join("lib-dynload");
+        let inc_dir = base.join("include/python3.14");
+        let py_exe = base.join("bin/python3.14");
+        for d in [&dynload_dir, &inc_dir, base.join("bin").as_path()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&py_exe, b"\x7fELF-py").unwrap();
+        let patchlevel = inc_dir.join("patchlevel.h");
+        std::fs::write(&patchlevel, "#define PY_VERSION \"3.14.4\"\n").unwrap();
+        let sysconfig = stdlib_dir.join("_sysconfigdata__linux_x86_64-linux-gnu.py");
+        std::fs::write(&sysconfig, "build_time_vars = {}\n").unwrap();
+
+        let py_id = NativeBinaryIdentity {
+            canonical_path: py_exe.to_string(),
+            stat: stat_fingerprint(py_exe.as_std_path()).unwrap(),
+            edge_sha256: "edge-sf".to_owned(),
+        };
+        let key = StdlibProbeKey {
+            canon_exe: py_exe.as_std_path().to_path_buf(),
+            py_ver: (3, 14, 4),
+            base_lib_dir: stdlib_dir.clone(),
+            pure_rust_elf_disabled: false,
+        };
+        let wave = Arc::new(PytestProbeWave::new());
+        let env: ChildEnv = Some(Vec::new());
+        let guard = wave.enter(&base, &base, OsStr::new("uv"), &env);
+        let scope_id = guard.id;
+        std::mem::forget(guard);
+        let compute_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let wave = Arc::clone(&wave);
+                let key = key.clone();
+                let py_id = py_id.clone();
+                let stdlib_dir = stdlib_dir.clone();
+                let dynload_dir = dynload_dir.clone();
+                let patchlevel = patchlevel.clone();
+                let sysconfig = sysconfig.clone();
+                let base = base.clone();
+                let py_exe = py_exe.clone();
+                let compute_calls = Arc::clone(&compute_calls);
+                let barrier = Arc::clone(&barrier);
+                handles.push(s.spawn(move || {
+                    barrier.wait();
+                    loop {
+                        if let Some(hit) = wave.get_stdlib_probe(&key, &py_id, &stdlib_dir) {
+                            return hit.base_interp.python;
+                        }
+                        match wave.begin_stdlib_flight(&key) {
+                            Err(in_flight) => {
+                                in_flight.wait();
+                            }
+                            Ok(flight_guard) => {
+                                let flight = Arc::clone(&flight_guard.flight);
+                                std::mem::forget(flight_guard);
+                                let n = compute_calls.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                                let entry = WaveStdlibProbe {
+                                    py_bin_stat: py_id.stat.clone(),
+                                    py_bin_edge_sha256: py_id.edge_sha256.clone(),
+                                    base_lib_dir_stat: stat_non_symlink(stdlib_dir.as_std_path())
+                                        .unwrap(),
+                                    lib_dynload_stat: stat_non_symlink(dynload_dir.as_std_path())
+                                        .unwrap(),
+                                    zip_path: base.join("lib/python314.zip"),
+                                    patchlevel_path: patchlevel.as_std_path().to_path_buf(),
+                                    patchlevel_stat: stat_non_symlink(patchlevel.as_std_path())
+                                        .unwrap(),
+                                    sysconfigdata_path: sysconfig.as_std_path().to_path_buf(),
+                                    sysconfigdata_stat: stat_non_symlink(sysconfig.as_std_path())
+                                        .unwrap(),
+                                    base_interp: ResolvedBaseInterp {
+                                        python: format!("3.14.4-leader-{n}"),
+                                        implementation: "cpython".to_owned(),
+                                        libs: "sqlite3=3.50.4".to_owned(),
+                                        base_prefix: base.to_string(),
+                                        cache_tag: "cpython-314".to_owned(),
+                                        executable: py_exe.to_string(),
+                                        base_sys_path: Vec::new(),
+                                        ext_files: Vec::new(),
+                                    },
+                                    precomputed_fps: BTreeMap::new(),
+                                    #[cfg(target_os = "linux")]
+                                    live_info: None,
+                                };
+                                wave.insert_stdlib_probe(key.clone(), entry.clone());
+                                wave.finish_stdlib_flight(&key, &flight);
+                                return entry.base_interp.python;
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                assert_eq!(h.join().unwrap(), "3.14.4-leader-0");
+            }
+        });
+        assert_eq!(
+            compute_calls.load(Ordering::SeqCst),
+            1,
+            "4 concurrent sibling threads must collapse to exactly 1 stdlib probe"
+        );
+        wave.exit(scope_id);
     }
 }
