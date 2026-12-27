@@ -40,6 +40,7 @@ pub(crate) mod dirhash;
 pub(crate) mod golist;
 pub(crate) mod hooks;
 pub(crate) mod scan;
+pub(crate) mod scan_cache;
 pub(crate) mod testlog;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -243,9 +244,9 @@ fn arch_level_var(goarch: &str) -> Option<&'static str> {
 }
 
 #[derive(Debug, Clone)]
-struct GoEnv {
-    versions: ToolVersions,
-    vars: BTreeMap<String, String>,
+pub(crate) struct GoEnv {
+    pub(crate) versions: ToolVersions,
+    pub(crate) vars: BTreeMap<String, String>,
 }
 
 type ModulesFlightSlot = Arc<OnceLock<Result<InstalledExternals, String>>>;
@@ -257,6 +258,7 @@ struct DirectModulesCache {
     go_sum_stat: Option<StatFingerprint>,
     gomodcache: String,
     modules: InstalledExternals,
+    dep_stamps: Vec<scan_cache::DirectModDepStamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -285,11 +287,13 @@ pub struct GoAdapter {
     probe: OnceLock<Result<GoEnv, String>>,
     direct_probe_flight: Mutex<()>,
     direct_modules_flight: Mutex<()>,
-    root_entries: OnceLock<Option<DirEntriesArc>>,
+    direct_plan_cache_flight: Mutex<()>,
+    direct_plan_mem: Mutex<Option<(String, Option<scan_cache::ValidatedDirectPlan>)>>,
+    root_entries: OnceLock<Option<(StatFingerprint, DirEntriesArc)>>,
     ancestor_go_work: OnceLock<bool>,
     ancestor_go_work_sum: OnceLock<bool>,
     vendor_present: OnceLock<bool>,
-    direct_go_mod: OnceLock<Option<Arc<Vec<u8>>>>,
+    direct_go_mod: OnceLock<Option<(StatFingerprint, Arc<Vec<u8>>)>>,
     goroot_env_sha256: Mutex<Option<(String, Option<String>)>>,
     go_bin_id_cache: Mutex<Option<CachedGoBinId>>,
     cache_base_dirs: Mutex<Option<CachedCacheBaseDirs>>,
@@ -382,6 +386,8 @@ impl GoAdapter {
             probe: OnceLock::new(),
             direct_probe_flight: Mutex::new(()),
             direct_modules_flight: Mutex::new(()),
+            direct_plan_cache_flight: Mutex::new(()),
+            direct_plan_mem: Mutex::new(None),
             root_entries: OnceLock::new(),
             ancestor_go_work: OnceLock::new(),
             ancestor_go_work_sum: OnceLock::new(),
@@ -405,14 +411,19 @@ impl GoAdapter {
             .as_path()
     }
 
-    fn root_entries(&self) -> Option<&[(String, DirEntryKind)]> {
+    fn root_entries_with_stat(&self) -> Option<(StatFingerprint, &[(String, DirEntryKind)])> {
         self.root_entries
             .get_or_init(|| {
-                read_dir_entries_fast(&self.project_dir)
+                read_dir_entries_fast_with_stat(&self.project_dir)
                     .ok()
-                    .map(Into::into)
+                    .map(|(st, entries)| (st, entries.into()))
             })
-            .as_deref()
+            .as_ref()
+            .map(|(st, entries)| (st.clone(), entries.as_ref()))
+    }
+
+    fn root_entries(&self) -> Option<&[(String, DirEntryKind)]> {
+        self.root_entries_with_stat().map(|(_, entries)| entries)
     }
 
     fn resolve_go_bin_id_cached(&self, env: &ChildEnv) -> Option<NativeBinaryIdentity> {
@@ -589,30 +600,44 @@ impl GoAdapter {
             })
     }
 
-    fn try_direct_go_env_probe(
+    fn try_direct_go_env_probe_with_stamps(
         &self,
         env: &ChildEnv,
-        preloaded_go_mod: Option<&[u8]>,
+        preloaded_go_mod: Option<(StatFingerprint, &[u8])>,
         prechecked_ancestor_go_work: Option<bool>,
-    ) -> Option<GoEnv> {
+    ) -> Option<(GoEnv, scan_cache::DirectEnvSection)> {
         let _s = vci_core::span!(info, "vci.adapter.go_direct_env");
-        let direct = direct_env::try_direct_go_env(
+        let root_dir_stat = self
+            .root_entries
+            .get()
+            .and_then(|o| o.as_ref().map(|(st, _)| st.clone()));
+        let (direct, stamps) = direct_env::try_direct_go_env_with_stamps(
             &self.go,
             &self.project_dir,
             self.project_dir_is_canonical,
             env,
             preloaded_go_mod,
             prechecked_ancestor_go_work,
+            root_dir_stat,
         )
         .ok()?;
+        let goroot = direct.goroot;
+        let goroot_go_env_sha256 = direct.goroot_go_env_sha256;
         {
             let mut guard = self
                 .goroot_env_sha256
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            *guard = Some((direct.goroot, direct.goroot_go_env_sha256));
+            *guard = Some((goroot.clone(), goroot_go_env_sha256.clone()));
         }
-        self.build_go_env_from_vars(direct.vars, true).ok()
+        let go_env = self.build_go_env_from_vars(direct.vars, true).ok()?;
+        let section = scan_cache::DirectEnvSection::from_go_env(
+            &go_env,
+            goroot,
+            goroot_go_env_sha256,
+            stamps,
+        );
+        Some((go_env, section))
     }
 
     fn run_probe_fallback(
@@ -1776,9 +1801,11 @@ pub(crate) fn read_regular_non_symlink_bytes(path: &Path) -> Result<Vec<u8>, &'s
         })
 }
 
-pub(crate) fn read_dir_entries_fast(
+pub(crate) type DirEntriesWithStat = (StatFingerprint, Vec<(String, DirEntryKind)>);
+
+pub(crate) fn read_dir_entries_fast_with_stat(
     dir: &Utf8Path,
-) -> Result<Vec<(String, DirEntryKind)>, &'static str> {
+) -> Result<DirEntriesWithStat, &'static str> {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
@@ -1799,8 +1826,14 @@ pub(crate) fn read_dir_entries_fast(
         if fd < 0 {
             return Err("read_dir failed");
         }
-        // SAFETY: `fd` is a freshly opened owned directory descriptor.
-        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `fd` is a freshly opened owned directory descriptor; `File` closes on drop.
+        let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = dir_file.metadata().map_err(|_| "read_dir failed")?;
+        if !meta.is_dir() {
+            return Err("read_dir failed");
+        }
+        let dir_stat = stat_fingerprint_from_meta(&meta);
+
         let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
         let buf_len = std::mem::size_of::<[u64; 512]>();
@@ -1814,7 +1847,7 @@ pub(crate) fn read_dir_entries_fast(
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                drop(owned);
+                drop(dir_file);
                 return Err("dir entry error");
             }
             if nread == 0 {
@@ -1822,7 +1855,7 @@ pub(crate) fn read_dir_entries_fast(
             }
             let total = usize::try_from(nread).map_err(|_| "dir entry error")?;
             if total > buf_len {
-                drop(owned);
+                drop(dir_file);
                 return Err("dir entry error");
             }
             // SAFETY: kernel initialized `total` bytes in `aligned_buf`.
@@ -1830,12 +1863,12 @@ pub(crate) fn read_dir_entries_fast(
             let mut pos = 0usize;
             while pos < total {
                 if pos + 19 > total {
-                    drop(owned);
+                    drop(dir_file);
                     return Err("dir entry error");
                 }
                 let reclen = usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
                 if reclen < 19 || pos + reclen > total {
-                    drop(owned);
+                    drop(dir_file);
                     return Err("dir entry error");
                 }
                 let d_type = bytes[pos + 18];
@@ -1851,7 +1884,7 @@ pub(crate) fn read_dir_entries_fast(
                     continue;
                 }
                 let Ok(name) = std::str::from_utf8(raw_name) else {
-                    drop(owned);
+                    drop(dir_file);
                     return Err("non-utf8 entry name");
                 };
                 let kind = match d_type {
@@ -1860,7 +1893,7 @@ pub(crate) fn read_dir_entries_fast(
                     libc::DT_LNK => DirEntryKind::Symlink,
                     libc::DT_UNKNOWN => {
                         let Ok(m) = std::fs::symlink_metadata(dir.join(name)) else {
-                            drop(owned);
+                            drop(dir_file);
                             return Err("file_type error");
                         };
                         let ft = m.file_type();
@@ -1879,8 +1912,8 @@ pub(crate) fn read_dir_entries_fast(
                 out.push((name.to_owned(), kind));
             }
         }
-        drop(owned);
-        Ok(out)
+        drop(dir_file);
+        Ok((dir_stat, out))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1888,6 +1921,7 @@ pub(crate) fn read_dir_entries_fast(
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err("read_dir failed");
         }
+        let dir_stat = stat_fingerprint_from_meta(&meta);
         let rd = std::fs::read_dir(dir).map_err(|_| "read_dir failed")?;
         let mut out = Vec::new();
         for ent in rd {
@@ -1908,7 +1942,7 @@ pub(crate) fn read_dir_entries_fast(
             };
             out.push((name.to_owned(), kind));
         }
-        Ok(out)
+        Ok((dir_stat, out))
     }
 }
 
@@ -2454,6 +2488,12 @@ fn is_go_tree_hashed_file(name: &str) -> bool {
     )
 }
 
+type TreeDigestWithStamps = (
+    String,
+    Vec<(String, StatFingerprint)>,
+    Vec<(String, StatFingerprint)>,
+);
+
 /// Cryptographic digest of the Go module directory tree for `go-list-v2`:
 /// hashes every directory's sorted `(name, file_type)` entries (catching any
 /// added/removed/renamed file, embed asset, subdir, or nested `go.mod`) and
@@ -2461,10 +2501,12 @@ fn is_go_tree_hashed_file(name: &str) -> bool {
 /// C/asm source file (catching build tags, `//go:embed` directives, package
 /// names, nested module edits, and syntax errors). Returns `None` on symlinks
 /// or oversized trees to fall back to live `go list`.
-fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
+fn go_module_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStamps> {
     let mut h = Sha256::new();
     h.update(b"vci-go-tree-v2\0");
-    let mut stack: Vec<PathBuf> = vec![root.as_std_path().to_path_buf()];
+    let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
+    let mut dir_stamps: Vec<(String, StatFingerprint)> = Vec::new();
+    let mut file_stamps: Vec<(String, StatFingerprint)> = Vec::new();
     let mut dirs_seen = 0usize;
     let mut go_files = 0usize;
     let mut go_bytes = 0u64;
@@ -2474,36 +2516,29 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
         if dirs_seen > GO_LIST_MAX_DIRS {
             return None;
         }
-        let rel = dir
-            .strip_prefix(root.as_std_path())
-            .ok()?
-            .to_str()?
-            .replace('\\', "/");
+        let rel = scan_cache::rel_to_root(root, &dir)?;
         hash_str(&mut h, "dir", &rel);
 
-        let mut entries: Vec<(String, PathBuf, u8)> = Vec::new();
-        for ent in std::fs::read_dir(&dir).ok()? {
-            let ent = ent.ok()?;
-            let name = ent.file_name().to_str()?.to_owned();
+        let (dir_stat, raw_entries) = read_dir_entries_fast_with_stat(&dir).ok()?;
+        dir_stamps.push((rel.clone(), dir_stat));
+
+        let mut entries: Vec<(String, Utf8PathBuf, u8)> = Vec::with_capacity(raw_entries.len());
+        for (name, dk) in raw_entries {
             if name == ".git" {
                 continue;
             }
-            let ft = ent.file_type().ok()?;
-            if ft.is_symlink() {
-                return None;
-            }
-            let kind = if ft.is_dir() {
-                b'd'
-            } else if ft.is_file() {
-                b'f'
-            } else {
-                b'o'
+            let kind = match dk {
+                DirEntryKind::Symlink => return None,
+                DirEntryKind::Dir => b'd',
+                DirEntryKind::File => b'f',
+                DirEntryKind::Other => b'o',
             };
-            entries.push((name, ent.path(), kind));
+            let path = dir.join(&name);
+            entries.push((name, path, kind));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut subdirs: Vec<Utf8PathBuf> = Vec::new();
         for (name, path, kind) in entries {
             h.update((name.len() as u64).to_le_bytes());
             h.update(name.as_bytes());
@@ -2515,7 +2550,18 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
                 if go_files > GO_LIST_MAX_GO_FILES {
                     return None;
                 }
-                let bytes = std::fs::read(&path).ok()?;
+                let (file_stat, bytes) =
+                    read_regular_non_symlink_with_stat(path.as_std_path()).ok()?;
+                let file_rel = if rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if !scan_cache::is_clean_cache_rel_path(&file_rel) {
+                    return None;
+                }
+                file_stamps.push((file_rel, file_stat));
+
                 go_bytes = go_bytes.saturating_add(bytes.len() as u64);
                 if go_bytes > GO_LIST_MAX_GO_BYTES {
                     return None;
@@ -2531,7 +2577,12 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
         }
     }
 
-    Some(hex::encode(h.finalize()))
+    Some((hex::encode(h.finalize()), dir_stamps, file_stamps))
+}
+
+#[cfg(test)]
+fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
+    go_module_tree_digest_with_stamps(root).map(|(d, _, _)| d)
 }
 
 /// Fail-closed structural digest of a Go module tree for `go-deps-v2`:
@@ -2544,10 +2595,12 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
 /// or non-trivial header syntax hashes its full bytes fail-closed; any
 /// non-`testdata` `.go` file using `import "C"` / `#cgo`, any symlink, or an
 /// oversized tree returns `None` to fall back to live `go list`.
-fn go_deps_tree_digest(root: &Utf8Path) -> Option<String> {
+fn go_deps_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStamps> {
     let mut h = Sha256::new();
     h.update(b"vci-go-deps-tree-v2\0");
-    let mut stack: Vec<PathBuf> = vec![root.as_std_path().to_path_buf()];
+    let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
+    let mut dir_stamps: Vec<(String, StatFingerprint)> = Vec::new();
+    let mut file_stamps: Vec<(String, StatFingerprint)> = Vec::new();
     let mut dirs_seen = 0usize;
     let mut go_files = 0usize;
     let mut go_bytes = 0u64;
@@ -2557,37 +2610,30 @@ fn go_deps_tree_digest(root: &Utf8Path) -> Option<String> {
         if dirs_seen > GO_LIST_MAX_DIRS {
             return None;
         }
-        let rel = dir
-            .strip_prefix(root.as_std_path())
-            .ok()?
-            .to_str()?
-            .replace('\\', "/");
+        let rel = scan_cache::rel_to_root(root, &dir)?;
         let in_testdata = rel.split('/').any(|seg| seg == "testdata");
         hash_str(&mut h, "dir", &rel);
 
-        let mut entries: Vec<(String, PathBuf, u8)> = Vec::new();
-        for ent in std::fs::read_dir(&dir).ok()? {
-            let ent = ent.ok()?;
-            let name = ent.file_name().to_str()?.to_owned();
+        let (dir_stat, raw_entries) = read_dir_entries_fast_with_stat(&dir).ok()?;
+        dir_stamps.push((rel.clone(), dir_stat));
+
+        let mut entries: Vec<(String, Utf8PathBuf, u8)> = Vec::with_capacity(raw_entries.len());
+        for (name, dk) in raw_entries {
             if name == ".git" {
                 continue;
             }
-            let ft = ent.file_type().ok()?;
-            if ft.is_symlink() {
-                return None;
-            }
-            let kind = if ft.is_dir() {
-                b'd'
-            } else if ft.is_file() {
-                b'f'
-            } else {
-                b'o'
+            let kind = match dk {
+                DirEntryKind::Symlink => return None,
+                DirEntryKind::Dir => b'd',
+                DirEntryKind::File => b'f',
+                DirEntryKind::Other => b'o',
             };
-            entries.push((name, ent.path(), kind));
+            let path = dir.join(&name);
+            entries.push((name, path, kind));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut subdirs: Vec<Utf8PathBuf> = Vec::new();
         for (name, path, kind) in entries {
             h.update((name.len() as u64).to_le_bytes());
             h.update(name.as_bytes());
@@ -2599,7 +2645,18 @@ fn go_deps_tree_digest(root: &Utf8Path) -> Option<String> {
                 if go_files > GO_LIST_MAX_GO_FILES {
                     return None;
                 }
-                let bytes = std::fs::read(&path).ok()?;
+                let (file_stat, bytes) =
+                    read_regular_non_symlink_with_stat(path.as_std_path()).ok()?;
+                let file_rel = if rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if !scan_cache::is_clean_cache_rel_path(&file_rel) {
+                    return None;
+                }
+                file_stamps.push((file_rel, file_stat));
+
                 go_bytes = go_bytes.saturating_add(bytes.len() as u64);
                 if go_bytes > GO_LIST_MAX_GO_BYTES {
                     return None;
@@ -2651,7 +2708,11 @@ fn go_deps_tree_digest(root: &Utf8Path) -> Option<String> {
         }
     }
 
-    Some(hex::encode(h.finalize()))
+    Some((hex::encode(h.finalize()), dir_stamps, file_stamps))
+}
+
+fn go_deps_tree_digest(root: &Utf8Path) -> Option<String> {
+    go_deps_tree_digest_with_stamps(root).map(|(d, _, _)| d)
 }
 
 impl GoAdapter {
@@ -2834,7 +2895,10 @@ impl GoAdapter {
         let mut has_ancestor_go_work = false;
         let mut has_ancestor_go_work_sum = false;
         let known_no_go_work_sum = self.ancestor_go_work_sum.get() == Some(&false);
-        let cached_root_entries = self.root_entries.get().and_then(Option::as_deref);
+        let cached_root_entries = self
+            .root_entries
+            .get()
+            .and_then(|o| o.as_ref().map(|(_, entries)| entries.as_ref()));
         h.update(b"ancestor-go-work:\0");
         for ancestor in self.project_dir.ancestors() {
             let is_project_dir = ancestor == self.project_dir;
@@ -3186,6 +3250,42 @@ impl GoAdapter {
         write_checked_cache(&dirs, &key.key, &entry);
     }
 
+    fn tree_digest_cached(
+        &self,
+        env: &ChildEnv,
+        kind: scan_cache::GoTreeDigestKind,
+    ) -> Option<String> {
+        if let Some(hit) = scan_cache::read_tree_digest_cache(
+            env,
+            &self.project_dir,
+            &self.raw_project_dir,
+            kind,
+            || self.cache_dirs_for(env, scan_cache::GO_TREE_DIGEST_CACHE_BUCKET, true),
+        ) {
+            return Some(hit);
+        }
+        let (digest, dir_stamps, file_stamps) = match kind {
+            scan_cache::GoTreeDigestKind::ModuleList => {
+                go_module_tree_digest_with_stamps(&self.project_dir)?
+            }
+            scan_cache::GoTreeDigestKind::Deps => {
+                go_deps_tree_digest_with_stamps(&self.project_dir)?
+            }
+        };
+        if !scan_cache::caches_disabled(env) {
+            let dirs = self.cache_dirs_for(env, scan_cache::GO_TREE_DIGEST_CACHE_BUCKET, true);
+            scan_cache::write_tree_digest_cache(
+                &dirs,
+                &self.project_dir,
+                kind,
+                digest.clone(),
+                dir_stamps,
+                file_stamps,
+            );
+        }
+        Some(digest)
+    }
+
     fn read_list_cache(&self, key: &GoCacheKey, env: &ChildEnv) -> Option<Vec<ListedFile>> {
         let dirs = self.cache_dirs_for(env, GO_LIST_CACHE_BUCKET, key.portable);
         let entry = read_checked_cache::<GoListCacheEntry>(&dirs, &key.key)?;
@@ -3199,7 +3299,9 @@ impl GoAdapter {
         if !self.verify_goroot_check_cached(&entry.goroot) {
             return None;
         }
-        if go_module_tree_digest(&self.project_dir)? != entry.tree_digest {
+        if self.tree_digest_cached(env, scan_cache::GoTreeDigestKind::ModuleList)?
+            != entry.tree_digest
+        {
             return None;
         }
         let mut out = Vec::with_capacity(entry.rel_files.len());
@@ -3250,7 +3352,9 @@ impl GoAdapter {
                 return;
             }
         }
-        let Some(tree_digest) = go_module_tree_digest(&self.project_dir) else {
+        let Some(tree_digest) =
+            self.tree_digest_cached(env, scan_cache::GoTreeDigestKind::ModuleList)
+        else {
             return;
         };
         let mut rel_files = Vec::with_capacity(files.len());
@@ -3520,12 +3624,12 @@ impl GoAdapter {
         Ok(parsed)
     }
 
-    fn resolve_direct_gomod(
+    fn resolve_direct_gomod_with_stamps(
         &self,
         parsed: &golist::DirectGoMod,
         go: &GoEnv,
         preloaded_go_sum: Option<&[u8]>,
-    ) -> Result<InstalledExternals, &'static str> {
+    ) -> Result<(InstalledExternals, Vec<scan_cache::DirectModDepStamp>), &'static str> {
         let _s = vci_core::span!(info, "vci.adapter.go_direct_gomod");
         fast_list_probed_ok(go)?;
         let runner_ver =
@@ -3536,7 +3640,7 @@ impl GoAdapter {
             return Err("go.mod requires newer go version");
         }
         if parsed.requires.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), Vec::new()));
         }
         let root_ver = parsed
             .go_version
@@ -3564,6 +3668,8 @@ impl GoAdapter {
 
         let dl_root = Utf8Path::new(gomodcache).join("cache/download");
         let mut out: InstalledExternals = BTreeMap::new();
+        let mut dep_stamps: Vec<scan_cache::DirectModDepStamp> =
+            Vec::with_capacity(parsed.requires.len());
         for (mod_path, mod_ver) in &parsed.requires {
             let esc_path = golist::escape_go_module_str(mod_path)?;
             let esc_ver = golist::escape_go_module_str(mod_ver)?;
@@ -3574,14 +3680,14 @@ impl GoAdapter {
             if info_meta.file_type().is_symlink() || !info_meta.is_file() {
                 return Err("cached .info not regular file");
             }
+            let info_stat = stat_fingerprint_from_meta(&info_meta);
             let mod_file = mod_dir.join(format!("{esc_ver}.mod"));
-            let mod_bytes = read_regular_non_symlink_with_stat(mod_file.as_std_path())
+            let (mod_stat, mod_bytes) = read_regular_non_symlink_with_stat(mod_file.as_std_path())
                 .map_err(|e| match e {
                     RegularReadErr::NotFound => "cached .mod missing",
                     RegularReadErr::NotRegular => "cached .mod not regular file",
                     RegularReadErr::Io => "unreadable cached .mod",
-                })?
-                .1;
+                })?;
             let actual_h1 = golist::gomod_h1_hash(&mod_bytes);
             let sum_key = (mod_path.clone(), format!("{mod_ver}/go.mod"));
             let Some(expected_hashes) = go_sum.get(&sum_key) else {
@@ -3605,9 +3711,15 @@ impl GoAdapter {
                     return Err("transitive require not exact match in root go.mod");
                 }
             }
+            dep_stamps.push(scan_cache::DirectModDepStamp {
+                info_path: info_file.into_string(),
+                info_stat,
+                mod_path: mod_file.into_string(),
+                mod_stat,
+            });
             out.insert(mod_path.clone(), vec![mod_ver.clone()]);
         }
-        Ok(out)
+        Ok((out, dep_stamps))
     }
 
     #[cfg(test)]
@@ -3691,7 +3803,7 @@ impl GoAdapter {
     ) -> Result<InstalledExternals, AdapterError> {
         if let Ok(parsed) = self.direct_gomod_precheck(env, cache_parts)
             && let Ok(go) = self.probe_with_key(env, probe_key.clone())
-            && let Ok(modules) = self.resolve_direct_gomod(&parsed, &go, None)
+            && let Ok((modules, _)) = self.resolve_direct_gomod_with_stamps(&parsed, &go, None)
         {
             if let Some(key) = cache_key
                 && let Some(goroot) = go.vars.get("GOROOT")
@@ -4721,15 +4833,195 @@ impl GoAdapter {
         })
     }
 
-    fn direct_go_mod_bytes(&self) -> Option<Arc<Vec<u8>>> {
+    fn direct_go_mod_with_stat(&self) -> Option<(StatFingerprint, Arc<Vec<u8>>)> {
         self.direct_go_mod
             .get_or_init(|| {
                 let go_mod_path = self.project_dir.join("go.mod");
-                read_regular_non_symlink_bytes(go_mod_path.as_std_path())
+                read_regular_non_symlink_with_stat(go_mod_path.as_std_path())
                     .ok()
-                    .map(Arc::new)
+                    .map(|(st, bytes)| (st, Arc::new(bytes)))
             })
             .clone()
+    }
+
+    #[cfg(test)]
+    fn direct_go_mod_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        self.direct_go_mod_with_stat().map(|(_, bytes)| bytes)
+    }
+
+    fn direct_plan_cache_key_for(&self, env: &ChildEnv) -> Option<String> {
+        if !self.project_dir.is_absolute()
+            || !self.project_dir_is_canonical
+            || scan_cache::caches_disabled(env)
+        {
+            return None;
+        }
+        let scanned = direct_env::scan_env_for_direct_probe(env).ok()?;
+        let user_go_env = if scanned.goenv_off {
+            None
+        } else {
+            Some(user_go_env_path(env)?)
+        };
+        Some(scan_cache::direct_plan_cache_key(
+            &self.project_dir,
+            &self.go,
+            &scanned,
+            user_go_env.as_deref(),
+        ))
+    }
+
+    fn try_load_direct_plan_cached(
+        &self,
+        env: &ChildEnv,
+    ) -> Option<scan_cache::ValidatedDirectPlan> {
+        let key = self.direct_plan_cache_key_for(env)?;
+        {
+            let guard = self
+                .direct_plan_mem
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_key, cached)) = guard.as_ref()
+                && cached_key == &key
+            {
+                return cached.clone();
+            }
+        }
+        let _flight = self
+            .direct_plan_cache_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        {
+            let guard = self
+                .direct_plan_mem
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_key, cached)) = guard.as_ref()
+                && cached_key == &key
+            {
+                return cached.clone();
+            }
+        }
+        let validated = scan_cache::read_direct_plan_cache(
+            env,
+            &self.project_dir,
+            &self.raw_project_dir,
+            &key,
+            || self.cache_dirs_for(env, scan_cache::GO_DIRECT_PLAN_CACHE_BUCKET, true),
+        )
+        .and_then(|entry| {
+            scan_cache::validate_direct_plan_entry(&self.project_dir, &self.go, entry)
+        });
+        if let Some(ref v) = validated {
+            let _ = self.ancestor_go_work.set(false);
+            if v.externals.is_some() || v.scan.is_some() {
+                let _ = self.vendor_present.set(false);
+            }
+            {
+                let mut g = self
+                    .goroot_env_sha256
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                *g = Some((
+                    v.env_section.goroot.clone(),
+                    v.env_section.goroot_go_env_sha256.clone(),
+                ));
+            }
+            let _ = self.probe.set(Ok(v.env_section.to_go_env()));
+        }
+        let mut guard = self
+            .direct_plan_mem
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some((key, validated.clone()));
+        validated
+    }
+
+    fn persist_direct_plan(
+        &self,
+        env: &ChildEnv,
+        env_section: scan_cache::DirectEnvSection,
+        externals_section: Option<scan_cache::DirectExternalsSection>,
+        scan_section: Option<scan_cache::GoPkgScanSection>,
+        test_dirs_abs: Option<Vec<Utf8PathBuf>>,
+    ) {
+        let Some(key) = self.direct_plan_cache_key_for(env) else {
+            return;
+        };
+        let Some(now) = scan_cache::now_unix_timespec() else {
+            return;
+        };
+        if !scan_cache::env_section_is_cacheable(&env_section, now) {
+            return;
+        }
+        let externals_section =
+            externals_section.filter(|ext| scan_cache::externals_section_is_cacheable(ext, now));
+        let (scan_section, test_dirs_abs) = match scan_section {
+            Some(sc) if scan_cache::scan_section_is_cacheable(&sc, now) => {
+                (Some(sc), test_dirs_abs)
+            }
+            _ => (None, None),
+        };
+        let _flight = self
+            .direct_plan_cache_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (merged_ext, merged_scan, merged_dirs) = {
+            let guard = self
+                .direct_plan_mem
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_key, Some(prev))) = guard.as_ref()
+                && cached_key == &key
+            {
+                let ext = externals_section.or_else(|| prev.externals.clone());
+                let (sc, dirs) = match (scan_section, test_dirs_abs) {
+                    (Some(s), d) => (Some(s), d),
+                    (None, _) => (prev.scan.clone(), prev.test_dirs_abs.clone()),
+                };
+                (ext, sc, dirs)
+            } else {
+                (externals_section, scan_section, test_dirs_abs)
+            }
+        };
+        let entry = scan_cache::GoDirectPlanCacheEntry {
+            schema: 1,
+            project_dir: self.project_dir.as_str().to_owned(),
+            env_section: env_section.clone(),
+            externals_section: merged_ext.clone(),
+            scan_section: merged_scan.clone(),
+        };
+        let dirs = match scan_cache::fast_xdg_cache_dir(
+            env,
+            scan_cache::GO_DIRECT_PLAN_CACHE_BUCKET,
+            &self.project_dir,
+            &self.raw_project_dir,
+        ) {
+            Some(d)
+                if !is_inside_clone(
+                    d.as_std_path(),
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    self.repo_root(),
+                ) =>
+            {
+                vec![d]
+            }
+            _ => self.cache_dirs_for(env, scan_cache::GO_DIRECT_PLAN_CACHE_BUCKET, true),
+        };
+        scan_cache::write_direct_plan_cache(&dirs, &key, &entry);
+        let mut guard = self
+            .direct_plan_mem
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some((
+            key,
+            Some(scan_cache::ValidatedDirectPlan {
+                env_section,
+                externals: merged_ext,
+                scan: merged_scan,
+                test_dirs_abs: merged_dirs,
+            }),
+        ));
     }
 
     fn fast_list_env_ok_cached(&self, env: &ChildEnv) -> Result<(), &'static str> {
@@ -4768,12 +5060,12 @@ impl GoAdapter {
         Ok(())
     }
 
-    fn try_direct_installed_externals(
+    fn try_direct_installed_externals_with_stamps(
         &self,
         go_mod_bytes: &[u8],
         parsed: &golist::DirectGoMod,
         go: &GoEnv,
-    ) -> Option<InstalledExternals> {
+    ) -> Option<scan_cache::DirectExternalsSection> {
         if parsed.requires.len() > DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES {
             return None;
         }
@@ -4800,7 +5092,11 @@ impl GoAdapter {
                         .is_some_and(|st| cached.go_sum_stat.as_ref() == Some(&st))
                 };
                 if sum_matches {
-                    return Some(cached.modules.clone());
+                    return Some(scan_cache::DirectExternalsSection {
+                        modules: cached.modules.clone(),
+                        go_sum_stat: cached.go_sum_stat.clone(),
+                        dep_stamps: cached.dep_stamps.clone(),
+                    });
                 }
             }
         }
@@ -4811,8 +5107,8 @@ impl GoAdapter {
             let (st, bytes) = read_regular_non_symlink_with_stat(sum_path.as_std_path()).ok()?;
             (Some(st), Some(bytes))
         };
-        let mods = self
-            .resolve_direct_gomod(parsed, go, sum_bytes.as_deref())
+        let (mods, dep_stamps) = self
+            .resolve_direct_gomod_with_stamps(parsed, go, sum_bytes.as_deref())
             .ok()?;
         let mut guard = self
             .direct_modules_mem
@@ -4820,35 +5116,69 @@ impl GoAdapter {
             .unwrap_or_else(|p| p.into_inner());
         *guard = Some(DirectModulesCache {
             go_mod_sha256,
-            go_sum_stat,
+            go_sum_stat: go_sum_stat.clone(),
             gomodcache: gomodcache.to_owned(),
             modules: mods.clone(),
+            dep_stamps: dep_stamps.clone(),
         });
-        Some(mods)
+        Some(scan_cache::DirectExternalsSection {
+            modules: mods,
+            go_sum_stat,
+            dep_stamps,
+        })
     }
 
-    fn try_direct_probe_no_spawn(
+    fn cached_env_section_in_mem(&self, env: &ChildEnv) -> Option<scan_cache::DirectEnvSection> {
+        let key = self.direct_plan_cache_key_for(env)?;
+        let guard = self
+            .direct_plan_mem
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .filter(|(k, _)| k == &key)
+            .and_then(|(_, opt)| opt.as_ref().map(|v| v.env_section.clone()))
+    }
+
+    fn try_direct_probe_no_spawn_with_section(
         &self,
         env: &ChildEnv,
-        preloaded_go_mod: Option<&[u8]>,
+        preloaded_go_mod: Option<(StatFingerprint, &[u8])>,
         prechecked_ancestor_go_work: Option<bool>,
-    ) -> Option<GoEnv> {
+        persist_now: bool,
+    ) -> Option<(GoEnv, Option<scan_cache::DirectEnvSection>)> {
         if let Some(res) = self.probe.get() {
-            return res.as_ref().ok().cloned();
+            return res
+                .as_ref()
+                .ok()
+                .cloned()
+                .map(|g| (g, self.cached_env_section_in_mem(env)));
+        }
+        if let Some(cached) = self.try_load_direct_plan_cached(env) {
+            let go_env = cached.env_section.to_go_env();
+            return Some((go_env, Some(cached.env_section)));
         }
         let _flight = self
             .direct_probe_flight
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(res) = self.probe.get() {
-            return res.as_ref().ok().cloned();
+            return res
+                .as_ref()
+                .ok()
+                .cloned()
+                .map(|g| (g, self.cached_env_section_in_mem(env)));
         }
         let cached_go_mod = if preloaded_go_mod.is_none() {
-            self.direct_go_mod_bytes()
+            self.direct_go_mod_with_stat()
         } else {
             None
         };
-        let go_mod_hint = preloaded_go_mod.or(cached_go_mod.as_deref().map(Vec::as_slice));
+        let go_mod_hint = preloaded_go_mod.or_else(|| {
+            cached_go_mod
+                .as_ref()
+                .map(|(st, bytes)| (st.clone(), bytes.as_slice()))
+        });
         let gowork_hint = prechecked_ancestor_go_work.or_else(|| {
             let needs_walk = match env_var_pub(env, "GOWORK") {
                 None => true,
@@ -4859,14 +5189,66 @@ impl GoAdapter {
             };
             needs_walk.then(|| self.has_ancestor_go_work())
         });
-        let direct = self.try_direct_go_env_probe(env, go_mod_hint, gowork_hint)?;
+        let (direct, section) =
+            self.try_direct_go_env_probe_with_stamps(env, go_mod_hint, gowork_hint)?;
+        if persist_now {
+            self.persist_direct_plan(env, section.clone(), None, None, None);
+        } else if let Some(key) = self.direct_plan_cache_key_for(env) {
+            let mut guard = self
+                .direct_plan_mem
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard
+                .as_ref()
+                .is_none_or(|(k, opt)| k != &key || opt.is_none())
+            {
+                *guard = Some((
+                    key,
+                    Some(scan_cache::ValidatedDirectPlan {
+                        env_section: section.clone(),
+                        externals: None,
+                        scan: None,
+                        test_dirs_abs: None,
+                    }),
+                ));
+            }
+        }
         let _ = self.probe.set(Ok(direct.clone()));
-        Some(direct)
+        Some((direct, Some(section)))
+    }
+
+    fn try_direct_probe_no_spawn(
+        &self,
+        env: &ChildEnv,
+        preloaded_go_mod: Option<&[u8]>,
+        prechecked_ancestor_go_work: Option<bool>,
+    ) -> Option<GoEnv> {
+        let preloaded = match preloaded_go_mod {
+            Some(bytes) => {
+                let st = self.direct_go_mod_with_stat().map(|(s, _)| s).or_else(|| {
+                    stat_fingerprint_no_follow(self.project_dir.join("go.mod").as_std_path())
+                })?;
+                Some((st, bytes))
+            }
+            None => None,
+        };
+        self.try_direct_probe_no_spawn_with_section(
+            env,
+            preloaded,
+            prechecked_ancestor_go_work,
+            true,
+        )
+        .map(|(go, _)| go)
     }
 
     fn try_direct_externals_no_spawn(&self, env: &ChildEnv) -> Option<InstalledExternals> {
+        if let Some(cached) = self.try_load_direct_plan_cached(env)
+            && let Some(ext) = cached.externals
+        {
+            return Some(ext.modules);
+        }
         self.fast_list_env_ok_cached(env).ok()?;
-        let go_mod_bytes = self.direct_go_mod_bytes()?;
+        let (go_mod_stat, go_mod_bytes) = self.direct_go_mod_with_stat()?;
         let go_mod_text = std::str::from_utf8(&go_mod_bytes).ok()?;
         let parsed = golist::parse_direct_gomod(go_mod_text, false).ok()?;
         if parsed.requires.len() > DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES {
@@ -4878,8 +5260,29 @@ impl GoAdapter {
                 return None;
             }
         }
-        let go = self.try_direct_probe_no_spawn(env, Some(&go_mod_bytes), Some(false))?;
-        self.try_direct_installed_externals(&go_mod_bytes, &parsed, &go)
+        let (go, env_section) = self.try_direct_probe_no_spawn_with_section(
+            env,
+            Some((go_mod_stat, go_mod_bytes.as_slice())),
+            Some(false),
+            false,
+        )?;
+        let ext_section =
+            self.try_direct_installed_externals_with_stamps(&go_mod_bytes, &parsed, &go)?;
+        let mods = ext_section.modules.clone();
+        if let Some(env_sec) = env_section {
+            let (existing_scan, existing_dirs) = self
+                .try_load_direct_plan_cached(env)
+                .map(|c| (c.scan, c.test_dirs_abs))
+                .unwrap_or((None, None));
+            self.persist_direct_plan(
+                env,
+                env_sec,
+                Some(ext_section),
+                existing_scan,
+                existing_dirs,
+            );
+        }
+        Some(mods)
     }
 }
 
@@ -4899,39 +5302,135 @@ impl Adapter for GoAdapter {
     /// condition. Any error (a broken package, no module) is an error, so
     /// `vci plan` runs everything.
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        // Fast warm path: stat-validated `go-direct-plan-v1` XDG cache hit
+        // eliminates all `.go`/`go.mod`/`go.sum`/`.mod`/`GOROOT` reads,
+        // `getdents64` directory scans, ancestor `go.work` ENOENT probes, and
+        // Go toolchain ELF reads (`mincore == 0`).
+        if let Some(cached) = self.try_load_direct_plan_cached(env) {
+            let cached_go_env = cached.env_section.to_go_env();
+            if fast_list_probed_ok(&cached_go_env).is_ok() {
+                if let (Some(dirs), Some(_ext)) = (&cached.test_dirs_abs, &cached.externals) {
+                    return Ok(dirs
+                        .iter()
+                        .cloned()
+                        .map(|abs| ListedFile {
+                            abs,
+                            project: String::new(),
+                        })
+                        .collect());
+                }
+                // Partial hit: `env_section` validated (0 ELF/GOROOT reads), only
+                // recompute whichever of `scan_section` or `externals_section`
+                // invalidated, then atomically refresh the XDG entry.
+                if self.fast_list_env_ok_cached(env).is_ok()
+                    && let Some((_, go_mod_bytes)) = self.direct_go_mod_with_stat()
+                {
+                    let scan_res = if let (Some(dirs), Some(sec)) =
+                        (cached.test_dirs_abs.clone(), cached.scan.clone())
+                    {
+                        Some((dirs, sec))
+                    } else {
+                        let _s = vci_core::span!(info, "vci.adapter.go_fast_list");
+                        golist::scan_module_test_dirs_with_stamps(
+                            &self.project_dir,
+                            Some(&go_mod_bytes),
+                            Some(false),
+                            self.root_entries_with_stat(),
+                            GO_LIST_MAX_DIRS,
+                            GO_LIST_MAX_GO_FILES,
+                            GO_LIST_MAX_GO_BYTES,
+                        )
+                        .ok()
+                    };
+                    if let Some((dirs, scan_sec)) = scan_res {
+                        let ext_sec = if let Some(ext) = cached.externals.clone() {
+                            Some(ext)
+                        } else {
+                            std::str::from_utf8(&go_mod_bytes)
+                                .ok()
+                                .and_then(|s| golist::parse_direct_gomod(s, false).ok())
+                                .filter(|p| {
+                                    p.requires.is_empty()
+                                        || p.go_version.is_some_and(|v| v >= (1, 17, None))
+                                })
+                                .and_then(|p| {
+                                    self.try_direct_installed_externals_with_stamps(
+                                        &go_mod_bytes,
+                                        &p,
+                                        &cached_go_env,
+                                    )
+                                })
+                        };
+                        if let Some(ext_sec) = ext_sec {
+                            self.persist_direct_plan(
+                                env,
+                                cached.env_section,
+                                Some(ext_sec),
+                                Some(scan_sec),
+                                Some(dirs.clone()),
+                            );
+                            return Ok(dirs
+                                .into_iter()
+                                .map(|abs| ListedFile {
+                                    abs,
+                                    project: String::new(),
+                                })
+                                .collect());
+                        }
+                    }
+                }
+            }
+        }
+
         let mut pre_fast_dirs: Option<Vec<Utf8PathBuf>> = None;
         let fast_env_ok_direct = self.fast_list_env_ok_cached(env).is_ok();
         if fast_env_ok_direct
-            && let Some(go_mod_bytes) = self.direct_go_mod_bytes()
-            && let Some(direct_go) =
-                self.try_direct_probe_no_spawn(env, Some(&go_mod_bytes), Some(false))
+            && let Some((go_mod_stat, go_mod_bytes)) = self.direct_go_mod_with_stat()
+            && let Some((direct_go, env_section)) = self.try_direct_probe_no_spawn_with_section(
+                env,
+                Some((go_mod_stat, go_mod_bytes.as_slice())),
+                Some(false),
+                false,
+            )
             && fast_list_probed_ok(&direct_go).is_ok()
         {
-            let fast_dirs = {
+            let fast_scan = {
                 let _s = vci_core::span!(info, "vci.adapter.go_fast_list");
-                golist::scan_module_test_dirs_with_gomod(
+                golist::scan_module_test_dirs_with_stamps(
                     &self.project_dir,
                     Some(&go_mod_bytes),
                     Some(false),
-                    self.root_entries(),
+                    self.root_entries_with_stat(),
                     GO_LIST_MAX_DIRS,
                     GO_LIST_MAX_GO_FILES,
                     GO_LIST_MAX_GO_BYTES,
                 )
                 .ok()
             };
-            if let Some(dirs) = fast_dirs {
-                let direct_mods_ok = std::str::from_utf8(&go_mod_bytes)
+            if let Some((dirs, scan_sec)) = fast_scan {
+                let ext_sec = std::str::from_utf8(&go_mod_bytes)
                     .ok()
                     .and_then(|s| golist::parse_direct_gomod(s, false).ok())
                     .filter(|p| {
                         p.requires.is_empty() || p.go_version.is_some_and(|v| v >= (1, 17, None))
                     })
                     .and_then(|p| {
-                        self.try_direct_installed_externals(&go_mod_bytes, &p, &direct_go)
-                    })
-                    .is_some();
-                if direct_mods_ok {
+                        self.try_direct_installed_externals_with_stamps(
+                            &go_mod_bytes,
+                            &p,
+                            &direct_go,
+                        )
+                    });
+                if let Some(ext_sec) = ext_sec {
+                    if let Some(env_sec) = env_section {
+                        self.persist_direct_plan(
+                            env,
+                            env_sec,
+                            Some(ext_sec),
+                            Some(scan_sec),
+                            Some(dirs.clone()),
+                        );
+                    }
                     return Ok(dirs
                         .into_iter()
                         .map(|abs| ListedFile {
@@ -4940,7 +5439,18 @@ impl Adapter for GoAdapter {
                         })
                         .collect());
                 }
+                if let Some(env_sec) = env_section {
+                    self.persist_direct_plan(
+                        env,
+                        env_sec,
+                        None,
+                        Some(scan_sec),
+                        Some(dirs.clone()),
+                    );
+                }
                 pre_fast_dirs = Some(dirs);
+            } else if let Some(env_sec) = env_section {
+                self.persist_direct_plan(env, env_sec, None, None, None);
             }
         }
 
@@ -5228,7 +5738,7 @@ impl Adapter for GoAdapter {
                 let deps_key_ref = &deps_key;
                 let pre_tree_digest = deps_key_ref
                     .as_ref()
-                    .and_then(|_| go_deps_tree_digest(&self.project_dir));
+                    .and_then(|_| self.tree_digest_cached(env, scan_cache::GoTreeDigestKind::Deps));
                 let lookup = match (deps_key_ref, &pre_tree_digest) {
                     (Some(key), Some(digest)) => {
                         self.read_deps_cache_partial(key, env, go_ref, sorted_patterns_ref, digest)
@@ -5993,6 +6503,8 @@ replace ( example.com/inline => ./inline )
             probe: OnceLock::new(),
             direct_probe_flight: Mutex::new(()),
             direct_modules_flight: Mutex::new(()),
+            direct_plan_cache_flight: Mutex::new(()),
+            direct_plan_mem: Mutex::new(None),
             root_entries: OnceLock::new(),
             ancestor_go_work: OnceLock::new(),
             ancestor_go_work_sum: OnceLock::new(),
@@ -6017,6 +6529,8 @@ replace ( example.com/inline => ./inline )
             probe: OnceLock::new(),
             direct_probe_flight: Mutex::new(()),
             direct_modules_flight: Mutex::new(()),
+            direct_plan_cache_flight: Mutex::new(()),
+            direct_plan_mem: Mutex::new(None),
             root_entries: OnceLock::new(),
             ancestor_go_work: OnceLock::new(),
             ancestor_go_work_sum: OnceLock::new(),
