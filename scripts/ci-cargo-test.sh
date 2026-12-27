@@ -583,8 +583,8 @@ for bin in "${bins[@]}"; do
   name=$(basename "$bin")
   pri=9
   case "$name" in
-    store_lazy-*|store_backends-*|conformance-*|store_gix_and_coalesce-*|memo_probe_deferred_prune_opt-*|ro_scope_diverged_prune_opt-*|vci_adapter-*) pri=0 ;;
-    vci_git-*|store_drop_cost-*|live_row_prune_pool_and_push_opt-*|diverged_merge_opt-*|prune_batch_and_push_io-*|store-*|vci_core-*) pri=1 ;;
+    store_lazy-*|store_backends-*|conformance-*|store_gix_and_coalesce-*|memo_probe_deferred_prune_opt-*|ro_scope_diverged_prune_opt-*|prune_batch_and_push_io-*|diverged_merge_opt-*|vci_adapter-*) pri=0 ;;
+    vci_git-*|store_drop_cost-*|live_row_prune_pool_and_push_opt-*|store-*|vci_core-*) pri=1 ;;
     store_trait-*) pri=2 ;;
     single_tx_wal_skip-*|store_objects-*|store_crash_safety-*|store_worktrees-*|sqlite*) pri=3 ;;
     commondir_statx_push_batch-*|shm_pool_fetched_prune_and_direct_ops-*|store_opt2_regressions-*|store_deletion_records_unpublished-*|store_deletion_records-*|store_rewrite*) pri=4 ;;

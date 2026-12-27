@@ -12,7 +12,7 @@
 #   scripts/ci-ws-cache.sh prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh bump-preserved
-#   scripts/ci-ws-cache.sh prune-ws [--unit-linux]
+#   scripts/ci-ws-cache.sh prune-ws [--unit-linux|--vci-git]
 #   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 set -euo pipefail
 
@@ -1010,6 +1010,7 @@ prune_ws() {
   local mode="all"
   case "${1:-}" in
     --unit-linux) mode="unit-linux" ;;
+    --vci-git) mode="vci-git" ;;
   esac
 
   python3 - "$mode" <<'PY'
@@ -1046,7 +1047,13 @@ def rm_tree(path):
     removed += 1
     bytes_freed += sz
 
-inc_prefixes = ("vci_adapter",) if mode == "unit-linux" else ("vci_git", "vci")
+if mode == "vci-git":
+    inc_prefixes = ()
+elif mode == "unit-linux":
+    inc_prefixes = ("vci_adapter",)
+else:
+    inc_prefixes = ("vci_git", "vci")
+
 for prefix in inc_prefixes:
     crate_dirs = sorted(
         d for d in glob.glob(f"target/debug/incremental/{prefix}-*")
@@ -1070,7 +1077,22 @@ for prefix in inc_prefixes:
             for stale in ranked_s[1:]:
                 rm_tree(stale)
 
-if mode == "unit-linux":
+if mode == "vci-git":
+    for crate in ("vci-core", "vci-store", "vci-git"):
+        crate_dir = os.path.join("target/debug/build", crate)
+        if not os.path.isdir(crate_dir):
+            continue
+        lib_hashes = []
+        for entry in sorted(os.listdir(crate_dir)):
+            sub = os.path.join(crate_dir, entry)
+            out_dir = os.path.join(sub, "out")
+            if os.path.isdir(out_dir) and glob.glob(os.path.join(out_dir, "libvci_*.rlib")):
+                lib_hashes.append(sub)
+        if len(lib_hashes) > 1:
+            ranked = sorted(lib_hashes, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
+            for stale in ranked[1:]:
+                rm_tree(stale)
+elif mode == "unit-linux":
     core_dir = "target/debug/build/vci-core"
     if os.path.isdir(core_dir):
         lib_hashes = []
@@ -1511,7 +1533,7 @@ case "$cmd" in
     save_manifest "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux|--vci-git]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
     exit 2
     ;;
 esac
