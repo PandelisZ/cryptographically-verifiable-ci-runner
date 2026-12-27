@@ -12,6 +12,7 @@
 #   scripts/ci-ws-cache.sh prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh bump-preserved
+#   scripts/ci-ws-cache.sh prune-ws [--unit-linux]
 #   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 set -euo pipefail
 
@@ -1005,6 +1006,112 @@ print(
 PY
 }
 
+prune_ws() {
+  local mode="all"
+  case "${1:-}" in
+    --unit-linux) mode="unit-linux" ;;
+  esac
+
+  python3 - "$mode" <<'PY'
+import glob, os, shutil, sys
+
+mode = sys.argv[1]
+removed = 0
+bytes_freed = 0
+
+def dir_size_and_mtime(path):
+    total = 0
+    newest = 0
+    for dp, _, fns in os.walk(path):
+        for fn in fns:
+            full = os.path.join(dp, fn)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            total += st.st_size
+            if st.st_mtime_ns > newest:
+                newest = st.st_mtime_ns
+    if newest == 0:
+        try:
+            newest = os.lstat(path).st_mtime_ns
+        except OSError:
+            newest = 0
+    return total, newest
+
+def rm_tree(path):
+    global removed, bytes_freed
+    sz, _ = dir_size_and_mtime(path)
+    shutil.rmtree(path, ignore_errors=True)
+    removed += 1
+    bytes_freed += sz
+
+inc_prefixes = ("vci_adapter",) if mode == "unit-linux" else ("vci_git", "vci")
+for prefix in inc_prefixes:
+    crate_dirs = sorted(
+        d for d in glob.glob(f"target/debug/incremental/{prefix}-*")
+        if os.path.isdir(d)
+    )
+    if len(crate_dirs) > 1:
+        ranked = sorted(crate_dirs, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
+        for stale in ranked[1:]:
+            rm_tree(stale)
+        crate_dirs = ranked[:1]
+    for crate_dir in crate_dirs:
+        for working in glob.glob(os.path.join(crate_dir, "*-working")):
+            if os.path.isdir(working):
+                rm_tree(working)
+        sessions = sorted(
+            d for d in glob.glob(os.path.join(crate_dir, "s-*"))
+            if os.path.isdir(d) and not d.endswith("-working")
+        )
+        if len(sessions) > 1:
+            ranked_s = sorted(sessions, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
+            for stale in ranked_s[1:]:
+                rm_tree(stale)
+
+if mode == "unit-linux":
+    core_dir = "target/debug/build/vci-core"
+    if os.path.isdir(core_dir):
+        lib_hashes = []
+        test_hashes = []
+        for entry in sorted(os.listdir(core_dir)):
+            sub = os.path.join(core_dir, entry)
+            out_dir = os.path.join(sub, "out")
+            if not os.path.isdir(out_dir):
+                continue
+            if glob.glob(os.path.join(out_dir, "libvci_core-*.rlib")):
+                lib_hashes.append(sub)
+            elif any(
+                os.path.isfile(p) and os.access(p, os.X_OK)
+                for p in glob.glob(os.path.join(out_dir, "vci_core-*"))
+            ):
+                test_hashes.append(sub)
+        for group in (lib_hashes, test_hashes):
+            if len(group) > 1:
+                ranked = sorted(group, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
+                for stale in ranked[1:]:
+                    rm_tree(stale)
+else:
+    for crate_dir in sorted(glob.glob("target/debug/build/vci-*")):
+        if os.path.basename(crate_dir) == "vci-cli" or not os.path.isdir(crate_dir):
+            continue
+        lib_hashes = []
+        for entry in sorted(os.listdir(crate_dir)):
+            sub = os.path.join(crate_dir, entry)
+            out_dir = os.path.join(sub, "out")
+            if os.path.isdir(out_dir) and glob.glob(os.path.join(out_dir, "libvci_*.rlib")):
+                lib_hashes.append(sub)
+        if len(lib_hashes) > 1:
+            ranked = sorted(lib_hashes, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
+            for stale in ranked[1:]:
+                rm_tree(stale)
+
+if removed:
+    print(f"ci-ws-cache: pruned {removed} stale ws dir(s) ({bytes_freed / (1024 * 1024):.1f} MiB)")
+PY
+}
+
 save_manifest() {
   local with_cred_crypto=0
   local mode="all"
@@ -1395,12 +1502,16 @@ case "$cmd" in
     shift
     bump_preserved "$@"
     ;;
+  prune-ws)
+    shift
+    prune_ws "$@"
+    ;;
   save-manifest)
     shift
     save_manifest "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
     exit 2
     ;;
 esac
