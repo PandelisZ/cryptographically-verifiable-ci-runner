@@ -59,21 +59,24 @@ use crate::pytest::{
 use crate::rails_probe::{
     DirectProbeData, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
     RAILS_BASE_RUBY_CACHE_BUCKET, RailsExternalCacheRoots, RelocatablePath, RelocatableRoots,
-    RelocatableTrackedFile, SqliteTrackedWitness, any_base_ruby_flight_in_flight,
-    collect_relocatable_tracked_file_at,
+    RelocatableTrackedFile, RubyExecWarmWitness, SqliteTrackedWitness, WarmLstatResult,
+    any_base_ruby_flight_in_flight, collect_relocatable_tracked_file_at,
     collect_relocatable_tracked_files_blake3_with_roots_and_nonsymlink,
     collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses,
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
-    hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy,
-    probe_script_meta_is_in_flight, rails_readonly_plan_snapshot_mode, rails_xdg_cache_dirs,
-    rails_xdg_cache_roots_for_git_repo, read_checked_cache_with_path_and_stat,
-    read_probe_script_meta_cached, read_probe_script_meta_cached_with_roots_for_ruby,
-    read_regular_file_with_stat_nonsymlink_pub, read_regular_file_with_stat_or_missing_nonsymlink,
-    read_shared_optional_file_cached, resolve_ruby_native_executable,
-    resolve_ruby_native_executable_with_roots, ruby_native_executable_is_in_flight,
+    fast_rails_xdg_bucket_dir, hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy,
+    lookup_inproc_probe_script_stat, lookup_ruby_exec_warm_witness, probe_script_meta_is_in_flight,
+    rails_readonly_plan_snapshot_mode, rails_xdg_cache_dirs, rails_xdg_cache_roots_for_git_repo,
+    read_checked_cache_with_path_and_stat, read_probe_script_meta_cached,
+    read_probe_script_meta_cached_with_roots_for_ruby, read_regular_file_with_stat_nonsymlink_pub,
+    read_regular_file_with_stat_or_missing_nonsymlink, read_shared_optional_file_cached,
+    resolve_ruby_native_executable, resolve_ruby_native_executable_with_roots,
+    ruby_exec_warm_witness_batch_lstat_paths, ruby_native_executable_is_in_flight,
     stat_fingerprints_batch_inflight, try_deposit_coalesced_probe_script_for_ruby,
     verify_paths_exist_batched, verify_relocatable_tracked_files_parallel,
+    verify_ruby_exec_warm_witness, verify_ruby_exec_warm_witness_with_lstats,
+    warm_lstat_batch_shared, warm_lstat_live, warm_lstat_shared, warm_stat_batch_shared,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -690,9 +693,19 @@ type PreloadedProbeFile = ProbeScriptMeta;
 
 struct PreloadedProjectLightFiles {
     gemfile_bytes: Vec<u8>,
+    gemfile_stat: (StatFingerprint, bool),
     lockfile: Utf8PathBuf,
     lockfile_bytes: Arc<Vec<u8>>,
+    lockfile_stat: (StatFingerprint, bool),
     db_yml_bytes: Option<Vec<u8>>,
+    db_yml_stat: Option<(StatFingerprint, bool)>,
+}
+
+#[derive(Clone, Debug)]
+struct WarmLocalInputs {
+    local_files: Vec<(Utf8PathBuf, StatFingerprint)>,
+    shared_checks: Vec<WarmStatCheck>,
+    warm_ok: bool,
 }
 type EnvCollectorFlightKey = (String, Option<PathBuf>);
 
@@ -1225,6 +1238,22 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
     find_ruby_collector_with_known_canonical(project_dir, None)
 }
 
+fn current_exe_utf8_cached() -> Option<&'static Utf8Path> {
+    static EXE: OnceLock<Option<Utf8PathBuf>> = OnceLock::new();
+    EXE.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        // On Linux `/proc/self/exe` is already canonicalized by the kernel
+        // (`d_path`), avoiding 4-6 redundant `readlink`s across ancestor
+        // components before probing candidate collector paths.
+        #[cfg(target_os = "linux")]
+        let exe_path = Some(exe);
+        #[cfg(not(target_os = "linux"))]
+        let exe_path = exe.canonicalize().ok();
+        exe_path.and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
+    })
+    .as_deref()
+}
+
 fn find_ruby_collector_with_known_canonical(
     project_dir: &Utf8Path,
     known_canonical: Option<&Utf8Path>,
@@ -1292,23 +1321,11 @@ fn find_ruby_collector_with_known_canonical(
                 state: flight,
                 done: false,
             };
-            let mut exe_utf8: Option<Utf8PathBuf> = None;
-            let mut exe_canon_dir: Option<Utf8PathBuf> = None;
-            if let Ok(exe) = std::env::current_exe() {
-                // On Linux `/proc/self/exe` is already canonicalized by the
-                // kernel (`d_path`), avoiding 4-6 redundant `readlink`s across
-                // ancestor components before probing candidate collector paths.
-                #[cfg(target_os = "linux")]
-                let exe_path = Some(exe);
-                #[cfg(not(target_os = "linux"))]
-                let exe_path = exe.canonicalize().ok();
-                if let Some(exe) = exe_path
-                    && let Ok(exe) = Utf8PathBuf::from_path_buf(exe)
-                {
-                    exe_canon_dir = exe.parent().map(Utf8Path::to_owned);
-                    exe_utf8 = Some(exe);
-                }
-            }
+            let exe_utf8 = current_exe_utf8_cached().map(Utf8Path::to_owned);
+            let exe_canon_dir = exe_utf8
+                .as_deref()
+                .and_then(Utf8Path::parent)
+                .map(Utf8Path::to_owned);
             let temp_dir = Utf8PathBuf::from_path_buf(std::env::temp_dir()).ok();
             let global_candidates = bundled_collector_candidates(
                 exe_utf8.as_deref(),
@@ -1600,6 +1617,44 @@ impl RailsAdapter {
         Some(arc)
     }
 
+    /// Seed `project_dir_entries_cache` from an already stat-validated warm
+    /// XDG cache entry (`rails-light-warm-v1` or `rails-walk-v1`) so sibling
+    /// phases (`list_test_files`, `warnings`, `run_light`) skip re-scanning
+    /// `project_dir` via `getdents64`.
+    fn seed_project_dir_entries(&self, dir_stat: StatFingerprint, entries: Arc<HashSet<OsString>>) {
+        let now = current_unix_secs();
+        if dir_stat.ino == 0 || is_stat_racy(&dir_stat, now) {
+            return;
+        }
+        let mut st = self
+            .project_dir_entries_cache
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, ProjectDirEntriesFlight::Empty) {
+            *st = ProjectDirEntriesFlight::Ready(dir_stat, entries);
+            self.project_dir_entries_cache.cv.notify_all();
+        }
+    }
+
+    /// Return the already-cached `(dir_stat, entries)` for `self.project_dir`
+    /// without issuing any syscall.
+    fn cached_project_dir_entries_and_stat(
+        &self,
+    ) -> Option<(StatFingerprint, Arc<HashSet<OsString>>)> {
+        let st = self
+            .project_dir_entries_cache
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match &*st {
+            ProjectDirEntriesFlight::Ready(dir_stat, names) => {
+                Some((dir_stat.clone(), Arc::clone(names)))
+            }
+            _ => None,
+        }
+    }
+
     /// Stat-validated immediate directory entries of `self.project_dir/spec`
     /// when `spec` is a real (non-symlink) directory. Returns `None` if `spec`
     /// is absent, a symlink, or unreadable, and skips caching while `spec`'s
@@ -1643,7 +1698,17 @@ impl RailsAdapter {
     /// Read an optional file with per-adapter stat-validated caching.
     /// Fails closed on same-second (racy) mtime/ctime or non-`NotFound` errors,
     /// matching `hash_optional_file` semantics identically.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn read_optional_file_cached(&self, path: &Path) -> std::io::Result<Option<Arc<Vec<u8>>>> {
+        self.read_optional_file_cached_with_stat(path)
+            .map(|opt| opt.map(|(_, bytes)| bytes))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn read_optional_file_cached_with_stat(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Option<(Option<(StatFingerprint, bool)>, Arc<Vec<u8>>)>> {
         let now = current_unix_secs();
         let cached = self
             .optional_file_cache
@@ -1656,19 +1721,22 @@ impl RailsAdapter {
             && (!is_non_symlink || !lmeta.file_type().is_symlink())
             && stat_fingerprint(path).as_ref() == Some(&cached_st)
         {
-            return Ok(Some(bytes));
+            return Ok(Some((Some((cached_st, is_non_symlink)), bytes)));
         }
         match read_regular_file_with_stat_or_missing_nonsymlink(path) {
             Some(Some((st, bytes, is_non_symlink))) => {
                 let arc = Arc::new(bytes);
                 if let Ok(mut g) = self.optional_file_cache.lock() {
                     if !is_stat_racy(&st, now) {
-                        g.insert(path.to_path_buf(), (st, is_non_symlink, Arc::clone(&arc)));
+                        g.insert(
+                            path.to_path_buf(),
+                            (st.clone(), is_non_symlink, Arc::clone(&arc)),
+                        );
                     } else {
                         g.remove(path);
                     }
                 }
-                return Ok(Some(arc));
+                return Ok(Some((Some((st, is_non_symlink)), arc)));
             }
             Some(None) => {
                 if let Ok(mut g) = self.optional_file_cache.lock() {
@@ -1682,7 +1750,7 @@ impl RailsAdapter {
             g.remove(path);
         }
         match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(Arc::new(bytes))),
+            Ok(bytes) => Ok(Some((None, Arc::new(bytes)))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -1808,6 +1876,14 @@ impl RailsAdapter {
     /// (`rspec_in_project_lockfile`) and `hash_light_probe_inputs_for` so
     /// concurrent listing and toolchain-probe threads read `Gemfile.lock` once.
     fn read_lockfile_cached(&self, path: &Utf8Path) -> Option<Arc<Vec<u8>>> {
+        self.read_lockfile_cached_with_stat(path)
+            .map(|(_, _, bytes)| bytes)
+    }
+
+    fn read_lockfile_cached_with_stat(
+        &self,
+        path: &Utf8Path,
+    ) -> Option<(StatFingerprint, bool, Arc<Vec<u8>>)> {
         let now = current_unix_secs();
         let mut guard = self
             .lockfile_cache
@@ -1820,17 +1896,22 @@ impl RailsAdapter {
             && (!*is_non_symlink || !lmeta.file_type().is_symlink())
             && stat_fingerprint(path.as_std_path()).as_ref() == Some(cached_st)
         {
-            return Some(Arc::clone(bytes));
+            return Some((cached_st.clone(), *is_non_symlink, Arc::clone(bytes)));
         }
         let (st, bytes, is_non_symlink) =
             read_regular_file_with_stat_nonsymlink_pub(path.as_std_path())?;
         let arc = Arc::new(bytes);
         if !is_stat_racy(&st, now) {
-            *guard = Some((path.to_owned(), st, is_non_symlink, Arc::clone(&arc)));
+            *guard = Some((
+                path.to_owned(),
+                st.clone(),
+                is_non_symlink,
+                Arc::clone(&arc),
+            ));
         } else if guard.as_ref().is_some_and(|(p, _, _, _)| p == path) {
             *guard = None;
         }
-        Some(arc)
+        Some((st, is_non_symlink, arc))
     }
 
     fn rspec_in_project_lockfile_with_entries(&self, entries: Option<&HashSet<OsString>>) -> bool {
@@ -2198,39 +2279,93 @@ impl RailsAdapter {
     }
 
     fn read_project_light_files(&self, gemfile: &Utf8Path) -> Option<PreloadedProjectLightFiles> {
-        let (_, gemfile_bytes, _) =
+        let (gemfile_st, gemfile_bytes, gemfile_non_symlink) =
             read_regular_file_with_stat_nonsymlink_pub(gemfile.as_std_path())?;
         let lockfile = if gemfile.file_name() == Some("gems.rb") {
             self.project_dir.join("gems.locked")
         } else {
             self.project_dir.join("Gemfile.lock")
         };
-        let lockfile_bytes = self.read_lockfile_cached(&lockfile)?;
+        let (lockfile_st, lockfile_non_symlink, lockfile_bytes) =
+            self.read_lockfile_cached_with_stat(&lockfile)?;
         let gemfile_str = std::str::from_utf8(&gemfile_bytes).ok()?;
         if gemfile_is_dynamic(gemfile_str) {
             return None;
         }
         let db_yml = self.project_dir.join("config").join("database.yml");
-        let db_yml_bytes =
+        let (db_yml_bytes, db_yml_stat) =
             match read_regular_file_with_stat_or_missing_nonsymlink(db_yml.as_std_path())? {
-                Some((_, bytes, _)) => {
+                Some((st, bytes, is_non_symlink)) => {
                     if bytes.windows(2).any(|w| w == b"<%") {
                         return None;
                     }
-                    Some(bytes)
+                    (Some(bytes), Some((st, is_non_symlink)))
                 }
-                None => None,
+                None => (None, None),
             };
         Some(PreloadedProjectLightFiles {
             gemfile_bytes,
+            gemfile_stat: (gemfile_st, gemfile_non_symlink),
             lockfile,
             lockfile_bytes,
+            lockfile_stat: (lockfile_st, lockfile_non_symlink),
             db_yml_bytes,
+            db_yml_stat,
         })
+    }
+
+    fn try_read_rails_light_warm_envelope(
+        &self,
+        dirs: &[Utf8PathBuf],
+        warm_key: &str,
+        now: i64,
+    ) -> Option<Probe> {
+        let (entry, _, _): (RailsLightWarmEnvelope, _, _) =
+            read_checked_cache_with_path_and_stat(dirs, warm_key)?;
+        let (probe, dir_stat, project_entries) =
+            verify_rails_light_warm_envelope(&entry, &self.project_dir, now)?;
+        self.seed_project_dir_entries(dir_stat, project_entries);
+        #[cfg(test)]
+        {
+            *rails_light_warm_hit_counts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(self.project_dir.clone())
+                .or_insert(0) += 1;
+        }
+        Some(probe)
     }
 
     fn run_light(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
         let cache_disabled = probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE");
+        let recheck = plan_recheck_enabled(env);
+        let warm_key = (!cache_disabled && !recheck).then(|| {
+            rails_light_warm_cache_key(
+                &self.project_dir,
+                &self.raw_project_dir,
+                &self.ruby,
+                self.runner,
+                self.collector.as_deref(),
+                env,
+            )
+        });
+        let fast_warm_dir = warm_key.as_ref().and_then(|_| {
+            fast_rails_xdg_bucket_dir(
+                env,
+                RAILS_LIGHT_WARM_CACHE_BUCKET,
+                &self.project_dir,
+                &self.raw_project_dir,
+                None,
+            )
+        });
+        if let (Some(key), Some(dir)) = (warm_key.as_deref(), fast_warm_dir.as_ref()) {
+            let now = current_unix_secs();
+            if let Some(p) =
+                self.try_read_rails_light_warm_envelope(std::slice::from_ref(dir), key, now)
+            {
+                return Ok(p);
+            }
+        }
 
         // Resolve purely project-local directory/repo/Gemfile paths and XDG
         // cache roots before touching any shared singleflight (collector, Ruby
@@ -2252,6 +2387,24 @@ impl RailsAdapter {
                 env,
             )
         });
+        if let (Some(key), Some(roots)) = (warm_key.as_deref(), cache_roots.as_deref()) {
+            let now = current_unix_secs();
+            if let Some(p) =
+                roots.read_bucket_with_lazy_fallback(RAILS_LIGHT_WARM_CACHE_BUCKET, |dirs| {
+                    let filtered: Vec<Utf8PathBuf> = dirs
+                        .iter()
+                        .filter(|d| fast_warm_dir.as_ref() != Some(*d))
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        return None;
+                    }
+                    self.try_read_rails_light_warm_envelope(&filtered, key, now)
+                })
+            {
+                return Ok(p);
+            }
+        }
         let primary_base_cold = cache_roots.as_deref().is_none_or(|r| {
             r.primary_existing_dir(RAILS_BASE_RUBY_CACHE_BUCKET)
                 .is_none()
@@ -2309,7 +2462,12 @@ impl RailsAdapter {
             )
         };
 
-        let mut prepared = self.light_probe_cache_key_with_inputs_for(
+        let mut warm_local = WarmLocalInputs {
+            local_files: Vec::new(),
+            shared_checks: Vec::new(),
+            warm_ok: warm_key.is_some(),
+        };
+        let mut prepared = self.light_probe_cache_key_with_inputs_and_warm_for(
             env,
             rails_app,
             &loaded,
@@ -2319,27 +2477,59 @@ impl RailsAdapter {
             project_entries.as_deref(),
             preloaded_files,
             preloaded_ruby.clone(),
+            warm_key.is_some().then_some(&mut warm_local),
         );
-        let (cache_dirs, cache_roots) = if prepared.is_some()
+        let (cache_dirs, warm_cache_dirs, cache_roots) = if prepared.is_some()
             && let Some(roots) = cache_roots
         {
             let dirs = roots.write_dirs(RAILS_LIGHT_CACHE_BUCKET);
-            (dirs, Some(roots))
+            let wdirs = if warm_key.is_some() {
+                roots.write_dirs(RAILS_LIGHT_WARM_CACHE_BUCKET)
+            } else {
+                Vec::new()
+            };
+            (dirs, wdirs, Some(roots))
         } else {
-            (Vec::new(), None)
+            (Vec::new(), Vec::new(), None)
         };
         if let Some((_, pre)) = prepared.as_mut() {
             pre.light_cache_dirs = cache_dirs.clone();
             pre.light_cache_parent_exists = Vec::new();
             pre.light_cache_roots = cache_roots.clone();
         }
+        let warm_ctx = if warm_local.warm_ok
+            && let Some(wkey) = warm_key
+            && !warm_cache_dirs.is_empty()
+            && let Some(ruby_witness) = lookup_ruby_exec_warm_witness(&self.ruby, env)
+            && let Some(probe_script_stat) = lookup_inproc_probe_script_stat(loaded.as_std_path())
+            && let Some((project_dir_stat, project_entries_arc)) =
+                self.cached_project_dir_entries_and_stat()
+        {
+            Some(WarmEnvelopeBuildCtx {
+                dirs: warm_cache_dirs,
+                key: wkey,
+                project_dir: self.project_dir.clone(),
+                repo_root: repo_root.clone(),
+                rails_app,
+                project_dir_stat,
+                project_entries: project_entries_arc,
+                ruby_witness,
+                probe_script_path: loaded.clone(),
+                probe_script_stat,
+                has_explicit_collector: self.collector.is_some()
+                    || std::env::var_os(RUBY_COLLECTOR_ENV).is_some_and(|v| !v.is_empty()),
+                warm_local,
+            })
+        } else {
+            None
+        };
         let cache_key = prepared.as_ref().map(|(k, _)| k.as_str());
         let preloaded_inputs = prepared.as_ref().map(|(_, p)| p);
         if let Some(key) = cache_key
             && let Some(roots) = cache_roots.as_ref()
-            && let Some(p) =
+            && let Some((p, entry)) =
                 roots.read_bucket_with_lazy_fallback(RAILS_LIGHT_CACHE_BUCKET, |dirs| {
-                    read_rails_light_cache(
+                    read_rails_light_cache_with_entry(
                         dirs,
                         key,
                         &self.project_dir,
@@ -2349,8 +2539,16 @@ impl RailsAdapter {
                     )
                 })
         {
-            if pending_probe_script_cache.is_some() || pending_ruby_exec_cache.is_some() {
+            if pending_probe_script_cache.is_some()
+                || pending_ruby_exec_cache.is_some()
+                || warm_ctx.is_some()
+            {
                 self.spawn_cache_write(move || {
+                    if let Some(ctx) = warm_ctx
+                        && let Some(env_entry) = build_rails_light_warm_envelope(&ctx, &entry, None)
+                    {
+                        write_checked_cache(&ctx.dirs, &ctx.key, &env_entry);
+                    }
                     if let Some(ruby_exec_cache) = pending_ruby_exec_cache {
                         ruby_exec_cache.write();
                     }
@@ -2422,6 +2620,7 @@ impl RailsAdapter {
                     true,
                     write_payload,
                     deps,
+                    warm_ctx,
                 ))
             } else if let Some(deps_line) = raw_deps.as_deref()
                 && let Ok(mut deps) = serde_json::from_str::<RailsLightDeps>(deps_line)
@@ -2436,6 +2635,7 @@ impl RailsAdapter {
                     false,
                     write_payload,
                     deps,
+                    warm_ctx,
                 ))
             } else {
                 None
@@ -2489,22 +2689,32 @@ impl RailsAdapter {
                     from_direct_probe,
                     payload,
                     deps,
+                    warm_ctx,
                 )) = light_write_task
                     && let Some(raw_line) = match payload {
                         LightWritePayload::Direct(data) => data.to_probe_line(),
                         LightWritePayload::Raw(line) => Some(line),
                     }
-                {
-                    write_rails_light_cache(
+                    && let Some(entry) = build_rails_light_cache_entry(
                         &dirs,
-                        &key,
                         &project_dir,
                         &repo_root,
                         &gemfile,
                         from_direct_probe,
                         &raw_line,
                         &deps,
-                    );
+                    )
+                {
+                    write_checked_cache(&dirs, &key, &entry);
+                    if let Some(ctx) = warm_ctx
+                        && let Some(env_entry) = build_rails_light_warm_envelope(
+                            &ctx,
+                            &entry,
+                            Some(&deps.non_symlink_gem_and_spec_paths),
+                        )
+                    {
+                        write_checked_cache(&ctx.dirs, &ctx.key, &env_entry);
+                    }
                 }
                 if let Some(ruby_exec_cache) = pending_ruby_exec_cache {
                     ruby_exec_cache.write();
@@ -2586,6 +2796,7 @@ impl RailsAdapter {
             project_entries.as_deref(),
             None,
             None,
+            None,
         )
     }
 
@@ -2603,6 +2814,7 @@ impl RailsAdapter {
         preloaded_project_entries: Option<&HashSet<OsString>>,
         preloaded_files: Option<PreloadedProjectLightFiles>,
         preloaded_ruby: Option<NativeBinaryIdentity>,
+        mut warm_out: Option<&mut WarmLocalInputs>,
     ) -> Option<PreparedDirectInputs> {
         if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
             return None;
@@ -2614,9 +2826,12 @@ impl RailsAdapter {
             ruby_bin,
             PreloadedProjectLightFiles {
                 gemfile_bytes,
+                gemfile_stat,
                 lockfile,
                 lockfile_bytes,
+                lockfile_stat,
                 db_yml_bytes,
+                db_yml_stat,
             },
         ) = if let Some(files) = preloaded_files {
             let ruby_bin = match preloaded_ruby {
@@ -2640,10 +2855,40 @@ impl RailsAdapter {
             (ruby_bin, files)
         };
 
+        if let Some(warm) = warm_out.as_deref_mut() {
+            if gemfile_stat.1 && gemfile_stat.0.ino != 0 {
+                warm.local_files
+                    .push((gemfile.to_owned(), gemfile_stat.0.clone()));
+            } else {
+                warm.warm_ok = false;
+            }
+            if lockfile_stat.1 && lockfile_stat.0.ino != 0 {
+                warm.local_files
+                    .push((lockfile.clone(), lockfile_stat.0.clone()));
+            } else {
+                warm.warm_ok = false;
+            }
+            if let Some((ref st, is_non_symlink)) = db_yml_stat {
+                if is_non_symlink && st.ino != 0 {
+                    warm.local_files.push((
+                        self.project_dir.join("config").join("database.yml"),
+                        st.clone(),
+                    ));
+                } else {
+                    warm.warm_ok = false;
+                }
+            }
+        }
+
         let mut shared_dir_stats: HashMap<PathBuf, Option<(StatFingerprint, bool)>> =
             HashMap::new();
         let mut hash_shared_optional_file_capture =
-            |h: &mut Sha256, label: &str, path: &Path| -> std::io::Result<Option<Vec<u8>>> {
+            |h: &mut Sha256,
+             label: &str,
+             path: &Path,
+             is_two_level: bool,
+             warm_out: &mut Option<&mut WarmLocalInputs>|
+             -> std::io::Result<Option<Vec<u8>>> {
                 h.update(label.as_bytes());
                 h.update(b"\0");
                 match read_shared_optional_file_cached(path, &mut shared_dir_stats)? {
@@ -2652,10 +2897,32 @@ impl RailsAdapter {
                         h.update((bytes.len() as u64).to_le_bytes());
                         h.update(bytes.as_slice());
                         h.update(b"\0");
+                        if let Some(warm) = warm_out.as_deref_mut()
+                            && warm.warm_ok
+                        {
+                            record_optional_file_warm_watch(
+                                path,
+                                true,
+                                is_two_level,
+                                Some(&shared_dir_stats),
+                                warm,
+                            );
+                        }
                         Ok(Some((*bytes).clone()))
                     }
                     None => {
                         h.update(b"A\0");
+                        if let Some(warm) = warm_out.as_deref_mut()
+                            && warm.warm_ok
+                        {
+                            record_optional_file_warm_watch(
+                                path,
+                                false,
+                                is_two_level,
+                                Some(&shared_dir_stats),
+                                warm,
+                            );
+                        }
                         Ok(None)
                     }
                 }
@@ -2737,8 +3004,8 @@ impl RailsAdapter {
                 owned_project_entries.as_deref()
             }
         };
-        let hash_project_optional_file =
-            |h: &mut Sha256, rel: &str, path: &Path| -> std::io::Result<Option<Vec<u8>>> {
+        let mut hash_project_optional_file =
+            |h: &mut Sha256, rel: &str, path: &Utf8Path| -> std::io::Result<Option<Vec<u8>>> {
                 h.update(rel.as_bytes());
                 h.update(b"\0");
                 let top = rel.split('/').next().unwrap_or(rel);
@@ -2748,12 +3015,23 @@ impl RailsAdapter {
                     h.update(b"A\0");
                     return Ok(None);
                 }
-                match self.read_optional_file_cached(path)? {
-                    Some(bytes) => {
+                match self.read_optional_file_cached_with_stat(path.as_std_path())? {
+                    Some((stat_opt, bytes)) => {
                         h.update(b"F");
                         h.update((bytes.len() as u64).to_le_bytes());
                         h.update(bytes.as_slice());
                         h.update(b"\0");
+                        if let Some(warm) = warm_out.as_deref_mut()
+                            && warm.warm_ok
+                        {
+                            if let Some((st, true)) = stat_opt
+                                && st.ino != 0
+                            {
+                                warm.local_files.push((path.to_owned(), st));
+                            } else {
+                                warm.warm_ok = false;
+                            }
+                        }
                         Ok(Some((*bytes).clone()))
                     }
                     None => {
@@ -2790,21 +3068,25 @@ impl RailsAdapter {
                 h.update(lockfile_bytes.as_slice());
                 h.update(b"\0");
             } else if rel == ".ruby-version" {
-                ruby_version_bytes =
-                    Some(hash_project_optional_file(h, rel, p.as_std_path()).ok()?);
+                ruby_version_bytes = Some(hash_project_optional_file(h, rel, &p).ok()?);
             } else if rel == ".bundle/config" {
-                project_bundle_config_bytes =
-                    Some(hash_project_optional_file(h, rel, p.as_std_path()).ok()?);
+                project_bundle_config_bytes = Some(hash_project_optional_file(h, rel, &p).ok()?);
             } else {
-                hash_project_optional_file(h, rel, p.as_std_path()).ok()?;
+                hash_project_optional_file(h, rel, &p).ok()?;
             }
         }
         let mut repo_bundle_config_bytes: Option<Option<Vec<u8>>> = None;
         if repo_root != self.project_dir {
             let p = repo_root.join(".bundle/config");
             repo_bundle_config_bytes = Some(
-                hash_shared_optional_file_capture(h, "repo/.bundle/config", p.as_std_path())
-                    .ok()?,
+                hash_shared_optional_file_capture(
+                    h,
+                    "repo/.bundle/config",
+                    p.as_std_path(),
+                    true,
+                    &mut warm_out,
+                )
+                .ok()?,
             );
         }
         if let Some(app_cfg) = env_var_pub(env, "BUNDLE_APP_CONFIG")
@@ -2812,6 +3094,12 @@ impl RailsAdapter {
         {
             let p = PathBuf::from(app_cfg).join("config");
             hash_optional_file(h, "BUNDLE_APP_CONFIG/config", &p).ok()?;
+            if let Some(warm) = warm_out.as_deref_mut()
+                && warm.warm_ok
+            {
+                let present = !matches!(warm_lstat_live(&p), WarmLstatResult::Absent);
+                record_optional_file_warm_watch(&p, present, true, None, warm);
+            }
         }
         let mut home_bundle_config_bytes: Option<Option<Vec<u8>>> = None;
         if let Some(user_cfg) = env_var_pub(env, "BUNDLE_USER_CONFIG")
@@ -2819,23 +3107,43 @@ impl RailsAdapter {
         {
             let p = Path::new(&user_cfg);
             hash_optional_file(h, "BUNDLE_USER_CONFIG", p).ok()?;
+            if let Some(warm) = warm_out.as_deref_mut()
+                && warm.warm_ok
+            {
+                let present = !matches!(warm_lstat_live(p), WarmLstatResult::Absent);
+                record_optional_file_warm_watch(p, present, false, None, warm);
+            }
         } else if let Some(user_home) = env_var_pub(env, "BUNDLE_USER_HOME")
             && !user_home.is_empty()
         {
             let p = PathBuf::from(user_home).join("config");
             hash_optional_file(h, "BUNDLE_USER_HOME/config", &p).ok()?;
+            if let Some(warm) = warm_out.as_deref_mut()
+                && warm.warm_ok
+            {
+                let present = !matches!(warm_lstat_live(&p), WarmLstatResult::Absent);
+                record_optional_file_warm_watch(&p, present, true, None, warm);
+            }
         } else if let Some(home) = env_var_pub(env, "HOME")
             && !home.is_empty()
         {
             let p = PathBuf::from(&home).join(".bundle").join("config");
-            home_bundle_config_bytes =
-                Some(hash_shared_optional_file_capture(h, "HOME/.bundle/config", &p).ok()?);
+            home_bundle_config_bytes = Some(
+                hash_shared_optional_file_capture(
+                    h,
+                    "HOME/.bundle/config",
+                    &p,
+                    true,
+                    &mut warm_out,
+                )
+                .ok()?,
+            );
         }
         if let Some(home) = env_var_pub(env, "HOME")
             && !home.is_empty()
         {
             let p = PathBuf::from(home).join(".gemrc");
-            hash_shared_optional_file_capture(h, "HOME/.gemrc", &p).ok()?;
+            hash_shared_optional_file_capture(h, "HOME/.gemrc", &p, false, &mut warm_out).ok()?;
         }
 
         Self::hash_light_probe_env(h, env, portable);
@@ -2859,6 +3167,7 @@ impl RailsAdapter {
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn light_probe_cache_key_with_inputs_for(
         &self,
         env: &ChildEnv,
@@ -2870,6 +3179,34 @@ impl RailsAdapter {
         project_entries: Option<&HashSet<OsString>>,
         preloaded_files: Option<PreloadedProjectLightFiles>,
         preloaded_ruby: Option<NativeBinaryIdentity>,
+    ) -> Option<(String, PreparedDirectInputs)> {
+        self.light_probe_cache_key_with_inputs_and_warm_for(
+            env,
+            rails_app,
+            loaded,
+            preloaded_probe,
+            repo_root,
+            gemfile,
+            project_entries,
+            preloaded_files,
+            preloaded_ruby,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn light_probe_cache_key_with_inputs_and_warm_for(
+        &self,
+        env: &ChildEnv,
+        rails_app: bool,
+        loaded: &Utf8Path,
+        preloaded_probe: Option<PreloadedProbeFile>,
+        repo_root: &Utf8Path,
+        gemfile: &Utf8Path,
+        project_entries: Option<&HashSet<OsString>>,
+        preloaded_files: Option<PreloadedProjectLightFiles>,
+        preloaded_ruby: Option<NativeBinaryIdentity>,
+        warm_out: Option<&mut WarmLocalInputs>,
     ) -> Option<(String, PreparedDirectInputs)> {
         let mut h = Sha256::new();
         let inputs = self.hash_light_probe_inputs_for(
@@ -2884,6 +3221,7 @@ impl RailsAdapter {
             project_entries,
             preloaded_files,
             preloaded_ruby,
+            warm_out,
         )?;
         Some((hex::encode(h.finalize()), inputs))
     }
@@ -4847,9 +5185,907 @@ fn format_light_probe(light: &Probe, gemfile: &Utf8Path) -> String {
 }
 
 const RAILS_LIGHT_CACHE_BUCKET: &str = "rails-light-v3";
+const RAILS_LIGHT_WARM_CACHE_BUCKET: &str = "rails-light-warm-v1";
+const RAILS_LIGHT_WARM_SCHEMA: u32 = 1;
 
 fn plan_recheck_enabled(env: &ChildEnv) -> bool {
-    env_var_pub(env, "VCI_PLAN_RECHECK").as_deref() == Some(OsStr::new("1"))
+    let is_on = |v: Option<OsString>| v.is_some_and(|s| !s.is_empty() && s != OsStr::new("0"));
+    is_on(env_var_pub(env, "VCI_PLAN_RECHECK")) || is_on(std::env::var_os("VCI_PLAN_RECHECK"))
+}
+
+mod warm_compact_stat {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::StatFingerprint;
+
+    type Tuple = (u64, u64, u64, i64, u32, i64, u32, u32);
+
+    pub(super) fn serialize<S: Serializer>(st: &StatFingerprint, s: S) -> Result<S::Ok, S::Error> {
+        let t: Tuple = (
+            st.dev,
+            st.ino,
+            st.size,
+            st.mtime_sec,
+            st.mtime_nsec,
+            st.ctime_sec,
+            st.ctime_nsec,
+            st.mode,
+        );
+        t.serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<StatFingerprint, D::Error> {
+        let (dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode) =
+            Tuple::deserialize(d)?;
+        Ok(StatFingerprint {
+            dev,
+            ino,
+            size,
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec,
+            ctime_nsec,
+            mode,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum WarmStatCheck {
+    #[serde(rename = "f")]
+    RegularFile(String, #[serde(with = "warm_compact_stat")] StatFingerprint),
+    #[serde(rename = "d")]
+    Dir(String, #[serde(with = "warm_compact_stat")] StatFingerprint),
+    #[serde(rename = "a")]
+    Absent(String),
+    #[serde(rename = "e")]
+    ExistsNonSymlink(String),
+}
+
+impl WarmStatCheck {
+    fn path(&self) -> &str {
+        match self {
+            Self::RegularFile(p, _)
+            | Self::Dir(p, _)
+            | Self::Absent(p)
+            | Self::ExistsNonSymlink(p) => p,
+        }
+    }
+
+    fn verify_with_result(&self, written_at_sec: i64, now: i64, res: &WarmLstatResult) -> bool {
+        match self {
+            Self::RegularFile(_, exp) => {
+                exp.ino != 0
+                    && !is_stat_racy(exp, written_at_sec)
+                    && !is_stat_racy(exp, now)
+                    && matches!(res, WarmLstatResult::RegularFile(st) if st == exp)
+            }
+            Self::Dir(_, exp) => {
+                exp.ino != 0
+                    && !is_stat_racy(exp, written_at_sec)
+                    && !is_stat_racy(exp, now)
+                    && matches!(res, WarmLstatResult::Dir(st) if st == exp)
+            }
+            Self::Absent(_) => matches!(res, WarmLstatResult::Absent),
+            Self::ExistsNonSymlink(_) => {
+                matches!(
+                    res,
+                    WarmLstatResult::Dir(_) | WarmLstatResult::RegularFile(_)
+                )
+            }
+        }
+    }
+
+    fn verify(&self, written_at_sec: i64, now: i64, shared: bool) -> bool {
+        let res = if shared {
+            warm_lstat_shared(Path::new(self.path()))
+        } else {
+            warm_lstat_live(Path::new(self.path()))
+        };
+        self.verify_with_result(written_at_sec, now, &res)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WarmExternalStat {
+    p: String,
+    #[serde(with = "warm_compact_stat")]
+    s: StatFingerprint,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RailsLightWarmEnvelope {
+    schema: u32,
+    written_at_sec: i64,
+    project_dir: String,
+    origin_gemfile: String,
+    rails_app: bool,
+    probe_line: String,
+    #[serde(with = "warm_compact_stat")]
+    project_dir_stat: StatFingerprint,
+    project_entries: Vec<String>,
+    ruby_check: RubyExecWarmWitness,
+    probe_script_path: String,
+    #[serde(with = "warm_compact_stat")]
+    probe_script_stat: StatFingerprint,
+    local_checks: Vec<WarmStatCheck>,
+    shared_checks: Vec<WarmStatCheck>,
+    tracked_external_stats: Vec<WarmExternalStat>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    absent_zoneinfo: Vec<String>,
+}
+
+struct WarmEnvelopeBuildCtx {
+    dirs: Vec<Utf8PathBuf>,
+    key: String,
+    project_dir: Utf8PathBuf,
+    repo_root: Utf8PathBuf,
+    rails_app: bool,
+    project_dir_stat: StatFingerprint,
+    project_entries: Arc<HashSet<OsString>>,
+    ruby_witness: RubyExecWarmWitness,
+    probe_script_path: Utf8PathBuf,
+    probe_script_stat: StatFingerprint,
+    has_explicit_collector: bool,
+    warm_local: WarmLocalInputs,
+}
+
+#[cfg(test)]
+fn rails_light_warm_hit_counts() -> &'static std::sync::Mutex<HashMap<Utf8PathBuf, usize>> {
+    static COUNTS: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn rails_light_warm_cache_key(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    ruby: &OsStr,
+    runner: Option<RailsRunner>,
+    collector: Option<&Utf8Path>,
+    env: &ChildEnv,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-rails-light-warm-v1\0");
+    h.update(RAILS_LIGHT_WARM_SCHEMA.to_le_bytes());
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    h.update(project_dir.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(raw_project_dir.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(ruby.as_encoded_bytes());
+    h.update(b"\0");
+    match runner {
+        None => h.update(b"auto\0"),
+        Some(RailsRunner::Minitest) => h.update(b"minitest\0"),
+        Some(RailsRunner::Rspec) => h.update(b"rspec\0"),
+    }
+    if let Some(c) = collector {
+        h.update(b"C");
+        h.update(c.as_str().as_bytes());
+    }
+    h.update(b"\0");
+    if let Some(v) = std::env::var_os(RUBY_COLLECTOR_ENV) {
+        h.update(b"E");
+        h.update(v.as_encoded_bytes());
+    }
+    h.update(b"\0");
+    if let Some(exe) = current_exe_utf8_cached() {
+        h.update(exe.as_str().as_bytes());
+    }
+    h.update(b"\0");
+    if let Some(path) = env_var_pub(env, "PATH") {
+        h.update(path.as_encoded_bytes());
+    }
+    h.update(b"\0");
+    RailsAdapter::hash_light_probe_env(&mut h, env, false);
+    hex::encode(h.finalize())
+}
+
+fn record_optional_file_warm_watch(
+    path: &Path,
+    present: bool,
+    is_two_level: bool,
+    shared_dir_stats: Option<&HashMap<PathBuf, Option<(StatFingerprint, bool)>>>,
+    warm: &mut WarmLocalInputs,
+) {
+    let Some(path_str) = path.to_str() else {
+        warm.warm_ok = false;
+        return;
+    };
+    if !present {
+        if is_two_level {
+            let Some(parent) = path.parent() else {
+                warm.warm_ok = false;
+                return;
+            };
+            let Some(parent_str) = parent.to_str() else {
+                warm.warm_ok = false;
+                return;
+            };
+            if let Some(memo) = shared_dir_stats
+                && let Some(entry) = memo.get(parent)
+            {
+                match entry {
+                    None => {
+                        warm.shared_checks
+                            .push(WarmStatCheck::Absent(parent_str.to_owned()));
+                    }
+                    Some((pst, true)) if pst.ino != 0 => {
+                        warm.shared_checks
+                            .push(WarmStatCheck::Dir(parent_str.to_owned(), pst.clone()));
+                    }
+                    _ => {
+                        warm.warm_ok = false;
+                    }
+                }
+                return;
+            }
+            match warm_lstat_live(parent) {
+                WarmLstatResult::Absent => {
+                    warm.shared_checks
+                        .push(WarmStatCheck::Absent(parent_str.to_owned()));
+                }
+                WarmLstatResult::Dir(pst) if pst.ino != 0 => {
+                    warm.shared_checks
+                        .push(WarmStatCheck::Dir(parent_str.to_owned(), pst));
+                }
+                _ => {
+                    warm.warm_ok = false;
+                }
+            }
+        } else {
+            warm.shared_checks
+                .push(WarmStatCheck::Absent(path_str.to_owned()));
+        }
+        return;
+    }
+
+    if is_two_level {
+        let Some(parent) = path.parent() else {
+            warm.warm_ok = false;
+            return;
+        };
+        let Some(parent_str) = parent.to_str() else {
+            warm.warm_ok = false;
+            return;
+        };
+        match warm_lstat_live(parent) {
+            WarmLstatResult::Dir(pst) if pst.ino != 0 => {
+                warm.shared_checks
+                    .push(WarmStatCheck::Dir(parent_str.to_owned(), pst));
+            }
+            _ => {
+                warm.warm_ok = false;
+                return;
+            }
+        }
+    }
+    match warm_lstat_live(path) {
+        WarmLstatResult::RegularFile(fst) if fst.ino != 0 => {
+            warm.shared_checks
+                .push(WarmStatCheck::RegularFile(path_str.to_owned(), fst));
+        }
+        _ => {
+            warm.warm_ok = false;
+        }
+    }
+}
+
+fn push_unique_warm_check(
+    out: &mut Vec<WarmStatCheck>,
+    seen: &mut HashMap<String, WarmStatCheck>,
+    chk: WarmStatCheck,
+) -> bool {
+    let key = chk.path().to_owned();
+    if let Some(prev) = seen.get(&key) {
+        return prev == &chk;
+    }
+    seen.insert(key, chk.clone());
+    out.push(chk);
+    true
+}
+
+fn push_unique_external_stat(
+    out: &mut Vec<WarmExternalStat>,
+    seen: &mut HashMap<String, StatFingerprint>,
+    path: String,
+    stat: StatFingerprint,
+) -> bool {
+    if let Some(prev) = seen.get(&path) {
+        return prev == &stat;
+    }
+    seen.insert(path.clone(), stat.clone());
+    out.push(WarmExternalStat { p: path, s: stat });
+    true
+}
+
+fn verify_rails_light_warm_envelope(
+    entry: &RailsLightWarmEnvelope,
+    project_dir: &Utf8Path,
+    now: i64,
+) -> Option<(Probe, StatFingerprint, Arc<HashSet<OsString>>)> {
+    if entry.schema != RAILS_LIGHT_WARM_SCHEMA
+        || entry.project_dir != project_dir.as_str()
+        || entry.origin_gemfile.is_empty()
+        || entry.probe_line.is_empty()
+    {
+        return None;
+    }
+    if entry.project_dir_stat.ino == 0
+        || is_stat_racy(&entry.project_dir_stat, entry.written_at_sec)
+        || is_stat_racy(&entry.project_dir_stat, now)
+        || entry.probe_script_stat.ino == 0
+        || is_stat_racy(&entry.probe_script_stat, entry.written_at_sec)
+        || is_stat_racy(&entry.probe_script_stat, now)
+    {
+        return None;
+    }
+    for ext in &entry.tracked_external_stats {
+        if ext.s.ino == 0 || is_stat_racy(&ext.s, entry.written_at_sec) || is_stat_racy(&ext.s, now)
+        {
+            return None;
+        }
+    }
+
+    // 1. Validate project-local files/dirs first with zero global locks.
+    for chk in &entry.local_checks {
+        if !chk.verify(entry.written_at_sec, now, false) {
+            return None;
+        }
+    }
+    if !matches!(
+        warm_lstat_shared(project_dir.as_std_path()),
+        WarmLstatResult::Dir(ref st) if st == &entry.project_dir_stat
+    ) {
+        return None;
+    }
+
+    // 2. Coalesce all shared lstat checks (`ruby_check`, `probe_script`,
+    //    `shared_checks`, `absent_zoneinfo`) into one batch singleflight so
+    //    concurrent `rails` + `rspec` threads never ping-pong per-path futexes.
+    let mut shared_paths = Vec::with_capacity(
+        entry.ruby_check.earlier_dirs.len()
+            + 3
+            + entry.shared_checks.len()
+            + entry.absent_zoneinfo.len(),
+    );
+    let ruby_in_batch =
+        ruby_exec_warm_witness_batch_lstat_paths(&entry.ruby_check, &mut shared_paths);
+    let ruby_batch_len = shared_paths.len();
+    let probe_idx = shared_paths.len();
+    shared_paths.push(PathBuf::from(&entry.probe_script_path));
+    let shared_start = shared_paths.len();
+    for chk in &entry.shared_checks {
+        shared_paths.push(PathBuf::from(chk.path()));
+    }
+    let absent_start = shared_paths.len();
+    for abs in &entry.absent_zoneinfo {
+        shared_paths.push(PathBuf::from(abs));
+    }
+
+    let shared_results = warm_lstat_batch_shared(&shared_paths);
+    if shared_results.len() != shared_paths.len() {
+        return None;
+    }
+    if ruby_in_batch {
+        if !verify_ruby_exec_warm_witness_with_lstats(
+            &entry.ruby_check,
+            entry.written_at_sec,
+            now,
+            &shared_results[..ruby_batch_len],
+        ) {
+            return None;
+        }
+    } else if !verify_ruby_exec_warm_witness(&entry.ruby_check, entry.written_at_sec, now) {
+        return None;
+    }
+    if !matches!(
+        &shared_results[probe_idx],
+        WarmLstatResult::RegularFile(st) if st == &entry.probe_script_stat
+    ) {
+        return None;
+    }
+    for (chk, res) in entry
+        .shared_checks
+        .iter()
+        .zip(&shared_results[shared_start..absent_start])
+    {
+        if !chk.verify_with_result(entry.written_at_sec, now, res) {
+            return None;
+        }
+    }
+    for res in &shared_results[absent_start..] {
+        if !matches!(res, WarmLstatResult::Absent) {
+            return None;
+        }
+    }
+
+    // 3. Coalesce all shared external (`!is_in_repo`) stat checks into one
+    //    batch singleflight.
+    if !entry.tracked_external_stats.is_empty() {
+        let ext_paths: Vec<PathBuf> = entry
+            .tracked_external_stats
+            .iter()
+            .map(|e| PathBuf::from(&e.p))
+            .collect();
+        let ext_results = warm_stat_batch_shared(&ext_paths);
+        if ext_results.len() != entry.tracked_external_stats.len() {
+            return None;
+        }
+        for (ext, res) in entry.tracked_external_stats.iter().zip(ext_results.iter()) {
+            if res.as_ref() != Some(&ext.s) {
+                return None;
+            }
+        }
+    }
+
+    let probe = parse_probe(
+        &entry.probe_line,
+        Utf8Path::new(&entry.origin_gemfile),
+        entry.rails_app,
+    )
+    .ok()?;
+    let entries_set: HashSet<OsString> = entry
+        .project_entries
+        .iter()
+        .map(|s| OsString::from(s.as_str()))
+        .collect();
+    Some((probe, entry.project_dir_stat.clone(), Arc::new(entries_set)))
+}
+
+fn build_rails_light_warm_envelope(
+    ctx: &WarmEnvelopeBuildCtx,
+    entry: &RailsLightCacheEntry,
+    non_symlink_hint: Option<&HashSet<String>>,
+) -> Option<RailsLightWarmEnvelope> {
+    build_rails_light_warm_envelope_at(ctx, entry, non_symlink_hint, current_unix_secs())
+}
+
+fn build_rails_light_warm_envelope_at(
+    ctx: &WarmEnvelopeBuildCtx,
+    entry: &RailsLightCacheEntry,
+    non_symlink_hint: Option<&HashSet<String>>,
+    now: i64,
+) -> Option<RailsLightWarmEnvelope> {
+    let written_at_sec = entry.written_at_sec.max(now);
+    let check_stat = |st: &StatFingerprint| -> bool {
+        st.ino != 0 && !is_stat_racy(st, written_at_sec) && !is_stat_racy(st, now)
+    };
+    if !check_stat(&ctx.project_dir_stat)
+        || !check_stat(&ctx.probe_script_stat)
+        || !check_stat(&ctx.ruby_witness.stat)
+    {
+        return None;
+    }
+    let mut project_entries_utf8 = Vec::with_capacity(ctx.project_entries.len());
+    for name in ctx.project_entries.iter() {
+        project_entries_utf8.push(name.to_str()?.to_owned());
+    }
+    project_entries_utf8.sort();
+
+    let mut local_checks: Vec<WarmStatCheck> = Vec::new();
+    let mut local_seen: HashMap<String, WarmStatCheck> = HashMap::new();
+    let mut shared_checks: Vec<WarmStatCheck> = Vec::new();
+    let mut shared_seen: HashMap<String, WarmStatCheck> = HashMap::new();
+    let mut tracked_external_stats: Vec<WarmExternalStat> = Vec::new();
+    let mut ext_seen: HashMap<String, StatFingerprint> = HashMap::new();
+    let mut absent_zoneinfo: Vec<String> = Vec::new();
+    let mut absent_zone_seen: HashSet<String> = HashSet::new();
+
+    // 1. Captured project-local files (`Gemfile`, `Gemfile.lock`,
+    //    `config/database.yml`, `.ruby-version`, `.bundle/config`, etc.).
+    let mut has_project_bundle_config = false;
+    let project_bundle_cfg = ctx.project_dir.join(".bundle/config");
+    for (path, st) in &ctx.warm_local.local_files {
+        if !check_stat(st) {
+            return None;
+        }
+        if path == &project_bundle_cfg {
+            has_project_bundle_config = true;
+            // Verify `.bundle` itself is a non-symlink dir at write time
+            // (`project_dir_stat` already catches unlinking/replacing `.bundle`
+            // with a symlink later, so no duplicate `d: .bundle` statx needed).
+            if !matches!(
+                warm_lstat_live(ctx.project_dir.join(".bundle").as_std_path()),
+                WarmLstatResult::Dir(_)
+            ) {
+                return None;
+            }
+        }
+        if !push_unique_warm_check(
+            &mut local_checks,
+            &mut local_seen,
+            WarmStatCheck::RegularFile(path.to_string(), st.clone()),
+        ) {
+            return None;
+        }
+    }
+
+    // 2. Watch `project_dir/config` (covers `config/environment.rb` and absent
+    //    `config/database.yml`) and `project_dir/.bundle` (only when `.bundle`
+    //    exists without `.bundle/config`) whenever present in `project_entries`.
+    if ctx.project_entries.contains(OsStr::new("config")) {
+        let cfg_dir = ctx.project_dir.join("config");
+        let WarmLstatResult::Dir(cfg_st) = warm_lstat_live(cfg_dir.as_std_path()) else {
+            return None;
+        };
+        if !check_stat(&cfg_st) {
+            return None;
+        }
+        if !push_unique_warm_check(
+            &mut local_checks,
+            &mut local_seen,
+            WarmStatCheck::Dir(cfg_dir.to_string(), cfg_st),
+        ) {
+            return None;
+        }
+        let env_rb = cfg_dir.join("environment.rb");
+        if !matches!(
+            warm_lstat_live(env_rb.as_std_path()),
+            WarmLstatResult::RegularFile(_) | WarmLstatResult::Absent
+        ) {
+            return None;
+        }
+    }
+    if ctx.project_entries.contains(OsStr::new(".bundle")) && !has_project_bundle_config {
+        let bdir = ctx.project_dir.join(".bundle");
+        let WarmLstatResult::Dir(bst) = warm_lstat_live(bdir.as_std_path()) else {
+            return None;
+        };
+        if !check_stat(&bst) {
+            return None;
+        }
+        if !push_unique_warm_check(
+            &mut local_checks,
+            &mut local_seen,
+            WarmStatCheck::Dir(bdir.to_string(), bst),
+        ) {
+            return None;
+        }
+    }
+
+    // 3. Watch `repo_root` discovery: intermediate dirs between `project_dir`
+    //    and `repo_root` must not gain a `.git`, and `repo_root/.git` must
+    //    remain a non-symlink dir/file if `repo_root != project_dir`.
+    if ctx.repo_root != ctx.project_dir {
+        if !ctx.project_dir.starts_with(&ctx.repo_root) {
+            return None;
+        }
+        let mut cur = ctx.project_dir.parent();
+        while let Some(d) = cur {
+            if d == ctx.repo_root.as_path() {
+                break;
+            }
+            let git_cand = d.join(".git");
+            if !matches!(
+                warm_lstat_live(git_cand.as_std_path()),
+                WarmLstatResult::Absent
+            ) {
+                return None;
+            }
+            if !push_unique_warm_check(
+                &mut shared_checks,
+                &mut shared_seen,
+                WarmStatCheck::Absent(git_cand.to_string()),
+            ) {
+                return None;
+            }
+            cur = d.parent();
+        }
+        let repo_git = ctx.repo_root.join(".git");
+        match warm_lstat_live(repo_git.as_std_path()) {
+            WarmLstatResult::Dir(_) | WarmLstatResult::RegularFile(_) => {
+                if !push_unique_warm_check(
+                    &mut shared_checks,
+                    &mut shared_seen,
+                    WarmStatCheck::ExistsNonSymlink(repo_git.to_string()),
+                ) {
+                    return None;
+                }
+            }
+            WarmLstatResult::Absent => {
+                if !push_unique_warm_check(
+                    &mut shared_checks,
+                    &mut shared_seen,
+                    WarmStatCheck::Absent(repo_git.to_string()),
+                ) {
+                    return None;
+                }
+            }
+            WarmLstatResult::Other => return None,
+        }
+    }
+
+    // 4. Shared optional config watches (`repo/.bundle/config`,
+    //    `HOME/.bundle/config`, `HOME/.gemrc`, `BUNDLE_*`).
+    for chk in &ctx.warm_local.shared_checks {
+        match chk {
+            WarmStatCheck::RegularFile(_, st) | WarmStatCheck::Dir(_, st) if !check_stat(st) => {
+                return None;
+            }
+            _ => {}
+        }
+        if !push_unique_warm_check(&mut shared_checks, &mut shared_seen, chk.clone()) {
+            return None;
+        }
+    }
+
+    // 5. Watch higher-priority default collector candidates (if using bundled
+    //    collector resolution rather than explicit `with_collector` /
+    //    `VCI_RUBY_COLLECTOR`).
+    if !ctx.has_explicit_collector {
+        let exe_utf8 = current_exe_utf8_cached();
+        let temp_dir = Utf8PathBuf::from_path_buf(std::env::temp_dir()).ok();
+        let global_candidates = bundled_collector_candidates(
+            exe_utf8,
+            temp_dir.as_deref(),
+            Some(Utf8Path::new(env!("CARGO_MANIFEST_DIR"))),
+        );
+        let probe_parent = ctx.probe_script_path.parent()?;
+        let mut matched_global = false;
+        for c in global_candidates {
+            if c == probe_parent {
+                matched_global = true;
+                break;
+            }
+            let cand_file = c.join(COLLECTOR_FILE);
+            match warm_lstat_live(cand_file.as_std_path()) {
+                WarmLstatResult::Absent => {
+                    if !push_unique_warm_check(
+                        &mut shared_checks,
+                        &mut shared_seen,
+                        WarmStatCheck::Absent(cand_file.to_string()),
+                    ) {
+                        return None;
+                    }
+                }
+                WarmLstatResult::RegularFile(_) => {
+                    if canonicalize_utf8_cached(&c)
+                        .ok()
+                        .is_some_and(|canon| canon == probe_parent)
+                    {
+                        matched_global = true;
+                        break;
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        if !matched_global {
+            return None;
+        }
+    }
+
+    // 6. Validate and record `gem_paths` and `spec_files` via parent-dir
+    //    `lstat` (replacing `getdents64` scans on `gems/` & `specifications/`)
+    //    plus direct `lstat`/`stat` checks for entries with recorded stats.
+    //    At write time, verify intermediate in-repo ancestors are non-symlink
+    //    dirs; at read time, `lstat(parent_dir)` + exact `(dev, ino, mtime,
+    //    ctime)` + `project_dir_stat` catch any addition, deletion, rename,
+    //    symlink replacement, or repointed ancestor without 11 redundant
+    //    intermediate `statx` calls per app.
+    let same_clone = entry.origin_project_dir == ctx.project_dir.as_str();
+    if !same_clone && !entry.from_direct_probe {
+        return None;
+    }
+    let mut verified_in_repo_ancestors: HashMap<PathBuf, StatFingerprint> = HashMap::new();
+    let verify_in_repo_ancestors_non_symlink =
+        |dir: &Path, verified: &mut HashMap<PathBuf, StatFingerprint>| -> Option<StatFingerprint> {
+            if !dir.starts_with(ctx.project_dir.as_std_path()) {
+                return None;
+            }
+            if dir == ctx.project_dir.as_std_path() {
+                return Some(ctx.project_dir_stat.clone());
+            }
+            if let Some(st) = verified.get(dir) {
+                return Some(st.clone());
+            }
+            let mut cur = dir;
+            let mut top_stat: Option<StatFingerprint> = None;
+            while cur != ctx.project_dir.as_std_path() {
+                if verified.contains_key(cur) {
+                    break;
+                }
+                let WarmLstatResult::Dir(st) = warm_lstat_live(cur) else {
+                    return None;
+                };
+                if top_stat.is_none() {
+                    top_stat = Some(st.clone());
+                }
+                verified.insert(cur.to_path_buf(), st);
+                cur = cur.parent()?;
+            }
+            top_stat.or_else(|| verified.get(dir).cloned())
+        };
+    let mut watched_in_repo_parents: HashSet<PathBuf> = HashSet::new();
+    let mut watched_ext_parents: HashSet<PathBuf> = HashSet::new();
+    for (is_dir, list) in [(true, &entry.gem_paths), (false, &entry.spec_files)] {
+        for (rp, expected) in list {
+            let p = rp.resolve(&ctx.project_dir, &ctx.repo_root);
+            let p_str = p.to_str()?;
+            if let Some(exp) = expected.as_ref()
+                && (same_clone || !rp.is_in_repo())
+            {
+                if !check_stat(exp) {
+                    return None;
+                }
+                if !rp.is_in_repo() {
+                    if !push_unique_external_stat(
+                        &mut tracked_external_stats,
+                        &mut ext_seen,
+                        p_str.to_owned(),
+                        exp.clone(),
+                    ) {
+                        return None;
+                    }
+                } else {
+                    if let Some(parent) = p.parent()
+                        && verify_in_repo_ancestors_non_symlink(
+                            parent,
+                            &mut verified_in_repo_ancestors,
+                        )
+                        .is_none()
+                    {
+                        return None;
+                    }
+                    let chk = match (is_dir, warm_lstat_live(&p)) {
+                        (true, WarmLstatResult::Dir(st)) if st == *exp => {
+                            WarmStatCheck::Dir(p_str.to_owned(), st)
+                        }
+                        (false, WarmLstatResult::RegularFile(st)) if st == *exp => {
+                            WarmStatCheck::RegularFile(p_str.to_owned(), st)
+                        }
+                        _ => return None,
+                    };
+                    if !push_unique_warm_check(&mut local_checks, &mut local_seen, chk) {
+                        return None;
+                    }
+                }
+            } else {
+                let proven_non_symlink = non_symlink_hint.is_some_and(|h| h.contains(p_str));
+                if !proven_non_symlink {
+                    match (is_dir, warm_lstat_live(&p)) {
+                        (true, WarmLstatResult::Dir(_))
+                        | (false, WarmLstatResult::RegularFile(_)) => {}
+                        _ => return None,
+                    }
+                }
+                let parent = p.parent()?;
+                if parent.starts_with(ctx.project_dir.as_std_path()) {
+                    if watched_in_repo_parents.insert(parent.to_path_buf()) {
+                        let pst = verify_in_repo_ancestors_non_symlink(
+                            parent,
+                            &mut verified_in_repo_ancestors,
+                        )?;
+                        let parent_str = parent.to_str()?;
+                        if !check_stat(&pst) {
+                            return None;
+                        }
+                        if !push_unique_warm_check(
+                            &mut local_checks,
+                            &mut local_seen,
+                            WarmStatCheck::Dir(parent_str.to_owned(), pst),
+                        ) {
+                            return None;
+                        }
+                    }
+                } else if watched_ext_parents.insert(parent.to_path_buf()) {
+                    let parent_str = parent.to_str()?;
+                    let WarmLstatResult::Dir(pst) = warm_lstat_live(parent) else {
+                        return None;
+                    };
+                    if !check_stat(&pst) {
+                        return None;
+                    }
+                    if !push_unique_warm_check(
+                        &mut shared_checks,
+                        &mut shared_seen,
+                        WarmStatCheck::Dir(parent_str.to_owned(), pst),
+                    ) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. `ext_files` and `extra_verified_files` (native `.so` extensions,
+    //    `libruby`, `libsqlite3`, `bundler`, etc.).
+    for tf in entry
+        .ext_files
+        .iter()
+        .chain(entry.extra_verified_files.iter())
+    {
+        let p = tf.path.resolve(&ctx.project_dir, &ctx.repo_root);
+        let p_str = p.to_str()?;
+        if !tf.path.is_in_repo() {
+            if !check_stat(&tf.stat) {
+                return None;
+            }
+            if !push_unique_external_stat(
+                &mut tracked_external_stats,
+                &mut ext_seen,
+                p_str.to_owned(),
+                tf.stat.clone(),
+            ) {
+                return None;
+            }
+        } else {
+            if let Some(parent) = p.parent()
+                && verify_in_repo_ancestors_non_symlink(parent, &mut verified_in_repo_ancestors)
+                    .is_none()
+            {
+                return None;
+            }
+            let WarmLstatResult::RegularFile(st) = warm_lstat_live(&p) else {
+                return None;
+            };
+            if !check_stat(&st) || (same_clone && st != tf.stat) {
+                return None;
+            }
+            if !push_unique_warm_check(
+                &mut local_checks,
+                &mut local_seen,
+                WarmStatCheck::RegularFile(p_str.to_owned(), st),
+            ) {
+                return None;
+            }
+        }
+    }
+
+    // 8. `zoneinfo_files`.
+    for zf in &entry.zoneinfo_files {
+        match zf.state.as_ref() {
+            None => {
+                if !matches!(
+                    warm_lstat_live(Path::new(&zf.path)),
+                    WarmLstatResult::Absent
+                ) {
+                    return None;
+                }
+                if absent_zone_seen.insert(zf.path.clone()) {
+                    absent_zoneinfo.push(zf.path.clone());
+                }
+            }
+            Some((st, _)) => {
+                if !check_stat(st) {
+                    return None;
+                }
+                if !push_unique_external_stat(
+                    &mut tracked_external_stats,
+                    &mut ext_seen,
+                    zf.path.clone(),
+                    st.clone(),
+                ) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    Some(RailsLightWarmEnvelope {
+        schema: RAILS_LIGHT_WARM_SCHEMA,
+        written_at_sec,
+        project_dir: ctx.project_dir.to_string(),
+        origin_gemfile: entry.origin_gemfile.clone(),
+        rails_app: ctx.rails_app,
+        probe_line: entry.probe_line.clone(),
+        project_dir_stat: ctx.project_dir_stat.clone(),
+        project_entries: project_entries_utf8,
+        ruby_check: ctx.ruby_witness.clone(),
+        probe_script_path: ctx.probe_script_path.to_string(),
+        probe_script_stat: ctx.probe_script_stat.clone(),
+        local_checks,
+        shared_checks,
+        tracked_external_stats,
+        absent_zoneinfo,
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -5134,6 +6370,7 @@ fn verify_rails_light_cache_entry(
     .ok()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_rails_light_cache(
     dirs: &[Utf8PathBuf],
     key: &str,
@@ -5142,20 +6379,34 @@ fn read_rails_light_cache(
     gemfile: &Utf8Path,
     rails_app: bool,
 ) -> Option<Probe> {
+    read_rails_light_cache_with_entry(dirs, key, project_dir, repo_root, gemfile, rails_app)
+        .map(|(p, _)| p)
+}
+
+fn read_rails_light_cache_with_entry(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    gemfile: &Utf8Path,
+    rails_app: bool,
+) -> Option<(Probe, RailsLightCacheEntry)> {
     let (entry, _, _): (RailsLightCacheEntry, _, _) =
         read_checked_cache_with_path_and_stat(dirs, key)?;
     let digest_dirs = inode_sha256_cache_dirs(dirs);
-    verify_rails_light_cache_entry(
+    let probe = verify_rails_light_cache_entry(
         &entry,
         &digest_dirs,
         project_dir,
         repo_root,
         gemfile,
         rails_app,
-    )
+    )?;
+    Some((probe, entry))
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_rails_light_cache(
     dirs: &[Utf8PathBuf],
     key: &str,
@@ -6477,6 +7728,10 @@ struct MinitestWalkXdgEntry {
     project_dir: String,
     dir_stats: Vec<(String, StatFingerprint)>,
     files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_dir_stat: Option<StatFingerprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    project_entries: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -6488,6 +7743,38 @@ struct RspecWalkXdgEntry {
     helper_stat: Option<StatFingerprint>,
     dir_stats: Vec<(String, StatFingerprint)>,
     files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_dir_stat: Option<StatFingerprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    project_entries: Vec<String>,
+}
+
+type ProjectDirWalkSnapshot = (StatFingerprint, Vec<String>);
+type SeededProjectDirEntries = (StatFingerprint, Arc<HashSet<OsString>>);
+
+fn validate_walk_project_dir_seed(
+    project_dir: &Utf8Path,
+    project_dir_stat: Option<StatFingerprint>,
+    project_entries: Vec<String>,
+    written_at_sec: i64,
+    now: i64,
+) -> Option<SeededProjectDirEntries> {
+    let st = project_dir_stat?;
+    if project_entries.is_empty()
+        || st.ino == 0
+        || is_stat_racy(&st, written_at_sec)
+        || is_stat_racy(&st, now)
+    {
+        return None;
+    }
+    if !matches!(
+        warm_lstat_shared(project_dir.as_std_path()),
+        WarmLstatResult::Dir(ref got) if got == &st
+    ) {
+        return None;
+    }
+    let set: HashSet<OsString> = project_entries.into_iter().map(OsString::from).collect();
+    Some((st, Arc::new(set)))
 }
 
 fn minitest_walk_cache_key(project_dir: &Utf8Path) -> String {
@@ -6522,12 +7809,12 @@ fn rspec_walk_xdg_hit_counts() -> &'static std::sync::Mutex<HashMap<Utf8PathBuf,
     COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn read_minitest_walk_xdg_cache(
+fn read_minitest_walk_xdg_cache_with_seed(
     dirs: &[Utf8PathBuf],
     key: &str,
     project_dir: &Utf8Path,
     now: i64,
-) -> Option<CachedMinitestWalk> {
+) -> Option<(CachedMinitestWalk, Option<SeededProjectDirEntries>)> {
     let (entry, _, _): (MinitestWalkXdgEntry, _, _) =
         read_checked_cache_with_path_and_stat(dirs, key)?;
     if entry.schema != RAILS_WALK_CACHE_SCHEMA_VERSION
@@ -6558,16 +7845,32 @@ fn read_minitest_walk_xdg_cache(
             project: String::new(),
         });
     }
-    Some(CachedMinitestWalk { dir_stats, files })
+    let seed = validate_walk_project_dir_seed(
+        project_dir,
+        entry.project_dir_stat,
+        entry.project_entries,
+        entry.written_at_sec,
+        now,
+    );
+    Some((CachedMinitestWalk { dir_stats, files }, seed))
 }
 
-fn read_rspec_walk_xdg_cache(
+fn read_minitest_walk_xdg_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    project_dir: &Utf8Path,
+    now: i64,
+) -> Option<CachedMinitestWalk> {
+    read_minitest_walk_xdg_cache_with_seed(dirs, key, project_dir, now).map(|(w, _)| w)
+}
+
+fn read_rspec_walk_xdg_cache_with_seed(
     dirs: &[Utf8PathBuf],
     key: &str,
     project_dir: &Utf8Path,
     project_entries: Option<&HashSet<OsString>>,
     now: i64,
-) -> Option<CachedRspecWalk> {
+) -> Option<(CachedRspecWalk, Option<SeededProjectDirEntries>)> {
     let (entry, _, _): (RspecWalkXdgEntry, _, _) =
         read_checked_cache_with_path_and_stat(dirs, key)?;
     if entry.schema != RAILS_WALK_CACHE_SCHEMA_VERSION
@@ -6605,13 +7908,32 @@ fn read_rspec_walk_xdg_cache(
             project: String::new(),
         });
     }
+    let seed = validate_walk_project_dir_seed(
+        project_dir,
+        entry.project_dir_stat,
+        entry.project_entries,
+        entry.written_at_sec,
+        now,
+    );
+    let effective_entries = project_entries.or_else(|| seed.as_ref().map(|(_, s)| s.as_ref()));
     let cached = CachedRspecWalk {
         rspec_opt_stat: entry.rspec_opt_stat,
         helper_stat: entry.helper_stat,
         dir_stats,
         files,
     };
-    verify_cached_rspec_walk(project_dir, &cached, project_entries, now).then_some(cached)
+    verify_cached_rspec_walk(project_dir, &cached, effective_entries, now).then_some((cached, seed))
+}
+
+fn read_rspec_walk_xdg_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    project_dir: &Utf8Path,
+    project_entries: Option<&HashSet<OsString>>,
+    now: i64,
+) -> Option<CachedRspecWalk> {
+    read_rspec_walk_xdg_cache_with_seed(dirs, key, project_dir, project_entries, now)
+        .map(|(w, _)| w)
 }
 
 fn verify_walk_dir_stats(dir_stats: &[(Utf8PathBuf, StatFingerprint)], now: i64) -> bool {
@@ -6640,12 +7962,31 @@ fn list_minitest(project_dir: &Utf8Path) -> Result<Vec<ListedFile>, AdapterError
     list_minitest_with_cache(project_dir, &None, None, None, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn list_minitest_with_cache(
     project_dir: &Utf8Path,
     env: &ChildEnv,
     project_entries: Option<&HashSet<OsString>>,
     cache_roots: Option<&RailsExternalCacheRoots>,
     bg_writer: Option<WalkCacheWriter<'_>>,
+) -> Result<Vec<ListedFile>, AdapterError> {
+    list_minitest_with_snapshot(
+        project_dir,
+        env,
+        project_entries,
+        cache_roots,
+        bg_writer,
+        None,
+    )
+}
+
+fn list_minitest_with_snapshot(
+    project_dir: &Utf8Path,
+    env: &ChildEnv,
+    project_entries: Option<&HashSet<OsString>>,
+    cache_roots: Option<&RailsExternalCacheRoots>,
+    bg_writer: Option<WalkCacheWriter<'_>>,
+    project_dir_snapshot: Option<ProjectDirWalkSnapshot>,
 ) -> Result<Vec<ListedFile>, AdapterError> {
     if project_entries.is_some_and(|e| !e.contains(OsStr::new("test"))) {
         return Ok(Vec::new());
@@ -6877,6 +8218,12 @@ fn list_minitest_with_cache(
                 rails_xdg_cache_dirs(project_dir, project_dir, env, RAILS_WALK_CACHE_BUCKET)
             };
             if !write_dirs.is_empty() {
+                let (project_dir_stat, project_entries) = match project_dir_snapshot {
+                    Some((st, entries)) if st.ino != 0 && !is_stat_racy(&st, now) => {
+                        (Some(st), entries)
+                    }
+                    _ => (None, Vec::new()),
+                };
                 let entry = MinitestWalkXdgEntry {
                     schema: RAILS_WALK_CACHE_SCHEMA_VERSION,
                     written_at_sec: now,
@@ -6886,6 +8233,8 @@ fn list_minitest_with_cache(
                         .map(|(p, st)| (p.to_string(), st.clone()))
                         .collect(),
                     files: out.iter().map(|f| f.abs.to_string()).collect(),
+                    project_dir_stat,
+                    project_entries,
                 };
                 if let Some(spawn) = bg_writer {
                     spawn(Box::new(move || {
@@ -6999,12 +8348,31 @@ fn default_rspec_files_with_entries(
     default_rspec_files_with_cache(project_dir, env, project_entries, None, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn default_rspec_files_with_cache(
     project_dir: &Utf8Path,
     env: &ChildEnv,
     project_entries: Option<&HashSet<OsString>>,
     cache_roots: Option<&RailsExternalCacheRoots>,
     bg_writer: Option<WalkCacheWriter<'_>>,
+) -> Option<Vec<ListedFile>> {
+    default_rspec_files_with_snapshot(
+        project_dir,
+        env,
+        project_entries,
+        cache_roots,
+        bg_writer,
+        None,
+    )
+}
+
+fn default_rspec_files_with_snapshot(
+    project_dir: &Utf8Path,
+    env: &ChildEnv,
+    project_entries: Option<&HashSet<OsString>>,
+    cache_roots: Option<&RailsExternalCacheRoots>,
+    bg_writer: Option<WalkCacheWriter<'_>>,
+    project_dir_snapshot: Option<ProjectDirWalkSnapshot>,
 ) -> Option<Vec<ListedFile>> {
     if child_env_set(env, "SPEC_OPTS") {
         return None;
@@ -7252,6 +8620,12 @@ fn default_rspec_files_with_cache(
                 rails_xdg_cache_dirs(project_dir, project_dir, env, RAILS_WALK_CACHE_BUCKET)
             };
             if !write_dirs.is_empty() {
+                let (project_dir_stat, project_entries) = match project_dir_snapshot {
+                    Some((st, entries)) if st.ino != 0 && !is_stat_racy(&st, now) => {
+                        (Some(st), entries)
+                    }
+                    _ => (None, Vec::new()),
+                };
                 let entry = RspecWalkXdgEntry {
                     schema: RAILS_WALK_CACHE_SCHEMA_VERSION,
                     written_at_sec: now,
@@ -7263,6 +8637,8 @@ fn default_rspec_files_with_cache(
                         .map(|(p, st)| (p.to_string(), st.clone()))
                         .collect(),
                     files: out.iter().map(|f| f.abs.to_string()).collect(),
+                    project_dir_stat,
+                    project_entries,
                 };
                 if let Some(spawn) = bg_writer {
                     spawn(Box::new(move || {
@@ -7414,6 +8790,16 @@ impl RailsAdapter {
     /// every run) and `SPEC_OPTS` decide `default_path`, `pattern` and
     /// `exclude_pattern`; files `.rspec` requires are loaded.
     ///
+    fn project_dir_walk_snapshot(&self) -> Option<ProjectDirWalkSnapshot> {
+        let (st, entries) = self.cached_project_dir_entries_and_stat()?;
+        let mut names = Vec::with_capacity(entries.len());
+        for n in entries.iter() {
+            names.push(n.to_str()?.to_owned());
+        }
+        names.sort();
+        Some((st, names))
+    }
+
     fn list_minitest_cached(
         &self,
         env: &ChildEnv,
@@ -7421,7 +8807,14 @@ impl RailsAdapter {
     ) -> Result<Vec<ListedFile>, AdapterError> {
         let roots = self.external_cache_roots(env, entries);
         let bg = |work: Box<dyn FnOnce() + Send>| self.spawn_cache_write(work);
-        list_minitest_with_cache(&self.project_dir, env, entries, roots.as_deref(), Some(&bg))
+        list_minitest_with_snapshot(
+            &self.project_dir,
+            env,
+            entries,
+            roots.as_deref(),
+            Some(&bg),
+            self.project_dir_walk_snapshot(),
+        )
     }
 
     /// When `.rspec` only requires `spec_helper`, that helper cannot change
@@ -7436,12 +8829,13 @@ impl RailsAdapter {
     ) -> Result<Vec<ListedFile>, AdapterError> {
         let roots = self.external_cache_roots(env, entries);
         let bg = |work: Box<dyn FnOnce() + Send>| self.spawn_cache_write(work);
-        if let Some(files) = default_rspec_files_with_cache(
+        if let Some(files) = default_rspec_files_with_snapshot(
             &self.project_dir,
             env,
             entries,
             roots.as_deref(),
             Some(&bg),
+            self.project_dir_walk_snapshot(),
         ) {
             return Ok(files);
         }
@@ -7551,6 +8945,81 @@ impl Adapter for RailsAdapter {
     }
 
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        if !plan_recheck_enabled(env)
+            && !probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE")
+            && let Some(fast_dir) = fast_rails_xdg_bucket_dir(
+                env,
+                RAILS_WALK_CACHE_BUCKET,
+                &self.project_dir,
+                &self.raw_project_dir,
+                None,
+            )
+        {
+            let now = current_unix_secs();
+            if self.runner == Some(RailsRunner::Rspec) && !child_env_set(env, "SPEC_OPTS") {
+                let key = rspec_walk_cache_key(&self.project_dir);
+                if let Some((hit, seed)) = read_rspec_walk_xdg_cache_with_seed(
+                    std::slice::from_ref(&fast_dir),
+                    &key,
+                    &self.project_dir,
+                    None,
+                    now,
+                ) {
+                    #[cfg(test)]
+                    {
+                        *rspec_walk_xdg_hit_counts()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .entry(self.project_dir.clone())
+                            .or_insert(0) += 1;
+                    }
+                    if let Some((st, entries)) = seed {
+                        self.seed_project_dir_entries(st, entries);
+                    }
+                    let _ = self.mode.set(Ok(Mode::Rspec));
+                    let files = hit.files.clone();
+                    let mut cache = rspec_walk_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.len() >= 64 && !cache.contains_key(&self.project_dir) {
+                        cache.clear();
+                    }
+                    cache.insert(self.project_dir.clone(), hit);
+                    return Ok(files);
+                }
+            } else if self.runner != Some(RailsRunner::Rspec) {
+                let key = minitest_walk_cache_key(&self.project_dir);
+                if let Some((hit, Some((st, entries)))) = read_minitest_walk_xdg_cache_with_seed(
+                    std::slice::from_ref(&fast_dir),
+                    &key,
+                    &self.project_dir,
+                    now,
+                ) && (self.runner == Some(RailsRunner::Minitest)
+                    || (!entries.contains(OsStr::new("spec"))
+                        && !entries.contains(OsStr::new(".rspec"))))
+                {
+                    #[cfg(test)]
+                    {
+                        *minitest_walk_xdg_hit_counts()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .entry(self.project_dir.clone())
+                            .or_insert(0) += 1;
+                    }
+                    self.seed_project_dir_entries(st, Arc::clone(&entries));
+                    let _ = self.mode.set(Ok(Mode::Minitest));
+                    let files = hit.files.clone();
+                    let mut cache = minitest_walk_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if cache.len() >= 64 && !cache.contains_key(&self.project_dir) {
+                        cache.clear();
+                    }
+                    cache.insert(self.project_dir.clone(), hit);
+                    self.require_bin_rails_with_entries(Some(entries.as_ref()))?;
+                    self.check_rspec_with_entries(files.len(), Some(entries.as_ref()))?;
+                    return Ok(files);
+                }
+            }
+        }
         let entries = self.project_dir_entries();
         match self.mode_with_entries(env, entries.as_deref())? {
             Mode::Minitest => {
@@ -10723,6 +12192,8 @@ end
                 project_dir: proj.to_string(),
                 dir_stats: vec![],
                 files: vec![],
+                project_dir_stat: None,
+                project_entries: vec![],
             };
             write_checked_cache(&walk_dirs, &m_key, &bad_m);
             let mc = list_minitest_with_cache(&proj, &env, None, None, None).unwrap();
@@ -10841,5 +12312,613 @@ end
             OsString::from("VCI_PLAN_RECHECK"),
             OsString::from("0"),
         )])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rails_light_warm_envelope_hits_invalidates_and_fails_closed_on_symlinks_and_tamper() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let td = tempfile::tempdir().unwrap();
+        let root = canonicalize_utf8_cached(Utf8Path::from_path(td.path()).unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("demo/rails-app");
+        let home = root.join("home");
+        let xdg = root.join("xdg");
+        let bin_dir = root.join("bin");
+        let earlier_bin = root.join("earlier_bin");
+        for d in [
+            repo.join(".git"),
+            proj.join("config"),
+            proj.join(".bundle"),
+            proj.join("vendor/bundle/ruby/3.4.0/gems/rack-3.2.7/lib"),
+            proj.join("vendor/bundle/ruby/3.4.0/specifications"),
+            proj.join("vendor/bundle/ruby/3.4.0/extensions/x86_64-linux/3.4.0/sqlite3-2.9.6"),
+            home.join(".bundle"),
+            xdg.clone(),
+            bin_dir.clone(),
+            earlier_bin.clone(),
+        ] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+
+        let fake_ruby = bin_dir.join("ruby");
+        std::fs::write(&fake_ruby, b"\x7fELF-fake-ruby-binary-bytes").unwrap();
+        std::fs::set_permissions(&fake_ruby, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe_script = root.join("vci_probe.rb");
+        std::fs::write(&probe_script, "# vci probe\n").unwrap();
+
+        let gemfile = proj.join("Gemfile");
+        let lockfile = proj.join("Gemfile.lock");
+        let db_yml = proj.join("config/database.yml");
+        let env_rb = proj.join("config/environment.rb");
+        let ruby_ver = proj.join(".ruby-version");
+        let proj_bundle_cfg = proj.join(".bundle/config");
+        let repo_bundle_cfg = repo.join(".bundle/config");
+        let home_bundle_cfg = home.join(".bundle/config");
+        let home_gemrc = home.join(".gemrc");
+        let rack_dir = proj.join("vendor/bundle/ruby/3.4.0/gems/rack-3.2.7");
+        let rack_spec = proj.join("vendor/bundle/ruby/3.4.0/specifications/rack-3.2.7.gemspec");
+        let sqlite_so = proj.join(
+            "vendor/bundle/ruby/3.4.0/extensions/x86_64-linux/3.4.0/sqlite3-2.9.6/sqlite3_native.so",
+        );
+        let ext_so = root.join("libsystem_ruby.so");
+
+        std::fs::write(&gemfile, "source 'https://rubygems.org'\ngem 'rack'\n").unwrap();
+        std::fs::write(
+            &lockfile,
+            "GEM\n  specs:\n    rack (3.2.7)\n\nPLATFORMS\n  ruby\n",
+        )
+        .unwrap();
+        std::fs::write(&db_yml, "test:\n  adapter: sqlite3\n").unwrap();
+        std::fs::write(&env_rb, "# env\n").unwrap();
+        std::fs::write(&ruby_ver, "3.4.9\n").unwrap();
+        std::fs::write(&proj_bundle_cfg, "---\nBUNDLE_PATH: \"vendor/bundle\"\n").unwrap();
+        std::fs::write(&rack_spec, "Gem::Specification.new {}\n").unwrap();
+        std::fs::write(&sqlite_so, b"\x7fELF-sqlite-ext").unwrap();
+        std::fs::write(&ext_so, b"\x7fELF-sys-ruby").unwrap();
+
+        let probe_line = format!(
+            r#"{{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.0.0","bundler":"4.0.9","runner":"minitest 6.0.6","libs":"yaml=0.2.5;tz=tzinfo-data;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{{"name":"rack","version":"3.2.7"}}],"gemfile":"{gemfile}","taints":[]}}"#
+        );
+
+        let make_env = |extra: &[(&str, &str)]| -> ChildEnv {
+            let mut vars = vec![
+                (
+                    OsString::from("XDG_CACHE_HOME"),
+                    OsString::from(xdg.as_str()),
+                ),
+                (OsString::from("HOME"), OsString::from(home.as_str())),
+                (
+                    OsString::from("PATH"),
+                    OsString::from(format!("{earlier_bin}:{bin_dir}")),
+                ),
+            ];
+            for (k, v) in extra {
+                vars.push((OsString::from(*k), OsString::from(*v)));
+            }
+            Some(vars)
+        };
+
+        // Ensure all fixture stats are non-racy.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let build_fresh_envelope = |env: &ChildEnv,
+                                    write_to_disk: bool,
+                                    at_now: i64|
+         -> Option<(String, RailsLightWarmEnvelope)> {
+            let adapter = RailsAdapter::new(&proj).with_collector(root.as_str());
+            let entries = adapter.project_dir_entries().unwrap();
+            let (proj_st, entries_arc) = adapter
+                .cached_project_dir_entries_and_stat()
+                .unwrap_or_else(|| {
+                    (
+                        stat_fingerprint(proj.as_std_path()).unwrap(),
+                        entries.clone(),
+                    )
+                });
+            let ruby_st = stat_fingerprint(fake_ruby.as_std_path()).unwrap();
+            let bin_st = stat_fingerprint(bin_dir.as_std_path()).unwrap();
+            let probe_st = stat_fingerprint(probe_script.as_std_path()).unwrap();
+            let ruby_witness = RubyExecWarmWitness {
+                program: "ruby".into(),
+                resolved_path: fake_ruby.to_string(),
+                canonical_path: fake_ruby.to_string(),
+                stat: ruby_st,
+                resolved_parent_dev_ino: Some((bin_st.dev, bin_st.ino)),
+                earlier_dirs: vec![earlier_bin.to_string()],
+            };
+
+            let mut warm_local = WarmLocalInputs {
+                local_files: Vec::new(),
+                shared_checks: Vec::new(),
+                warm_ok: true,
+            };
+            for f in [&gemfile, &lockfile, &db_yml, &ruby_ver, &proj_bundle_cfg] {
+                if let WarmLstatResult::RegularFile(st) = warm_lstat_live(f.as_std_path()) {
+                    warm_local.local_files.push((f.clone(), st));
+                } else {
+                    warm_local.warm_ok = false;
+                }
+            }
+            record_optional_file_warm_watch(
+                repo_bundle_cfg.as_std_path(),
+                !matches!(
+                    warm_lstat_live(repo_bundle_cfg.as_std_path()),
+                    WarmLstatResult::Absent
+                ),
+                true,
+                None,
+                &mut warm_local,
+            );
+            record_optional_file_warm_watch(
+                home_bundle_cfg.as_std_path(),
+                !matches!(
+                    warm_lstat_live(home_bundle_cfg.as_std_path()),
+                    WarmLstatResult::Absent
+                ),
+                true,
+                None,
+                &mut warm_local,
+            );
+            record_optional_file_warm_watch(
+                home_gemrc.as_std_path(),
+                !matches!(
+                    warm_lstat_live(home_gemrc.as_std_path()),
+                    WarmLstatResult::Absent
+                ),
+                false,
+                None,
+                &mut warm_local,
+            );
+            if !warm_local.warm_ok {
+                return None;
+            }
+
+            let mut deps = RailsLightDeps {
+                has_path_gem: false,
+                gem_paths: vec![rack_dir.to_string()],
+                spec_files: vec![rack_spec.to_string()],
+                ext_files: vec![sqlite_so.to_string(), ext_so.to_string()],
+                zoneinfo_files: vec![root.join("absent_tz").to_string()],
+                extra_verified_files: vec![],
+                project_dir_canonical: true,
+                ..Default::default()
+            };
+            deps.gem_path_stats.clear();
+            let warm_dir = xdg.join("vci").join(RAILS_LIGHT_WARM_CACHE_BUCKET);
+            let light_entry = build_rails_light_cache_entry(
+                std::slice::from_ref(&warm_dir),
+                &proj,
+                &repo,
+                &gemfile,
+                true,
+                &probe_line,
+                &deps,
+            )?;
+            let warm_key = rails_light_warm_cache_key(
+                &proj,
+                &proj,
+                OsStr::new("ruby"),
+                None,
+                Some(root.as_path()),
+                env,
+            );
+            let ctx = WarmEnvelopeBuildCtx {
+                dirs: vec![warm_dir.clone()],
+                key: warm_key.clone(),
+                project_dir: proj.clone(),
+                repo_root: repo.clone(),
+                rails_app: true,
+                project_dir_stat: proj_st,
+                project_entries: entries_arc,
+                ruby_witness,
+                probe_script_path: probe_script.clone(),
+                probe_script_stat: probe_st,
+                has_explicit_collector: true,
+                warm_local,
+            };
+            let _ = entries;
+            let envelope = build_rails_light_warm_envelope_at(&ctx, &light_entry, None, at_now)?;
+            if write_to_disk {
+                write_checked_cache(std::slice::from_ref(&warm_dir), &warm_key, &envelope);
+            }
+            Some((warm_key, envelope))
+        };
+
+        let env = make_env(&[]);
+        let warm_dir = xdg.join("vci").join(RAILS_LIGHT_WARM_CACHE_BUCKET);
+        let (key, envelope) =
+            build_fresh_envelope(&env, true, current_unix_secs()).expect("initial warm envelope");
+
+        // 1) Racy same-second timestamp fails closed; non-racy warm hit succeeds and seeds entries.
+        let future_now = || current_unix_secs().saturating_add(10);
+        let hit_before = *rails_light_warm_hit_counts()
+            .lock()
+            .unwrap()
+            .get(&proj)
+            .unwrap_or(&0);
+        let adapter = RailsAdapter::new(&proj).with_collector(root.as_str());
+        assert!(adapter.cached_project_dir_entries_and_stat().is_none());
+        assert!(
+            adapter
+                .try_read_rails_light_warm_envelope(
+                    std::slice::from_ref(&warm_dir),
+                    &key,
+                    envelope.project_dir_stat.mtime_sec,
+                )
+                .is_none(),
+            "same-second racy check must fail closed"
+        );
+        let got = adapter
+            .try_read_rails_light_warm_envelope(
+                std::slice::from_ref(&warm_dir),
+                &key,
+                current_unix_secs(),
+            )
+            .expect("warm envelope must hit when unchanged and non-racy");
+        assert_eq!(got.versions.ruby, "3.4.9p82");
+        assert_eq!(got.versions.ruby_bundler, "4.0.9");
+        assert_eq!(got.versions.ruby_db, "sqlite3");
+        assert!(
+            adapter.cached_project_dir_entries_and_stat().is_some(),
+            "warm hit must seed project_dir_entries_cache"
+        );
+        assert_eq!(
+            *rails_light_warm_hit_counts()
+                .lock()
+                .unwrap()
+                .get(&proj)
+                .unwrap(),
+            hit_before + 1
+        );
+
+        // 2) Env var changes produce distinct warm cache keys.
+        for (k, v) in [
+            ("DATABASE_URL", "postgres://db/test"),
+            ("BUNDLE_PATH", "/other/bundle"),
+            ("RAILS_MASTER_KEY", "secret"),
+            ("TZ", "America/New_York"),
+            ("PATH", bin_dir.as_str()),
+        ] {
+            let env2 = make_env(&[(k, v)]);
+            let key2 = rails_light_warm_cache_key(
+                &proj,
+                &proj,
+                OsStr::new("ruby"),
+                None,
+                Some(root.as_path()),
+                &env2,
+            );
+            assert_ne!(key2, key, "changing {k} must change warm cache key");
+        }
+        assert!(plan_recheck_enabled(&make_env(&[(
+            "VCI_PLAN_RECHECK",
+            "1"
+        )])));
+        assert!(plan_recheck_enabled(&make_env(&[(
+            "VCI_PLAN_RECHECK",
+            "true"
+        )])));
+        assert!(!plan_recheck_enabled(&make_env(&[(
+            "VCI_PLAN_RECHECK",
+            "0"
+        )])));
+
+        // 3) Modifying each watched file invalidates immediately.
+        let assert_invalidated = |env_obj: &RailsLightWarmEnvelope, desc: &str| {
+            assert!(
+                verify_rails_light_warm_envelope(env_obj, &proj, future_now()).is_none(),
+                "{desc} must invalidate rails-light-warm-v1"
+            );
+        };
+
+        // Gemfile (also verifies fresh same-second build refuses to cache racy file)
+        let orig_gemfile = std::fs::read(&gemfile).unwrap();
+        std::fs::write(
+            &gemfile,
+            "source 'https://rubygems.org'\ngem 'rack'\n# edit\n",
+        )
+        .unwrap();
+        assert_invalidated(&envelope, "editing Gemfile");
+        assert!(
+            build_fresh_envelope(&env, false, current_unix_secs()).is_none(),
+            "freshly edited same-second Gemfile must refuse warm envelope caching"
+        );
+        std::fs::write(&gemfile, &orig_gemfile).unwrap();
+
+        // Gemfile.lock
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        assert!(verify_rails_light_warm_envelope(&envelope, &proj, future_now()).is_some());
+        let orig_lock = std::fs::read(&lockfile).unwrap();
+        std::fs::write(&lockfile, "GEM\n  specs:\n    rack (3.2.8)\n").unwrap();
+        assert_invalidated(&envelope, "editing Gemfile.lock");
+        std::fs::write(&lockfile, &orig_lock).unwrap();
+
+        // config/database.yml
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        std::fs::write(&db_yml, "test:\n  adapter: postgresql\n").unwrap();
+        assert_invalidated(&envelope, "editing config/database.yml");
+        std::fs::write(&db_yml, "test:\n  adapter: sqlite3\n").unwrap();
+
+        // .ruby-version
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        std::fs::write(&ruby_ver, "3.4.10\n").unwrap();
+        assert_invalidated(&envelope, "editing .ruby-version");
+        std::fs::write(&ruby_ver, "3.4.9\n").unwrap();
+
+        // .bundle/config
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        std::fs::write(&proj_bundle_cfg, "---\nBUNDLE_WITHOUT: \"doc\"\n").unwrap();
+        assert_invalidated(&envelope, "editing .bundle/config");
+        std::fs::write(&proj_bundle_cfg, "---\nBUNDLE_PATH: \"vendor/bundle\"\n").unwrap();
+
+        // Creating previously-absent repo/.bundle/config, HOME/.bundle/config, HOME/.gemrc
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        std::fs::create_dir_all(repo.join(".bundle")).unwrap();
+        std::fs::write(&repo_bundle_cfg, "---\nBUNDLE_FROZEN: \"true\"\n").unwrap();
+        assert_invalidated(&envelope, "creating repo/.bundle/config");
+        std::fs::remove_dir_all(repo.join(".bundle")).unwrap();
+
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        std::fs::write(&home_bundle_cfg, "---\nBUNDLE_JOBS: \"4\"\n").unwrap();
+        assert_invalidated(&envelope, "creating ~/.bundle/config");
+        std::fs::remove_file(&home_bundle_cfg).unwrap();
+
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        std::fs::write(&home_gemrc, "gem: --no-document\n").unwrap();
+        assert_invalidated(&envelope, "creating ~/.gemrc");
+        std::fs::remove_file(&home_gemrc).unwrap();
+
+        // 4) Adding an entry to vendor/bundle/{gems,specifications} and modifying .so invalidates.
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        let extra_gem = proj.join("vendor/bundle/ruby/3.4.0/gems/extra-1.0.0");
+        std::fs::create_dir_all(&extra_gem).unwrap();
+        assert_invalidated(&envelope, "adding gem dir under vendor/bundle/.../gems");
+        std::fs::remove_dir_all(&extra_gem).unwrap();
+
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        let extra_spec = proj.join("vendor/bundle/ruby/3.4.0/specifications/extra-1.0.0.gemspec");
+        std::fs::write(&extra_spec, "Gem::Specification.new {}\n").unwrap();
+        assert_invalidated(
+            &envelope,
+            "adding gemspec under vendor/bundle/.../specifications",
+        );
+        std::fs::remove_file(&extra_spec).unwrap();
+
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        std::fs::write(&sqlite_so, b"\x7fELF-sqlite-ext-updated").unwrap();
+        assert_invalidated(&envelope, "updating native extension .so");
+
+        // 5) Symlinks on watched local files or vendor/bundle dirs invalidate & refuse warm caching.
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        let ext_rv = root.join("ext_ruby_version");
+        std::fs::write(&ext_rv, "3.4.9\n").unwrap();
+        std::fs::remove_file(&ruby_ver).unwrap();
+        symlink(&ext_rv, &ruby_ver).unwrap();
+        assert_invalidated(&envelope, "replacing .ruby-version with symlink");
+        assert!(
+            build_fresh_envelope(&env, false, future_now()).is_none(),
+            "symlinked .ruby-version must refuse warm envelope caching"
+        );
+        std::fs::remove_file(&ruby_ver).unwrap();
+        std::fs::write(&ruby_ver, "3.4.9\n").unwrap();
+
+        let (_, envelope) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        let moved_gems = root.join("moved_gems");
+        std::fs::rename(proj.join("vendor/bundle/ruby/3.4.0/gems"), &moved_gems).unwrap();
+        symlink(&moved_gems, proj.join("vendor/bundle/ruby/3.4.0/gems")).unwrap();
+        assert_invalidated(&envelope, "symlinked vendor/bundle/.../gems");
+        assert!(
+            build_fresh_envelope(&env, false, future_now()).is_none(),
+            "symlinked vendor/bundle/.../gems must refuse warm envelope caching"
+        );
+        std::fs::remove_file(proj.join("vendor/bundle/ruby/3.4.0/gems")).unwrap();
+        std::fs::rename(&moved_gems, proj.join("vendor/bundle/ruby/3.4.0/gems")).unwrap();
+
+        // 6) Corrupt / wrong-schema warm envelope fails closed.
+        let warm_file = warm_dir.join(format!("{key}.json"));
+        std::fs::write(&warm_file, b"{corrupt").unwrap();
+        assert!(
+            adapter
+                .try_read_rails_light_warm_envelope(
+                    std::slice::from_ref(&warm_dir),
+                    &key,
+                    future_now()
+                )
+                .is_none()
+        );
+        let (key3, mut bad_schema) = build_fresh_envelope(&env, false, future_now()).unwrap();
+        bad_schema.schema = 999;
+        write_checked_cache(std::slice::from_ref(&warm_dir), &key3, &bad_schema);
+        assert!(
+            adapter
+                .try_read_rails_light_warm_envelope(
+                    std::slice::from_ref(&warm_dir),
+                    &key3,
+                    future_now()
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn list_test_files_fast_xdg_walk_seeds_project_entries_and_invalidates_on_mode_change() {
+        let td = tempfile::tempdir().unwrap();
+        let root = canonicalize_utf8_cached(Utf8Path::from_path(td.path()).unwrap()).unwrap();
+        let proj = root.join("app");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(proj.join("bin")).unwrap();
+        std::fs::create_dir_all(proj.join("test/models")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::write(proj.join("bin/rails"), "#!/usr/bin/env ruby\n").unwrap();
+        std::fs::write(proj.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+        std::fs::write(proj.join("Gemfile.lock"), "GEM\n  specs:\n").unwrap();
+        std::fs::write(proj.join("test/models/a_test.rb"), "class ATest; end\n").unwrap();
+        let env: ChildEnv = Some(vec![(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from(xdg.as_str()),
+        )]);
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        minitest_walk_cache().lock().unwrap().remove(&proj);
+
+        // Cold list_test_files writes rails-walk-v1 with project_dir_stat + project_entries.
+        let a1 = RailsAdapter::new(&proj);
+        let f1 = a1.list_test_files(&env).unwrap();
+        a1.flush_pending_cache_writes();
+        assert_eq!(f1.len(), 1);
+
+        // Fresh adapter with cleared in-memory walk cache hits fast XDG path & seeds entries.
+        minitest_walk_cache().lock().unwrap().remove(&proj);
+        let xdg_hits_before = minitest_walk_xdg_hit_counts()
+            .lock()
+            .unwrap()
+            .get(&proj)
+            .copied()
+            .unwrap_or(0);
+        let disk_before = minitest_walk_disk_count(&proj);
+        let a2 = RailsAdapter::new(&proj);
+        let f2 = a2.list_test_files(&env).unwrap();
+        assert_eq!(f2.len(), 1);
+        assert_eq!(
+            minitest_walk_xdg_hit_counts()
+                .lock()
+                .unwrap()
+                .get(&proj)
+                .copied()
+                .unwrap_or(0),
+            xdg_hits_before + 1
+        );
+        assert_eq!(minitest_walk_disk_count(&proj), disk_before);
+        assert!(
+            a2.cached_project_dir_entries_and_stat().is_some(),
+            "fast walk hit must seed project_dir_entries_cache"
+        );
+
+        // VCI_PLAN_RECHECK=1 bypasses fast XDG path.
+        minitest_walk_cache().lock().unwrap().remove(&proj);
+        let recheck_env: ChildEnv = Some(vec![
+            (
+                OsString::from("XDG_CACHE_HOME"),
+                OsString::from(xdg.as_str()),
+            ),
+            (OsString::from("VCI_PLAN_RECHECK"), OsString::from("1")),
+        ]);
+        let a3 = RailsAdapter::new(&proj);
+        let f3 = a3.list_test_files(&recheck_env).unwrap();
+        assert_eq!(f3.len(), 1);
+        assert_eq!(minitest_walk_disk_count(&proj), disk_before + 1);
+
+        // Adding a `spec/` dir mutates `project_dir_stat`, invalidating the seeded fast path.
+        minitest_walk_cache().lock().unwrap().remove(&proj);
+        std::fs::create_dir_all(proj.join("spec/models")).unwrap();
+        std::fs::write(proj.join("spec/models/b_spec.rb"), "RSpec.describe {}\n").unwrap();
+        std::fs::write(
+            proj.join("Gemfile.lock"),
+            "GEM\n  specs:\n    rspec-core (3.13.0)\n",
+        )
+        .unwrap();
+        let a4 = RailsAdapter::new(&proj);
+        let f4 = a4.list_test_files(&env).unwrap();
+        assert_eq!(
+            f4.len(),
+            2,
+            "adding spec/ + rspec-core must invalidate fast Minitest walk and list both runners"
+        );
+    }
+
+    #[test]
+    fn rails_light_warm_envelope_live_demo_parity_invalidation_and_recheck() {
+        let repo_root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let demo_rails = repo_root.join("demo/rails-app");
+        if !demo_rails.join("vendor/bundle").is_dir() {
+            return;
+        }
+        let td = tempfile::tempdir().unwrap();
+        let xdg = Utf8PathBuf::from_path_buf(td.path().join("xdg")).unwrap();
+        let home = Utf8PathBuf::from_path_buf(td.path().join("home")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let path_val = std::env::var_os("PATH").unwrap_or_default();
+        let make_env = |extra: &[(&str, &str)]| -> ChildEnv {
+            let mut vars = vec![
+                (
+                    OsString::from("XDG_CACHE_HOME"),
+                    OsString::from(xdg.as_str()),
+                ),
+                (OsString::from("HOME"), OsString::from(home.as_str())),
+                (OsString::from("PATH"), path_val.clone()),
+            ];
+            for (k, v) in extra {
+                vars.push((OsString::from(*k), OsString::from(*v)));
+            }
+            Some(vars)
+        };
+
+        let env = make_env(&[]);
+        // Wait so fresh home dir stat is non-racy.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        // Cold run writes both rails-light-v3 and rails-light-warm-v1.
+        let a_cold = RailsAdapter::new(&demo_rails);
+        let p_cold = a_cold.run_light(&env).expect("cold run_light");
+        a_cold.flush_pending_cache_writes();
+
+        // Warm run hits rails-light-warm-v1 with exact ToolVersions parity.
+        let hits0 = *rails_light_warm_hit_counts()
+            .lock()
+            .unwrap()
+            .get(&demo_rails)
+            .unwrap_or(&0);
+        let a_warm = RailsAdapter::new(&demo_rails);
+        let p_warm = a_warm.run_light(&env).expect("warm run_light");
+        assert_eq!(p_warm.versions, p_cold.versions);
+        assert_eq!(
+            *rails_light_warm_hit_counts()
+                .lock()
+                .unwrap()
+                .get(&demo_rails)
+                .unwrap_or(&0),
+            hits0 + 1,
+            "second run_light must hit rails-light-warm-v1"
+        );
+
+        // VCI_PLAN_RECHECK=1 must NOT hit rails-light-warm-v1.
+        let a_recheck = RailsAdapter::new(&demo_rails);
+        let p_recheck = a_recheck
+            .run_light(&make_env(&[("VCI_PLAN_RECHECK", "1")]))
+            .expect("recheck run_light");
+        assert_eq!(p_recheck.versions, p_cold.versions);
+        assert_eq!(
+            *rails_light_warm_hit_counts()
+                .lock()
+                .unwrap()
+                .get(&demo_rails)
+                .unwrap_or(&0),
+            hits0 + 1,
+            "VCI_PLAN_RECHECK=1 must bypass rails-light-warm-v1"
+        );
+
+        // Creating ~/.gemrc must invalidate rails-light-warm-v1 (miss, not hit).
+        std::fs::write(home.join(".gemrc"), "gem: --no-document\n").unwrap();
+        let a_gemrc = RailsAdapter::new(&demo_rails);
+        let p_gemrc = a_gemrc.run_light(&env).expect("gemrc run_light");
+        assert_eq!(p_gemrc.versions, p_cold.versions);
+        assert_eq!(
+            *rails_light_warm_hit_counts()
+                .lock()
+                .unwrap()
+                .get(&demo_rails)
+                .unwrap_or(&0),
+            hits0 + 1,
+            "creating ~/.gemrc must invalidate rails-light-warm-v1"
+        );
     }
 }
