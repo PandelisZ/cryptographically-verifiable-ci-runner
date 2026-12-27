@@ -736,7 +736,7 @@ pub struct RailsAdapter {
     /// skip ENOENT `statx`/`openat` calls on absent top-level files (`gems.rb`,
     /// `gems.locked`, `.tool-versions`, `mise.toml`, `.mise.toml`, `.bundle`,
     /// `spec`, `.rspec`).
-    project_dir_entries_cache: std::sync::Mutex<Option<(StatFingerprint, Arc<HashSet<OsString>>)>>,
+    project_dir_entries_cache: ProjectDirEntriesCache,
     /// Per-adapter stat-validated immediate directory listing of
     /// `project_dir/spec` (when it is a non-symlink directory).
     #[cfg(test)]
@@ -744,6 +744,29 @@ pub struct RailsAdapter {
     /// Per-adapter stat-validated optional-file byte cache for repeated
     /// light-probe input hashing within the same adapter instance.
     optional_file_cache: std::sync::Mutex<OptionalFileCache>,
+}
+
+#[derive(Debug, Default)]
+enum ProjectDirEntriesFlight {
+    #[default]
+    Empty,
+    InFlight(Arc<OnceLock<Option<Arc<HashSet<OsString>>>>>),
+    Ready(StatFingerprint, Arc<HashSet<OsString>>),
+}
+
+#[derive(Debug)]
+struct ProjectDirEntriesCache {
+    state: std::sync::Mutex<ProjectDirEntriesFlight>,
+    cv: std::sync::Condvar,
+}
+
+impl ProjectDirEntriesCache {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(ProjectDirEntriesFlight::Empty),
+            cv: std::sync::Condvar::new(),
+        }
+    }
 }
 
 type RailsCacheWriteJob = (u64, Box<dyn FnOnce() + Send>);
@@ -868,18 +891,15 @@ fn collector_ok(dir: &Utf8Path) -> bool {
     dir.join(COLLECTOR_FILE).is_file()
 }
 
-/// Singleflight-cached canonicalization for explicit collector directories
-/// Canonicalize `path` quickly when `known_canonical` shares a non-root
-/// ancestor with `path` by verifying only the remaining suffix components via
-/// `symlink_metadata`, falling back to `canonicalize_utf8_cached` on any
-/// symlink, non-normal component, or missing component.
-fn canonicalize_utf8_with_known_canonical_ancestor(
+/// Canonicalize `path` quickly when any `known_canonical` path shares a
+/// non-root ancestor with `path` by verifying only the remaining suffix
+/// components via `symlink_metadata`, falling back to `canonicalize_utf8_cached`
+/// on any symlink, non-normal component, or missing component.
+fn canonicalize_utf8_with_known_canonical_ancestors(
     path: &Utf8Path,
-    known_canonical: Option<&Utf8Path>,
+    known_canonicals: &[&Utf8Path],
 ) -> std::io::Result<Utf8PathBuf> {
-    if let Some(kc) = known_canonical
-        && path.is_absolute()
-    {
+    if !known_canonicals.is_empty() && path.is_absolute() {
         let std_path = path.as_std_path();
         let all_normal = std_path.components().all(|c| {
             matches!(
@@ -890,12 +910,16 @@ fn canonicalize_utf8_with_known_canonical_ancestor(
             )
         });
         if all_normal {
-            let kc_std = kc.as_std_path();
+            // Find the deepest non-root ancestor of `path` that is also an
+            // ancestor of any known-canonical path.
             for anc in std_path.ancestors() {
                 if anc.parent().is_none() || anc.as_os_str().is_empty() {
                     break;
                 }
-                if kc_std.starts_with(anc) {
+                if known_canonicals
+                    .iter()
+                    .any(|kc| kc.as_std_path().starts_with(anc))
+                {
                     if let Ok(rel) = std_path.strip_prefix(anc) {
                         let mut cur = anc.to_path_buf();
                         let mut clean = true;
@@ -927,6 +951,16 @@ fn canonicalize_utf8_with_known_canonical_ancestor(
         return Ok(canon);
     }
     canonicalize_utf8_cached(path)
+}
+
+fn canonicalize_utf8_with_known_canonical_ancestor(
+    path: &Utf8Path,
+    known_canonical: Option<&Utf8Path>,
+) -> std::io::Result<Utf8PathBuf> {
+    match known_canonical {
+        Some(kc) => canonicalize_utf8_with_known_canonical_ancestors(path, &[kc]),
+        None => canonicalize_utf8_with_known_canonical_ancestors(path, &[]),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1140,17 +1174,64 @@ fn default_collector_is_in_flight() -> bool {
     }
 }
 
+/// Build ordered candidate collector directories for the binary's own bundled
+/// installation (`current_exe()` ancestors, then `CARGO_MANIFEST_DIR/../..`).
+///
+/// Precedence is preserved (`exe` ancestors before `CARGO_MANIFEST_DIR`) while
+/// skipping filesystem root (`/`), exact `temp_dir` (e.g. `/tmp`, never its
+/// subdirectories), `share/vci/ruby-collector` beyond `depth <= 1` (`<dir>/vci`
+/// and `<prefix>/bin/vci`), and `ruby/vci-collector` beyond `depth <= 4`
+/// (covering `target/<triple>/debug/deps/<test>`).
+fn bundled_collector_candidates(
+    exe: Option<&Utf8Path>,
+    temp_dir: Option<&Utf8Path>,
+    manifest_dir: Option<&Utf8Path>,
+) -> Vec<Utf8PathBuf> {
+    let mut out: Vec<Utf8PathBuf> = Vec::with_capacity(8);
+    if let Some(exe) = exe {
+        for (depth, d) in exe.ancestors().skip(1).enumerate() {
+            if d.parent().is_none() || depth > 4 {
+                break;
+            }
+            if temp_dir.is_some_and(|td| td == d) {
+                continue;
+            }
+            out.push(d.join("ruby/vci-collector"));
+            if depth <= 1 {
+                out.push(d.join("share/vci/ruby-collector"));
+            }
+        }
+    }
+    if let Some(src) = manifest_dir
+        .and_then(Utf8Path::parent)
+        .and_then(Utf8Path::parent)
+    {
+        let cand = src.join("ruby/vci-collector");
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 /// Locate the directory holding `vci_collector.rb`: `$VCI_RUBY_COLLECTOR`,
 /// else `ruby/vci-collector` (or `share/vci/ruby-collector`) next to or
 /// above the `vci` executable, else `ruby/vci-collector` of the source
 /// checkout `vci` was built from, else above the project dir.
 pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterError> {
+    find_ruby_collector_with_known_canonical(project_dir, None)
+}
+
+fn find_ruby_collector_with_known_canonical(
+    project_dir: &Utf8Path,
+    known_canonical: Option<&Utf8Path>,
+) -> Result<Utf8PathBuf, AdapterError> {
     if let Ok(v) = std::env::var(RUBY_COLLECTOR_ENV)
         && !v.is_empty()
     {
         return resolve_explicit_collector_dir(
             &v,
-            None,
+            known_canonical,
             || {
                 format!(
                     "{RUBY_COLLECTOR_ENV}={v} does not contain {COLLECTOR_FILE}; it must name the ruby/vci-collector directory of vci"
@@ -1159,11 +1240,12 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
             |e| format!("cannot canonicalize collector {v}: {e}"),
         );
     }
-    // Process-wide singleflight cache for default (non-env, non-project-dir)
-    // collector resolution so concurrent co-located Ruby/Rails/RSpec projects
-    // share one `/proc/self/exe` + ancestor `statx` walk and waiters joining
-    // the active initialization reuse the freshly validated path without a
-    // redundant `collector_ok` `statx`.
+    // Process-wide singleflight OnceLock cache for the binary's own bundled
+    // collector (non-env, non-project-dir) so concurrent and sequential
+    // co-located Ruby/Rails/RSpec projects share one `/proc/self/exe` +
+    // bounded ancestor `statx` walk with zero follow-up `collector_ok` `statx`
+    // (`$VCI_RUBY_COLLECTOR`, `with_collector`, `project_dir` fallback, and
+    // `vci_probe.rb` metadata all remain fail-closed stat-validated).
     struct CollectorInitGuard<'a> {
         state: &'a (std::sync::Mutex<CollectorFlight>, std::sync::Condvar),
         done: bool,
@@ -1181,22 +1263,22 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
     }
 
     let flight = default_collector_flight();
-    let (cached, freshly_validated) = {
+    let cached = {
         let mut st = flight.0.lock().unwrap_or_else(|e| e.into_inner());
         match &*st {
-            CollectorFlight::Ready(dir) => (Some(dir.clone()), false),
+            CollectorFlight::Ready(dir) => Some(dir.clone()),
             CollectorFlight::InFlight => {
                 while matches!(*st, CollectorFlight::InFlight) {
                     st = flight.1.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
                 match &*st {
-                    CollectorFlight::Ready(dir) => (Some(dir.clone()), true),
-                    _ => (None, false),
+                    CollectorFlight::Ready(dir) => Some(dir.clone()),
+                    _ => None,
                 }
             }
             CollectorFlight::Empty => {
                 *st = CollectorFlight::InFlight;
-                (None, true)
+                None
             }
         }
     };
@@ -1207,7 +1289,7 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
                 state: flight,
                 done: false,
             };
-            let mut global_candidates: Vec<Utf8PathBuf> = Vec::new();
+            let mut exe_utf8: Option<Utf8PathBuf> = None;
             let mut exe_canon_dir: Option<Utf8PathBuf> = None;
             if let Ok(exe) = std::env::current_exe() {
                 // On Linux `/proc/self/exe` is already canonicalized by the
@@ -1221,25 +1303,27 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
                     && let Ok(exe) = Utf8PathBuf::from_path_buf(exe)
                 {
                     exe_canon_dir = exe.parent().map(Utf8Path::to_owned);
-                    for d in exe.ancestors().skip(1) {
-                        global_candidates.push(d.join("ruby/vci-collector"));
-                        global_candidates.push(d.join("share/vci/ruby-collector"));
-                    }
+                    exe_utf8 = Some(exe);
                 }
             }
-            if let Some(src) = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Utf8Path::parent)
-            {
-                global_candidates.push(src.join("ruby/vci-collector"));
+            let temp_dir = Utf8PathBuf::from_path_buf(std::env::temp_dir()).ok();
+            let global_candidates = bundled_collector_candidates(
+                exe_utf8.as_deref(),
+                temp_dir.as_deref(),
+                Some(Utf8Path::new(env!("CARGO_MANIFEST_DIR"))),
+            );
+            let mut known_ancestors: Vec<&Utf8Path> = Vec::with_capacity(2);
+            if let Some(d) = exe_canon_dir.as_deref() {
+                known_ancestors.push(d);
+            }
+            if let Some(kc) = known_canonical {
+                known_ancestors.push(kc);
             }
             let mut found = None;
             for c in global_candidates {
                 if collector_ok(&c)
-                    && let Ok(canon) = canonicalize_utf8_with_known_canonical_ancestor(
-                        &c,
-                        exe_canon_dir.as_deref(),
-                    )
+                    && let Ok(canon) =
+                        canonicalize_utf8_with_known_canonical_ancestors(&c, &known_ancestors)
                 {
                     found = Some(canon);
                     break;
@@ -1254,10 +1338,8 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
             found
         }
     };
-    if let Some(dir) = resolved.as_ref()
-        && (freshly_validated || collector_ok(dir))
-    {
-        return Ok(dir.clone());
+    if let Some(dir) = resolved {
+        return Ok(dir);
     }
     for d in project_dir.ancestors() {
         let c = d.join("ruby/vci-collector");
@@ -1359,7 +1441,7 @@ impl RailsAdapter {
             lockfile_cache: std::sync::Mutex::new(None),
             config_candidates_minitest: OnceLock::new(),
             config_candidates_rspec: OnceLock::new(),
-            project_dir_entries_cache: std::sync::Mutex::new(None),
+            project_dir_entries_cache: ProjectDirEntriesCache::new(),
             #[cfg(test)]
             spec_dir_entries_cache: std::sync::Mutex::new(None),
             optional_file_cache: std::sync::Mutex::new(HashMap::new()),
@@ -1367,23 +1449,113 @@ impl RailsAdapter {
     }
 
     /// Stat-validated immediate directory entries of `self.project_dir`.
-    /// Revalidates `self.project_dir`'s stat on every call and skips caching
-    /// while the directory's mtime/ctime is racy (within the current second)
-    /// so same-second file creations or deletions are always observed.
-    /// Holds the per-adapter lock across the cold `read_dir` so concurrent
-    /// listing and toolchain-probe threads share one `getdents64` pass.
+    /// Revalidates `self.project_dir`'s stat on sequential calls and skips
+    /// caching while the directory's mtime/ctime is racy (within the current
+    /// second) so same-second file creations or deletions are always observed.
+    /// Uses singleflight so concurrent listing and toolchain-probe threads
+    /// share one `getdents64` pass without issuing a redundant follow-up
+    /// `statx` when waking from the active flight.
     fn project_dir_entries(&self) -> Option<Arc<HashSet<OsString>>> {
-        let now = current_unix_secs();
-        let mut guard = self
-            .project_dir_entries_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_st, names)) = guard.as_ref() {
-            let dir_stat = stat_fingerprint(self.project_dir.as_std_path())?;
-            if !is_stat_racy(&dir_stat, now) && cached_st == &dir_stat {
-                return Some(Arc::clone(names));
+        struct FlightGuard<'a> {
+            cache: &'a ProjectDirEntriesCache,
+            res: Arc<OnceLock<Option<Arc<HashSet<OsString>>>>>,
+            done: bool,
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    let _ = self.res.set(None);
+                    let mut st = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(&*st, ProjectDirEntriesFlight::InFlight(r) if Arc::ptr_eq(r, &self.res))
+                    {
+                        *st = ProjectDirEntriesFlight::Empty;
+                    }
+                    self.cache.cv.notify_all();
+                }
             }
         }
+
+        let now = current_unix_secs();
+        let (owner_res, cached_ready) = loop {
+            let mut st = self
+                .project_dir_entries_cache
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match &*st {
+                ProjectDirEntriesFlight::Ready(cached_st, names) => {
+                    break (None, Some((cached_st.clone(), Arc::clone(names))));
+                }
+                ProjectDirEntriesFlight::InFlight(res) => {
+                    let res = Arc::clone(res);
+                    while matches!(&*st, ProjectDirEntriesFlight::InFlight(r) if Arc::ptr_eq(r, &res))
+                    {
+                        st = self
+                            .project_dir_entries_cache
+                            .cv
+                            .wait(st)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    if let Some(Some(names)) = res.get() {
+                        return Some(Arc::clone(names));
+                    }
+                    continue;
+                }
+                ProjectDirEntriesFlight::Empty => {
+                    let res = Arc::new(OnceLock::new());
+                    *st = ProjectDirEntriesFlight::InFlight(Arc::clone(&res));
+                    break (Some(res), None);
+                }
+            }
+        };
+
+        if let Some((cached_st, names)) = cached_ready {
+            let dir_stat = stat_fingerprint(self.project_dir.as_std_path())?;
+            if !is_stat_racy(&dir_stat, now) && cached_st == dir_stat {
+                return Some(names);
+            }
+            // Directory mutated or is racy: re-read fail-closed.
+            #[cfg(unix)]
+            let (fresh_stat, fresh_names) =
+                match open_dir_and_read(self.project_dir.as_std_path(), false) {
+                    OpenedDir::Ok { stat, entries } => {
+                        let set: HashSet<OsString> = entries.into_iter().map(|(n, _)| n).collect();
+                        (stat, set)
+                    }
+                    _ => return None,
+                };
+            #[cfg(not(unix))]
+            let (fresh_stat, fresh_names) = {
+                let rd = std::fs::read_dir(self.project_dir.as_std_path()).ok()?;
+                let mut set = HashSet::new();
+                for ent in rd {
+                    let ent = ent.ok()?;
+                    set.insert(ent.file_name());
+                }
+                (dir_stat, set)
+            };
+            let arc = Arc::new(fresh_names);
+            let mut st = self
+                .project_dir_entries_cache
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !matches!(*st, ProjectDirEntriesFlight::InFlight(_)) {
+                if !is_stat_racy(&fresh_stat, now) {
+                    *st = ProjectDirEntriesFlight::Ready(fresh_stat, Arc::clone(&arc));
+                } else {
+                    *st = ProjectDirEntriesFlight::Empty;
+                }
+            }
+            return Some(arc);
+        }
+
+        let res = owner_res.expect("owner must have flight result");
+        let mut guard = FlightGuard {
+            cache: &self.project_dir_entries_cache,
+            res: Arc::clone(&res),
+            done: false,
+        };
         #[cfg(unix)]
         let (dir_stat, names) = match open_dir_and_read(self.project_dir.as_std_path(), false) {
             OpenedDir::Ok { stat, entries } => {
@@ -1404,10 +1576,20 @@ impl RailsAdapter {
             (dir_stat, names)
         };
         let arc = Arc::new(names);
-        if !is_stat_racy(&dir_stat, now) {
-            *guard = Some((dir_stat, Arc::clone(&arc)));
-        } else {
-            *guard = None;
+        let _ = res.set(Some(Arc::clone(&arc)));
+        {
+            let mut st = self
+                .project_dir_entries_cache
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !is_stat_racy(&dir_stat, now) {
+                *st = ProjectDirEntriesFlight::Ready(dir_stat, Arc::clone(&arc));
+            } else {
+                *st = ProjectDirEntriesFlight::Empty;
+            }
+            self.project_dir_entries_cache.cv.notify_all();
+            guard.done = true;
         }
         Some(arc)
     }
@@ -1656,7 +1838,12 @@ impl RailsAdapter {
                         |e| format!("cannot canonicalize collector {p}: {e}"),
                     )
                     .map_err(|e| e.to_string())?,
-                    None => find_ruby_collector(&self.project_dir).map_err(|e| e.to_string())?,
+                    None => find_ruby_collector_with_known_canonical(
+                        &self.project_dir,
+                        self.project_dir_canonical
+                            .then_some(self.project_dir.as_path()),
+                    )
+                    .map_err(|e| e.to_string())?,
                 };
                 Ok(dir.join(COLLECTOR_FILE))
             })
@@ -6892,25 +7079,28 @@ impl Adapter for RailsAdapter {
     }
 
     fn warnings(&self, _env: &ChildEnv) -> Vec<String> {
-        match self.mode() {
+        let entries = self.project_dir_entries();
+        match self.mode_with_entries(entries.as_deref()) {
             Ok(Mode::Minitest) => {
-                if let Some(entries) = self.project_dir_entries()
-                    && !entries.contains(OsStr::new("spec"))
+                if entries
+                    .as_deref()
+                    .is_some_and(|e| !e.contains(OsStr::new("spec")))
                 {
                     return vec![];
                 }
                 let minitest = list_minitest(&self.project_dir)
                     .map(|f| f.len())
                     .unwrap_or(0);
-                match self.check_rspec(minitest) {
+                match self.check_rspec_with_entries(minitest, entries.as_deref()) {
                     Ok(Some(w)) => vec![w],
                     Ok(None) => vec![],
                     Err(e) => vec![e.to_string()],
                 }
             }
             Ok(Mode::Rspec) => {
-                if let Some(entries) = self.project_dir_entries()
-                    && !entries.contains(OsStr::new("test"))
+                if entries
+                    .as_deref()
+                    .is_some_and(|e| !e.contains(OsStr::new("test")))
                 {
                     return vec![];
                 }
@@ -9784,5 +9974,117 @@ end
         )
         .unwrap();
         assert!(read_rails_light_cache(&dirs, "ext-live", &proj, &repo, &gf, false).is_none());
+    }
+
+    #[test]
+    fn bundled_collector_candidates_bounds_depth_skips_root_and_temp_dir_and_preserves_precedence()
+    {
+        let temp_dir = Utf8Path::new("/tmp");
+        let exe = Utf8Path::new("/tmp/vci-bench/a/b/c/d/target/release/vci");
+        let manifest_dir = Utf8Path::new("/workspace/repo/crates/vci-adapter");
+        let cands = bundled_collector_candidates(Some(exe), Some(temp_dir), Some(manifest_dir));
+
+        // Precedence: depth-0 exe parent `ruby/vci-collector` and `share/vci/ruby-collector` first,
+        // depth-1 allows `share/vci/ruby-collector`, depths 2..=4 allow only `ruby/vci-collector`,
+        // depth > 4 is bounded off, exact `/tmp` and `/` are never probed, and
+        // `CARGO_MANIFEST_DIR/../..` comes last.
+        assert_eq!(
+            cands[0],
+            Utf8PathBuf::from("/tmp/vci-bench/a/b/c/d/target/release/ruby/vci-collector")
+        );
+        assert_eq!(
+            cands[1],
+            Utf8PathBuf::from("/tmp/vci-bench/a/b/c/d/target/release/share/vci/ruby-collector")
+        );
+        assert!(
+            cands.contains(&Utf8PathBuf::from(
+                "/tmp/vci-bench/a/b/c/d/target/share/vci/ruby-collector"
+            )),
+            "depth 1 must still check share/vci/ruby-collector (Homebrew bin/../share layout)"
+        );
+        assert!(
+            !cands.contains(&Utf8PathBuf::from(
+                "/tmp/vci-bench/a/b/c/d/share/vci/ruby-collector"
+            )),
+            "depth >= 2 must not emit ENOENT share/vci/ruby-collector probes"
+        );
+        assert!(
+            cands.contains(&Utf8PathBuf::from(
+                "/tmp/vci-bench/a/b/c/d/ruby/vci-collector"
+            )),
+            "depth 2 (<repo>/target/release/vci) must check ruby/vci-collector"
+        );
+        assert!(
+            !cands.contains(&Utf8PathBuf::from("/tmp/ruby/vci-collector"))
+                && !cands.contains(&Utf8PathBuf::from("/ruby/vci-collector"))
+                && !cands.contains(&Utf8PathBuf::from("/share/vci/ruby-collector")),
+            "exact temp_dir and filesystem root must never be probed: {cands:?}"
+        );
+        assert_eq!(
+            cands.last(),
+            Some(&Utf8PathBuf::from("/workspace/repo/ruby/vci-collector")),
+            "CARGO_MANIFEST_DIR/../.. fallback must preserve precedence after exe ancestors"
+        );
+
+        // Subdirectories under temp_dir ARE still checked when exe lives directly under them.
+        let tmp_sub_exe = Utf8Path::new("/tmp/vci-sub/bin/vci");
+        let sub_cands =
+            bundled_collector_candidates(Some(tmp_sub_exe), Some(temp_dir), Some(manifest_dir));
+        assert!(sub_cands.contains(&Utf8PathBuf::from("/tmp/vci-sub/share/vci/ruby-collector")));
+        assert!(!sub_cands.contains(&Utf8PathBuf::from("/tmp/ruby/vci-collector")));
+
+        // `with_collector` still overrides the process-wide bundled collector cache fail-closed.
+        let td = tempfile::tempdir().unwrap();
+        let proj = Utf8PathBuf::from_path_buf(std::fs::canonicalize(td.path()).unwrap()).unwrap();
+        let override_dir = proj.join("custom-collector");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        std::fs::write(override_dir.join("vci_collector.rb"), "# custom\n").unwrap();
+        std::fs::write(override_dir.join("vci_probe.rb"), "# custom probe\n").unwrap();
+        let adapter = RailsAdapter::new(&proj).with_collector(override_dir.clone());
+        assert_eq!(
+            adapter.collector_file().unwrap(),
+            override_dir.join("vci_collector.rb")
+        );
+    }
+
+    #[test]
+    fn project_dir_entries_singleflight_coalesces_concurrent_and_invalidates_on_mutation() {
+        let td = tempfile::tempdir().unwrap();
+        let proj = Utf8PathBuf::from_path_buf(std::fs::canonicalize(td.path()).unwrap()).unwrap();
+        std::fs::create_dir_all(proj.join("spec")).unwrap();
+        std::fs::create_dir_all(proj.join("config")).unwrap();
+        std::fs::write(proj.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+
+        let adapter = RailsAdapter::new(&proj);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let b = std::sync::Arc::clone(&barrier);
+                    let a = &adapter;
+                    s.spawn(move || {
+                        b.wait();
+                        a.project_dir_entries().expect("dir entries")
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for entries in &results {
+            assert!(entries.contains(OsStr::new("spec")));
+            assert!(entries.contains(OsStr::new("Gemfile")));
+            assert!(!entries.contains(OsStr::new("added_later.txt")));
+        }
+
+        // Adding a new entry in the project dir must invalidate fail-closed on the next call.
+        std::fs::write(proj.join("added_later.txt"), "hi\n").unwrap();
+        let after = adapter.project_dir_entries().expect("refreshed entries");
+        assert!(
+            after.contains(OsStr::new("added_later.txt")),
+            "sequential project_dir_entries() must observe directory mutations fail-closed"
+        );
+
+        // Single-snapshot `warnings()` must succeed and stay consistent with mode detection.
+        let _ = adapter.warnings(&ChildEnv::default());
     }
 }
