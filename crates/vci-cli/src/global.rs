@@ -64,6 +64,7 @@ struct Collector<'a> {
 }
 
 impl<'a> Collector<'a> {
+    #[cfg(any(not(unix), test))]
     fn new(repo_root: &'a Utf8Path) -> Self {
         #[cfg(unix)]
         {
@@ -328,6 +329,21 @@ impl<'a> Collector<'a> {
         let known = match (abs.parent(), abs.file_name()) {
             (Some(parent), Some(name)) if self.dir_cache.has_dir(parent.as_std_path()) => {
                 self.dir_cache.exists_entry(parent.as_std_path(), name)
+            }
+            (Some(parent), Some(name)) if self.dir_cache.snapshot_mode() => {
+                match dir_stat_cache::lookup_loaded_dir_entry_mode(
+                    parent.as_std_path(),
+                    name,
+                    self.dir_cache.now_sec(),
+                    true,
+                ) {
+                    Some(None) => Some(false),
+                    Some(Some(
+                        dir_stat_cache::EntryKind::RegularFile
+                        | dir_stat_cache::EntryKind::Directory,
+                    )) => Some(true),
+                    Some(Some(dir_stat_cache::EntryKind::Other)) | None => None,
+                }
             }
             _ => None,
         };
@@ -704,11 +720,51 @@ pub fn module_context_with<'a>(
     modules: impl IntoIterator<Item = &'a Utf8Path>,
     tsconfig: bool,
 ) -> Result<Vec<(RepoPath, Observation)>> {
-    let mut c = Collector::new(repo_root);
+    #[cfg(unix)]
+    {
+        module_context_with_at_mode(
+            repo_root,
+            modules,
+            tsconfig,
+            dir_stat_cache::now_unix_secs(),
+            dir_stat_cache::readonly_plan_snapshot_mode(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let mut c = Collector::new(repo_root);
+        module_context_with_collector(&mut c, repo_root, modules, tsconfig)?;
+        Ok(c.out.into_iter().collect())
+    }
+}
+
+#[cfg(unix)]
+fn module_context_with_at_mode<'a>(
+    repo_root: &Utf8Path,
+    modules: impl IntoIterator<Item = &'a Utf8Path>,
+    tsconfig: bool,
+    now_sec: i64,
+    snapshot_mode: bool,
+) -> Result<Vec<(RepoPath, Observation)>> {
+    let mut c = Collector::new_at_mode(repo_root, now_sec, false, snapshot_mode);
+    module_context_with_collector(&mut c, repo_root, modules, tsconfig)?;
+    Ok(c.out.into_iter().collect())
+}
+
+fn module_context_with_collector<'a>(
+    c: &mut Collector<'_>,
+    repo_root: &Utf8Path,
+    modules: impl IntoIterator<Item = &'a Utf8Path>,
+    tsconfig: bool,
+) -> Result<()> {
     // A directory already searched from means the search continued from it
     // upward to the nearest file (or the repo root): nothing more to record.
     let mut pj_done: BTreeSet<Utf8PathBuf> = BTreeSet::new();
     let mut ts_done: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+    #[cfg(unix)]
+    let use_dir_cache = tsconfig || c.dir_cache.snapshot_mode();
+    #[cfg(not(unix))]
+    let use_dir_cache = tsconfig;
     for m in modules {
         let Ok(rel) = m.strip_prefix(repo_root) else {
             continue;
@@ -729,7 +785,7 @@ pub fn module_context_with<'a>(
                     break;
                 }
                 let f = d.join(name);
-                let exists = if tsconfig {
+                let exists = if use_dir_cache {
                     c.observe_in_dir(d, name, None)?
                 } else {
                     c.observe_if_parent_cached(&f)?
@@ -747,7 +803,7 @@ pub fn module_context_with<'a>(
             }
         }
     }
-    Ok(c.out.into_iter().collect())
+    Ok(())
 }
 
 /// Python project files looked up from the project dir up to the repo root
@@ -893,6 +949,14 @@ const RUBY_VERSION_FILES: &[&str] = &[
 
 #[cfg(unix)]
 pub(crate) use dir_stat_cache::{DirSnapshot, EntryKind};
+
+/// True when running as the single-shot, read-only `vci plan` or `vci explain`
+/// CLI command (and `VCI_PLAN_RECHECK` is not `"1"`). Always `false` in tests,
+/// `vci run`, and `vci ci`.
+#[cfg(unix)]
+pub(crate) fn readonly_plan_snapshot_mode() -> bool {
+    dir_stat_cache::readonly_plan_snapshot_mode()
+}
 
 /// Return a live stat-validated directory snapshot for `dir` when `dir` is a
 /// non-symlink directory, sharing the `dir_stat_cache` and `VitestAdapter`
@@ -1465,10 +1529,12 @@ mod dir_stat_cache {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return None;
         }
-        let (cached_fp, snap) = cache().read().ok()?.get(dir).cloned()?;
         if snapshot_mode {
+            let guard = cache().read().ok()?;
+            let (_, snap) = guard.get(dir)?;
             return Some(snap.get(OsStr::new(name)).copied());
         }
+        let (cached_fp, snap) = cache().read().ok()?.get(dir).cloned()?;
         if cached_fp.is_racy(now_sec) {
             return None;
         }
@@ -2207,17 +2273,78 @@ fn finalize_vitest_snapshots(
         return Ok(out);
     }
 
-    let allow_snapshots_subdir: fn(&str) -> bool = |seg| seg == "__snapshots__";
-    let mut c = Collector::new_at_mode(repo_root, now_sec, true, snapshot_mode);
+    let mut snap_dir_buf: Option<Utf8PathBuf> = None;
+    let mut snap_listing: Option<Option<dir_stat_cache::DirSnapshot>> = None;
+    let mut fallback: Option<Collector<'_>> = None;
     for s in candidates {
+        if let Some(td) = test_dir
+            && let Ok(rel) = s.strip_prefix(td)
+            && let Some(file) = rel.as_str().strip_prefix("__snapshots__/")
+            && !file.is_empty()
+            && file != "."
+            && file != ".."
+            && !file.contains('/')
+        {
+            let snap_dir = snap_dir_buf.get_or_insert_with(|| td.join("__snapshots__"));
+            let fast_entry = if snapshot_mode && snap_listing.is_none() {
+                dir_stat_cache::lookup_loaded_dir_entry_mode(
+                    snap_dir.as_std_path(),
+                    file,
+                    now_sec,
+                    true,
+                )
+            } else {
+                None
+            };
+            let entry_kind = match fast_entry {
+                Some(k) => Some(k),
+                None => {
+                    let listing = snap_listing.get_or_insert_with(|| {
+                        dir_stat_cache::listing_meta_at_opts_mode(
+                            snap_dir.as_std_path(),
+                            now_sec,
+                            true,
+                            true,
+                            snapshot_mode,
+                        )
+                        .map(|(_, _, snap)| snap)
+                    });
+                    listing
+                        .as_ref()
+                        .map(|snap| snap.get(std::ffi::OsStr::new(file)).copied())
+                }
+            };
+            match entry_kind {
+                Some(None) => {
+                    let rp = RepoPath::from_abs(repo_root, &s)
+                        .with_context(|| format!("global input {s} is outside the repository"))?;
+                    insert_sorted_obs(&mut out, rp, Observation::Probe);
+                    continue;
+                }
+                Some(Some(
+                    dir_stat_cache::EntryKind::RegularFile | dir_stat_cache::EntryKind::Directory,
+                )) => {
+                    let rp = RepoPath::from_abs(repo_root, &s)
+                        .with_context(|| format!("global input {s} is outside the repository"))?;
+                    insert_sorted_obs(&mut out, rp, Observation::Read);
+                    continue;
+                }
+                Some(Some(dir_stat_cache::EntryKind::Other)) | None => {}
+            }
+        }
+        let c = fallback
+            .get_or_insert_with(|| Collector::new_at_mode(repo_root, now_sec, true, snapshot_mode));
         if let Some(td) = test_dir {
+            let allow_snapshots_subdir: fn(&str) -> bool = |seg| seg == "__snapshots__";
             c.observe_under_or_if_parent_cached(td, &s, Some(allow_snapshots_subdir))?;
         } else {
             c.observe(&s)?;
         }
     }
-    for (rp, obs) in c.out {
-        insert_sorted_obs(&mut out, rp, obs);
+    if let Some(c) = fallback {
+        for (rp, obs) in c.out {
+            insert_sorted_obs(&mut out, rp, obs);
+        }
     }
     Ok(out)
 }
@@ -3885,5 +4012,229 @@ mod tests {
 
         // Snapshot mode must stay disabled by default in test builds.
         assert!(!dir_stat_cache::readonly_plan_snapshot_mode());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finalize_vitest_snapshots_reuses_dir_stat_cache_and_invalidates_mutations_and_symlinks() {
+        let (_t, root) = tmp_repo();
+        let proj = root.join("vitest-app");
+        write(&proj, "package.json", r#"{"name":"vitest-app"}"#);
+        write(&proj, "package-lock.json", "{}");
+        write(&proj, "vitest.config.ts", "export default {};\n");
+        write(&proj, "src/a.test.ts", "");
+        write(&proj, "src/b.test.ts", "");
+        write(&proj, "src/c.test.ts", "");
+        write(&proj, "src/d.test.ts", "");
+        write(&proj, "src/__snapshots__/a.test.ts.snap", "// snap a\n");
+
+        let adapter = vci_adapter::VitestAdapter::new(&proj);
+        let test_a = proj.join("src/a.test.ts");
+        let test_b = proj.join("src/b.test.ts");
+        let test_c = proj.join("src/c.test.ts");
+        let test_d = proj.join("src/d.test.ts");
+        let snap_dir = proj.join("src/__snapshots__");
+        let now = dir_stat_cache::now_unix_secs();
+        let future = now.saturating_add(3600);
+
+        // 1. Concurrent snapshot-mode calls coalesce `src/__snapshots__` in `dir_stat_cache`.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let root_ref = &root;
+        let adapter_ref = &adapter;
+        let tests = [&test_a, &test_b, &test_c, &test_d];
+        let results: Vec<Vec<(RepoPath, Observation)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = tests
+                .iter()
+                .map(|t| {
+                    let b = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        b.wait();
+                        observations_at_mode(root_ref, adapter_ref, t, now, true).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            dir_stat_cache::is_cached(snap_dir.as_std_path()),
+            "src/__snapshots__ must be cached in dir_stat_cache after snapshot-mode finalize"
+        );
+        assert_eq!(
+            find(&results[0], "vitest-app/src/__snapshots__/a.test.ts.snap"),
+            Some(&Observation::Read)
+        );
+        for (idx, name) in [(1, "b"), (2, "c"), (3, "d")] {
+            assert_eq!(
+                find(
+                    &results[idx],
+                    &format!("vitest-app/src/__snapshots__/{name}.test.ts.snap")
+                ),
+                Some(&Observation::Probe)
+            );
+        }
+
+        // 2. Adding a `.snap` file is NOT seen by snapshot_mode (proves zero-FS-probe hit)
+        //    but IS seen immediately by live mode (`snapshot_mode = false`, real `now`).
+        write(&proj, "src/__snapshots__/b.test.ts.snap", "// snap b\n");
+        let snap_b_cached = observations_at_mode(&root, &adapter, &test_b, now, true).unwrap();
+        assert_eq!(
+            find(
+                &snap_b_cached,
+                "vitest-app/src/__snapshots__/b.test.ts.snap"
+            ),
+            Some(&Observation::Probe),
+            "snapshot_mode must reuse cached src/__snapshots__ without re-stating disk"
+        );
+        let live_b_after_add = observations_at_mode(&root, &adapter, &test_b, now, false).unwrap();
+        assert_eq!(
+            find(
+                &live_b_after_add,
+                "vitest-app/src/__snapshots__/b.test.ts.snap"
+            ),
+            Some(&Observation::Read)
+        );
+
+        // 3. Populate non-racy live cache (backdate directory mtime), then deleting
+        //    `a.test.ts.snap` advances `snap_dir` mtime and invalidates immediately.
+        let past = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(now.saturating_sub(60) as u64);
+        std::fs::File::open(&snap_dir)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let live_a_before_rm =
+            observations_at_mode(&root, &adapter, &test_a, future, false).unwrap();
+        assert_eq!(
+            find(
+                &live_a_before_rm,
+                "vitest-app/src/__snapshots__/a.test.ts.snap"
+            ),
+            Some(&Observation::Read)
+        );
+        assert!(dir_stat_cache::is_cached(snap_dir.as_std_path()));
+
+        std::fs::remove_file(snap_dir.join("a.test.ts.snap")).unwrap();
+        let live_a_after_rm =
+            observations_at_mode(&root, &adapter, &test_a, future, false).unwrap();
+        assert_eq!(
+            find(
+                &live_a_after_rm,
+                "vitest-app/src/__snapshots__/a.test.ts.snap"
+            ),
+            Some(&Observation::Probe)
+        );
+
+        // 4. Symlinked `.snap` file: valid target -> Read, dangling target -> Probe.
+        let ext_snap = root.join("ext.snap");
+        std::fs::write(&ext_snap, "// ext\n").unwrap();
+        std::os::unix::fs::symlink(&ext_snap, snap_dir.join("c.test.ts.snap")).unwrap();
+        let live_c_sym = observations_at_mode(&root, &adapter, &test_c, now, false).unwrap();
+        assert_eq!(
+            find(&live_c_sym, "vitest-app/src/__snapshots__/c.test.ts.snap"),
+            Some(&Observation::Read)
+        );
+        std::fs::remove_file(&ext_snap).unwrap();
+        let live_c_dangling = observations_at_mode(&root, &adapter, &test_c, now, false).unwrap();
+        assert_eq!(
+            find(
+                &live_c_dangling,
+                "vitest-app/src/__snapshots__/c.test.ts.snap"
+            ),
+            Some(&Observation::Probe)
+        );
+
+        // 5. Symlinked `__snapshots__` directory fails closed to live `exists()`.
+        let real_snaps = root.join("real-snaps");
+        std::fs::create_dir_all(&real_snaps).unwrap();
+        std::fs::write(real_snaps.join("d.test.ts.snap"), "// real d\n").unwrap();
+        std::fs::remove_dir_all(&snap_dir).unwrap();
+        std::os::unix::fs::symlink(&real_snaps, &snap_dir).unwrap();
+        let live_d_symdir = observations_at_mode(&root, &adapter, &test_d, now, false).unwrap();
+        assert_eq!(
+            find(
+                &live_d_symdir,
+                "vitest-app/src/__snapshots__/d.test.ts.snap"
+            ),
+            Some(&Observation::Read)
+        );
+        let live_a_symdir = observations_at_mode(&root, &adapter, &test_a, now, false).unwrap();
+        assert_eq!(
+            find(
+                &live_a_symdir,
+                "vitest-app/src/__snapshots__/a.test.ts.snap"
+            ),
+            Some(&Observation::Probe)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_context_with_snapshot_mode_reuses_dir_stat_cache_and_live_mode_invalidates() {
+        let (_t, root) = tmp_repo();
+        write(&root, "package.json", r#"{"name":"root"}"#);
+        write(&root, "tsconfig.json", r#"{"extends":"./base.json"}"#);
+        write(&root, "base.json", "{}");
+        write(&root, "src/sub/a.ts", "export const a = 1;\n");
+        write(&root, "src/sub/b.ts", "export const b = 2;\n");
+        write(&root, "node_modules/pkg/index.js", "");
+
+        let mod_a = root.join("src/sub/a.ts");
+        let mod_b = root.join("src/sub/b.ts");
+        let nm_mod = root.join("node_modules/pkg/index.js");
+        let now = dir_stat_cache::now_unix_secs();
+
+        // Snapshot mode with `tsconfig = false` populates and reuses `dir_stat_cache`,
+        // skipping `node_modules` paths.
+        let snap_no_ts = module_context_with_at_mode(
+            &root,
+            [mod_a.as_path(), nm_mod.as_path()],
+            false,
+            now,
+            true,
+        )
+        .unwrap();
+        assert!(dir_stat_cache::is_cached(
+            root.join("src/sub").as_std_path()
+        ));
+        assert!(dir_stat_cache::is_cached(root.join("src").as_std_path()));
+        assert_eq!(find(&snap_no_ts, "package.json"), Some(&Observation::Read));
+        assert_eq!(
+            find(&snap_no_ts, "src/package.json"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(
+            find(&snap_no_ts, "src/sub/package.json"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(find(&snap_no_ts, "tsconfig.json"), None);
+        assert!(
+            !snap_no_ts
+                .iter()
+                .any(|(p, _)| p.as_str().contains("node_modules"))
+        );
+
+        // Create `src/package.json`: snapshot_mode still sees cached Probe (0 FS probes),
+        // while live mode (`snapshot_mode = false`) immediately sees Read and stops walking up.
+        write(&root, "src/package.json", r#"{"type":"module"}"#);
+        let snap_still_cached =
+            module_context_with_at_mode(&root, [mod_b.as_path()], false, now, true).unwrap();
+        assert_eq!(
+            find(&snap_still_cached, "src/package.json"),
+            Some(&Observation::Probe)
+        );
+
+        let live_after =
+            module_context_with_at_mode(&root, [mod_b.as_path()], true, now, false).unwrap();
+        assert_eq!(
+            find(&live_after, "src/package.json"),
+            Some(&Observation::Read)
+        );
+        assert_eq!(
+            find(&live_after, "package.json"),
+            None,
+            "nearest package.json in src/ must stop upward walk"
+        );
+        assert_eq!(find(&live_after, "tsconfig.json"), Some(&Observation::Read));
+        assert_eq!(find(&live_after, "base.json"), Some(&Observation::Read));
     }
 }
