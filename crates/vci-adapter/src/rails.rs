@@ -47,9 +47,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+#[cfg(any(not(unix), test))]
+use crate::cache_util::stat_fingerprint_from_meta;
 use crate::cache_util::{
     GitRepo, canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo_from_canonical,
-    find_git_repo_with_raw_root, stat_fingerprint_from_meta,
+    find_git_repo_with_raw_root,
 };
 use crate::pytest::{
     NativeBinaryIdentity, OneRun, StatFingerprint, env_var_pub, hash_env_matching,
@@ -58,9 +60,10 @@ use crate::pytest::{
 };
 use crate::rails_probe::{
     DirectProbeData, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
-    RAILS_BASE_RUBY_CACHE_BUCKET, RailsExternalCacheRoots, RelocatablePath, RelocatableRoots,
-    RelocatableTrackedFile, RubyExecWarmWitness, SqliteTrackedWitness, WarmLstatResult,
-    any_base_ruby_flight_in_flight, collect_relocatable_tracked_file_at,
+    RAILS_BASE_RUBY_CACHE_BUCKET, RailsExternalCacheRoots, RailsWarmStatWave, RelocatablePath,
+    RelocatableRoots, RelocatableTrackedFile, RubyExecWarmWitness, SqliteTrackedWitness,
+    WarmLstatResult, any_base_ruby_flight_in_flight, cached_available_parallelism,
+    collect_relocatable_tracked_file_at,
     collect_relocatable_tracked_files_blake3_with_roots_and_nonsymlink,
     collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses,
     collect_relocatable_tracked_files_parallel_with_roots,
@@ -75,8 +78,8 @@ use crate::rails_probe::{
     ruby_exec_warm_witness_batch_lstat_paths, ruby_native_executable_is_in_flight,
     stat_fingerprints_batch_inflight, try_deposit_coalesced_probe_script_for_ruby,
     verify_paths_exist_batched, verify_relocatable_tracked_files_parallel,
-    verify_ruby_exec_warm_witness, verify_ruby_exec_warm_witness_with_lstats,
-    warm_lstat_batch_shared, warm_lstat_live, warm_lstat_shared, warm_stat_batch_shared,
+    verify_ruby_exec_warm_witness_with_lstats, verify_ruby_exec_warm_witness_with_wave,
+    warm_lstat_live, warm_lstat_shared,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -945,8 +948,8 @@ fn canonicalize_utf8_with_known_canonical_ancestors(
                                 break;
                             };
                             cur.push(seg);
-                            match std::fs::symlink_metadata(&cur) {
-                                Ok(m) if !m.file_type().is_symlink() => {}
+                            match warm_lstat_shared(&cur) {
+                                WarmLstatResult::Dir(_) | WarmLstatResult::RegularFile(_) => {}
                                 _ => {
                                     clean = false;
                                     break;
@@ -1864,8 +1867,18 @@ impl RailsAdapter {
         if !may_have_spec && !may_have_dot_rspec {
             return false;
         }
-        let has_marker = (may_have_spec && self.project_dir.join("spec").is_dir())
-            || (may_have_dot_rspec && self.project_dir.join(".rspec").is_file());
+        let has_marker = (may_have_spec
+            && match warm_lstat_shared(self.project_dir.join("spec").as_std_path()) {
+                WarmLstatResult::Dir(_) => true,
+                WarmLstatResult::Absent | WarmLstatResult::RegularFile(_) => false,
+                WarmLstatResult::Other => self.project_dir.join("spec").is_dir(),
+            })
+            || (may_have_dot_rspec
+                && match warm_lstat_shared(self.project_dir.join(".rspec").as_std_path()) {
+                    WarmLstatResult::RegularFile(_) => true,
+                    WarmLstatResult::Absent | WarmLstatResult::Dir(_) => false,
+                    WarmLstatResult::Other => self.project_dir.join(".rspec").is_file(),
+                });
         if !has_marker {
             return false;
         }
@@ -3097,7 +3110,7 @@ impl RailsAdapter {
             if let Some(warm) = warm_out.as_deref_mut()
                 && warm.warm_ok
             {
-                let present = !matches!(warm_lstat_live(&p), WarmLstatResult::Absent);
+                let present = !matches!(warm_lstat_shared(&p), WarmLstatResult::Absent);
                 record_optional_file_warm_watch(&p, present, true, None, warm);
             }
         }
@@ -3110,7 +3123,7 @@ impl RailsAdapter {
             if let Some(warm) = warm_out.as_deref_mut()
                 && warm.warm_ok
             {
-                let present = !matches!(warm_lstat_live(p), WarmLstatResult::Absent);
+                let present = !matches!(warm_lstat_shared(p), WarmLstatResult::Absent);
                 record_optional_file_warm_watch(p, present, false, None, warm);
             }
         } else if let Some(user_home) = env_var_pub(env, "BUNDLE_USER_HOME")
@@ -3121,7 +3134,7 @@ impl RailsAdapter {
             if let Some(warm) = warm_out.as_deref_mut()
                 && warm.warm_ok
             {
-                let present = !matches!(warm_lstat_live(&p), WarmLstatResult::Absent);
+                let present = !matches!(warm_lstat_shared(&p), WarmLstatResult::Absent);
                 record_optional_file_warm_watch(&p, present, true, None, warm);
             }
         } else if let Some(home) = env_var_pub(env, "HOME")
@@ -3450,7 +3463,13 @@ impl RailsAdapter {
         // never serialize `resolve_toolchain` behind `list_test_files`'s
         // `detect_mode()` lock initialization.
         let has_config = entries.is_none_or(|e| e.contains(OsStr::new("config")));
-        let has_env_rb = has_config && self.project_dir.join("config/environment.rb").is_file();
+        let has_env_rb = has_config
+            && match warm_lstat_shared(self.project_dir.join("config/environment.rb").as_std_path())
+            {
+                WarmLstatResult::RegularFile(_) => true,
+                WarmLstatResult::Absent | WarmLstatResult::Dir(_) => false,
+                WarmLstatResult::Other => self.project_dir.join("config/environment.rb").is_file(),
+            };
         !has_env_rb && matches!(self.mode_with_entries(&None, entries), Ok(Mode::Rspec))
     }
 
@@ -4344,7 +4363,7 @@ struct Zygote {
 fn rails_slots() -> (usize, Option<&'static str>) {
     rails_slots_from(
         |k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()),
-        || std::thread::available_parallelism().map_or(1, |n| n.get()),
+        cached_available_parallelism,
     )
 }
 
@@ -4691,9 +4710,7 @@ fn read_batch_outputs(out: &Utf8Path) -> Result<BatchOutputs, AdapterError> {
     let jobs = if names.len() < 8 {
         1
     } else {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .clamp(1, names.len())
+        cached_available_parallelism().clamp(1, names.len())
     };
     let mut parsed: Vec<Option<Result<ReadOutput, AdapterError>>> =
         (0..names.len()).map(|_| None).collect();
@@ -5277,15 +5294,6 @@ impl WarmStatCheck {
             }
         }
     }
-
-    fn verify(&self, written_at_sec: i64, now: i64, shared: bool) -> bool {
-        let res = if shared {
-            warm_lstat_shared(Path::new(self.path()))
-        } else {
-            warm_lstat_live(Path::new(self.path()))
-        };
-        self.verify_with_result(written_at_sec, now, &res)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -5425,7 +5433,7 @@ fn record_optional_file_warm_watch(
                 }
                 return;
             }
-            match warm_lstat_live(parent) {
+            match warm_lstat_shared(parent) {
                 WarmLstatResult::Absent => {
                     warm.shared_checks
                         .push(WarmStatCheck::Absent(parent_str.to_owned()));
@@ -5454,7 +5462,7 @@ fn record_optional_file_warm_watch(
             warm.warm_ok = false;
             return;
         };
-        match warm_lstat_live(parent) {
+        match warm_lstat_shared(parent) {
             WarmLstatResult::Dir(pst) if pst.ino != 0 => {
                 warm.shared_checks
                     .push(WarmStatCheck::Dir(parent_str.to_owned(), pst));
@@ -5465,7 +5473,7 @@ fn record_optional_file_warm_watch(
             }
         }
     }
-    match warm_lstat_live(path) {
+    match warm_lstat_shared(path) {
         WarmLstatResult::RegularFile(fst) if fst.ino != 0 => {
             warm.shared_checks
                 .push(WarmStatCheck::RegularFile(path_str.to_owned(), fst));
@@ -5509,6 +5517,20 @@ fn verify_rails_light_warm_envelope(
     project_dir: &Utf8Path,
     now: i64,
 ) -> Option<(Probe, StatFingerprint, Arc<HashSet<OsString>>)> {
+    verify_rails_light_warm_envelope_with_wave(
+        entry,
+        project_dir,
+        now,
+        RailsWarmStatWave::global_plan_wave(),
+    )
+}
+
+fn verify_rails_light_warm_envelope_with_wave(
+    entry: &RailsLightWarmEnvelope,
+    project_dir: &Utf8Path,
+    now: i64,
+    wave: Option<&RailsWarmStatWave>,
+) -> Option<(Probe, StatFingerprint, Arc<HashSet<OsString>>)> {
     if entry.schema != RAILS_LIGHT_WARM_SCHEMA
         || entry.project_dir != project_dir.as_str()
         || entry.origin_gemfile.is_empty()
@@ -5532,22 +5554,32 @@ fn verify_rails_light_warm_envelope(
         }
     }
 
-    // 1. Validate project-local files/dirs first with zero global locks.
+    // 1. Validate project-local files/dirs first so modified apps fail fast.
     for chk in &entry.local_checks {
-        if !chk.verify(entry.written_at_sec, now, false) {
+        let res = match wave {
+            Some(w) => w.lstat(Path::new(chk.path())),
+            None => warm_lstat_live(Path::new(chk.path())),
+        };
+        if !chk.verify_with_result(entry.written_at_sec, now, &res) {
             return None;
         }
     }
+    let project_dir_res = match wave {
+        Some(w) => w.lstat(project_dir.as_std_path()),
+        None => warm_lstat_live(project_dir.as_std_path()),
+    };
     if !matches!(
-        warm_lstat_shared(project_dir.as_std_path()),
+        project_dir_res,
         WarmLstatResult::Dir(ref st) if st == &entry.project_dir_stat
     ) {
         return None;
     }
 
     // 2. Coalesce all shared lstat checks (`ruby_check`, `probe_script`,
-    //    `shared_checks`, `absent_zoneinfo`) into one batch singleflight so
-    //    concurrent `rails` + `rspec` threads never ping-pong per-path futexes.
+    //    `shared_checks`, `absent_zoneinfo`) through the per-path wave
+    //    singleflight so sibling `rails` + `rspec` projects share every
+    //    overlapping Ruby-runtime / ancestor lstat even when their path lists
+    //    differ.
     let mut shared_paths = Vec::with_capacity(
         entry.ruby_check.earlier_dirs.len()
             + 3
@@ -5568,7 +5600,10 @@ fn verify_rails_light_warm_envelope(
         shared_paths.push(PathBuf::from(abs));
     }
 
-    let shared_results = warm_lstat_batch_shared(&shared_paths);
+    let shared_results: Vec<WarmLstatResult> = match wave {
+        Some(w) => w.lstat_batch(&shared_paths),
+        None => shared_paths.iter().map(|p| warm_lstat_live(p)).collect(),
+    };
     if shared_results.len() != shared_paths.len() {
         return None;
     }
@@ -5581,7 +5616,12 @@ fn verify_rails_light_warm_envelope(
         ) {
             return None;
         }
-    } else if !verify_ruby_exec_warm_witness(&entry.ruby_check, entry.written_at_sec, now) {
+    } else if !verify_ruby_exec_warm_witness_with_wave(
+        &entry.ruby_check,
+        entry.written_at_sec,
+        now,
+        wave,
+    ) {
         return None;
     }
     if !matches!(
@@ -5605,15 +5645,19 @@ fn verify_rails_light_warm_envelope(
         }
     }
 
-    // 3. Coalesce all shared external (`!is_in_repo`) stat checks into one
-    //    batch singleflight.
+    // 3. Coalesce all shared external (`!is_in_repo`) stat checks through the
+    //    per-path wave singleflight (also reusing any non-symlink `lstat`
+    //    already completed in step 2).
     if !entry.tracked_external_stats.is_empty() {
         let ext_paths: Vec<PathBuf> = entry
             .tracked_external_stats
             .iter()
             .map(|e| PathBuf::from(&e.p))
             .collect();
-        let ext_results = warm_stat_batch_shared(&ext_paths);
+        let ext_results: Vec<Option<StatFingerprint>> = match wave {
+            Some(w) => w.stat_batch(&ext_paths),
+            None => ext_paths.iter().map(|p| stat_fingerprint(p)).collect(),
+        };
         if ext_results.len() != entry.tracked_external_stats.len() {
             return None;
         }
@@ -5691,7 +5735,7 @@ fn build_rails_light_warm_envelope_at(
             // (`project_dir_stat` already catches unlinking/replacing `.bundle`
             // with a symlink later, so no duplicate `d: .bundle` statx needed).
             if !matches!(
-                warm_lstat_live(ctx.project_dir.join(".bundle").as_std_path()),
+                warm_lstat_shared(ctx.project_dir.join(".bundle").as_std_path()),
                 WarmLstatResult::Dir(_)
             ) {
                 return None;
@@ -5711,7 +5755,7 @@ fn build_rails_light_warm_envelope_at(
     //    exists without `.bundle/config`) whenever present in `project_entries`.
     if ctx.project_entries.contains(OsStr::new("config")) {
         let cfg_dir = ctx.project_dir.join("config");
-        let WarmLstatResult::Dir(cfg_st) = warm_lstat_live(cfg_dir.as_std_path()) else {
+        let WarmLstatResult::Dir(cfg_st) = warm_lstat_shared(cfg_dir.as_std_path()) else {
             return None;
         };
         if !check_stat(&cfg_st) {
@@ -5726,7 +5770,7 @@ fn build_rails_light_warm_envelope_at(
         }
         let env_rb = cfg_dir.join("environment.rb");
         if !matches!(
-            warm_lstat_live(env_rb.as_std_path()),
+            warm_lstat_shared(env_rb.as_std_path()),
             WarmLstatResult::RegularFile(_) | WarmLstatResult::Absent
         ) {
             return None;
@@ -5734,7 +5778,7 @@ fn build_rails_light_warm_envelope_at(
     }
     if ctx.project_entries.contains(OsStr::new(".bundle")) && !has_project_bundle_config {
         let bdir = ctx.project_dir.join(".bundle");
-        let WarmLstatResult::Dir(bst) = warm_lstat_live(bdir.as_std_path()) else {
+        let WarmLstatResult::Dir(bst) = warm_lstat_shared(bdir.as_std_path()) else {
             return None;
         };
         if !check_stat(&bst) {
@@ -5763,7 +5807,7 @@ fn build_rails_light_warm_envelope_at(
             }
             let git_cand = d.join(".git");
             if !matches!(
-                warm_lstat_live(git_cand.as_std_path()),
+                warm_lstat_shared(git_cand.as_std_path()),
                 WarmLstatResult::Absent
             ) {
                 return None;
@@ -5778,7 +5822,7 @@ fn build_rails_light_warm_envelope_at(
             cur = d.parent();
         }
         let repo_git = ctx.repo_root.join(".git");
-        match warm_lstat_live(repo_git.as_std_path()) {
+        match warm_lstat_shared(repo_git.as_std_path()) {
             WarmLstatResult::Dir(_) | WarmLstatResult::RegularFile(_) => {
                 if !push_unique_warm_check(
                     &mut shared_checks,
@@ -5834,7 +5878,7 @@ fn build_rails_light_warm_envelope_at(
                 break;
             }
             let cand_file = c.join(COLLECTOR_FILE);
-            match warm_lstat_live(cand_file.as_std_path()) {
+            match warm_lstat_shared(cand_file.as_std_path()) {
                 WarmLstatResult::Absent => {
                     if !push_unique_warm_check(
                         &mut shared_checks,
@@ -5892,7 +5936,7 @@ fn build_rails_light_warm_envelope_at(
                 if verified.contains_key(cur) {
                     break;
                 }
-                let WarmLstatResult::Dir(st) = warm_lstat_live(cur) else {
+                let WarmLstatResult::Dir(st) = warm_lstat_shared(cur) else {
                     return None;
                 };
                 if top_stat.is_none() {
@@ -5934,7 +5978,7 @@ fn build_rails_light_warm_envelope_at(
                     {
                         return None;
                     }
-                    let chk = match (is_dir, warm_lstat_live(&p)) {
+                    let chk = match (is_dir, warm_lstat_shared(&p)) {
                         (true, WarmLstatResult::Dir(st)) if st == *exp => {
                             WarmStatCheck::Dir(p_str.to_owned(), st)
                         }
@@ -5950,7 +5994,7 @@ fn build_rails_light_warm_envelope_at(
             } else {
                 let proven_non_symlink = non_symlink_hint.is_some_and(|h| h.contains(p_str));
                 if !proven_non_symlink {
-                    match (is_dir, warm_lstat_live(&p)) {
+                    match (is_dir, warm_lstat_shared(&p)) {
                         (true, WarmLstatResult::Dir(_))
                         | (false, WarmLstatResult::RegularFile(_)) => {}
                         _ => return None,
@@ -5977,7 +6021,7 @@ fn build_rails_light_warm_envelope_at(
                     }
                 } else if watched_ext_parents.insert(parent.to_path_buf()) {
                     let parent_str = parent.to_str()?;
-                    let WarmLstatResult::Dir(pst) = warm_lstat_live(parent) else {
+                    let WarmLstatResult::Dir(pst) = warm_lstat_shared(parent) else {
                         return None;
                     };
                     if !check_stat(&pst) {
@@ -6023,7 +6067,7 @@ fn build_rails_light_warm_envelope_at(
             {
                 return None;
             }
-            let WarmLstatResult::RegularFile(st) = warm_lstat_live(&p) else {
+            let WarmLstatResult::RegularFile(st) = warm_lstat_shared(&p) else {
                 return None;
             };
             if !check_stat(&st) || (same_clone && st != tf.stat) {
@@ -6044,7 +6088,7 @@ fn build_rails_light_warm_envelope_at(
         match zf.state.as_ref() {
             None => {
                 if !matches!(
-                    warm_lstat_live(Path::new(&zf.path)),
+                    warm_lstat_shared(Path::new(&zf.path)),
                     WarmLstatResult::Absent
                 ) {
                     return None;
@@ -6933,10 +6977,7 @@ fn verify_relocatable_gem_dirs_parallel(
     let jobs = if need_hash.len() < 8 {
         1
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, need_hash.len())
+        cached_available_parallelism().clamp(1, need_hash.len())
     };
     if jobs <= 1 {
         for (resolved, expected) in &need_hash {
@@ -7161,10 +7202,7 @@ fn write_boot_check_cache(
     let gem_jobs = if deps.gem_paths.len() < 16 {
         1
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, deps.gem_paths.len())
+        cached_available_parallelism().clamp(1, deps.gem_paths.len())
     };
     let gem_paths = if gem_jobs <= 1 {
         let mut out = Vec::with_capacity(deps.gem_paths.len());
@@ -7544,10 +7582,30 @@ enum OpenedDir {
 /// and 32 KiB heap allocation per directory. Non-Linux Unix keeps portable
 /// `libc::fdopendir` / `libc::readdir`.
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn fstat_fingerprint(fd: libc::c_int) -> std::io::Result<StatFingerprint> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let st = unsafe { st.assume_init() };
+    Ok(StatFingerprint {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        size: st.st_size as u64,
+        mtime_sec: st.st_mtime as i64,
+        mtime_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+        ctime_sec: st.st_ctime as i64,
+        ctime_nsec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
+        mode: st.st_mode as u32,
+    })
+}
+
+#[cfg(unix)]
 fn open_dir_and_read(path: &Path, nofollow: bool) -> OpenedDir {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::io::FromRawFd as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
 
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return OpenedDir::Err(std::io::Error::new(
@@ -7580,16 +7638,13 @@ fn open_dir_and_read(path: &Path, nofollow: bool) -> OpenedDir {
         return OpenedDir::Err(err);
     }
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let meta = match file.metadata() {
-        Ok(m) => m,
+    let stat = match fstat_fingerprint(file.as_raw_fd()) {
+        Ok(s) => s,
         Err(e) => return OpenedDir::Err(e),
     };
-    let stat = stat_fingerprint_from_meta(&meta);
 
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::io::AsRawFd as _;
-
         // 8 KiB uninitialized stack buffer, 8-byte aligned for `linux_dirent64`.
         // Avoiding zero-initialization skips 144+ KiB of `memset` across
         // recursive directory walks; the kernel writes `0..nread` bytes.
@@ -7938,13 +7993,9 @@ fn read_rspec_walk_xdg_cache(
 
 fn verify_walk_dir_stats(dir_stats: &[(Utf8PathBuf, StatFingerprint)], now: i64) -> bool {
     for (dir, expected) in dir_stats {
-        let Ok(lmeta) = std::fs::symlink_metadata(dir.as_std_path()) else {
+        let WarmLstatResult::Dir(st) = warm_lstat_shared(dir.as_std_path()) else {
             return false;
         };
-        if !lmeta.file_type().is_dir() || lmeta.file_type().is_symlink() {
-            return false;
-        }
-        let st = stat_fingerprint_from_meta(&lmeta);
         if &st != expected || is_stat_racy(&st, now) {
             return false;
         }
@@ -8288,35 +8339,29 @@ fn verify_cached_rspec_walk(
             if project_entries.is_some_and(|e| !e.contains(OsStr::new(".rspec"))) {
                 return false;
             }
-            let Ok(lmeta) = std::fs::symlink_metadata(options.as_std_path()) else {
+            let WarmLstatResult::RegularFile(st) = warm_lstat_shared(options.as_std_path()) else {
                 return false;
             };
-            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-                return false;
-            }
-            let st = stat_fingerprint_from_meta(&lmeta);
             if &st != expected || is_stat_racy(&st, now) {
                 return false;
             }
         }
         None => {
-            if project_entries.is_none_or(|e| e.contains(OsStr::new(".rspec"))) {
-                match std::fs::symlink_metadata(options.as_std_path()) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => return false,
-                }
+            if project_entries.is_none_or(|e| e.contains(OsStr::new(".rspec")))
+                && !matches!(
+                    warm_lstat_shared(options.as_std_path()),
+                    WarmLstatResult::Absent
+                )
+            {
+                return false;
             }
         }
     }
     if let Some(expected) = &hit.helper_stat {
         let helper = project_dir.join("spec/spec_helper.rb");
-        let Ok(lmeta) = std::fs::symlink_metadata(helper.as_std_path()) else {
+        let WarmLstatResult::RegularFile(st) = warm_lstat_shared(helper.as_std_path()) else {
             return false;
         };
-        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-            return false;
-        }
-        let st = stat_fingerprint_from_meta(&lmeta);
         if &st != expected || is_stat_racy(&st, now) {
             return false;
         }
@@ -8776,7 +8821,13 @@ impl RailsAdapter {
         entries: Option<&HashSet<OsString>>,
     ) -> Result<(), AdapterError> {
         let has_bin = entries.is_none_or(|e| e.contains(OsStr::new("bin")));
-        if !has_bin || !self.project_dir.join("bin/rails").is_file() {
+        let has_bin_rails = has_bin
+            && match warm_lstat_shared(self.project_dir.join("bin/rails").as_std_path()) {
+                WarmLstatResult::RegularFile(_) => true,
+                WarmLstatResult::Absent | WarmLstatResult::Dir(_) => false,
+                WarmLstatResult::Other => self.project_dir.join("bin/rails").is_file(),
+            };
+        if !has_bin_rails {
             return Err(AdapterError::NotFound(format!(
                 "{} has no bin/rails: the rails adapter's project dir must be the Rails application root",
                 self.project_dir
@@ -12919,6 +12970,198 @@ end
                 .unwrap_or(&0),
             hits0 + 1,
             "creating ~/.gemrc must invalidate rails-light-warm-v1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_dir_and_read_fstat_parity_and_symlink_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().join("sample_dir");
+        let sub = dir.join("nested");
+        let file = dir.join("example.rb");
+        let outside_file = td.path().join("plain.txt");
+        let sym_to_dir = td.path().join("sym_dir");
+        let missing = td.path().join("does_not_exist");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&file, b"puts 1\n").unwrap();
+        std::fs::write(&outside_file, b"hello\n").unwrap();
+        symlink(&dir, &sym_to_dir).unwrap();
+
+        let expected_stat = stat_fingerprint_from_meta(&std::fs::metadata(&dir).unwrap());
+        match open_dir_and_read(&dir, true) {
+            OpenedDir::Ok { stat, mut entries } => {
+                assert_eq!(
+                    stat, expected_stat,
+                    "fstat(fd) StatFingerprint must match metadata() bit-for-bit"
+                );
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(
+                    entries,
+                    vec![
+                        (OsString::from("example.rb"), DirentKind::File),
+                        (OsString::from("nested"), DirentKind::Dir),
+                    ]
+                );
+            }
+            _ => panic!("expected OpenedDir::Ok"),
+        }
+
+        // Symlink fail-closed with nofollow=true, followed with nofollow=false.
+        assert!(matches!(
+            open_dir_and_read(&sym_to_dir, true),
+            OpenedDir::Symlink
+        ));
+        match open_dir_and_read(&sym_to_dir, false) {
+            OpenedDir::Ok { stat, .. } => assert_eq!(stat, expected_stat),
+            _ => panic!("expected OpenedDir::Ok for followed symlink"),
+        }
+
+        // Non-directory and missing paths.
+        assert!(matches!(
+            open_dir_and_read(&outside_file, true),
+            OpenedDir::NotADirectory
+        ));
+        assert!(matches!(
+            open_dir_and_read(&missing, true),
+            OpenedDir::NotFound
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rails_light_warm_envelope_sibling_wave_coalesces_shared_runtime_and_recheck_bypasses() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(td.path().to_path_buf()).unwrap();
+        let bin_dir = root.join("ruby_bin");
+        let fake_ruby = bin_dir.join("ruby");
+        let fake_libruby = bin_dir.join("libruby.so.3.4.9");
+        let probe_script = root.join("vci_ruby_collector.rb");
+        let repo_git = root.join("repo/.git");
+        let app_a = root.join("repo/rails_app");
+        let app_b = root.join("repo/rspec_app");
+        let absent_gemrc = root.join("home/.gemrc");
+        let absent_zone = root.join("zoneinfo/UTC");
+
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&repo_git).unwrap();
+        std::fs::create_dir_all(&app_a).unwrap();
+        std::fs::create_dir_all(&app_b).unwrap();
+        std::fs::write(&fake_ruby, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_ruby, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&fake_libruby, b"\x7fELF-fake-libruby-never-opened").unwrap();
+        std::fs::write(&probe_script, b"# collector\n").unwrap();
+        let gemfile_a = app_a.join("Gemfile");
+        let gemfile_b = app_b.join("Gemfile");
+        std::fs::write(&gemfile_a, b"source 'https://rubygems.org'\n").unwrap();
+        std::fs::write(&gemfile_b, b"source 'https://rubygems.org'\ngem 'rspec'\n").unwrap();
+
+        // Wait >1s so mtime and ctime of all fixture paths are strictly older
+        // than `written_at` and `now` (non-racy).
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let now = current_unix_secs();
+        let written_at = now;
+        let ruby_st = stat_fingerprint(fake_ruby.as_std_path()).unwrap();
+        let bin_st = stat_fingerprint(bin_dir.as_std_path()).unwrap();
+        let libruby_st = stat_fingerprint(fake_libruby.as_std_path()).unwrap();
+        let probe_st = stat_fingerprint(probe_script.as_std_path()).unwrap();
+
+        let make_envelope = |proj: &Utf8Path, gemfile: &Utf8Path, rails_app: bool| {
+            let proj_st = stat_fingerprint(proj.as_std_path()).unwrap();
+            let gf_st = stat_fingerprint(gemfile.as_std_path()).unwrap();
+            let probe_line = format!(
+                r#"{{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.0.0","bundler":"4.0.9","runner":"minitest 6.0.6","libs":"yaml=0.2.5;tz=tzinfo-data;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{{"name":"rack","version":"3.2.7"}}],"gemfile":"{gemfile}","taints":[]}}"#
+            );
+            RailsLightWarmEnvelope {
+                schema: RAILS_LIGHT_WARM_SCHEMA,
+                written_at_sec: written_at,
+                project_dir: proj.to_string(),
+                origin_gemfile: gemfile.to_string(),
+                rails_app,
+                probe_line,
+                project_dir_stat: proj_st,
+                project_entries: vec!["Gemfile".to_owned()],
+                ruby_check: RubyExecWarmWitness {
+                    program: "ruby".to_owned(),
+                    resolved_path: fake_ruby.to_string(),
+                    canonical_path: fake_ruby.to_string(),
+                    stat: ruby_st.clone(),
+                    resolved_parent_dev_ino: Some((bin_st.dev, bin_st.ino)),
+                    earlier_dirs: vec![],
+                },
+                probe_script_path: probe_script.to_string(),
+                probe_script_stat: probe_st.clone(),
+                local_checks: vec![WarmStatCheck::RegularFile(gemfile.to_string(), gf_st)],
+                shared_checks: vec![
+                    WarmStatCheck::ExistsNonSymlink(repo_git.to_string()),
+                    WarmStatCheck::Absent(absent_gemrc.to_string()),
+                ],
+                tracked_external_stats: vec![WarmExternalStat {
+                    p: fake_libruby.to_string(),
+                    s: libruby_st.clone(),
+                }],
+                absent_zoneinfo: vec![absent_zone.to_string()],
+            }
+        };
+
+        let env_a = make_envelope(&app_a, &gemfile_a, true);
+        let env_b = make_envelope(&app_b, &gemfile_b, false);
+
+        // Shared wave coalesces every overlapping Ruby-runtime / shared check
+        // across sibling `rails` + `rspec` envelopes.
+        let wave = RailsWarmStatWave::new(false);
+        assert!(
+            verify_rails_light_warm_envelope_with_wave(&env_a, &app_a, now, Some(&wave)).is_some()
+        );
+        let lstat_after_a = wave.lstat_live_calls();
+        let stat_after_a = wave.stat_live_calls();
+        assert_eq!(stat_after_a, 1, "first sibling stats libruby once");
+
+        assert!(
+            verify_rails_light_warm_envelope_with_wave(&env_b, &app_b, now, Some(&wave)).is_some()
+        );
+        let lstat_after_b = wave.lstat_live_calls();
+        let stat_after_b = wave.stat_live_calls();
+        assert_eq!(
+            lstat_after_b - lstat_after_a,
+            2,
+            "second sibling must only lstat its own project_dir + Gemfile, coalescing all shared Ruby/collector/repo checks"
+        );
+        assert_eq!(
+            stat_after_b, stat_after_a,
+            "second sibling must coalesce shared external libruby stat"
+        );
+
+        // VCI_PLAN_RECHECK=1 wave strictly bypasses coalescing.
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        let recheck_wave = RailsWarmStatWave::for_env(&recheck_env);
+        assert!(
+            verify_rails_light_warm_envelope_with_wave(&env_a, &app_a, now, Some(&recheck_wave))
+                .is_some()
+        );
+        let rl_a = recheck_wave.lstat_live_calls();
+        let rs_a = recheck_wave.stat_live_calls();
+        assert!(
+            verify_rails_light_warm_envelope_with_wave(&env_b, &app_b, now, Some(&recheck_wave))
+                .is_some()
+        );
+        assert_eq!(
+            recheck_wave.lstat_live_calls(),
+            rl_a * 2,
+            "VCI_PLAN_RECHECK=1 must re-lstat every shared path"
+        );
+        assert_eq!(
+            recheck_wave.stat_live_calls(),
+            rs_a * 2,
+            "VCI_PLAN_RECHECK=1 must re-stat every external path"
         );
     }
 }
