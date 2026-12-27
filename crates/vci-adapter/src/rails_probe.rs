@@ -53,6 +53,33 @@ const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v2";
 const RAILS_FAST_BUNDLE_CACHE_BUCKET: &str = "rails-fast-bundle-v2";
 const RAILS_INODE_SHA256_CACHE_BUCKET: &str = "rails-so-sha256-v1";
 pub(crate) const RAILS_PROBE_SCRIPT_CACHE_BUCKET: &str = "rails-probe-script-v1";
+const RAILS_RUBY_EXEC_CACHE_BUCKET: &str = "rails-ruby-exec-v1";
+const RAILS_RUBY_EXEC_CACHE_VERSION: u32 = 1;
+
+/// True when running as the single-shot, read-only `vci plan` or `vci explain`
+/// CLI command (and `VCI_PLAN_RECHECK` is not `"1"`). Those commands inspect
+/// the checkout once without executing tests or mutating working-tree files.
+/// Always `false` in `#[cfg(test)]`, `vci run`, and `vci ci` so every test and
+/// mutating command keeps live stat re-validation.
+pub(crate) fn rails_readonly_plan_snapshot_mode() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static MODE: OnceLock<bool> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            if std::env::var_os("VCI_PLAN_RECHECK").as_deref() == Some(OsStr::new("1")) {
+                return false;
+            }
+            matches!(
+                std::env::args_os().nth(1).as_deref(),
+                Some(cmd) if cmd == OsStr::new("plan") || cmd == OsStr::new("explain")
+            )
+        })
+    }
+}
 /// Minimum regular-file byte size eligible for the XDG inode->SHA-256 cache.
 /// Small files (`.rb`, `.gemspec`) are faster to read and hash directly than
 /// to look up in a separate cache file; large native `.so` extensions
@@ -1325,27 +1352,23 @@ fn parse_probe_collector_version(text: &str) -> Option<String> {
 /// and direct `read(2)` loop sized to `meta.len() + 1` (avoiding `File::read_to_end`'s
 /// second `fstat` and `Take::read_to_end`'s 8 KiB split-read probe). Returns
 /// `None` when the file is not a regular file or exceeds `max_bytes` (when `Some`).
-pub(crate) fn read_regular_file_with_stat_max(
-    path: &Path,
+fn read_regular_file_bytes_sized(
+    f: &mut std::fs::File,
+    len: u64,
     max_bytes: Option<u64>,
-) -> Option<(StatFingerprint, Vec<u8>)> {
+) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read as _;
-    let mut f = std::fs::File::open(path).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let len = meta.len();
+    const SINGLE_READ_CAP: usize = 64 * 1024 * 1024;
     if let Some(limit) = max_bytes
         && len > limit
     {
-        return None;
+        return Ok(None);
     }
-    let st = stat_fingerprint_from_meta(&meta);
-    let init_cap = usize::try_from(len)
-        .ok()?
-        .min(64 * 1024 * 1024)
-        .saturating_add(1);
+    let Some(len_usize) = usize::try_from(len).ok() else {
+        return Ok(None);
+    };
+    let capped = len_usize.min(SINGLE_READ_CAP);
+    let init_cap = capped.saturating_add(1);
     let mut buf = vec![0u8; init_cap];
     let mut pos = 0usize;
     loop {
@@ -1356,7 +1379,7 @@ pub(crate) fn read_regular_file_with_stat_max(
                 None => next_len,
             };
             if capped_len <= pos {
-                return None;
+                return Ok(None);
             }
             buf.resize(capped_len, 0);
         }
@@ -1366,17 +1389,47 @@ pub(crate) fn read_regular_file_with_stat_max(
                 break;
             }
             Ok(n) => {
+                let first_read = pos == 0;
                 pos += n;
                 if let Some(limit) = max_bytes
                     && (pos as u64) > limit
                 {
-                    return None;
+                    return Ok(None);
+                }
+                // On Linux local regular files, requesting `len + 1` bytes
+                // reads the entire file and detects EOF in a single syscall;
+                // concurrent growth would return `len + 1` (falling through
+                // to the loop) and pseudo-files report `len == 0`.
+                if cfg!(target_os = "linux")
+                    && first_read
+                    && len_usize > 0
+                    && len_usize <= SINGLE_READ_CAP
+                    && n == len_usize
+                    && pos < buf.len()
+                {
+                    buf.truncate(pos);
+                    break;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(e) => return Err(e),
         }
     }
+    Ok(Some(buf))
+}
+
+pub(crate) fn read_regular_file_with_stat_max(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Option<(StatFingerprint, Vec<u8>)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let st = stat_fingerprint_from_meta(&meta);
+    let buf = read_regular_file_bytes_sized(&mut f, len, max_bytes).ok()??;
     Some((st, buf))
 }
 
@@ -1391,7 +1444,6 @@ pub(crate) fn read_regular_file_with_stat(path: &Path) -> Option<(StatFingerprin
 /// avoiding a separate leaf `statx(AT_SYMLINK_NOFOLLOW)` later.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn read_regular_file_with_stat_nonsymlink(path: &Path) -> Option<(StatFingerprint, Vec<u8>, bool)> {
-    use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let (mut f, is_non_symlink) = match std::fs::OpenOptions::new()
@@ -1409,27 +1461,7 @@ fn read_regular_file_with_stat_nonsymlink(path: &Path) -> Option<(StatFingerprin
     }
     let len = meta.len();
     let st = stat_fingerprint_from_meta(&meta);
-    let init_cap = usize::try_from(len)
-        .ok()?
-        .min(64 * 1024 * 1024)
-        .saturating_add(1);
-    let mut buf = vec![0u8; init_cap];
-    let mut pos = 0usize;
-    loop {
-        if pos == buf.len() {
-            let next_len = buf.len().saturating_mul(2).max(pos.saturating_add(4096));
-            buf.resize(next_len, 0);
-        }
-        match f.read(&mut buf[pos..]) {
-            Ok(0) => {
-                buf.truncate(pos);
-                break;
-            }
-            Ok(n) => pos += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
+    let buf = read_regular_file_bytes_sized(&mut f, len, None).ok()??;
     Some((st, buf, is_non_symlink))
 }
 
@@ -1439,7 +1471,6 @@ fn read_regular_file_with_stat_nonsymlink(path: &Path) -> Option<(StatFingerprin
 pub(crate) fn read_regular_file_with_stat_or_missing(
     path: &Path,
 ) -> Option<Option<(StatFingerprint, Vec<u8>)>> {
-    use std::io::Read as _;
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
@@ -1451,27 +1482,7 @@ pub(crate) fn read_regular_file_with_stat_or_missing(
     }
     let len = meta.len();
     let st = stat_fingerprint_from_meta(&meta);
-    let init_cap = usize::try_from(len)
-        .ok()?
-        .min(64 * 1024 * 1024)
-        .saturating_add(1);
-    let mut buf = vec![0u8; init_cap];
-    let mut pos = 0usize;
-    loop {
-        if pos == buf.len() {
-            let next_len = buf.len().saturating_mul(2).max(pos.saturating_add(4096));
-            buf.resize(next_len, 0);
-        }
-        match f.read(&mut buf[pos..]) {
-            Ok(0) => {
-                buf.truncate(pos);
-                break;
-            }
-            Ok(n) => pos += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
+    let buf = read_regular_file_bytes_sized(&mut f, len, None).ok()??;
     Some(Some((st, buf)))
 }
 
@@ -1929,13 +1940,16 @@ fn read_probe_script_meta_cached_with_roots_at(
     };
 
     if let Some((cached_st, meta, scheduled_dirs)) = cached_ready {
+        let missing_write_dirs: Vec<Utf8PathBuf> = write_xdg_dirs
+            .iter()
+            .filter(|d| !scheduled_dirs.contains(*d))
+            .cloned()
+            .collect();
+        if rails_readonly_plan_snapshot_mode() && missing_write_dirs.is_empty() {
+            return Some((meta, None));
+        }
         let cur_stat = stat_fingerprint(path)?;
         if !is_stat_racy(&cached_st, now) && cur_stat == cached_st {
-            let missing_write_dirs: Vec<Utf8PathBuf> = write_xdg_dirs
-                .iter()
-                .filter(|d| !scheduled_dirs.contains(*d))
-                .cloned()
-                .collect();
             let pending = (!missing_write_dirs.is_empty()
                 && cur_stat.ino != 0
                 && !is_stat_racy(&cur_stat, now)
@@ -3048,6 +3062,18 @@ fn stat_fingerprint_with_nonsymlink(path: &Path) -> Option<(StatFingerprint, boo
 fn stat_fingerprint_inflight(path: &Path) -> Option<StatFingerprint> {
     type StatSlot = Arc<(Mutex<Option<Option<StatFingerprint>>>, Condvar)>;
     static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, StatSlot>>> = OnceLock::new();
+    static SNAPSHOT: OnceLock<Mutex<HashMap<PathBuf, Option<StatFingerprint>>>> = OnceLock::new();
+
+    if rails_readonly_plan_snapshot_mode()
+        && let Some(hit) = SNAPSHOT
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .cloned()
+    {
+        return hit;
+    }
 
     struct Cleanup {
         key: PathBuf,
@@ -3095,10 +3121,20 @@ fn stat_fingerprint_inflight(path: &Path) -> Option<StatFingerprint> {
     }
 
     let _cleanup = Cleanup {
-        key,
+        key: key.clone(),
         slot: Arc::clone(&slot),
     };
     let val = stat_fingerprint(path);
+    if rails_readonly_plan_snapshot_mode() {
+        let mut snap = SNAPSHOT
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if snap.len() >= 1024 && !snap.contains_key(&key) {
+            snap.clear();
+        }
+        snap.insert(key, val.clone());
+    }
     let (lock, cv) = &*slot;
     *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(val.clone());
     cv.notify_all();
@@ -3127,6 +3163,19 @@ fn stat_spec_and_gem_dir_with_nonsymlink_inflight(
     );
     type PairSlot = Arc<(Mutex<Option<PairResult>>, Condvar)>;
     static INFLIGHT: OnceLock<Mutex<HashMap<PairKey, PairSlot>>> = OnceLock::new();
+    static SNAPSHOT: OnceLock<Mutex<HashMap<PairKey, PairResult>>> = OnceLock::new();
+
+    let key: PairKey = (spec_file.to_path_buf(), gem_dir.to_path_buf());
+    if rails_readonly_plan_snapshot_mode()
+        && let Some(hit) = SNAPSHOT
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    {
+        return hit;
+    }
 
     struct Cleanup {
         key: PairKey,
@@ -3149,7 +3198,6 @@ fn stat_spec_and_gem_dir_with_nonsymlink_inflight(
         }
     }
 
-    let key: PairKey = (spec_file.to_path_buf(), gem_dir.to_path_buf());
     let (slot, is_owner) = {
         let mut map = INFLIGHT
             .get_or_init(|| Mutex::new(HashMap::new()))
@@ -3174,7 +3222,7 @@ fn stat_spec_and_gem_dir_with_nonsymlink_inflight(
     }
 
     let cleanup = Cleanup {
-        key,
+        key: key.clone(),
         slot: Arc::clone(&slot),
     };
     let spec_res = stat_fingerprint_with_nonsymlink(spec_file);
@@ -3187,6 +3235,16 @@ fn stat_spec_and_gem_dir_with_nonsymlink_inflight(
         None
     };
     let computed = (spec_res, dir_res);
+    if rails_readonly_plan_snapshot_mode() {
+        let mut snap = SNAPSHOT
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if snap.len() >= 1024 && !snap.contains_key(&key) {
+            snap.clear();
+        }
+        snap.insert(key, computed.clone());
+    }
     {
         let (lock, cv) = &*slot;
         let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5026,6 +5084,44 @@ fn cached_available_parallelism() -> usize {
 /// panic via `Drop`), so zero state is retained across sequential calls and
 /// any filesystem mutation between calls always observes fresh metadata.
 pub(crate) fn stat_fingerprints_batch_inflight(paths: &[PathBuf]) -> Vec<Option<StatFingerprint>> {
+    if rails_readonly_plan_snapshot_mode() {
+        static SNAPSHOT: OnceLock<Mutex<HashMap<PathBuf, Option<StatFingerprint>>>> =
+            OnceLock::new();
+        let snap = SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut out: Vec<Option<Option<StatFingerprint>>> = Vec::with_capacity(paths.len());
+        let mut missing: Vec<(usize, PathBuf)> = Vec::new();
+        {
+            let g = snap.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, p) in paths.iter().enumerate() {
+                if let Some(hit) = g.get(p) {
+                    out.push(Some(hit.clone()));
+                } else {
+                    out.push(None);
+                    missing.push((i, p.clone()));
+                }
+            }
+        }
+        if missing.is_empty() {
+            return out.into_iter().map(|v| v.unwrap_or(None)).collect();
+        }
+        let miss_paths: Vec<PathBuf> = missing.iter().map(|(_, p)| p.clone()).collect();
+        let computed = stat_fingerprints_batch_inflight_live(&miss_paths);
+        {
+            let mut g = snap.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len().saturating_add(computed.len()) >= 4096 {
+                g.clear();
+            }
+            for ((idx, p), st) in missing.into_iter().zip(computed) {
+                g.insert(p, st.clone());
+                out[idx] = Some(st);
+            }
+        }
+        return out.into_iter().map(|v| v.unwrap_or(None)).collect();
+    }
+    stat_fingerprints_batch_inflight_live(paths)
+}
+
+fn stat_fingerprints_batch_inflight_live(paths: &[PathBuf]) -> Vec<Option<StatFingerprint>> {
     if paths.len() < 2 {
         return paths.iter().map(|p| stat_fingerprint(p)).collect();
     }
@@ -5802,41 +5898,227 @@ fn advise_elf_random(_file: &std::fs::File, _file_len: usize) {}
 /// `PATH`) and return the opened executable regular file together with its
 /// `fstat` metadata in a single `openat` + `fstatx` pass on Unix (avoiding a
 /// separate `statx` before `File::open`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RubyExecXdgCacheEntry {
+    version: u32,
+    written_at_sec: i64,
+    program: String,
+    resolved_path: String,
+    canonical_path: String,
+    stat: StatFingerprint,
+    edge_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_parent_dev_ino: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier_dirs: Vec<String>,
+}
+
+pub(crate) struct PendingRubyExecCache {
+    cache_dirs: Vec<Utf8PathBuf>,
+    cache_key: String,
+    entry: RubyExecXdgCacheEntry,
+}
+
+impl PendingRubyExecCache {
+    pub(crate) fn write(self) {
+        write_checked_cache(&self.cache_dirs, &self.cache_key, &self.entry);
+    }
+}
+
+#[cfg(unix)]
+fn ruby_exec_xdg_cache_key(program: &OsStr, env: &ChildEnv) -> Option<String> {
+    let program_str = program.to_str()?;
+    let p = Path::new(program);
+    let mut h = Sha256::new();
+    h.update(b"vci-rails-ruby-exec-v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    if p.is_absolute() {
+        h.update(b"\0abs\0");
+        h.update(program_str.as_bytes());
+        return Some(hex::encode(h.finalize()));
+    }
+    if p.components().count() != 1 {
+        return None;
+    }
+    let path_var = env_var_pub(env, "PATH")?;
+    let path_str = path_var.to_str()?;
+    if path_str.is_empty() {
+        return None;
+    }
+    h.update(b"\0path\0");
+    h.update(program_str.as_bytes());
+    h.update(b"\0");
+    h.update(path_str.as_bytes());
+    Some(hex::encode(h.finalize()))
+}
+
+#[cfg(unix)]
+fn read_ruby_exec_xdg_cache(
+    program: &OsStr,
+    env: &ChildEnv,
+    cache_roots: &RailsExternalCacheRoots,
+    now: i64,
+) -> Option<NativeBinaryIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
+        return None;
+    }
+    let program_str = program.to_str()?;
+    let cache_key = ruby_exec_xdg_cache_key(program, env)?;
+    let (entry, _, _): (RubyExecXdgCacheEntry, _, _) = cache_roots
+        .read_bucket_with_lazy_fallback(RAILS_RUBY_EXEC_CACHE_BUCKET, |dirs| {
+            read_checked_cache_with_path_and_stat(dirs, &cache_key)
+        })?;
+    if entry.version != RAILS_RUBY_EXEC_CACHE_VERSION
+        || entry.program != program_str
+        || entry.resolved_path.is_empty()
+        || entry.canonical_path.is_empty()
+        || entry.edge_sha256.is_empty()
+        || entry.stat.ino == 0
+        || is_stat_racy(&entry.stat, entry.written_at_sec)
+        || is_stat_racy(&entry.stat, now)
+    {
+        return None;
+    }
+
+    for earlier_dir in &entry.earlier_dirs {
+        let cand = Path::new(earlier_dir).join(program);
+        match std::fs::symlink_metadata(&cand) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+            _ => return None,
+        }
+    }
+
+    let resolved = Path::new(&entry.resolved_path);
+    if entry.resolved_path == entry.canonical_path {
+        let lmeta = std::fs::symlink_metadata(resolved).ok()?;
+        if !lmeta.file_type().is_file() || (lmeta.mode() & 0o111) == 0 {
+            return None;
+        }
+        if stat_fingerprint_from_meta(&lmeta) != entry.stat {
+            return None;
+        }
+        let (exp_dev, exp_ino) = entry.resolved_parent_dev_ino?;
+        let parent = resolved.parent()?;
+        let pmeta = std::fs::symlink_metadata(parent).ok()?;
+        if !pmeta.file_type().is_dir() || pmeta.dev() != exp_dev || pmeta.ino() != exp_ino {
+            return None;
+        }
+        if looks_like_shim_path(resolved, resolved) {
+            return None;
+        }
+    } else {
+        let canon = std::fs::canonicalize(resolved).ok()?;
+        if canon.to_string_lossy().as_ref() != entry.canonical_path {
+            return None;
+        }
+        if looks_like_shim_path(resolved, &canon) {
+            return None;
+        }
+        let meta = std::fs::metadata(&canon).ok()?;
+        if !meta.is_file() || (meta.mode() & 0o111) == 0 {
+            return None;
+        }
+        if stat_fingerprint_from_meta(&meta) != entry.stat {
+            return None;
+        }
+    }
+
+    Some(NativeBinaryIdentity {
+        canonical_path: entry.canonical_path,
+        stat: entry.stat,
+        edge_sha256: entry.edge_sha256,
+    })
+}
+
+#[allow(clippy::type_complexity)]
 fn resolve_and_open_executable_file(
     program: &OsStr,
     env: &ChildEnv,
-) -> Option<(PathBuf, std::fs::File, std::fs::Metadata)> {
+) -> Option<(
+    PathBuf,
+    std::fs::File,
+    std::fs::Metadata,
+    Option<Vec<String>>,
+)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-        let try_open = |cand: PathBuf| -> Option<(PathBuf, std::fs::File, std::fs::Metadata)> {
-            let file = std::fs::OpenOptions::new()
+        enum TryOpen {
+            Hit(PathBuf, std::fs::File, Box<std::fs::Metadata>),
+            Absent,
+            Other,
+        }
+
+        let try_open = |cand: PathBuf| -> TryOpen {
+            match std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&cand)
-                .ok()?;
-            let meta = file.metadata().ok()?;
-            if meta.is_file() && (meta.mode() & 0o111) != 0 {
-                Some((cand, file, meta))
-            } else {
-                None
+            {
+                Ok(file) => match file.metadata() {
+                    Ok(meta) if meta.is_file() && (meta.mode() & 0o111) != 0 => {
+                        TryOpen::Hit(cand, file, Box::new(meta))
+                    }
+                    _ => TryOpen::Other,
+                },
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ENOTDIR) =>
+                {
+                    TryOpen::Absent
+                }
+                Err(_) => TryOpen::Other,
             }
         };
 
         let p = Path::new(program);
         if p.components().count() > 1 || p.is_absolute() {
-            return try_open(p.to_path_buf());
+            return match try_open(p.to_path_buf()) {
+                TryOpen::Hit(cand, file, meta) => {
+                    let earlier = p.is_absolute().then(Vec::new);
+                    Some((cand, file, *meta, earlier))
+                }
+                _ => None,
+            };
         }
         let path_var = env_var_pub(env, "PATH")?;
+        let mut earlier_dirs: Vec<String> = Vec::new();
+        let mut cacheable = true;
         for dir in std::env::split_paths(&path_var) {
-            let cand = if dir.as_os_str().is_empty() {
+            let empty_dir = dir.as_os_str().is_empty();
+            let cand = if empty_dir {
                 PathBuf::from(program)
             } else {
                 dir.join(program)
             };
-            if let Some(hit) = try_open(cand) {
-                return Some(hit);
+            match try_open(cand) {
+                TryOpen::Hit(hit_path, file, meta) => {
+                    if empty_dir {
+                        cacheable = false;
+                    }
+                    return Some((hit_path, file, *meta, cacheable.then_some(earlier_dirs)));
+                }
+                TryOpen::Absent => {
+                    if empty_dir {
+                        cacheable = false;
+                    } else if cacheable {
+                        if let Some(dir_str) = dir.to_str() {
+                            earlier_dirs.push(dir_str.to_owned());
+                        } else {
+                            cacheable = false;
+                        }
+                    }
+                }
+                TryOpen::Other => {
+                    cacheable = false;
+                }
             }
         }
         None
@@ -5849,19 +6131,23 @@ fn resolve_and_open_executable_file(
         if !meta.is_file() {
             return None;
         }
-        Some((resolved, file, meta))
+        Some((resolved, file, meta, None))
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn native_binary_identity_file_and_edges(
     program: &OsStr,
     env: &ChildEnv,
+    cache_roots: Option<&RailsExternalCacheRoots>,
+    now: i64,
 ) -> Option<(
     NativeBinaryIdentity,
     Arc<std::fs::File>,
     Arc<RubyElfFileEdges>,
+    Option<PendingRubyExecCache>,
 )> {
-    let (resolved, file, meta) = resolve_and_open_executable_file(program, env)?;
+    let (resolved, file, meta, earlier_dirs) = resolve_and_open_executable_file(program, env)?;
     let canonical = canonicalize_open_file(&resolved, &file)?;
     if looks_like_shim_path(&resolved, &canonical) {
         return None;
@@ -5887,18 +6173,74 @@ fn native_binary_identity_file_and_edges(
     } else {
         (0, Vec::new())
     };
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    let edge_sha256 = hex::encode(h.finalize());
+    let id = NativeBinaryIdentity {
+        canonical_path: canonical_str.clone(),
+        stat: stat.clone(),
+        edge_sha256: edge_sha256.clone(),
+    };
+
+    #[cfg(unix)]
+    let pending = (|| -> Option<PendingRubyExecCache> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let roots = cache_roots?;
+        if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
+            return None;
+        }
+        let earlier = earlier_dirs?;
+        if stat.ino == 0 || is_stat_racy(&stat, now) {
+            return None;
+        }
+        let cache_dirs = roots.write_dirs(RAILS_RUBY_EXEC_CACHE_BUCKET);
+        if cache_dirs.is_empty() {
+            return None;
+        }
+        let cache_key = ruby_exec_xdg_cache_key(program, env)?;
+        let program_str = program.to_str()?.to_owned();
+        let resolved_str = resolved.to_str()?.to_owned();
+        let resolved_parent_dev_ino = if resolved_str == canonical_str {
+            let parent = resolved.parent()?;
+            let pmeta = std::fs::symlink_metadata(parent).ok()?;
+            if !pmeta.file_type().is_dir() {
+                return None;
+            }
+            Some((pmeta.dev(), pmeta.ino()))
+        } else {
+            None
+        };
+        Some(PendingRubyExecCache {
+            cache_dirs,
+            cache_key,
+            entry: RubyExecXdgCacheEntry {
+                version: RAILS_RUBY_EXEC_CACHE_VERSION,
+                written_at_sec: now,
+                program: program_str,
+                resolved_path: resolved_str,
+                canonical_path: canonical_str,
+                stat,
+                edge_sha256,
+                resolved_parent_dev_ino,
+                earlier_dirs: earlier,
+            },
+        })
+    })();
+    #[cfg(not(unix))]
+    let pending: Option<PendingRubyExecCache> = {
+        let _ = (cache_roots, earlier_dirs);
+        None
+    };
+
     Some((
-        NativeBinaryIdentity {
-            canonical_path: canonical.to_string_lossy().into_owned(),
-            stat,
-            edge_sha256: hex::encode(h.finalize()),
-        },
+        id,
         Arc::new(file),
         Arc::new(RubyElfFileEdges {
             head,
             tail_offset,
             tail,
         }),
+        pending,
     ))
 }
 
@@ -5992,10 +6334,22 @@ pub(crate) fn ruby_native_executable_is_in_flight(program: &OsStr, env: &ChildEn
 fn resolve_ruby_native_executable_uncached(
     program: &OsStr,
     env: &ChildEnv,
-) -> Option<NativeBinaryIdentity> {
-    let (id, file, edges) = native_binary_identity_file_and_edges(program, env)?;
+    cache_roots: Option<&RailsExternalCacheRoots>,
+    now: i64,
+) -> (Option<NativeBinaryIdentity>, Option<PendingRubyExecCache>) {
+    #[cfg(unix)]
+    if let Some(roots) = cache_roots
+        && let Some(hit) = read_ruby_exec_xdg_cache(program, env, roots, now)
+    {
+        return (Some(hit), None);
+    }
+    let Some((id, file, edges, pending)) =
+        native_binary_identity_file_and_edges(program, env, cache_roots, now)
+    else {
+        return (None, None);
+    };
     store_ruby_native_exec_edges(&id, file, edges);
-    Some(id)
+    (Some(id), pending)
 }
 
 /// Process-wide singleflight + stat-validated cache for Ruby native executable
@@ -6009,6 +6363,19 @@ pub(crate) fn resolve_ruby_native_executable(
     program: &OsStr,
     env: &ChildEnv,
 ) -> Option<NativeBinaryIdentity> {
+    resolve_ruby_native_executable_with_roots(program, env, None).0
+}
+
+/// Like [`resolve_ruby_native_executable`], backed by the XDG
+/// `rails-ruby-exec-v1` metadata cache when `cache_roots` is provided so warm
+/// `vci plan` processes validate `ruby` via metadata only with zero ELF
+/// `openat`/`fadvise64`/`pread64` reads (and zero `mincore(2)` page faults on
+/// evicted `/bin/ruby`).
+pub(crate) fn resolve_ruby_native_executable_with_roots(
+    program: &OsStr,
+    env: &ChildEnv,
+    cache_roots: Option<&RailsExternalCacheRoots>,
+) -> (Option<NativeBinaryIdentity>, Option<PendingRubyExecCache>) {
     let key: RubyNativeExecKey = (program.to_os_string(), env_var_pub(env, "PATH"));
     let now = current_unix_secs();
 
@@ -6043,12 +6410,14 @@ pub(crate) fn resolve_ruby_native_executable(
     };
 
     if let Some(id) = cached_ready {
-        if !is_stat_racy(&id.stat, now)
-            && stat_fingerprint(Path::new(&id.canonical_path)).as_ref() == Some(&id.stat)
+        if rails_readonly_plan_snapshot_mode()
+            || (!is_stat_racy(&id.stat, now)
+                && stat_fingerprint(Path::new(&id.canonical_path)).as_ref() == Some(&id.stat))
         {
-            return Some(id);
+            return (Some(id), None);
         }
-        let fresh = resolve_ruby_native_executable_uncached(program, env);
+        let (fresh, pending) =
+            resolve_ruby_native_executable_uncached(program, env, cache_roots, now);
         let (lock, cv) = &*slot;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         *st = match &fresh {
@@ -6056,7 +6425,7 @@ pub(crate) fn resolve_ruby_native_executable(
             None => RubyNativeExecFlightState::Failed,
         };
         cv.notify_all();
-        return fresh;
+        return (fresh, pending);
     }
 
     if !is_owner {
@@ -6066,13 +6435,13 @@ pub(crate) fn resolve_ruby_native_executable(
             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         if let RubyNativeExecFlightState::Ready(id) = &*st {
-            return Some(id.clone());
+            return (Some(id.clone()), None);
         }
         drop(st);
-        return resolve_ruby_native_executable_uncached(program, env);
+        return resolve_ruby_native_executable_uncached(program, env, cache_roots, now);
     }
 
-    let fresh = resolve_ruby_native_executable_uncached(program, env);
+    let (fresh, pending) = resolve_ruby_native_executable_uncached(program, env, cache_roots, now);
     let (lock, cv) = &*slot;
     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
     *st = match &fresh {
@@ -6080,7 +6449,7 @@ pub(crate) fn resolve_ruby_native_executable(
         None => RubyNativeExecFlightState::Failed,
     };
     cv.notify_all();
-    fresh
+    (fresh, pending)
 }
 
 #[derive(Clone)]
@@ -6145,6 +6514,13 @@ impl Drop for SharedOptFlightGuard {
     }
 }
 
+type DirLstatSnapshotMap = Mutex<HashMap<PathBuf, Option<(StatFingerprint, bool)>>>;
+
+fn shared_ancestor_dir_lstat_snapshot() -> &'static DirLstatSnapshotMap {
+    static SNAPSHOT: OnceLock<DirLstatSnapshotMap> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn memoized_dir_lstat(
     dir: &Path,
     memo: &mut HashMap<PathBuf, Option<(StatFingerprint, bool)>>,
@@ -6152,10 +6528,29 @@ fn memoized_dir_lstat(
     if let Some(hit) = memo.get(dir) {
         return hit.clone();
     }
+    if rails_readonly_plan_snapshot_mode()
+        && let Some(hit) = shared_ancestor_dir_lstat_snapshot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .cloned()
+    {
+        memo.insert(dir.to_path_buf(), hit.clone());
+        return hit;
+    }
     let res = std::fs::symlink_metadata(dir).ok().map(|meta| {
         let ft = meta.file_type();
         (stat_fingerprint_from_meta(&meta), ft.is_dir())
     });
+    if rails_readonly_plan_snapshot_mode() {
+        let mut snap = shared_ancestor_dir_lstat_snapshot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if snap.len() >= 512 && !snap.contains_key(dir) {
+            snap.clear();
+        }
+        snap.insert(dir.to_path_buf(), res.clone());
+    }
     memo.insert(dir.to_path_buf(), res.clone());
     res
 }
@@ -6173,7 +6568,8 @@ fn memoized_dir_lstat(
 ///   intermediate directory) and bypass whenever the watched directory's stat
 ///   changes or is racy (`is_stat_racy`).
 /// - Concurrent callers join the active in-flight check via singleflight; all
-///   subsequent callers re-validate against the current directory/file stat.
+///   subsequent callers re-validate against the current directory/file stat
+///   (and reuse the process snapshot during single-shot `vci plan`/`explain`).
 /// - `dir_stat_memo` shares the watched directory's `lstat` across sibling
 ///   lookups in the same call (e.g., `$HOME/.bundle/config` + `$HOME/.gemrc`).
 pub(crate) fn read_shared_optional_file_cached(
@@ -6185,6 +6581,7 @@ pub(crate) fn read_shared_optional_file_cached(
     enum LookupAction {
         Owner(SharedOptFlightSlot),
         Wait(SharedOptFlightSlot),
+        SnapshotHit(Option<Arc<Vec<u8>>>),
         Validate(SharedOptFlightSlot, Option<SharedOptionalFileEntry>),
     }
 
@@ -6201,8 +6598,12 @@ pub(crate) fn read_shared_optional_file_cached(
                 let st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 match &*st {
                     SharedOptFlightState::InFlight => LookupAction::Wait(Arc::clone(existing)),
-                    SharedOptFlightState::Done { entry, .. } => {
-                        LookupAction::Validate(Arc::clone(existing), entry.clone())
+                    SharedOptFlightState::Done { entry, last_bytes } => {
+                        if rails_readonly_plan_snapshot_mode() {
+                            LookupAction::SnapshotHit(last_bytes.clone())
+                        } else {
+                            LookupAction::Validate(Arc::clone(existing), entry.clone())
+                        }
                     }
                 }
             }
@@ -6215,6 +6616,7 @@ pub(crate) fn read_shared_optional_file_cached(
     };
 
     let owner_slot = match action {
+        LookupAction::SnapshotHit(bytes) => return Ok(bytes),
         LookupAction::Wait(slot) => {
             let (lock, cv) = &*slot;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -6344,18 +6746,60 @@ pub(crate) fn read_shared_optional_file_cached(
 }
 
 fn read_file_and_stat_optional(path: &Path) -> std::io::Result<Option<(StatFingerprint, Vec<u8>)>> {
-    use std::io::Read as _;
     match std::fs::File::open(path) {
         Ok(mut f) => {
             let meta = f.metadata()?;
             let st = stat_fingerprint_from_meta(&meta);
-            let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-            f.read_to_end(&mut buf)?;
+            let buf = read_regular_file_bytes_sized(&mut f, meta.len(), None)?
+                .ok_or_else(|| std::io::Error::other("file too large to read"))?;
             Ok(Some((st, buf)))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Process-wide `OnceLock`-memoized probe for ancestor Ruby version-manager
+/// config files (`.ruby-version`, `.tool-versions`, `mise.toml`, `.mise.toml`,
+/// `mise.local.toml`, `.mise.local.toml`, `.mise/config.toml`,
+/// `.config/mise.toml`) walking upward from `start_dir` to `stop_dir`
+/// inclusive. Shares directory `lstat` and optional-file results across
+/// sibling Rails/RSpec projects via `shared_optional_file_cache` (stat-validated
+/// fail-closed outside `vci plan`/`explain`, and snapshot-reused during
+/// single-shot read-only plans).
+#[cfg(test)]
+type AncestorVersionProbeEntry = (PathBuf, Option<Arc<Vec<u8>>>);
+
+#[cfg(test)]
+pub(crate) fn probe_ancestor_version_manager_files_cached(
+    start_dir: &Path,
+    stop_dir: &Path,
+) -> std::io::Result<Vec<AncestorVersionProbeEntry>> {
+    const VERSION_MANAGER_FILES: &[&str] = &[
+        ".ruby-version",
+        ".tool-versions",
+        "mise.toml",
+        ".mise.toml",
+        "mise.local.toml",
+        ".mise.local.toml",
+        ".mise/config.toml",
+        ".config/mise.toml",
+    ];
+    let mut dir_stat_memo: HashMap<PathBuf, Option<(StatFingerprint, bool)>> = HashMap::new();
+    let mut out = Vec::new();
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        for rel in VERSION_MANAGER_FILES {
+            let p = dir.join(rel);
+            let bytes = read_shared_optional_file_cached(&p, &mut dir_stat_memo)?;
+            out.push((p, bytes));
+        }
+        if dir == stop_dir {
+            break;
+        }
+        cur = dir.parent();
+    }
+    Ok(out)
 }
 
 /// Fast canonicalization for an absolute path when one of `known_canonical`
@@ -7078,6 +7522,9 @@ fn cached_rails_external_cache_roots(
     };
 
     if let Some(hit) = cached_ready {
+        if rails_readonly_plan_snapshot_mode() {
+            return hit;
+        }
         match hit.revalidate() {
             RevalidateCacheRoots::Reuse => return hit,
             RevalidateCacheRoots::Refreshed(refreshed) => {
@@ -9519,7 +9966,7 @@ struct LocalCheckedCacheEnvelope {
     payload: String,
 }
 
-fn read_checked_cache_with_path_and_stat<T: for<'de> Deserialize<'de>>(
+pub(crate) fn read_checked_cache_with_path_and_stat<T: for<'de> Deserialize<'de>>(
     dirs: &[Utf8PathBuf],
     key: &str,
 ) -> Option<(T, Utf8PathBuf, StatFingerprint)> {
@@ -19203,8 +19650,23 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
     ] {
         hash_optional_bytes(&mut h, rel, input.project_dir.join(rel).as_std_path())?;
     }
+    let mut shared_dir_stats: HashMap<PathBuf, Option<(StatFingerprint, bool)>> = HashMap::new();
+    let mut hash_shared_optional = |h: &mut Sha256, label: &str, path: &Path| -> Option<()> {
+        h.update(label.as_bytes());
+        h.update(b"\0");
+        match read_shared_optional_file_cached(path, &mut shared_dir_stats).ok()? {
+            Some(bytes) => {
+                h.update(b"F");
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(bytes.as_slice());
+                h.update(b"\0");
+            }
+            None => h.update(b"A\0"),
+        }
+        Some(())
+    };
     if input.repo_root != input.project_dir {
-        hash_optional_bytes(
+        hash_shared_optional(
             &mut h,
             "repo/.bundle/config",
             input.repo_root.join(".bundle/config").as_std_path(),
@@ -19214,12 +19676,12 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
         && !home.is_empty()
     {
         let home_p = PathBuf::from(&home);
-        hash_optional_bytes(
+        hash_shared_optional(
             &mut h,
             "HOME/.bundle/config",
             &home_p.join(".bundle").join("config"),
         )?;
-        hash_optional_bytes(&mut h, "HOME/.gemrc", &home_p.join(".gemrc"))?;
+        hash_shared_optional(&mut h, "HOME/.gemrc", &home_p.join(".gemrc"))?;
     }
 
     let mut tracked_paths = Vec::new();
@@ -27038,5 +27500,325 @@ end
                 .is_none(),
             "tampered envelope must fail closed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ruby_exec_xdg_cache_hits_without_elf_read_and_invalidates_fail_closed() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().canonicalize().unwrap();
+        let base_utf8 = Utf8PathBuf::from_path_buf(base.clone()).unwrap();
+        let proj = base_utf8.join("app");
+        let xdg = base_utf8.join("xdg");
+        let early_dir = base.join("early-bin");
+        let ruby_dir = base.join("ruby-bin");
+        let alt_dir = base.join("alt-bin");
+        std::fs::create_dir_all(proj.as_std_path()).unwrap();
+        std::fs::create_dir_all(xdg.as_std_path()).unwrap();
+        std::fs::create_dir_all(&early_dir).unwrap();
+        std::fs::create_dir_all(&ruby_dir).unwrap();
+        std::fs::create_dir_all(&alt_dir).unwrap();
+
+        let make_fake_elf = |path: &Path, tag: u8| {
+            let mut bytes = vec![tag; 8192];
+            bytes[0..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2;
+            bytes[5] = 1;
+            std::fs::write(path, &bytes).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let ruby_real = ruby_dir.join("fake_ruby_real");
+        make_fake_elf(&ruby_real, 0x11);
+        let ruby_sym = ruby_dir.join("fake_ruby_sym");
+        symlink(&ruby_real, &ruby_sym).unwrap();
+        let ruby_alt = alt_dir.join("fake_ruby_real");
+        make_fake_elf(&ruby_alt, 0x22);
+
+        let path_env = format!("{}:{}", early_dir.display(), ruby_dir.display());
+        let env_for = |p: &str, disable: bool| -> ChildEnv {
+            let mut m = vec![
+                (OsString::from("PATH"), OsString::from(p)),
+                (
+                    OsString::from("XDG_CACHE_HOME"),
+                    OsString::from(xdg.as_str()),
+                ),
+            ];
+            if disable {
+                m.push((OsString::from("VCI_RAILS_PROBE_CACHE"), OsString::from("0")));
+            }
+            Some(m)
+        };
+        let env = env_for(&path_env, false);
+
+        // Wait past the creation second so `ctime`/`mtime` are non-racy.
+        let future_now = current_unix_secs() + 10;
+        let roots_cold =
+            RailsExternalCacheRoots::resolve(&proj, &proj, Some(&proj), None, true, &env);
+        let (id_real, _f, _edges, pending_real) = native_binary_identity_file_and_edges(
+            OsStr::new("fake_ruby_real"),
+            &env,
+            Some(&roots_cold),
+            future_now,
+        )
+        .expect("cold ELF resolution must succeed");
+        let pending_real = pending_real.expect("non-racy PATH resolution must emit XDG entry");
+        pending_real.write();
+
+        // Warm XDG hit with fresh roots (simulating a new `vci plan` process):
+        // must match the cold identity without opening or reading the ELF.
+        let roots_warm =
+            RailsExternalCacheRoots::resolve(&proj, &proj, Some(&proj), None, true, &env);
+        let hit = read_ruby_exec_xdg_cache(
+            OsStr::new("fake_ruby_real"),
+            &env,
+            &roots_warm,
+            future_now + 10,
+        )
+        .expect("warm XDG cache must hit");
+        assert_eq!(hit, id_real);
+
+        // Installing an unrelated file in an earlier PATH directory still hits
+        // (falls back from dir_stat to `lstat(dir/program) == ENOENT`).
+        std::fs::write(early_dir.join("unrelated-tool"), b"ok").unwrap();
+        assert_eq!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_real"),
+                &env,
+                &roots_warm,
+                future_now + 10,
+            ),
+            Some(id_real.clone()),
+            "unrelated file in earlier PATH dir must still hit"
+        );
+
+        // Placing a shadowing `fake_ruby_real` in an earlier PATH directory must invalidate.
+        let shadow = early_dir.join("fake_ruby_real");
+        make_fake_elf(&shadow, 0x33);
+        assert!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_real"),
+                &env,
+                &roots_warm,
+                future_now + 10,
+            )
+            .is_none(),
+            "earlier PATH shadowing must invalidate warm XDG hit"
+        );
+        std::fs::remove_file(&shadow).unwrap();
+        assert_eq!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_real"),
+                &env,
+                &roots_warm,
+                future_now + 10,
+            ),
+            Some(id_real.clone())
+        );
+
+        // Changing PATH changes the cache key and misses.
+        let alt_env = env_for(
+            &format!("{}:{}", alt_dir.display(), ruby_dir.display()),
+            false,
+        );
+        assert!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_real"),
+                &alt_env,
+                &roots_warm,
+                future_now + 10,
+            )
+            .is_none(),
+            "PATH change must miss XDG cache"
+        );
+
+        // `VCI_RAILS_PROBE_CACHE=0` bypasses XDG cache.
+        let disabled_env = env_for(&path_env, true);
+        assert!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_real"),
+                &disabled_env,
+                &roots_warm,
+                future_now + 10,
+            )
+            .is_none(),
+            "VCI_RAILS_PROBE_CACHE=0 must bypass XDG cache"
+        );
+
+        // `chmod -x` invalidates warm hit.
+        std::fs::set_permissions(&ruby_real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_real"),
+                &env,
+                &roots_warm,
+                future_now + 10,
+            )
+            .is_none(),
+            "chmod -x must invalidate warm XDG hit"
+        );
+
+        // Replacing binary with non-ELF script invalidates warm hit and is never cached.
+        std::fs::write(&ruby_real, b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&ruby_real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_real"),
+                &env,
+                &roots_warm,
+                future_now + 10,
+            )
+            .is_none(),
+            "replacing binary with script must invalidate"
+        );
+        assert!(
+            native_binary_identity_file_and_edges(
+                OsStr::new("fake_ruby_real"),
+                &env,
+                Some(&roots_warm),
+                future_now + 10,
+            )
+            .is_none(),
+            "non-ELF script must not produce NativeBinaryIdentity"
+        );
+
+        // Restore ELF binary and verify symlinked ruby hits and invalidates on retarget.
+        make_fake_elf(&ruby_real, 0x44);
+        let (id_sym, _, _, pending_sym) = native_binary_identity_file_and_edges(
+            OsStr::new("fake_ruby_sym"),
+            &env,
+            Some(&roots_warm),
+            future_now + 20,
+        )
+        .expect("symlinked ELF must resolve");
+        pending_sym
+            .expect("symlinked non-shim ELF must emit XDG entry")
+            .write();
+        let roots_sym =
+            RailsExternalCacheRoots::resolve(&proj, &proj, Some(&proj), None, true, &env);
+        assert_eq!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_sym"),
+                &env,
+                &roots_sym,
+                future_now + 30,
+            ),
+            Some(id_sym)
+        );
+
+        // Retarget symlink -> must invalidate.
+        std::fs::remove_file(&ruby_sym).unwrap();
+        symlink(&ruby_alt, &ruby_sym).unwrap();
+        assert!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_sym"),
+                &env,
+                &roots_sym,
+                future_now + 30,
+            )
+            .is_none(),
+            "retargeted symlink must invalidate warm XDG hit"
+        );
+
+        // Shim path (`.rbenv/shims/ruby`) must never produce an identity or cache entry.
+        let shim_dir = base.join(".rbenv").join("shims");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let shim_bin = shim_dir.join("ruby");
+        make_fake_elf(&shim_bin, 0x55);
+        let shim_env = env_for(&shim_dir.display().to_string(), false);
+        assert!(
+            native_binary_identity_file_and_edges(
+                OsStr::new("ruby"),
+                &shim_env,
+                Some(&roots_sym),
+                future_now + 30,
+            )
+            .is_none(),
+            "version-manager shim must never be cached"
+        );
+
+        // Tampered cache file fails closed.
+        let key_sym = ruby_exec_xdg_cache_key(OsStr::new("fake_ruby_sym"), &env).unwrap();
+        let cache_file = xdg
+            .join("vci")
+            .join(RAILS_RUBY_EXEC_CACHE_BUCKET)
+            .join(format!("{key_sym}.json"));
+        let raw = std::fs::read_to_string(&cache_file).unwrap();
+        std::fs::write(&cache_file, raw.replace("fake_ruby_sym", "fake_ruby_tam")).unwrap();
+        std::fs::remove_file(&ruby_sym).unwrap();
+        symlink(&ruby_real, &ruby_sym).unwrap();
+        assert!(
+            read_ruby_exec_xdg_cache(
+                OsStr::new("fake_ruby_sym"),
+                &env,
+                &roots_sym,
+                future_now + 30,
+            )
+            .is_none(),
+            "tampered ruby-exec cache entry must fail closed"
+        );
+    }
+
+    #[test]
+    fn ancestor_version_manager_probe_cache_memoizes_and_invalidates_on_mutation() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().canonicalize().unwrap();
+        let demo = repo.join("demo");
+        let rails_dir = demo.join("rails-app");
+        let rspec_dir = demo.join("rspec-app");
+        std::fs::create_dir_all(&rails_dir).unwrap();
+        std::fs::create_dir_all(&rspec_dir).unwrap();
+        std::fs::write(rails_dir.join(".ruby-version"), b"3.4.9\n").unwrap();
+        std::fs::write(rspec_dir.join(".ruby-version"), b"3.4.9\n").unwrap();
+
+        let p_rails = probe_ancestor_version_manager_files_cached(&rails_dir, &repo).unwrap();
+        let p_rspec = probe_ancestor_version_manager_files_cached(&rspec_dir, &repo).unwrap();
+        let find_val = |rows: &[(PathBuf, Option<Arc<Vec<u8>>>)], target: &Path| {
+            rows.iter()
+                .find(|(p, _)| p == target)
+                .and_then(|(_, b)| b.as_ref().map(|v| v.as_slice().to_vec()))
+        };
+        assert_eq!(
+            find_val(&p_rails, &rails_dir.join(".ruby-version")),
+            Some(b"3.4.9\n".to_vec())
+        );
+        assert_eq!(
+            find_val(&p_rspec, &rspec_dir.join(".ruby-version")),
+            Some(b"3.4.9\n".to_vec())
+        );
+        assert_eq!(find_val(&p_rails, &demo.join(".mise.toml")), None);
+        assert_eq!(find_val(&p_rspec, &repo.join(".config/mise.toml")), None);
+
+        // Creating an ancestor `.mise.toml` or `.config/mise.toml` must be observed immediately
+        // by both sibling projects.
+        std::fs::write(demo.join(".mise.toml"), b"[tools]\nruby = \"3.4.9\"\n").unwrap();
+        std::fs::create_dir_all(repo.join(".config")).unwrap();
+        std::fs::write(
+            repo.join(".config/mise.toml"),
+            b"[tools]\nruby = \"3.4.8\"\n",
+        )
+        .unwrap();
+
+        let p_rails2 = probe_ancestor_version_manager_files_cached(&rails_dir, &repo).unwrap();
+        let p_rspec2 = probe_ancestor_version_manager_files_cached(&rspec_dir, &repo).unwrap();
+        assert_eq!(
+            find_val(&p_rails2, &demo.join(".mise.toml")),
+            Some(b"[tools]\nruby = \"3.4.9\"\n".to_vec())
+        );
+        assert_eq!(
+            find_val(&p_rspec2, &demo.join(".mise.toml")),
+            Some(b"[tools]\nruby = \"3.4.9\"\n".to_vec())
+        );
+        assert_eq!(
+            find_val(&p_rspec2, &repo.join(".config/mise.toml")),
+            Some(b"[tools]\nruby = \"3.4.8\"\n".to_vec())
+        );
+
+        // Removing `.mise.toml` must also invalidate immediately.
+        std::fs::remove_file(demo.join(".mise.toml")).unwrap();
+        let p_rspec3 = probe_ancestor_version_manager_files_cached(&rspec_dir, &repo).unwrap();
+        assert_eq!(find_val(&p_rspec3, &demo.join(".mise.toml")), None);
     }
 }
