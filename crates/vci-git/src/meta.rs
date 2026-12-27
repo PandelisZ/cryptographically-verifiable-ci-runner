@@ -584,10 +584,60 @@ const PREFETCH_MANIFESTS_AND_OBJECTS_MAX: usize = 256;
 /// stages its mutations in a sibling copy (`journal_mode = MEMORY;
 /// locking_mode = EXCLUSIVE`) instead of double-writing WAL + checkpoint.
 const STAGED_WARM_BATCH_MIN_ITEMS: usize = 32;
+/// Page size for newly created staged live-row rebuild SQLite databases when
+/// surviving live payload bytes are large enough that 30 empty V6 root pages
+/// (`~960 KiB` at 32 KiB) do not bloat the compacted file.
+/// 32 KiB cuts `pwrite64` syscalls ~8x on large inline rows (which otherwise
+/// spill across 15 overflow pages at 4 KiB) while remaining 100% natively
+/// readable by standard SQLite readers at any page size.
+const STAGED_REBUILD_PAGE_SIZE: u32 = 32_768;
+/// Minimum surviving live payload bytes before upgrading a staged rebuild DB
+/// from `src_page_size` to `STAGED_REBUILD_PAGE_SIZE` (prevents 30x32 KiB root
+/// page overhead from inflating small <4 MiB compacted stores).
+const STAGED_REBUILD_LARGE_PAGE_MIN_LIVE_BYTES: u64 = 4 * 1024 * 1024;
+/// Minimum freelist size (matching `sqlite_vacuum_plan`) to route a DB
+/// directly into the `1f+1d, cfr=0` staged live-row rebuild even when fewer
+/// than `STAGED_WARM_BATCH_MIN_ITEMS` rows are deleted or `compact_store` is
+/// called directly.
+const FREELIST_DOMINATED_MIN_BYTES: u64 = 16 * 1024 * 1024;
 /// Upper bound on live `git-meta.sqlite` size eligible for staged warm-batch
 /// copy-on-write so copying stays fast and bounded in disk space (`ENOSPC`
 /// falls back cleanly to in-place WAL).
 const STAGED_WARM_BATCH_MAX_DB_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Fast 40-byte SQLite header probe to detect freelist-dominated stores
+/// (`freelist_bytes >= 16 MiB` and `freelist_bytes * 3 >= db_len`, i.e. >= 1/3
+/// dead freelist pages) without opening SQLite or taking locks. Always
+/// re-verified via `PRAGMA freelist_count`/`PRAGMA page_size` inside `src_ro`.
+#[cfg(unix)]
+fn sqlite_header_is_freelist_dominated(path: &Utf8Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    let db_len = meta.len();
+    if !(2 * 1024 * 1024..=STAGED_WARM_BATCH_MAX_DB_BYTES).contains(&db_len) {
+        return false;
+    }
+    let mut hdr = [0u8; 40];
+    if f.read_exact(&mut hdr).is_err() || &hdr[0..16] != b"SQLite format 3\0" {
+        return false;
+    }
+    let raw_ps = u16::from_be_bytes([hdr[16], hdr[17]]);
+    let page_size: u64 = if raw_ps == 1 {
+        65_536
+    } else if raw_ps >= 512 && raw_ps.is_power_of_two() {
+        u64::from(raw_ps)
+    } else {
+        return false;
+    };
+    let freelist_pages = u64::from(u32::from_be_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]));
+    let freelist_bytes = freelist_pages.saturating_mul(page_size);
+    freelist_bytes >= FREELIST_DOMINATED_MIN_BYTES && freelist_bytes.saturating_mul(3) >= db_len
+}
 /// Upper bound on live `git-meta.sqlite` size eligible for staged warm
 /// copy-on-write in `mark_values_gated` (folds SQLite's `3f` WAL checkpoint
 /// into a single `fsync(tmp)` + atomic rename).
@@ -9175,10 +9225,13 @@ impl<'a> AttestStore<'a> {
             .unwrap_or(600);
         let started = std::time::Instant::now();
         let mut told = None::<std::time::Instant>;
+        let mut waited_for_lock = false;
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    waited_for_lock = true;
+                }
                 Err(std::fs::TryLockError::Error(e)) => {
                     return Err(GitError::Store(format!("cannot lock {path}: {e}")));
                 }
@@ -9215,6 +9268,11 @@ impl<'a> AttestStore<'a> {
             now_ms() / 1000
         );
         let _ = lock.flush();
+        if waited_for_lock {
+            crate::gix_read::refresh_repo_scope(self.repo.root());
+        } else {
+            crate::gix_read::refresh_repo_scope_refs(self.repo.root());
+        }
         Ok(lock)
     }
 
@@ -9663,7 +9721,15 @@ impl<'a> AttestStore<'a> {
             return Ok(removed);
         }
         let bulk_hint = doomed.len();
-        let can_live_rebuild = bulk_hint >= STAGED_WARM_BATCH_MIN_ITEMS
+        #[cfg(unix)]
+        let freelist_dom = bulk_hint < STAGED_WARM_BATCH_MIN_ITEMS
+            && self
+                .db_path()
+                .ok()
+                .is_some_and(|p| sqlite_header_is_freelist_dominated(&p));
+        #[cfg(not(unix))]
+        let freelist_dom = false;
+        let can_live_rebuild = (bulk_hint >= STAGED_WARM_BATCH_MIN_ITEMS || freelist_dom)
             && BATCH.with(|b| {
                 b.borrow().as_ref().is_some_and(|c| {
                     c.root == self.repo.root()
@@ -9931,7 +9997,15 @@ impl<'a> AttestStore<'a> {
             return Ok(removed);
         }
         let bulk_hint = keys.len();
-        let can_live_rebuild = bulk_hint >= STAGED_WARM_BATCH_MIN_ITEMS
+        #[cfg(unix)]
+        let freelist_dom = bulk_hint < STAGED_WARM_BATCH_MIN_ITEMS
+            && self
+                .db_path()
+                .ok()
+                .is_some_and(|p| sqlite_header_is_freelist_dominated(&p));
+        #[cfg(not(unix))]
+        let freelist_dom = false;
+        let can_live_rebuild = (bulk_hint >= STAGED_WARM_BATCH_MIN_ITEMS || freelist_dom)
             && BATCH.with(|b| {
                 b.borrow().as_ref().is_some_and(|c| {
                     c.root == self.repo.root()
@@ -12876,7 +12950,9 @@ impl<'a> AttestStore<'a> {
         const LIVE_ROW_REBUILD_MIN_DB_BYTES: u64 = 2 * 1024 * 1024;
         const CHUNK: usize = 250;
         const ROWID_CHUNK: usize = 500;
-        if items.len() < STAGED_WARM_BATCH_MIN_ITEMS {
+        let path = self.db_path().ok()?;
+        if items.len() < STAGED_WARM_BATCH_MIN_ITEMS && !sqlite_header_is_freelist_dominated(&path)
+        {
             return None;
         }
         let email = BATCH.with(|b| {
@@ -12893,7 +12969,6 @@ impl<'a> AttestStore<'a> {
                 return Some(Err(meta_err(e)));
             }
         }
-        let path = self.db_path().ok()?;
         let meta = std::fs::metadata(&path).ok()?;
         let db_len = meta.len();
         if !(LIVE_ROW_REBUILD_MIN_DB_BYTES..=STAGED_WARM_BATCH_MAX_DB_BYTES).contains(&db_len) {
@@ -12996,12 +13071,23 @@ impl<'a> AttestStore<'a> {
             if user_ver != GIT_META_SCHEMA_VERSION {
                 return None;
             }
-            let page_size: u32 = src_ro
+            let src_page_size: u32 = src_ro
                 .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
                 .ok()
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&ps| ps >= 512 && ps.is_power_of_two())
                 .unwrap_or(4096);
+            let freelist_count: u64 = src_ro
+                .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .map(|v| v.max(0) as u64)
+                .unwrap_or(0);
+            let freelist_bytes = freelist_count.saturating_mul(u64::from(src_page_size));
+            let freelist_dominated = freelist_bytes >= FREELIST_DOMINATED_MIN_BYTES
+                && freelist_bytes.saturating_mul(3) >= db_len;
+            if items.len() < STAGED_WARM_BATCH_MIN_ITEMS && !freelist_dominated {
+                return None;
+            }
 
             const CORE_TABLES: &[&str] = &[
                 "metadata",
@@ -13178,10 +13264,10 @@ impl<'a> AttestStore<'a> {
                     }
                 }
             }
-            if total_meta == 0 || hits.is_empty() {
+            if !freelist_dominated && (total_meta == 0 || hits.is_empty()) {
                 return None;
             }
-            if hits.len().saturating_mul(2) < total_meta {
+            if !freelist_dominated && hits.len().saturating_mul(2) < total_meta {
                 // Even when fewer than half of rows are evicted, large inline
                 // payloads can account for >=1/3 of DB bytes (live-row rebuild)
                 // or >=1/4 of DB bytes (will trigger VACUUM, where staged copy
@@ -13289,7 +13375,8 @@ impl<'a> AttestStore<'a> {
             // `metadata_log` does not dominate the file.
             let rebuilt_live_bytes = kept_meta_bytes.saturating_add(kept_log_bytes);
             let high_row_eviction = hits.len().saturating_mul(4) >= total_meta.saturating_mul(3);
-            if rebuilt_live_bytes.saturating_mul(3) > db_len.saturating_mul(2)
+            if !freelist_dominated
+                && rebuilt_live_bytes.saturating_mul(3) > db_len.saturating_mul(2)
                 && !(high_row_eviction && kept_log_bytes.saturating_mul(3) < db_len)
             {
                 if db_len.saturating_sub(rebuilt_live_bytes).saturating_mul(4) >= db_len {
@@ -13297,6 +13384,12 @@ impl<'a> AttestStore<'a> {
                 }
                 return None;
             }
+
+            let page_size = if rebuilt_live_bytes >= STAGED_REBUILD_LARGE_PAGE_MIN_LIVE_BYTES {
+                src_page_size.max(STAGED_REBUILD_PAGE_SIZE)
+            } else {
+                src_page_size
+            };
 
             Some(PrecheckPlan {
                 page_size,
@@ -13542,6 +13635,452 @@ impl<'a> AttestStore<'a> {
         Some(Ok(out))
     }
 
+    /// Staged live-row compaction for freelist-dominated stores (`freelist_bytes >= 16 MiB`
+    /// and `freelist_bytes * 3 >= db_len`) called from [`AttestStore::compact_store`].
+    /// Rebuilds ONLY live rows into a fresh `32 KiB` page-size SQLite DB and
+    /// publishes atomically (`1f + 1d, cfr = 0`), avoiding copying dead freelist
+    /// pages via `copy_file_range` + `VACUUM`. Returns `None` to fall back
+    /// fail-closed whenever the store is busy, WAL is non-empty, or schema/tables
+    /// are outside the known V6 set.
+    #[cfg(unix)]
+    fn try_staged_live_row_compact(
+        &self,
+        has_old_log: bool,
+    ) -> Option<Result<Compacted, GitError>> {
+        use rusqlite::OpenFlags;
+
+        let path = self.db_path().ok()?;
+        if !sqlite_header_is_freelist_dominated(&path) {
+            return None;
+        }
+        let meta = std::fs::metadata(&path).ok()?;
+        let db_len = meta.len();
+        let wal_path = format!("{path}-wal");
+        if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
+            return None;
+        }
+        let _lock = self.try_session_lock()?;
+        RO_SCOPE.with(|s| {
+            if let Some(state) = s.borrow_mut().as_mut() {
+                state.shared_slot = None;
+                state.missing = false;
+                state.shared.deactivate_global();
+                if let Some(conn) = state.conn.take() {
+                    let _ = conn.set_db_config(
+                        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                        false,
+                    );
+                }
+            }
+        });
+        SHARED_RO.with(|cell| {
+            if let Some(cached) = cell.borrow_mut().take() {
+                let _ = cached.conn.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    false,
+                );
+            }
+        });
+        SHARED_RW.with(|cell| {
+            if let Some(cached) = cell.borrow_mut().take() {
+                let _ = cached.conn.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    false,
+                );
+            }
+        });
+        evict_global_ro_pool(Some(&path), true);
+        let shm_path = format!("{path}-shm");
+        let wal_meta = std::fs::metadata(&wal_path).ok();
+        let has_wal = wal_meta.is_some();
+        let has_shm = std::path::Path::new(&shm_path).exists();
+        if has_wal || has_shm {
+            if wal_meta.is_some_and(|m| m.len() > 0) {
+                return None;
+            }
+            if let Ok(probe) = rusqlite::Connection::open(&path) {
+                let _ = probe.busy_timeout(Duration::from_millis(0));
+                let _ = probe.pragma_update(None, "synchronous", "OFF");
+                let _ = probe.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
+            }
+            if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists()
+            {
+                return None;
+            }
+        }
+        let pre_stamp = read_live_db_stamp(&path)?;
+        pre_stamp.file_id?;
+
+        let mut src_uri = String::from("file:");
+        for ch in path.as_str().chars() {
+            match ch {
+                '%' => src_uri.push_str("%25"),
+                '?' => src_uri.push_str("%3f"),
+                '#' => src_uri.push_str("%23"),
+                c => src_uri.push(c),
+            }
+        }
+        src_uri.push_str("?mode=ro&immutable=1");
+
+        struct CompactPrecheck {
+            before_bytes: u64,
+            page_size: u32,
+            src_tables: BTreeSet<String>,
+            optional_table_ddl: Vec<(String, String)>,
+            optional_index_ddl: Vec<String>,
+            log_cutoff: Option<i64>,
+            dropped_log_rows: usize,
+        }
+
+        let plan: CompactPrecheck = (|| {
+            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let src_ro = rusqlite::Connection::open_with_flags(&src_uri, ro_flags).ok()?;
+            apply_sqlite_mmap(&src_ro);
+
+            let user_ver: i32 = src_ro
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .ok()?;
+            if user_ver != GIT_META_SCHEMA_VERSION {
+                return None;
+            }
+            let src_page_size: u32 = src_ro
+                .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&ps| ps >= 512 && ps.is_power_of_two())
+                .unwrap_or(4096);
+            let src_pages: u64 = src_ro
+                .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+                .ok()?
+                .max(0) as u64;
+            let freelist_count: u64 = src_ro
+                .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+                .ok()?
+                .max(0) as u64;
+            let freelist_bytes = freelist_count.saturating_mul(u64::from(src_page_size));
+            if freelist_bytes < FREELIST_DOMINATED_MIN_BYTES
+                || freelist_bytes.saturating_mul(3) < db_len
+            {
+                return None;
+            }
+            let before_bytes = src_pages.saturating_mul(u64::from(src_page_size));
+            let est_live_bytes = before_bytes.saturating_sub(freelist_bytes);
+            let page_size = if est_live_bytes >= STAGED_REBUILD_LARGE_PAGE_MIN_LIVE_BYTES {
+                src_page_size.max(STAGED_REBUILD_PAGE_SIZE)
+            } else {
+                src_page_size
+            };
+
+            const CORE_TABLES: &[&str] = &[
+                "metadata",
+                "list_values",
+                "set_values",
+                "tombstones",
+                "metadata_log",
+                "sync_state",
+                "tree_stats",
+                "vci_tree_listing",
+                "vci_tree_listing_flags",
+                "vci_complete",
+                "vci_cover",
+                "vci_cover_gone",
+                "vci_gc_clean",
+            ];
+            const OPTIONAL_TABLES: &[&str] =
+                &["vci_flags", "vci_prefetch_stamp", "vci_serialize_pending"];
+            const KNOWN_INDEXES: &[&str] = &[
+                "idx_metadata_target",
+                "idx_tombstones_target",
+                "idx_metadata_log_lookup",
+                "idx_list_values_metadata_timestamp",
+                "idx_set_values_metadata",
+                "idx_metadata_source_ref",
+                "idx_metadata_log_timestamp",
+                "idx_tree_stats_last_used",
+                "idx_metadata_recency",
+                "vci_tombstones_ts",
+                "vci_cover_gone_key",
+                "vci_non_string_meta",
+                "vci_promised_meta",
+            ];
+            const KNOWN_TRIGGERS: &[&str] = &[
+                "vci_cover_gone_rows",
+                "vci_cover_gone_records",
+                "vci_cover_other_records",
+                "vci_gc_clean_del",
+                "vci_gc_clean_upd",
+                "vci_gc_clean_ins",
+            ];
+            const OPTIONAL_TRIGGERS: &[&str] =
+                &["vci_prefetch_stamp_ins", "vci_prefetch_stamp_upd"];
+
+            let mut src_tables: BTreeSet<String> = BTreeSet::new();
+            let mut optional_table_ddl: Vec<(String, String)> = Vec::new();
+            let mut optional_index_ddl: Vec<String> = Vec::new();
+            {
+                let mut stmt = src_ro
+                    .prepare(
+                        "SELECT type, name, tbl_name, sql FROM sqlite_master \
+                         WHERE name NOT LIKE 'sqlite_%'",
+                    )
+                    .ok()?;
+                let mut rows = stmt.query([]).ok()?;
+                while let Some(r) = rows.next().ok()? {
+                    let obj_type: String = r.get(0).ok()?;
+                    let name: String = r.get(1).ok()?;
+                    let tbl_name: String = r.get(2).ok()?;
+                    let sql: Option<String> = r.get(3).ok()?;
+                    match obj_type.as_str() {
+                        "table" => {
+                            if CORE_TABLES.contains(&name.as_str()) {
+                                src_tables.insert(name);
+                            } else if OPTIONAL_TABLES.contains(&name.as_str()) {
+                                let ddl = sql?;
+                                src_tables.insert(name.clone());
+                                optional_table_ddl.push((name, ddl));
+                            } else {
+                                return None;
+                            }
+                        }
+                        "index" => {
+                            if KNOWN_INDEXES.contains(&name.as_str()) {
+                                // Recreated by `GIT_META_SCHEMA_V6_INDEXES_SQL`.
+                            } else if OPTIONAL_TABLES.contains(&tbl_name.as_str()) {
+                                if let Some(ddl) = sql {
+                                    optional_index_ddl.push(ddl);
+                                }
+                            } else {
+                                return None;
+                            }
+                        }
+                        "trigger" => {
+                            if KNOWN_TRIGGERS.contains(&name.as_str()) {
+                                // Recreated by `GIT_META_SCHEMA_V6_INDEXES_SQL`.
+                            } else if OPTIONAL_TRIGGERS.contains(&name.as_str()) {
+                                if let Some(ddl) = sql {
+                                    optional_index_ddl.push(ddl);
+                                }
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            for req in ["metadata", "tombstones", "metadata_log", "sync_state"] {
+                if !src_tables.contains(req) {
+                    return None;
+                }
+            }
+            if src_tables.contains("list_values")
+                && src_ro
+                    .query_row("SELECT EXISTS(SELECT 1 FROM list_values)", [], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .ok()?
+            {
+                return None;
+            }
+            if src_tables.contains("set_values")
+                && src_ro
+                    .query_row("SELECT EXISTS(SELECT 1 FROM set_values)", [], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .ok()?
+            {
+                return None;
+            }
+            if src_ro
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tombstones WHERE tombstone_type != 'metadata')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .ok()?
+            {
+                return None;
+            }
+
+            let log_cutoff = if has_old_log {
+                Self::compact_log_floor(&path, &src_ro)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.min(now_ms() - 24 * 60 * 60 * 1000))
+            } else {
+                None
+            };
+            let dropped_log_rows = if let Some(cutoff) = log_cutoff {
+                src_ro
+                    .query_row(
+                        "SELECT COUNT(*) FROM metadata_log WHERE timestamp < ?1",
+                        [cutoff],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .ok()?
+                    .max(0) as usize
+            } else {
+                0
+            };
+
+            Some(CompactPrecheck {
+                before_bytes,
+                page_size,
+                src_tables,
+                optional_table_ddl,
+                optional_index_ddl,
+                log_cutoff,
+                dropped_log_rows,
+            })
+        })()?;
+
+        let CompactPrecheck {
+            before_bytes,
+            page_size,
+            src_tables,
+            optional_table_ddl,
+            optional_index_ddl,
+            log_cutoff,
+            dropped_log_rows,
+        } = plan;
+
+        let parent = path.parent()?;
+        let tmp = tempfile::Builder::new()
+            .prefix(".git-meta.sqlite.stage.")
+            .tempfile_in(parent)
+            .ok()?;
+        let open_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = rusqlite::Connection::open_with_flags(tmp.path(), open_flags).ok()?;
+        apply_sqlite_mmap(&db);
+        db.execute_batch(&format!(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             PRAGMA journal_mode = OFF;
+             PRAGMA synchronous = OFF;
+             PRAGMA page_size = {page_size};
+             PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -65536;
+             PRAGMA foreign_keys = ON;"
+        ))
+        .ok()?;
+        db.execute("ATTACH DATABASE ?1 AS src", [&src_uri]).ok()?;
+
+        let rebuild_ok: Option<()> = (|| {
+            db.execute_batch("BEGIN IMMEDIATE").ok()?;
+            let in_tx: Option<()> = (|| {
+                db.execute_batch(GIT_META_SCHEMA_V6_TABLES_SQL).ok()?;
+                for (_, ddl) in &optional_table_ddl {
+                    db.execute_batch(ddl).ok()?;
+                }
+                db.execute_batch(
+                    "INSERT INTO main.metadata ( \
+                         rowid, target_type, target_value, key, value, value_type, \
+                         last_timestamp, is_git_ref, is_promised, source_ref, promised_commit \
+                     ) \
+                     SELECT \
+                         rowid, target_type, target_value, key, value, value_type, \
+                         last_timestamp, is_git_ref, is_promised, source_ref, promised_commit \
+                     FROM src.metadata;
+                     INSERT INTO main.tombstones ( \
+                         tombstone_type, target_type, target_value, key, entry_id, value, timestamp, email \
+                     ) \
+                     SELECT tombstone_type, target_type, target_value, key, entry_id, value, timestamp, email \
+                     FROM src.tombstones;
+                     DELETE FROM main.sync_state;
+                     INSERT INTO main.sync_state (id, last_materialized) \
+                     SELECT id, last_materialized FROM src.sync_state;",
+                )
+                .ok()?;
+                if let Some(cutoff) = log_cutoff {
+                    db.execute(
+                        "INSERT INTO main.metadata_log ( \
+                             rowid, target_type, target_value, key, value, value_type, operation, email, timestamp \
+                         ) \
+                         SELECT rowid, target_type, target_value, key, value, value_type, operation, email, timestamp \
+                         FROM src.metadata_log WHERE timestamp >= ?1;",
+                        [cutoff],
+                    )
+                    .ok()?;
+                } else {
+                    db.execute_batch(
+                        "INSERT INTO main.metadata_log ( \
+                             rowid, target_type, target_value, key, value, value_type, operation, email, timestamp \
+                         ) \
+                         SELECT rowid, target_type, target_value, key, value, value_type, operation, email, timestamp \
+                         FROM src.metadata_log;",
+                    )
+                    .ok()?;
+                }
+                for tbl in [
+                    "tree_stats",
+                    "vci_tree_listing",
+                    "vci_tree_listing_flags",
+                    "vci_complete",
+                    "vci_cover",
+                    "vci_cover_gone",
+                    "vci_gc_clean",
+                ] {
+                    if src_tables.contains(tbl) {
+                        db.execute_batch(&format!(
+                            "INSERT INTO main.{tbl} SELECT * FROM src.{tbl};"
+                        ))
+                        .ok()?;
+                    }
+                }
+                for (tbl, _) in &optional_table_ddl {
+                    db.execute_batch(&format!("INSERT INTO main.{tbl} SELECT * FROM src.{tbl};"))
+                        .ok()?;
+                }
+                db.execute_batch(GIT_META_SCHEMA_V6_INDEXES_SQL).ok()?;
+                for ddl in &optional_index_ddl {
+                    db.execute_batch(ddl).ok()?;
+                }
+                db.execute_batch(&format!("PRAGMA user_version = {GIT_META_SCHEMA_VERSION};"))
+                    .ok()?;
+                Some(())
+            })();
+            if in_tx.is_none() {
+                let _ = db.execute_batch("ROLLBACK");
+                return None;
+            }
+            db.execute_batch("COMMIT").ok()?;
+            Some(())
+        })();
+
+        let _ = db.execute_batch("DETACH DATABASE src;");
+        rebuild_ok?;
+
+        let after_page: u64 = db
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+            .ok()?
+            .max(0) as u64;
+        let after_pages: u64 = db
+            .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+            .ok()?
+            .max(0) as u64;
+        let after_bytes = after_pages.saturating_mul(after_page);
+
+        if let Err(err) = AttestStore::publish_staged_warm_batch(
+            db,
+            tmp,
+            &path,
+            pre_stamp,
+            store_sync_mode() != "OFF",
+        ) {
+            return Some(Err(err));
+        }
+        invalidate_hydrate_cache(Some(&path));
+        Some(Ok(Compacted {
+            log_rows: dropped_log_rows,
+            vacuumed: Some((before_bytes, after_bytes)),
+        }))
+    }
+
     #[cfg(not(unix))]
     fn try_staged_live_row_remove_batch(
         &self,
@@ -13713,12 +14252,19 @@ impl<'a> AttestStore<'a> {
 
     fn init_fresh_store_wal_with_sync(path: &Utf8Path, sync: bool) -> Result<bool, GitError> {
         // An initialized v6 schema is > 64 KiB; skip opening on warm stores.
-        if std::fs::metadata(path).is_ok_and(|m| m.len() > 8192) {
-            return Ok(false);
-        }
+        let exists = if is_known_missing_db_settled(path) {
+            false
+        } else {
+            match std::fs::metadata(path) {
+                Ok(m) if m.len() > 8192 => return Ok(false),
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
+        };
         invalidate_hydrate_cache(Some(path));
         let restore_sync = store_sync_mode() == "NORMAL";
-        if !path.exists()
+        if !exists
             && let Some(parent) = path.parent()
             && let Ok(tmp) = tempfile::Builder::new()
                 .prefix(".git-meta.sqlite.init.")
@@ -14301,6 +14847,9 @@ impl<'a> AttestStore<'a> {
         }
         if global_ro_scope_active(&path) && has_live_global_ro_slot(&path) {
             return true;
+        }
+        if is_known_missing_db_settled(&path) {
+            return false;
         }
         let exists = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
         if !exists {
@@ -17853,6 +18402,7 @@ impl<'a> AttestStore<'a> {
             .git()
             .args(["update-ref", "-m", why, refname, new])
             .run()?;
+        crate::gix_read::refresh_repo_scope(self.repo.root());
         Ok(())
     }
 
@@ -17874,6 +18424,7 @@ impl<'a> AttestStore<'a> {
                 .args(["update-ref", "-m", why, "-d", refname, old])
                 .run()?,
         };
+        crate::gix_read::refresh_repo_scope(self.repo.root());
         Ok(())
     }
 
@@ -20728,6 +21279,7 @@ impl<'a> AttestStore<'a> {
         let commit = self.read_ref(&tmp_ref)?;
         if crate::gix_read::delete_ref(self.repo.root(), &tmp_ref).is_none() {
             let _ = self.repo.git().args(["update-ref", "-d", &tmp_ref]).run();
+            crate::gix_read::refresh_repo_scope(self.repo.root());
         }
         let Some(commit) = commit else {
             return Err(GitError::Meta("git fast-import wrote no commit".to_owned()));
@@ -22129,6 +22681,7 @@ impl<'a> AttestStore<'a> {
                     pinned.materialize(Some(&suffix))
                 })?;
                 drop(pinned);
+                crate::gix_read::refresh_repo_scope(self.repo.root());
             }
             if vci_core::metrics::on() {
                 let how = match &lazy {
@@ -23621,6 +24174,13 @@ impl<'a> AttestStore<'a> {
         drop(ro);
         if !has_old_log && !needs_vacuum && wal_empty {
             return Ok(out);
+        }
+        #[cfg(unix)]
+        if needs_vacuum
+            && wal_empty
+            && let Some(res) = self.try_staged_live_row_compact(has_old_log)
+        {
+            return res;
         }
         #[cfg(unix)]
         if needs_vacuum
