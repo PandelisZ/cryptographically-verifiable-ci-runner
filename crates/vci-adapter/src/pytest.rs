@@ -968,7 +968,7 @@ impl CanonCache {
             return SeededCanon::Fallback;
         };
         #[cfg(target_os = "linux")]
-        if cur.parent().is_none() && tail.len() > 2 {
+        if (cur.parent().is_none() && tail.len() > 2) || tail.len() > 4 {
             return SeededCanon::Fallback;
         }
         let mut leaf_stat = None;
@@ -1046,8 +1046,12 @@ impl CanonCache {
                     SeededCanon::Fallback => {}
                 }
                 let wave = pytest_probe_wave();
+                // Read-only lookup only while `self.entries` is held: calling
+                // blocking `resolve_shared_canon` here would invert lock order
+                // with `canonicalize_with_leaf_stat` (`shared_canon_flight` ->
+                // `self.entries`).
                 if wave.is_shared_path(&resolved)
-                    && let Some(entry) = wave.resolve_shared_canon(&resolved)
+                    && let Some(entry) = wave.get_shared_canon_trusted(&resolved)
                 {
                     match entry {
                         WaveCanonEntry::Resolved {
@@ -2315,6 +2319,12 @@ impl<V: Clone> ValueFlightSlot<V> {
 /// key share one leader computation; sequential callers always compute fresh.
 struct ValueSingleFlight<K: Eq + std::hash::Hash + Clone, V: Clone> {
     inflight: Mutex<HashMap<K, Arc<ValueFlightSlot<V>>>>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> std::fmt::Debug for ValueSingleFlight<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValueSingleFlight").finish_non_exhaustive()
+    }
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> Default for ValueSingleFlight<K, V> {
@@ -3770,6 +3780,7 @@ impl PytestProbeWave {
         })
     }
 
+    #[cfg(test)]
     fn resolve_shared_canon(&self, path: &Path) -> Option<WaveCanonEntry> {
         self.resolve_shared_canon_with(path, || {
             #[cfg(target_os = "linux")]
@@ -3996,6 +4007,34 @@ impl Drop for PytestWaveGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CapturedListTrace {
+    addopts: Option<String>,
+    trace: crate::pytest_list::ListTrace,
+    files: Vec<Utf8PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct LoadedWarmStatEntry {
+    stat_file: Utf8PathBuf,
+    file_stat: StatFingerprint,
+    entry: Arc<PytestStatCacheEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedWarmStatEntry {
+    key: String,
+    raw_xdg_root: Utf8PathBuf,
+    resolved_xdg_root: Utf8PathBuf,
+    stat_dir: Utf8PathBuf,
+    loaded: Option<LoadedWarmStatEntry>,
+    wave_origin: Option<WaveOrigin>,
+}
+
+type WaveNonSymlinkStatMap = HashMap<PathBuf, (Option<WaveOrigin>, Option<StatFingerprint>)>;
+type PendingStatCacheListUpgrade = (Vec<Utf8PathBuf>, String);
+type NonSymlinkStatVerifier<'a> = &'a dyn Fn(&Path, &StatFingerprint) -> bool;
+
 /// The pytest adapter.
 #[derive(Debug)]
 pub struct PytestAdapter {
@@ -4011,6 +4050,28 @@ pub struct PytestAdapter {
     /// deferred background probe-cache key computation.
     python_version_memo: Mutex<SingleFlightMemo<CachedPythonVersion>>,
     python_version_ready: Condvar,
+    /// Singleflight memo for the explicit `$XDG_CACHE_HOME` warm
+    /// `pytest-probe-stat-v1` entry shared between `list_test_files` and
+    /// `run_probe` on the same adapter.
+    warm_stat_entry_memo: Mutex<SingleFlightMemo<CachedWarmStatEntry>>,
+    warm_stat_entry_ready: Condvar,
+    /// Concurrent-wave per-adapter non-symlink stat observations shared
+    /// between `list_test_files` and `run_probe` (gated strictly on
+    /// `has_concurrent_siblings() && !any_recheck && can_trust_sibling`).
+    wave_non_symlink_stats: Mutex<WaveNonSymlinkStatMap>,
+    wave_non_symlink_flight: ValueSingleFlight<PathBuf, Option<StatFingerprint>>,
+    /// Captured `pytest_list` filesystem trace from a cold listing so
+    /// `run_probe`'s background writer embeds `list_cache` in the same
+    /// `pytest-probe-stat-v1` envelope with zero extra cold foreground work.
+    list_trace_memo: Arc<Mutex<Option<CapturedListTrace>>>,
+    /// Recorded `(stat_dirs, stat_key)` when `run_probe`'s background writer
+    /// persisted a stat cache entry before `list_test_files` populated
+    /// `list_trace_memo`, allowing `list_test_files` to attach `list_cache`.
+    stat_cache_written_without_list: Arc<Mutex<Option<PendingStatCacheListUpgrade>>>,
+    /// Non-symlink directory stats for ancestor directories strictly above
+    /// `stop_root` proven free of `uv.toml`/`pyproject.toml`, loaded from a
+    /// verified warm `PytestStatCacheEntry`.
+    uv_clean_ancestor_stats: Mutex<HashMap<Utf8PathBuf, StatFingerprint>>,
     #[cfg(test)]
     uv_lock_disk_reads: AtomicUsize,
     #[cfg(test)]
@@ -4129,6 +4190,15 @@ pub fn find_py_plugin(project_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterErro
     )))
 }
 
+fn cached_available_parallelism() -> Option<usize> {
+    static PARALLELISM: OnceLock<Option<usize>> = OnceLock::new();
+    *PARALLELISM.get_or_init(|| std::thread::available_parallelism().ok().map(usize::from))
+}
+
+fn is_recheck_env(env: &ChildEnv) -> bool {
+    env_var(env, "VCI_PLAN_RECHECK").is_some_and(|v| !v.is_empty() && v != OsStr::new("0"))
+}
+
 /// Default parallelism of `vci run` for pytest: `$VCI_JOBS`, else the number
 /// of CPUs capped at 8.
 pub fn pytest_jobs() -> usize {
@@ -4138,10 +4208,7 @@ pub fn pytest_jobs() -> usize {
     {
         return n;
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
-        .min(8)
+    cached_available_parallelism().unwrap_or(2).min(8)
 }
 
 impl PytestAdapter {
@@ -4182,6 +4249,13 @@ impl PytestAdapter {
             pyproject_memo: Mutex::new(None),
             python_version_memo: Mutex::new(SingleFlightMemo::default()),
             python_version_ready: Condvar::new(),
+            warm_stat_entry_memo: Mutex::new(SingleFlightMemo::default()),
+            warm_stat_entry_ready: Condvar::new(),
+            wave_non_symlink_stats: Mutex::new(HashMap::new()),
+            wave_non_symlink_flight: ValueSingleFlight::default(),
+            list_trace_memo: Arc::new(Mutex::new(None)),
+            stat_cache_written_without_list: Arc::new(Mutex::new(None)),
+            uv_clean_ancestor_stats: Mutex::new(HashMap::new()),
             #[cfg(test)]
             uv_lock_disk_reads: AtomicUsize::new(0),
             #[cfg(test)]
@@ -4262,6 +4336,278 @@ impl PytestAdapter {
         let guard = self.uv_config_clean_to_stop.lock().ok()?;
         let (ref key, ref stop_root) = *guard.as_ref()?;
         (key == &want).then(|| stop_root.clone())
+    }
+
+    fn record_uv_clean_ancestor_stats(&self, stats: &[(String, StatFingerprint)]) {
+        if let Ok(mut guard) = self.uv_clean_ancestor_stats.lock() {
+            for (dir, st) in stats {
+                guard.insert(Utf8PathBuf::from(dir), st.clone());
+            }
+        }
+    }
+
+    fn lookup_uv_clean_ancestor_stat(&self, dir: &Utf8Path) -> Option<StatFingerprint> {
+        self.uv_clean_ancestor_stats.lock().ok()?.get(dir).cloned()
+    }
+
+    fn verify_non_symlink_stat_in_wave(&self, path: &Path, expected: &StatFingerprint) -> bool {
+        let wave = pytest_probe_wave();
+        if wave.is_shared_path(path) {
+            return wave_stat_non_symlink_if_shared(path).as_ref() == Some(expected);
+        }
+        let can_share = wave.has_concurrent_siblings() && !wave.any_recheck.load(Ordering::Relaxed);
+        if !can_share {
+            return stat_non_symlink(path).as_ref() == Some(expected);
+        }
+        if let Ok(guard) = self.wave_non_symlink_stats.lock()
+            && let Some((origin, cached)) = guard.get(path)
+            && wave.can_trust_sibling(*origin, None)
+        {
+            return cached.as_ref() == Some(expected);
+        }
+        let observed = self.wave_non_symlink_flight.run(path.to_path_buf(), || {
+            if let Ok(guard) = self.wave_non_symlink_stats.lock()
+                && let Some((origin, cached)) = guard.get(path)
+                && wave.can_trust_sibling(*origin, None)
+            {
+                return cached.clone();
+            }
+            let live = stat_non_symlink(path);
+            if wave.has_concurrent_siblings()
+                && !wave.any_recheck.load(Ordering::Relaxed)
+                && let Ok(mut guard) = self.wave_non_symlink_stats.lock()
+            {
+                guard.insert(path.to_path_buf(), (WaveOrigin::current(), live.clone()));
+            }
+            live
+        });
+        observed.as_ref() == Some(expected)
+    }
+
+    #[cfg(unix)]
+    fn load_warm_explicit_xdg_stat_entry(&self, env: &ChildEnv) -> Option<CachedWarmStatEntry> {
+        if self.project_dir != self.raw_project_dir
+            || probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE")
+            || is_recheck_env(env)
+            || pytest_probe_wave().any_recheck.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let raw_xdg = pytest_explicit_xdg_cache_root(env)?;
+        if raw_xdg.starts_with(&self.project_dir) || raw_xdg.starts_with(&self.raw_project_dir) {
+            return None;
+        }
+        let stat_key = self.probe_stat_lookup_key(env)?;
+        let wave = pytest_probe_wave();
+
+        loop {
+            let mut guard = self
+                .warm_stat_entry_memo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cached) = guard.cached
+                && cached.key == stat_key
+                && cached.raw_xdg_root == raw_xdg
+            {
+                if wave.has_concurrent_siblings()
+                    && !wave.any_recheck.load(Ordering::Relaxed)
+                    && wave.can_trust_sibling(cached.wave_origin, None)
+                {
+                    return Some(cached.clone());
+                }
+                if let Some(ref hit) = cached.loaded {
+                    let cached_clone = cached.clone();
+                    let stat_file = hit.stat_file.clone();
+                    let expected_stat = hit.file_stat.clone();
+                    drop(guard);
+                    if stat_non_symlink(stat_file.as_std_path()).as_ref() == Some(&expected_stat) {
+                        return Some(cached_clone);
+                    }
+                    // File changed or deleted on disk: re-acquire and refresh.
+                    let mut guard2 = self
+                        .warm_stat_entry_memo
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard2
+                        .cached
+                        .as_ref()
+                        .is_some_and(|c| c.key == stat_key && c.raw_xdg_root == raw_xdg)
+                    {
+                        guard2.cached = None;
+                    }
+                    continue;
+                }
+            }
+            if guard.in_flight {
+                drop(
+                    self.warm_stat_entry_ready
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                continue;
+            }
+            guard.in_flight = true;
+            drop(guard);
+            break;
+        }
+
+        struct ResetInFlight<'a> {
+            memo: &'a Mutex<SingleFlightMemo<CachedWarmStatEntry>>,
+            ready: &'a Condvar,
+            done: bool,
+        }
+        impl Drop for ResetInFlight<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    let mut guard = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.in_flight = false;
+                    self.ready.notify_all();
+                }
+            }
+        }
+        let mut reset = ResetInFlight {
+            memo: &self.warm_stat_entry_memo,
+            ready: &self.warm_stat_entry_ready,
+            done: false,
+        };
+
+        let computed = (|| -> Option<CachedWarmStatEntry> {
+            let (resolved_xdg, exists) = self.canon_cache.resolve_for_containment(&raw_xdg)?;
+            if !exists
+                || resolved_xdg.starts_with(&self.project_dir)
+                || resolved_xdg.starts_with(&self.raw_project_dir)
+            {
+                return None;
+            }
+            let vci_dir = resolved_xdg.join("vci");
+            let vci_stat = wave_stat_non_symlink_if_shared(vci_dir.as_std_path())?;
+            if !is_stat_dir(&vci_stat) {
+                return None;
+            }
+            let stat_dir = vci_dir.join(PYTEST_PROBE_STAT_CACHE_BUCKET);
+            let stat_dir_stat = wave_stat_non_symlink_if_shared(stat_dir.as_std_path())?;
+            if !is_stat_dir(&stat_dir_stat) {
+                return None;
+            }
+            let stat_file = stat_dir.join(format!("{stat_key}.json"));
+            let loaded = read_pytest_checked_cache_file_with_stat::<PytestStatCacheEntry>(
+                &stat_file,
+            )
+            .map(|(entry, file_stat)| LoadedWarmStatEntry {
+                stat_file,
+                file_stat,
+                entry: Arc::new(entry),
+            });
+            Some(CachedWarmStatEntry {
+                key: stat_key,
+                raw_xdg_root: raw_xdg,
+                resolved_xdg_root: resolved_xdg,
+                stat_dir,
+                loaded,
+                wave_origin: WaveOrigin::current(),
+            })
+        })();
+
+        {
+            let mut guard = self
+                .warm_stat_entry_memo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref c) = computed {
+                guard.cached = Some(c.clone());
+            }
+            guard.in_flight = false;
+            reset.done = true;
+            self.warm_stat_entry_ready.notify_all();
+        }
+        computed
+    }
+
+    #[cfg(unix)]
+    fn validate_ancestor_dir_stats(
+        &self,
+        ancestor_dir_stats: &[(String, StatFingerprint)],
+        stop_root: &str,
+    ) -> bool {
+        if ancestor_dir_stats.is_empty() {
+            return false;
+        }
+        if ancestor_dir_stats.first().map(|(p, _)| p.as_str()) != Some(self.project_dir.as_str())
+            || ancestor_dir_stats.last().map(|(p, _)| p.as_str()) != Some(stop_root)
+        {
+            return false;
+        }
+        let mut expected_iter = self.project_dir.ancestors();
+        for (dir_str, exp_stat) in ancestor_dir_stats {
+            let Some(expected_dir) = expected_iter.next() else {
+                return false;
+            };
+            if expected_dir.as_str() != dir_str || !is_stat_dir(exp_stat) {
+                return false;
+            }
+            if !self.verify_non_symlink_stat_in_wave(Path::new(dir_str), exp_stat) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    fn validate_list_cache_entry(
+        &self,
+        list_cache: &PytestListCacheEntry,
+        addopts: Option<&str>,
+    ) -> Option<Vec<Utf8PathBuf>> {
+        if list_cache.addopts.as_deref() != addopts || list_cache.dir_stats.is_empty() {
+            return None;
+        }
+        for (dir_str, exp_stat) in &list_cache.dir_stats {
+            if !is_stat_dir(exp_stat)
+                || !self.verify_non_symlink_stat_in_wave(Path::new(dir_str), exp_stat)
+            {
+                return None;
+            }
+        }
+        for (file_str, exp_stat) in &list_cache.file_stats {
+            if !is_stat_reg(exp_stat)
+                || !self.verify_non_symlink_stat_in_wave(Path::new(file_str), exp_stat)
+            {
+                return None;
+            }
+        }
+        for absent in &list_cache.absent_paths {
+            if !wave_path_is_absent(Path::new(absent)) {
+                return None;
+            }
+        }
+        Some(list_cache.files.iter().map(Utf8PathBuf::from).collect())
+    }
+
+    #[cfg(unix)]
+    fn maybe_spawn_list_cache_upgrade(
+        &self,
+        stat_dirs: Vec<Utf8PathBuf>,
+        stat_key: String,
+        captured: CapturedListTrace,
+    ) {
+        let config_dir_cache = Arc::clone(&self.config_dir_cache);
+        self.spawn_cache_write(move || {
+            let Some(now) = current_unix_time() else {
+                return;
+            };
+            let Some(list_cache) =
+                build_pytest_list_cache_entry(&captured, Some(&config_dir_cache), None, now)
+            else {
+                return;
+            };
+            let Some(mut entry) =
+                read_pytest_checked_cache::<PytestStatCacheEntry>(&stat_dirs, &stat_key)
+            else {
+                return;
+            };
+            entry.list_cache = Some(list_cache);
+            let _ = write_checked_cache_returning_path(&stat_dirs, &stat_key, &entry);
+        });
     }
 
     /// Discover the canonical enclosing git working-tree root (without forcing
@@ -5007,9 +5353,83 @@ impl PytestAdapter {
 
     fn run_probe(&self, env: &ChildEnv) -> Result<EnvProbe, AdapterError> {
         let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
+        let cache_enabled = !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE");
+        let mut stat_key: Option<String> = None;
+        let mut checked_xdg_stat_dir: Option<Utf8PathBuf> = None;
+        #[cfg(unix)]
+        let mut preloaded_xdg_entry: Option<(Utf8PathBuf, Arc<PytestStatCacheEntry>)> = None;
+
+        // Ultra-fast warm path: when `$XDG_CACHE_HOME/vci/pytest-probe-stat-v1`
+        // exists outside the working tree and carries non-racy `ancestor_dir_stats`
+        // from `project_dir` through `stop_root`, validate those non-symlink dir
+        // stats directly (1 `statx`/dir, shared across the wave) — proving
+        // `stop_root` and all absent tracked `input_stats` without running
+        // `git_root_with_presences` / `scan_config_dir_live` (`openat + statx +
+        // 2 getdents64 + close` per ancestor) or `getrandom`.
+        #[cfg(unix)]
+        if cache_enabled && let Some(cached_xdg) = self.load_warm_explicit_xdg_stat_entry(env) {
+            stat_key = Some(cached_xdg.key.clone());
+            if let Some(ref hit) = cached_xdg.loaded {
+                let entry = &hit.entry;
+                let stop_path = Utf8Path::new(&entry.stop_root);
+                let xdg_outside_stop = !cached_xdg.raw_xdg_root.starts_with(stop_path)
+                    && !cached_xdg.resolved_xdg_root.starts_with(stop_path);
+                if !entry.ancestor_dir_stats.is_empty() && xdg_outside_stop {
+                    if self.validate_ancestor_dir_stats(&entry.ancestor_dir_stats, &entry.stop_root)
+                    {
+                        let trusted_pyproject_stat = self.trusted_wave_pyproject_stat();
+                        let trusted_pyproject_ref = trusted_pyproject_stat
+                            .as_ref()
+                            .map(|(p, st)| (p.as_path(), st));
+                        let verified_ancestors: Vec<&str> = entry
+                            .ancestor_dir_stats
+                            .iter()
+                            .map(|(p, _)| p.as_str())
+                            .collect();
+                        let verifier = |p: &Path, exp: &StatFingerprint| {
+                            self.verify_non_symlink_stat_in_wave(p, exp)
+                        };
+                        if let Some((probe, uv_config_clean)) =
+                            validate_pytest_probe_stat_cache_entry(
+                                entry,
+                                stop_path,
+                                &self.uv,
+                                env,
+                                Some(&self.canon_cache),
+                                Some(&|| self.resolve_uv_paths_with_stat(env)),
+                                None,
+                                Some(&verified_ancestors),
+                                trusted_pyproject_ref,
+                                Some(&verifier),
+                            )
+                        {
+                            let stop = stop_path.to_owned();
+                            let _ = self.git_root.set(Some(stop.clone()));
+                            self.canon_cache.seed_canonical(stop.as_std_path());
+                            self.record_verified_native_uv(env);
+                            if uv_config_clean {
+                                self.record_uv_config_clean(env, stop);
+                                if !entry.uv_clean_ancestor_dir_stats.is_empty() {
+                                    self.record_uv_clean_ancestor_stats(
+                                        &entry.uv_clean_ancestor_dir_stats,
+                                    );
+                                }
+                            }
+                            return Ok(probe);
+                        }
+                    }
+                    checked_xdg_stat_dir = Some(cached_xdg.stat_dir.clone());
+                } else if xdg_outside_stop {
+                    preloaded_xdg_entry =
+                        Some((cached_xdg.stat_dir.clone(), Arc::clone(&hit.entry)));
+                }
+            } else {
+                checked_xdg_stat_dir = Some(cached_xdg.stat_dir.clone());
+            }
+        }
+
         let (git_root, probe_dir_presences) = self.git_root_with_presences();
         let raw_git_repo = self.raw_git_repo();
-        let cache_enabled = !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE");
         let external_roots = PytestCacheRoots::resolve_lazy(
             &self.project_dir,
             &self.raw_project_dir,
@@ -5020,22 +5440,50 @@ impl PytestAdapter {
             env,
         );
         let cur_stop = git_root.as_deref().unwrap_or(self.project_dir.as_path());
-        let mut stat_key: Option<String> = None;
 
         // Warm fast path: when `$XDG_CACHE_HOME/vci/pytest-probe-stat-v1` exists,
         // probe it directly before touching `<git-common-dir>/vci`, `.git/commondir`,
         // or `$HOME/.cache/vci`.
-        let mut checked_xdg_stat_dir: Option<Utf8PathBuf> = None;
         let trusted_pyproject_stat = self.trusted_wave_pyproject_stat();
         let trusted_pyproject_ref = trusted_pyproject_stat
             .as_ref()
             .map(|(p, st)| (p.as_path(), st));
+        #[cfg(unix)]
+        if let Some((pre_dir, pre_entry)) = preloaded_xdg_entry {
+            let verifier =
+                |p: &Path, exp: &StatFingerprint| self.verify_non_symlink_stat_in_wave(p, exp);
+            if let Some((probe, uv_config_clean)) = validate_pytest_probe_stat_cache_entry(
+                &pre_entry,
+                cur_stop,
+                &self.uv,
+                env,
+                Some(&self.canon_cache),
+                Some(&|| self.resolve_uv_paths_with_stat(env)),
+                Some(&probe_dir_presences),
+                None,
+                trusted_pyproject_ref,
+                Some(&verifier),
+            ) {
+                self.record_verified_native_uv(env);
+                if uv_config_clean {
+                    self.record_uv_config_clean(env, cur_stop.to_owned());
+                    if !pre_entry.uv_clean_ancestor_dir_stats.is_empty() {
+                        self.record_uv_clean_ancestor_stats(&pre_entry.uv_clean_ancestor_dir_stats);
+                    }
+                }
+                return Ok(probe);
+            }
+            checked_xdg_stat_dir = Some(pre_dir);
+        }
         if cfg!(unix)
             && cache_enabled
+            && checked_xdg_stat_dir.is_none()
             && let Some(xdg_stat_dir) =
                 external_roots.explicit_xdg_existing_dir(PYTEST_PROBE_STAT_CACHE_BUCKET)
         {
-            stat_key = self.probe_stat_lookup_key(env);
+            if stat_key.is_none() {
+                stat_key = self.probe_stat_lookup_key(env);
+            }
             if let Some(skey) = stat_key.as_deref()
                 && let Some((probe, uv_config_clean)) = read_pytest_probe_stat_cache_with_stop_root(
                     std::slice::from_ref(&xdg_stat_dir),
@@ -5361,6 +5809,8 @@ impl PytestAdapter {
             let uv_owned = self.uv.clone();
             let canon_cache = Arc::clone(&self.canon_cache);
             let config_dir_cache = Arc::clone(&self.config_dir_cache);
+            let list_trace_memo = Arc::clone(&self.list_trace_memo);
+            let stat_cache_written_without_list = Arc::clone(&self.stat_cache_written_without_list);
             let bg_dir_presences = probe_dir_presences;
             let probe_for_bg = (deferred_direct.is_some()
                 || (has_probe_cache_write && line.is_empty()))
@@ -5520,9 +5970,11 @@ impl PytestAdapter {
                             compute_probe_stat_lookup_key(&project_dir, &uv_owned, &env_owned)
                         });
                         if let Some(skey) = resolved_skey.as_deref() {
-                            embedded_direct_venv_written =
+                            let captured_list = list_trace_memo.lock().ok().and_then(|g| g.clone());
+                            let (wrote_direct, wrote_list) =
                                 write_pytest_probe_stat_cache_entry_for_project(
                                     &project_dir,
+                                    &raw_project_dir,
                                     &uv_owned,
                                     &stat_dirs,
                                     skey,
@@ -5534,7 +5986,15 @@ impl PytestAdapter {
                                     keys.input_stats.as_ref(),
                                     keys.uv_config_clean,
                                     direct_venv_meta_for_stat.take(),
+                                    Some(&config_dir_cache),
+                                    captured_list.as_ref(),
                                 );
+                            embedded_direct_venv_written = wrote_direct;
+                            if !wrote_list
+                                && let Ok(mut guard) = stat_cache_written_without_list.lock()
+                            {
+                                *guard = Some((stat_dirs.clone(), skey.to_owned()));
+                            }
                         }
                     }
                 }
@@ -6145,6 +6605,24 @@ impl PytestAdapter {
                 if let Some(anc_hit) = wave.get_uv_ancestor_config(dir) {
                     if !anc_hit.uv_toml_absent || !anc_hit.pyproject_clean {
                         return None;
+                    }
+                    continue;
+                }
+                if !wave.any_recheck.load(Ordering::Relaxed)
+                    && let Some(exp_dir_stat) = self.lookup_uv_clean_ancestor_stat(dir)
+                    && wave_stat_non_symlink_if_shared(dir.as_std_path()).as_ref()
+                        == Some(&exp_dir_stat)
+                {
+                    if wave.is_active() {
+                        wave.insert_uv_ancestor_config(
+                            dir,
+                            WaveAncestorUvConfig {
+                                dir_stat: Some(exp_dir_stat),
+                                uv_toml_absent: true,
+                                pyproject_clean: true,
+                                pyproject_stat: None,
+                            },
+                        );
                     }
                     continue;
                 }
@@ -8352,9 +8830,7 @@ impl PytestAdapter {
         {
             return None;
         }
-        let ncpu = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1);
+        let ncpu = cached_available_parallelism().unwrap_or(1);
         if ncpu < 2 {
             return None;
         }
@@ -9160,8 +9636,10 @@ impl PytestAdapter {
                 owned_input_stats.as_ref()
             }
         };
-        write_pytest_probe_stat_cache_entry_for_project(
+        let captured_list = self.list_trace_memo.lock().ok().and_then(|g| g.clone());
+        let (_, wrote_list) = write_pytest_probe_stat_cache_entry_for_project(
             &self.project_dir,
+            &self.raw_project_dir,
             &self.uv,
             stat_dirs,
             stat_key,
@@ -9173,7 +9651,12 @@ impl PytestAdapter {
             resolved_input_stats,
             uv_config_clean,
             None,
+            Some(&self.config_dir_cache),
+            captured_list.as_ref(),
         );
+        if !wrote_list && let Ok(mut guard) = self.stat_cache_written_without_list.lock() {
+            *guard = Some((stat_dirs.to_vec(), stat_key.to_owned()));
+        }
     }
 
     #[cfg(test)]
@@ -14924,9 +15407,195 @@ fn read_section_bytes_at(
     Some(buf)
 }
 
+#[cfg(unix)]
+fn is_stat_dir(st: &StatFingerprint) -> bool {
+    #[allow(clippy::unnecessary_cast)]
+    {
+        (st.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
+    }
+}
+
+#[cfg(unix)]
+fn is_stat_reg(st: &StatFingerprint) -> bool {
+    #[allow(clippy::unnecessary_cast)]
+    {
+        (st.mode & (libc::S_IFMT as u32)) == (libc::S_IFREG as u32)
+    }
+}
+
+#[cfg(unix)]
+fn collect_ancestor_dir_stats(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &str,
+    git_repo: Option<&GitRepo>,
+    input_stats: &[(String, Option<StatFingerprint>)],
+    config_dir_cache: Option<&Mutex<HashMap<Utf8PathBuf, CachedConfigDir>>>,
+    now: (i64, u32),
+) -> Vec<(String, StatFingerprint)> {
+    if project_dir != raw_project_dir {
+        return Vec::new();
+    }
+    let Some(repo) = git_repo else {
+        return Vec::new();
+    };
+    if repo.root.as_str() != stop_root {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(4);
+    let mut reached_stop = false;
+    for dir in project_dir.ancestors() {
+        let cached = config_dir_cache
+            .and_then(|c| c.lock().ok().and_then(|g| g.get(dir).cloned()))
+            .or_else(|| scan_config_dir_live(dir));
+        let Some(cached) = cached else {
+            return Vec::new();
+        };
+        if !is_stat_dir(&cached.dir_stat) || !stat_is_stable_for_cache(&cached.dir_stat, now) {
+            return Vec::new();
+        }
+        let is_stop = dir.as_str() == stop_root;
+        if is_stop {
+            if cached.presence.get(".git").is_none() {
+                return Vec::new();
+            }
+        } else if cached.presence.get(".git").is_some() {
+            return Vec::new();
+        }
+        // Prove zero-TOCTOU consistency with every absent `input_stats` entry
+        // inside `dir` whose filename is tracked by `ConfigDirPresence`.
+        for (p, exp) in input_stats {
+            if exp.is_some() {
+                continue;
+            }
+            let utf8_p = Utf8Path::new(p);
+            if utf8_p.parent() == Some(dir)
+                && let Some(fname) = utf8_p.file_name()
+                && ConfigDirPresence::slot(fname).is_some()
+                && cached.presence.get(fname).is_some()
+            {
+                return Vec::new();
+            }
+        }
+        out.push((dir.as_str().to_owned(), cached.dir_stat));
+        if is_stop {
+            reached_stop = true;
+            break;
+        }
+    }
+    if reached_stop { out } else { Vec::new() }
+}
+
+#[cfg(unix)]
+fn build_pytest_list_cache_entry(
+    captured: &CapturedListTrace,
+    config_dir_cache: Option<&Mutex<HashMap<Utf8PathBuf, CachedConfigDir>>>,
+    input_stats: Option<&[(String, Option<StatFingerprint>)]>,
+    now: (i64, u32),
+) -> Option<PytestListCacheEntry> {
+    if !captured.trace.cacheable || captured.trace.scanned_dirs.is_empty() {
+        return None;
+    }
+    let mut dir_stats = Vec::with_capacity(captured.trace.scanned_dirs.len());
+    for dir in &captured.trace.scanned_dirs {
+        let st = config_dir_cache
+            .and_then(|c| {
+                c.lock()
+                    .ok()
+                    .and_then(|g| g.get(dir).map(|e| e.dir_stat.clone()))
+            })
+            .or_else(|| stat_non_symlink(dir.as_std_path()))?;
+        if !is_stat_dir(&st) || !stat_is_stable_for_cache(&st, now) {
+            return None;
+        }
+        dir_stats.push((dir.as_str().to_owned(), st));
+    }
+    let mut file_stats = Vec::with_capacity(captured.trace.read_files.len());
+    for file in &captured.trace.read_files {
+        let st = input_stats
+            .and_then(|stats| {
+                stats
+                    .iter()
+                    .find_map(|(p, st)| (p == file.as_str()).then(|| st.clone()).flatten())
+            })
+            .or_else(|| stat_non_symlink(file.as_std_path()))?;
+        if !is_stat_reg(&st) || !stat_is_stable_for_cache(&st, now) {
+            return None;
+        }
+        file_stats.push((file.as_str().to_owned(), st));
+    }
+    let absent_paths: Vec<String> = captured
+        .trace
+        .absent_paths
+        .iter()
+        .filter(|p| {
+            p.parent()
+                .is_none_or(|parent| !captured.trace.scanned_dirs.contains(parent))
+        })
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    let files = captured
+        .files
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    Some(PytestListCacheEntry {
+        addopts: captured.addopts.clone(),
+        dir_stats,
+        file_stats,
+        absent_paths,
+        files,
+    })
+}
+
+#[cfg(unix)]
+fn collect_uv_clean_ancestor_dir_stats(
+    stop_root: &str,
+    uv_config_clean: bool,
+    now: (i64, u32),
+) -> Vec<(String, StatFingerprint)> {
+    if !uv_config_clean {
+        return Vec::new();
+    }
+    let is_absent = |p: &Path| -> bool {
+        matches!(
+            std::fs::symlink_metadata(p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    };
+    let mut out = Vec::new();
+    for dir in Utf8Path::new(stop_root).ancestors().skip(1) {
+        // Skip volatile system temp roots (e.g. `/tmp`, `/var/tmp`) whose
+        // mtime changes frequently under concurrent processes, which would
+        // turn a 1-statx shortcut into a 1+2-statx miss penalty.
+        if matches!(dir.as_str(), "/tmp" | "/var/tmp" | "/private/tmp") {
+            continue;
+        }
+        let Some(st) = stat_non_symlink(dir.as_std_path()) else {
+            continue;
+        };
+        if !is_stat_dir(&st) || !stat_is_stable_for_cache(&st, now) {
+            continue;
+        }
+        // Only cache directories whose mtime/ctime has been quiet for >= 60s
+        // so freshly-mutated scratch parent directories avoid miss penalties.
+        let latest_sec = st.mtime_sec.max(st.ctime_sec);
+        if now.0.saturating_sub(latest_sec) < 60 {
+            continue;
+        }
+        if is_absent(dir.join("uv.toml").as_std_path())
+            && is_absent(dir.join("pyproject.toml").as_std_path())
+        {
+            out.push((dir.as_str().to_owned(), st));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_pytest_probe_stat_cache_entry_for_project(
-    _project_dir: &Utf8Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
     uv: &OsStr,
     stat_dirs: &[Utf8PathBuf],
     stat_key: &str,
@@ -14934,30 +15603,32 @@ fn write_pytest_probe_stat_cache_entry_for_project(
     content_cache_path: &Utf8Path,
     entry: &ResolvedPytestCacheEntry,
     uv_bin: Option<&NativeBinaryIdentity>,
-    _git_repo: Option<&GitRepo>,
+    git_repo: Option<&GitRepo>,
     known_input_stats: Option<&(String, OptionalPathStats)>,
     uv_config_clean: bool,
     direct_venv_meta: Option<PytestStatDirectVenvMeta>,
-) -> bool {
+    config_dir_cache: Option<&Mutex<HashMap<Utf8PathBuf, CachedConfigDir>>>,
+    captured_list_trace: Option<&CapturedListTrace>,
+) -> (bool, bool) {
     if !cfg!(unix) {
-        return false;
+        return (false, false);
     }
     let owned_uv_bin;
     let uv_bin = match uv_bin {
         Some(b) => b,
         None => {
             let Some(b) = resolve_native_executable(uv, env) else {
-                return false;
+                return (false, false);
             };
             owned_uv_bin = b;
             &owned_uv_bin
         }
     };
     let Some((stop_root, input_stats)) = known_input_stats.cloned() else {
-        return false;
+        return (false, false);
     };
     let Some(content_cache_stat) = stat_fingerprint(content_cache_path.as_std_path()) else {
-        return false;
+        return (false, false);
     };
     let pyvenv_cfg_stat = if entry.pyvenv_cfg_path.is_empty() {
         None
@@ -14965,7 +15636,7 @@ fn write_pytest_probe_stat_cache_entry_for_project(
         Some(st.clone())
     } else {
         let Some(st) = stat_non_symlink(Path::new(&entry.pyvenv_cfg_path)) else {
-            return false;
+            return (false, false);
         };
         Some(st)
     };
@@ -14982,7 +15653,7 @@ fn write_pytest_probe_stat_cache_entry_for_project(
                 });
             } else {
                 let Some(sc) = dir_dist_stat_check(Path::new(path)) else {
-                    return false;
+                    return (false, false);
                 };
                 stats.push(sc);
             }
@@ -14991,7 +15662,7 @@ fn write_pytest_probe_stat_cache_entry_for_project(
     };
 
     let Some(now) = current_unix_time() else {
-        return false;
+        return (false, false);
     };
     if !stat_is_stable_for_cache(&uv_bin.stat, now)
         || !stat_is_stable_for_cache(&entry.executable.stat, now)
@@ -15016,11 +15687,42 @@ fn write_pytest_probe_stat_cache_entry_for_project(
                     .any(|(_, st)| !stat_is_stable_for_cache(st, now))
         })
     {
-        return false;
+        return (false, false);
     }
 
     let direct_venv = direct_venv_meta.filter(|m| stat_is_stable_for_cache(&m.lib_dir_stat, now));
     let has_direct_venv = direct_venv.is_some();
+
+    #[cfg(unix)]
+    let ancestor_dir_stats = collect_ancestor_dir_stats(
+        project_dir,
+        raw_project_dir,
+        &stop_root,
+        git_repo,
+        &input_stats,
+        config_dir_cache,
+        now,
+    );
+    #[cfg(not(unix))]
+    let ancestor_dir_stats = Vec::new();
+
+    #[cfg(unix)]
+    let list_cache = if project_dir == raw_project_dir {
+        captured_list_trace.and_then(|trace| {
+            build_pytest_list_cache_entry(trace, config_dir_cache, Some(&input_stats), now)
+        })
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let list_cache = None;
+    let has_list_cache = list_cache.is_some();
+
+    #[cfg(unix)]
+    let uv_clean_ancestor_dir_stats =
+        collect_uv_clean_ancestor_dir_stats(&stop_root, uv_config_clean, now);
+    #[cfg(not(unix))]
+    let uv_clean_ancestor_dir_stats = Vec::new();
 
     let stat_entry = PytestStatCacheEntry {
         stop_root,
@@ -15039,9 +15741,12 @@ fn write_pytest_probe_stat_cache_entry_for_project(
         probe_line: entry.probe_line.clone(),
         uv_config_clean,
         direct_venv,
+        ancestor_dir_stats,
+        list_cache,
+        uv_clean_ancestor_dir_stats,
     };
-    write_checked_cache_returning_path(stat_dirs, stat_key, &stat_entry).is_some()
-        && has_direct_venv
+    let wrote = write_checked_cache_returning_path(stat_dirs, stat_key, &stat_entry).is_some();
+    (wrote && has_direct_venv, wrote && has_list_cache)
 }
 
 #[cfg(target_os = "linux")]
@@ -19001,7 +19706,18 @@ struct PytestStatDirectVenvMeta {
     site_packages_path: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PytestListCacheEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    addopts: Option<String>,
+    dir_stats: Vec<(String, StatFingerprint)>,
+    file_stats: Vec<(String, StatFingerprint)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    absent_paths: Vec<String>,
+    files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PytestStatCacheEntry {
     stop_root: String,
     content_cache_path: String,
@@ -19021,6 +19737,12 @@ struct PytestStatCacheEntry {
     uv_config_clean: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct_venv: Option<PytestStatDirectVenvMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ancestor_dir_stats: Vec<(String, StatFingerprint)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list_cache: Option<PytestListCacheEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    uv_clean_ancestor_dir_stats: Vec<(String, StatFingerprint)>,
 }
 
 fn current_unix_time() -> Option<(i64, u32)> {
@@ -19326,6 +20048,34 @@ struct PytestCheckedCacheEnvelope {
     payload: String,
 }
 
+#[cfg(unix)]
+fn read_pytest_checked_cache_file_with_stat<T: for<'de> Deserialize<'de>>(
+    path: &Utf8Path,
+) -> Option<(T, StatFingerprint)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.as_std_path())
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = read_all_from_file(&mut f, meta.len()).ok()?;
+    let env = serde_json::from_slice::<PytestCheckedCacheEnvelope>(&bytes).ok()?;
+    if env.version != crate::cache_util::PROBE_CACHE_ENVELOPE_VERSION {
+        return None;
+    }
+    let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
+    if actual != env.sha256 {
+        return None;
+    }
+    let entry = serde_json::from_str::<T>(&env.payload).ok()?;
+    Some((entry, stat_fingerprint_from_meta(&meta)))
+}
+
 /// Same checked-envelope validation as `cache_util::read_checked_cache`, using
 /// `read_all_from_file` on Unix so reading a cache file whose length is already
 /// known from `fstat` completes in 1 `read` syscall instead of 2 (`read` +
@@ -19416,6 +20166,36 @@ fn read_pytest_probe_stat_cache_with_stop_root(
         return None;
     }
     let entry: PytestStatCacheEntry = read_pytest_checked_cache(dirs, key)?;
+    validate_pytest_probe_stat_cache_entry(
+        &entry,
+        cur_stop,
+        uv,
+        env,
+        canon_cache,
+        uv_paths_resolver,
+        dir_presences,
+        None,
+        known_input_stat,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_pytest_probe_stat_cache_entry(
+    entry: &PytestStatCacheEntry,
+    cur_stop: &Utf8Path,
+    uv: &OsStr,
+    env: &ChildEnv,
+    canon_cache: Option<&CanonCache>,
+    uv_paths_resolver: Option<UvPathsWithStatResolver<'_>>,
+    dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
+    verified_ancestors: Option<&[&str]>,
+    known_input_stat: Option<(&Utf8Path, &StatFingerprint)>,
+    non_symlink_verifier: Option<NonSymlinkStatVerifier<'_>>,
+) -> Option<(EnvProbe, bool)> {
+    if !cfg!(unix) {
+        return None;
+    }
     if cur_stop.as_str() != entry.stop_root {
         return None;
     }
@@ -19450,22 +20230,29 @@ fn read_pytest_probe_stat_cache_with_stop_root(
 
     // Verify every probe input file (`pyproject.toml`, `uv.lock`, `.python-version`,
     // `uv.toml`, etc.) matches its recorded presence/stat fingerprint.
-    // When `dir_presences` already freshly scanned the entry's parent directory
-    // during this `run_probe`, tracked filenames proven absent there skip the
-    // redundant ENOENT `statx`. Shared paths outside `project_dir` reuse the
-    // active wave's sibling observation via singleflight.
+    // When `verified_ancestors` or `dir_presences` already freshly verified the
+    // entry's parent directory during this `run_probe`, tracked filenames proven
+    // absent there skip the redundant ENOENT `statx`. Shared paths outside
+    // `project_dir` reuse the active wave's sibling observation via singleflight.
     for (path, expected) in &entry.input_stats {
         let p = Path::new(path);
         match expected {
             None => {
-                if let Some(pres_map) = dir_presences
-                    && let Some(utf8_p) = Utf8Path::from_path(p)
+                if let Some(utf8_p) = Utf8Path::from_path(p)
                     && let (Some(parent), Some(fname)) = (utf8_p.parent(), utf8_p.file_name())
                     && ConfigDirPresence::slot(fname).is_some()
-                    && let Some(pres) = pres_map.get(parent)
-                    && pres.get(fname).is_none()
                 {
-                    continue;
+                    if let Some(ancs) = verified_ancestors
+                        && ancs.contains(&parent.as_str())
+                    {
+                        continue;
+                    }
+                    if let Some(pres_map) = dir_presences
+                        && let Some(pres) = pres_map.get(parent)
+                        && pres.get(fname).is_none()
+                    {
+                        continue;
+                    }
                 }
                 if !wave_path_is_absent(p) {
                     return None;
@@ -19480,7 +20267,11 @@ fn read_pytest_probe_stat_cache_with_stop_root(
                     }
                     continue;
                 }
-                if wave_stat_non_symlink_if_shared(p).as_ref() != Some(exp) {
+                let matched = match non_symlink_verifier {
+                    Some(v) => v(p, exp),
+                    None => wave_stat_non_symlink_if_shared(p).as_ref() == Some(exp),
+                };
+                if !matched {
                     return None;
                 }
             }
@@ -20261,6 +21052,33 @@ impl Adapter for PytestAdapter {
                 .map(|(_, v)| v.to_string_lossy().into_owned()),
             None => std::env::var_os("PYTEST_ADDOPTS").map(|v| v.to_string_lossy().into_owned()),
         };
+
+        #[cfg(unix)]
+        let mut upgrade_xdg_target: Option<(Utf8PathBuf, String)> = None;
+        #[cfg(unix)]
+        if let Some(cached_xdg) = self.load_warm_explicit_xdg_stat_entry(env)
+            && let Some(ref hit) = cached_xdg.loaded
+        {
+            let stop_path = Utf8Path::new(&hit.entry.stop_root);
+            let xdg_outside_stop = !cached_xdg.raw_xdg_root.starts_with(stop_path)
+                && !cached_xdg.resolved_xdg_root.starts_with(stop_path);
+            if xdg_outside_stop {
+                if let Some(ref list_cache) = hit.entry.list_cache
+                    && let Some(files) =
+                        self.validate_list_cache_entry(list_cache, addopts.as_deref())
+                {
+                    return Ok(files
+                        .into_iter()
+                        .map(|abs| ListedFile {
+                            abs,
+                            project: String::new(),
+                        })
+                        .collect());
+                }
+                upgrade_xdg_target = Some((cached_xdg.stat_dir, cached_xdg.key));
+            }
+        }
+
         let project_pyproject = self.project_dir.join("pyproject.toml");
         let loader = |p: &Utf8Path| -> Result<Option<Arc<toml::Table>>, String> {
             if p != project_pyproject.as_path() {
@@ -20270,7 +21088,7 @@ impl Adapter for PytestAdapter {
                 .map(|loaded| Some(loaded.table))
         };
         let config_lookup = |d: &Utf8Path| self.lookup_config_dir(d);
-        let files = crate::pytest_list::list_with_loaders(
+        let (files, trace) = crate::pytest_list::list_with_loaders_traced(
             &self.project_dir,
             addopts.as_deref(),
             Some(&loader),
@@ -20280,6 +21098,31 @@ impl Adapter for PytestAdapter {
             what: "pytest's test files".into(),
             detail,
         })?;
+        #[cfg(unix)]
+        if trace.cacheable
+            && self.project_dir == self.raw_project_dir
+            && !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE")
+            && !is_recheck_env(env)
+        {
+            let captured = CapturedListTrace {
+                addopts,
+                trace,
+                files: files.clone(),
+            };
+            if let Ok(mut guard) = self.list_trace_memo.lock() {
+                *guard = Some(captured.clone());
+            }
+            let pending_without_list = self
+                .stat_cache_written_without_list
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some((stat_dirs, stat_key)) = pending_without_list {
+                self.maybe_spawn_list_cache_upgrade(stat_dirs, stat_key, captured);
+            } else if let Some((stat_dir, stat_key)) = upgrade_xdg_target {
+                self.maybe_spawn_list_cache_upgrade(vec![stat_dir], stat_key, captured);
+            }
+        }
         Ok(files
             .into_iter()
             .map(|abs| ListedFile {
@@ -25373,11 +26216,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bg_pycache_precompile_fires_despite_shipped_pycache_skips_when_warm_and_replaces_stale() {
-        if std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            < 2
-        {
+        if cached_available_parallelism().unwrap_or(1) < 2 {
             return;
         }
         let Ok(py_out) = Command::new("python3")
@@ -25813,11 +26652,7 @@ for src in sys.argv[1:]:
     #[cfg(unix)]
     #[test]
     fn cold_pycache_shipped_venv_fast_path_avoids_spawn_and_stop_on_drop_reaps_cleanly() {
-        if std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            < 2
-        {
+        if cached_available_parallelism().unwrap_or(1) < 2 {
             return;
         }
         let Ok(py_out) = Command::new("python3")
@@ -27934,6 +28769,9 @@ dependencies = [
                 lib_dir_stat: stat_non_symlink(lib_dir.as_std_path()).unwrap(),
                 site_packages_path: site_pkgs.as_str().to_owned(),
             }),
+            ancestor_dir_stats: Vec::new(),
+            list_cache: None,
+            uv_clean_ancestor_dir_stats: Vec::new(),
         };
         let key = "coalesced-stat-test-key";
         write_checked_cache(std::slice::from_ref(&stat_dir), key, &entry);
@@ -30084,5 +30922,379 @@ dependencies = [
                 }
             });
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_list_cache_validates_and_invalidates_on_test_config_addopts_and_symlink() {
+        let _wr = WAVE_RECHECK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("app");
+        let tests_dir = proj.join("tests");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        std::fs::create_dir_all(xdg.join("vci").join(PYTEST_PROBE_STAT_CACHE_BUCKET)).unwrap();
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+        let test_a = tests_dir.join("test_a.py");
+        std::fs::write(&test_a, "def test_ok(): assert True\n").unwrap();
+
+        // Wait past the 20 ms racy-timestamp guard so captured stats are stable.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ("XDG_CONFIG_HOME".into(), root.join("cfg").as_str().into()),
+            ("XDG_DATA_HOME".into(), root.join("data").as_str().into()),
+        ]);
+
+        let adapter_cold = PytestAdapter::new(&proj);
+        let cold_files = adapter_cold.list_test_files(&env).unwrap();
+        assert_eq!(
+            cold_files.iter().map(|f| f.abs.clone()).collect::<Vec<_>>(),
+            vec![test_a.clone()]
+        );
+        let captured = adapter_cold
+            .list_trace_memo
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("cold list_test_files must capture cacheable ListTrace");
+        let now = current_unix_time().unwrap();
+        let list_cache = build_pytest_list_cache_entry(
+            &captured,
+            Some(&adapter_cold.config_dir_cache),
+            None,
+            now,
+        )
+        .expect("stable trace must build PytestListCacheEntry");
+
+        let stat_dir = xdg.join("vci").join(PYTEST_PROBE_STAT_CACHE_BUCKET);
+        let stat_key = adapter_cold.probe_stat_lookup_key(&env).unwrap();
+        let dummy_stat = stat_non_symlink(proj.join("pyproject.toml").as_std_path()).unwrap();
+        let stat_entry = PytestStatCacheEntry {
+            stop_root: repo.as_str().to_owned(),
+            content_cache_path: proj.join("pyproject.toml").into_string(),
+            content_cache_stat: dummy_stat.clone(),
+            uv_canonical_path: "/usr/bin/uv".into(),
+            uv_stat: dummy_stat.clone(),
+            input_stats: Vec::new(),
+            pyvenv_cfg_path: String::new(),
+            pyvenv_cfg_stat: None,
+            sys_executable: "/usr/bin/python3".into(),
+            executable_canonical_path: "/usr/bin/python3".into(),
+            executable_stat: dummy_stat,
+            ext_files: Vec::new(),
+            sys_path_stats: Vec::new(),
+            probe_line: String::new(),
+            uv_config_clean: false,
+            direct_venv: None,
+            ancestor_dir_stats: Vec::new(),
+            list_cache: Some(list_cache),
+            uv_clean_ancestor_dir_stats: Vec::new(),
+        };
+        assert!(
+            write_checked_cache_returning_path(
+                std::slice::from_ref(&stat_dir),
+                &stat_key,
+                &stat_entry
+            )
+            .is_some()
+        );
+
+        // 1. Warm hit returns cached files without opening `pyproject.toml`.
+        let adapter_warm = PytestAdapter::new(&proj);
+        let warm_files = adapter_warm.list_test_files(&env).unwrap();
+        assert_eq!(
+            warm_files.iter().map(|f| f.abs.clone()).collect::<Vec<_>>(),
+            vec![test_a.clone()]
+        );
+        assert!(
+            adapter_warm.pyproject_memo.lock().unwrap().is_none(),
+            "warm list_cache hit must not read pyproject.toml"
+        );
+
+        // 2. Changing PYTEST_ADDOPTS invalidates list_cache.
+        let mut env_addopts = env.clone().unwrap();
+        env_addopts.push(("PYTEST_ADDOPTS".into(), "--ignore=tests/test_a.py".into()));
+        let adapter_addopts = PytestAdapter::new(&proj);
+        let filtered = adapter_addopts.list_test_files(&Some(env_addopts)).unwrap();
+        assert!(filtered.is_empty(), "PYTEST_ADDOPTS change must miss cache");
+
+        // 3. VCI_PLAN_RECHECK=1 and VCI_PYTEST_PROBE_CACHE=0 bypass list_cache.
+        for (k, v) in [("VCI_PLAN_RECHECK", "1"), ("VCI_PYTEST_PROBE_CACHE", "0")] {
+            let mut env_bypass = env.clone().unwrap();
+            env_bypass.push((k.into(), v.into()));
+            let a = PytestAdapter::new(&proj);
+            let files = a.list_test_files(&Some(env_bypass)).unwrap();
+            assert_eq!(files.len(), 1);
+            assert!(
+                a.pyproject_memo.lock().unwrap().is_some(),
+                "{k}={v} must bypass list_cache and read pyproject.toml live"
+            );
+        }
+
+        // 4. Adding a new test file invalidates `tests/` dir_stat immediately.
+        let test_b = tests_dir.join("test_b.py");
+        std::fs::write(&test_b, "def test_b(): assert True\n").unwrap();
+        let adapter_added = PytestAdapter::new(&proj);
+        let added_files = adapter_added.list_test_files(&env).unwrap();
+        assert_eq!(
+            added_files
+                .iter()
+                .map(|f| f.abs.clone())
+                .collect::<Vec<_>>(),
+            vec![test_a.clone(), test_b.clone()]
+        );
+        std::fs::remove_file(&test_b).unwrap();
+
+        // 5. Editing `pyproject.toml` invalidates `file_stats`.
+        let check_c = tests_dir.join("check_c.py");
+        std::fs::write(&check_c, "def test_c(): assert True\n").unwrap();
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npython_files = [\"check_*.py\"]\n",
+        )
+        .unwrap();
+        let adapter_cfg = PytestAdapter::new(&proj);
+        let cfg_files = adapter_cfg.list_test_files(&env).unwrap();
+        assert_eq!(
+            cfg_files.iter().map(|f| f.abs.clone()).collect::<Vec<_>>(),
+            vec![check_c.clone()]
+        );
+
+        // 6. Replacing `tests/` with a symlink fails `validate_list_cache_entry` fail-closed.
+        let real_tests = root.join("real_tests");
+        std::fs::rename(&tests_dir, &real_tests).unwrap();
+        std::os::unix::fs::symlink(&real_tests, &tests_dir).unwrap();
+        let adapter_sym = PytestAdapter::new(&proj);
+        let loaded = adapter_sym
+            .load_warm_explicit_xdg_stat_entry(&env)
+            .and_then(|c| c.loaded)
+            .expect("stat cache file still present");
+        let lc = loaded.entry.list_cache.as_ref().unwrap();
+        assert!(
+            adapter_sym.validate_list_cache_entry(lc, None).is_none(),
+            "symlinked tests dir must be rejected fail-closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_ancestor_dir_stats_validates_and_invalidates_on_new_config_git_or_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let sub = repo.join("packages");
+        let proj = sub.join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let adapter = PytestAdapter::new(&proj);
+        let (git_root, _pres) = adapter.git_root_with_presences();
+        assert_eq!(git_root.as_deref(), Some(repo.as_path()));
+        let git_repo = find_git_repo(&proj).unwrap();
+        let absent_inputs = vec![
+            (proj.join("uv.toml").into_string(), None),
+            (sub.join("uv.toml").into_string(), None),
+            (repo.join("uv.toml").into_string(), None),
+        ];
+        let now = current_unix_time().unwrap();
+        let anc_stats = collect_ancestor_dir_stats(
+            &proj,
+            &proj,
+            repo.as_str(),
+            Some(&git_repo),
+            &absent_inputs,
+            Some(&adapter.config_dir_cache),
+            now,
+        );
+        assert_eq!(anc_stats.len(), 3, "expected [proj, sub, repo]");
+        assert!(adapter.validate_ancestor_dir_stats(&anc_stats, repo.as_str()));
+
+        // Fabricated or wrong stop_root must be rejected.
+        assert!(!adapter.validate_ancestor_dir_stats(&anc_stats, sub.as_str()));
+        assert!(!adapter.validate_ancestor_dir_stats(&anc_stats[..2], repo.as_str()));
+
+        // Creating `uv.toml` inside `sub` changes `sub`'s dir_stat -> immediate miss.
+        std::fs::write(sub.join("uv.toml"), "python-install-dir = \"/bad\"\n").unwrap();
+        assert!(
+            !adapter.validate_ancestor_dir_stats(&anc_stats, repo.as_str()),
+            "creating uv.toml in ancestor dir must invalidate ancestor_dir_stats"
+        );
+        std::fs::remove_file(sub.join("uv.toml")).unwrap();
+
+        // Creating a nested `.git` in `proj` invalidates `ancestor_dir_stats`.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let adapter2 = PytestAdapter::new(&proj);
+        let _ = adapter2.git_root_with_presences();
+        let anc_stats2 = collect_ancestor_dir_stats(
+            &proj,
+            &proj,
+            repo.as_str(),
+            Some(&git_repo),
+            &absent_inputs,
+            Some(&adapter2.config_dir_cache),
+            current_unix_time().unwrap(),
+        );
+        assert!(adapter2.validate_ancestor_dir_stats(&anc_stats2, repo.as_str()));
+        std::fs::create_dir(proj.join(".git")).unwrap();
+        assert!(
+            !adapter2.validate_ancestor_dir_stats(&anc_stats2, repo.as_str()),
+            "creating nested .git must invalidate ancestor_dir_stats"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_wave_non_symlink_stat_singleflight_and_recheck_isolation() {
+        let _wr = WAVE_RECHECK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let f = proj.join("pyproject.toml");
+        std::fs::write(&f, "[project]\nname = \"a\"\n").unwrap();
+        let exp = stat_non_symlink(f.as_std_path()).unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+        ]);
+
+        // Concurrent siblings on the same adapter populate and share `wave_non_symlink_stats`.
+        let adapter = Arc::new(PytestAdapter::new(&proj));
+        let bar = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            let a1 = Arc::clone(&adapter);
+            let p1 = proj.clone();
+            let e1 = env.clone();
+            let f1 = f.clone();
+            let exp1 = exp.clone();
+            let b1 = Arc::clone(&bar);
+            let h1 = s.spawn(move || {
+                let _g = PytestWaveGuard::enter(&p1, &p1, OsStr::new("uv"), &e1);
+                b1.wait();
+                assert!(a1.verify_non_symlink_stat_in_wave(f1.as_std_path(), &exp1));
+                b1.wait();
+                b1.wait();
+            });
+            let a2 = Arc::clone(&adapter);
+            let p2 = proj.clone();
+            let e2 = env.clone();
+            let f2 = f.clone();
+            let exp2 = exp.clone();
+            let b2 = Arc::clone(&bar);
+            let h2 = s.spawn(move || {
+                let _g = PytestWaveGuard::enter(&p2, &p2, OsStr::new("uv"), &e2);
+                b2.wait();
+                b2.wait();
+                assert!(
+                    a2.wave_non_symlink_stats
+                        .lock()
+                        .unwrap()
+                        .contains_key(f2.as_std_path()),
+                    "leader must record wave_non_symlink_stats"
+                );
+                assert!(a2.verify_non_symlink_stat_in_wave(f2.as_std_path(), &exp2));
+                b2.wait();
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+
+        // Mutating file in place is immediately detected on sequential call AND under VCI_PLAN_RECHECK=1.
+        std::fs::write(&f, "[project]\nname = \"mutated-longer\"\n").unwrap();
+        assert!(!adapter.verify_non_symlink_stat_in_wave(f.as_std_path(), &exp));
+
+        let mut env_recheck = env.clone().unwrap();
+        env_recheck.push(("VCI_PLAN_RECHECK".into(), "1".into()));
+        let env_recheck: ChildEnv = Some(env_recheck);
+        let bar2 = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            let a1 = Arc::clone(&adapter);
+            let p1 = proj.clone();
+            let e1 = env_recheck.clone();
+            let f1 = f.clone();
+            let exp1 = exp.clone();
+            let b1 = Arc::clone(&bar2);
+            let h1 = s.spawn(move || {
+                let _g = PytestWaveGuard::enter(&p1, &p1, OsStr::new("uv"), &e1);
+                b1.wait();
+                assert!(!a1.verify_non_symlink_stat_in_wave(f1.as_std_path(), &exp1));
+                b1.wait();
+            });
+            let a2 = Arc::clone(&adapter);
+            let p2 = proj.clone();
+            let e2 = env_recheck.clone();
+            let f2 = f.clone();
+            let exp2 = exp.clone();
+            let b2 = Arc::clone(&bar2);
+            let h2 = s.spawn(move || {
+                let _g = PytestWaveGuard::enter(&p2, &p2, OsStr::new("uv"), &e2);
+                b2.wait();
+                assert!(!a2.verify_non_symlink_stat_in_wave(f2.as_std_path(), &exp2));
+                b2.wait();
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_uv_clean_ancestor_dir_stats_skips_tmp_and_validates_clean_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let now = current_unix_time().unwrap();
+        let stats = collect_uv_clean_ancestor_dir_stats(repo.as_str(), true, now);
+        assert!(
+            stats
+                .iter()
+                .all(|(p, _)| !matches!(p.as_str(), "/tmp" | "/var/tmp" | "/private/tmp")),
+            "volatile temp roots must not be cached"
+        );
+        assert!(
+            stats.iter().all(|(p, _)| p != root.as_str()),
+            "freshly-created (< 60s) ancestor dirs must not be cached"
+        );
+        assert!(
+            collect_uv_clean_ancestor_dir_stats(repo.as_str(), false, now).is_empty(),
+            "uv_config_clean == false must return empty ancestor stats"
+        );
+        let adapter = PytestAdapter::new(&repo);
+        adapter.record_uv_clean_ancestor_stats(&stats);
+        for (p, st) in &stats {
+            assert_eq!(
+                adapter.lookup_uv_clean_ancestor_stat(Utf8Path::new(p)),
+                Some(st.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn pytest_cached_available_parallelism_matches_std_and_is_stable() {
+        let expected = std::thread::available_parallelism().ok().map(usize::from);
+        let first = cached_available_parallelism();
+        let second = cached_available_parallelism();
+        assert_eq!(first, expected);
+        assert_eq!(second, first);
+        let jobs = pytest_jobs();
+        assert!(jobs >= 1);
     }
 }
