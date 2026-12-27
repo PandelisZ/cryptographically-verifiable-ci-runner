@@ -59,7 +59,7 @@ mod workspace;
 
 use std::borrow::Borrow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::hash::Hash;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -1985,6 +1985,7 @@ impl CargoAdapter {
         env: &ChildEnv,
         ctx: &SharedEnvCtx,
         check_cache: bool,
+        try_inspect: bool,
     ) -> SpawnedDirectProbe {
         let _s = vci_core::span!(info, "vci.cargo.early_probe_spawn");
         let spawn_one = |mut cmd: Command| -> Option<(Child, String)> {
@@ -1997,7 +1998,8 @@ impl CargoAdapter {
             sys_cmd.args(["--print", "sysroot", "--print", "cfg"]);
             sys_cmd
         };
-        if let Some(host) = self.direct_version_inspection_eligible(direct, env, ctx) {
+        if try_inspect && let Some(host) = self.direct_version_inspection_eligible(direct, env, ctx)
+        {
             if check_cache
                 && let Some(cached) = self.read_direct_versions_cache(env, direct, host, ctx)
             {
@@ -2082,6 +2084,7 @@ impl CargoAdapter {
     }
 
     fn load_workspace(&self, env: &ChildEnv) -> Result<Workspace, AdapterError> {
+        let _wave = CargoWaveGuard::enter(&self.project_dir, &self.cargo, env);
         let ctx = self.shared_ctx(env);
         if let Some(ws) = workspace::try_load_direct_workspace(self, env, &ctx) {
             return Ok(ws);
@@ -2133,7 +2136,8 @@ impl CargoAdapter {
                         true,
                     ) || self.in_target_tc_dir(env, &ctx).is_some_and(|p| p.is_dir()))
                         && self.read_direct_tc_cache(env, d, &ctx).is_some());
-                let spawned = (!probe_cached).then(|| self.spawn_direct_probe(d, env, &ctx, false));
+                let spawned =
+                    (!probe_cached).then(|| self.spawn_direct_probe(d, env, &ctx, false, true));
                 let _ = ctx.early_probe.set(Mutex::new(spawned));
             }
             // Overlap workspace cache-key hashing (Cargo.toml, Cargo.lock, configs)
@@ -2213,6 +2217,7 @@ impl CargoAdapter {
     }
 
     fn run_probe(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
+        let _wave = CargoWaveGuard::enter(&self.project_dir, &self.cargo, env);
         let ctx = self.shared_ctx(env);
         let direct = ctx.direct_toolchain(env);
 
@@ -2232,7 +2237,45 @@ impl CargoAdapter {
             None
         };
 
+        // Fast path 0.5: on a cold `cargo-direct-versions-v1` miss for an
+        // eligible Linux x86_64 direct rustup toolchain, try zero-spawn
+        // manifest+ELF inspection BEFORE probing fallback `cargo-probe-v2` /
+        // `cargo-direct-tc-v1` buckets. The inspection is singleflighted and
+        // memory-cached across workspaces sharing one toolchain, so a complete
+        // hit skips all fallback bucket probes on both single- and multi-
+        // workspace cold runs.
+        let mut pre_inspected_full: Option<(
+            Utf8PathBuf,
+            Vec<String>,
+            toolchain::DirectVersionsCacheEntry,
+        )> = None;
+        let mut pre_inspected_partial: Option<toolchain::DirectVersionsCacheEntry> = None;
+        let mut pre_inspect_attempted = false;
+        if cached_direct_versions.is_none()
+            && !ctx.early_probe_claimed.load(Ordering::Acquire)
+            && let Some(d) = direct
+            && let Some(host) = self.direct_version_inspection_eligible(d, env, &ctx)
+        {
+            pre_inspect_attempted = true;
+            if let Some(entry) = toolchain::inspect_direct_toolchain_versions_with_proof_and_stats(
+                &d.sysroot,
+                &d.toolchain_name,
+                host,
+                d.dir_stats.as_ref(),
+            ) {
+                if let Some(plain) = entry.versions.plain_cfg.clone() {
+                    if !ctx.early_probe_claimed.swap(true, Ordering::AcqRel) {
+                        let _ = ctx.early_probe.set(Mutex::new(None));
+                    }
+                    pre_inspected_full = Some((d.sysroot.clone(), plain, entry));
+                } else {
+                    pre_inspected_partial = Some(entry);
+                }
+            }
+        }
+
         let mut cache_key = if cached_direct_versions.is_none()
+            && pre_inspected_full.is_none()
             && self.cache_bucket_has_dir_with_ctx(
                 env,
                 &ctx,
@@ -2338,6 +2381,17 @@ impl CargoAdapter {
                 plain_cfg: hit.2.1.clone(),
             });
             hit
+        } else if let Some((sysroot, plain, entry)) = pre_inspected_full {
+            let cargo_vv = entry.versions.cargo_vv.clone();
+            let rustc_vv = entry.versions.rustc_vv.clone();
+            let _ = ctx.direct_tc_hit.set(DirectTcHit {
+                cargo_vv: cargo_vv.clone(),
+                rustc_vv: rustc_vv.clone(),
+                sysroot: sysroot.clone(),
+                plain_cfg: plain.clone(),
+            });
+            direct_versions_to_cache = Some(entry);
+            (cargo_vv, rustc_vv, (sysroot, plain))
         } else {
             let cached_direct = direct.and_then(|d| {
                 let has_dir = self.cache_bucket_has_dir_with_ctx(
@@ -2357,10 +2411,27 @@ impl CargoAdapter {
                 let mut early = if let Some(d) = direct {
                     if !ctx.early_probe_claimed.swap(true, Ordering::AcqRel) {
                         // `run_probe` won the race against `load_workspace`:
-                        // spawn direct-toolchain probe child(ren) right now via
-                        // `direct_cmd` (no `current_dir` -> `posix_spawn`) before
-                        // creating worker threads or computing cache keys.
-                        let spawned = self.spawn_direct_probe(d, env, &ctx, false);
+                        // reuse any partial pre-inspection or spawn direct-
+                        // toolchain probe child(ren) right now via `direct_cmd`
+                        // (no `current_dir` -> `posix_spawn`) before creating
+                        // worker threads or computing cache keys.
+                        let spawned = if let Some(entry) = pre_inspected_partial.take() {
+                            let inspected = entry.versions.clone();
+                            let mut sys_cmd = self.direct_cmd(&d.rustc_bin, env);
+                            sys_cmd.args(["--print", "sysroot", "--print", "cfg"]);
+                            let desc = describe(&sys_cmd);
+                            sys_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                            let sysroot_cfg = sys_cmd.spawn().ok().map(|c| (c, desc));
+                            SpawnedDirectProbe {
+                                cargo_vv: None,
+                                rustc_vv: None,
+                                sysroot_cfg,
+                                inspected: Some(inspected),
+                                inspected_cache_entry: Some(entry),
+                            }
+                        } else {
+                            self.spawn_direct_probe(d, env, &ctx, false, !pre_inspect_attempted)
+                        };
                         let _ = ctx.early_probe.set(Mutex::new(None));
                         Some(spawned)
                     } else {
@@ -5929,10 +6000,16 @@ fn probe_dot_cargo_dir_direct(dir: &Utf8Path) -> DotCargoDirProbe {
 }
 
 /// Single-flighted single-`statx` probe of `<dir>/.cargo`: zero extra syscalls
-/// on cold single-project runs, and full deduplication when parallel adapter
-/// threads walk shared ancestors simultaneously.
+/// on cold single-project runs, and full deduplication across both simultaneous
+/// and staggered threads within an active [`CargoWaveGuard`].
 fn probe_dot_cargo_dir_shared(dir: &Utf8Path) -> DotCargoDirProbe {
-    dot_cargo_probe_single_flight().run_or_wait(dir.to_owned(), || probe_dot_cargo_dir_direct(dir))
+    if let Some(hit) = cargo_probe_wave().get_dot_cargo(dir) {
+        return hit;
+    }
+    let res = dot_cargo_probe_single_flight()
+        .run_or_wait(dir.to_owned(), || probe_dot_cargo_dir_direct(dir));
+    cargo_probe_wave().insert_dot_cargo(dir, res);
+    res
 }
 
 #[derive(Debug, Clone)]
@@ -6051,7 +6128,11 @@ fn probe_cargo_home_configs_lean(
         return Vec::new();
     }
 
-    cargo_home_probe_single_flight().run_or_wait(ch_dir.to_path_buf(), || {
+    if let Some(hit) = cargo_probe_wave().get_cargo_home_configs(ch_dir) {
+        return hit;
+    }
+
+    let res = cargo_home_probe_single_flight().run_or_wait(ch_dir.to_path_buf(), || {
         ["config.toml", "config"]
             .into_iter()
             .map(|n| {
@@ -6076,7 +6157,9 @@ fn probe_cargo_home_configs_lean(
                 (n, p, probe)
             })
             .collect()
-    })
+    });
+    cargo_probe_wave().insert_cargo_home_configs(ch_dir, &res);
+    res
 }
 
 /// Read/parse a `$CARGO_HOME` config file using the stat-validated present-file
@@ -6306,53 +6389,625 @@ impl AncestorDotCargoScan {
     }
 }
 
-fn common_utf8_ancestor(a: &Utf8Path, b: &Utf8Path) -> Option<Utf8PathBuf> {
-    let mut out = Utf8PathBuf::new();
-    let mut any = false;
-    for (ca, cb) in a.components().zip(b.components()) {
-        if ca == cb {
-            out.push(ca.as_str());
-            any = true;
-        } else {
-            break;
-        }
-    }
-    any.then_some(out)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DotGitEntryProbe {
+    Absent,
+    PlainDir,
+    /// Regular file (linked worktree / submodule `.git` pointer), symlink,
+    /// or unexpected I/O error: delegate to [`find_git_repo_from_canonical`].
+    Complex,
 }
 
-fn git_repo_direct_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, Option<GitRepo>> {
-    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, Option<GitRepo>>> = OnceLock::new();
+#[derive(Debug, Clone)]
+enum GitRootEntry {
+    PlainDir(Utf8PathBuf),
+    Complex(GitRepo),
+}
+
+#[derive(Debug, Clone)]
+struct WaveCanonVciDir {
+    canon: Option<PathBuf>,
+    exists: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+enum WaveBucketProbe {
+    Absent,
+    Dir,
+    SymlinkDir(PathBuf),
+    NotDirOrError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WaveBinKey {
+    cargo: OsString,
+    path_env: Option<String>,
+    rustc_env: Option<String>,
+}
+
+#[derive(Debug)]
+struct WaveScope {
+    id: u64,
+    project_dir: Utf8PathBuf,
+    cargo_home: Option<PathBuf>,
+    bin_key: WaveBinKey,
+    cache_roots: Vec<Utf8PathBuf>,
+}
+
+impl WaveScope {
+    fn matches_cache_root(&self, root: &Utf8Path) -> bool {
+        self.cache_roots.iter().any(|r| r == root)
+    }
+}
+
+#[derive(Debug, Default)]
+struct CargoProbeWaveState {
+    next_id: u64,
+    active_scopes: Vec<WaveScope>,
+    dot_cargo: HashMap<Utf8PathBuf, DotCargoDirProbe>,
+    dot_git: HashMap<Utf8PathBuf, DotGitEntryProbe>,
+    plain_commondir_absent: HashMap<Utf8PathBuf, bool>,
+    cargo_home_configs: HashMap<PathBuf, CargoHomeProbeList>,
+    bin_info: HashMap<WaveBinKey, SharedBinInfo>,
+    vci_cache_dir_canon: HashMap<Utf8PathBuf, WaveCanonVciDir>,
+    cache_bucket: HashMap<(Utf8PathBuf, &'static str), WaveBucketProbe>,
+    cache_root_exists: HashMap<Utf8PathBuf, bool>,
+    direct_versions_written: HashSet<(Utf8PathBuf, String)>,
+}
+
+impl CargoProbeWaveState {
+    fn clear_all(&mut self) {
+        self.dot_cargo.clear();
+        self.dot_git.clear();
+        self.plain_commondir_absent.clear();
+        self.cargo_home_configs.clear();
+        self.bin_info.clear();
+        self.vci_cache_dir_canon.clear();
+        self.cache_bucket.clear();
+        self.cache_root_exists.clear();
+        self.direct_versions_written.clear();
+    }
+
+    fn evict_unowned(&mut self) {
+        if self.active_scopes.is_empty() {
+            self.clear_all();
+            return;
+        }
+        let scopes = &self.active_scopes;
+        self.dot_cargo
+            .retain(|dir, _| scopes.iter().any(|s| s.project_dir.starts_with(dir)));
+        self.dot_git
+            .retain(|dir, _| scopes.iter().any(|s| s.project_dir.starts_with(dir)));
+        self.plain_commondir_absent
+            .retain(|root, _| scopes.iter().any(|s| s.project_dir.starts_with(root)));
+        self.cargo_home_configs.retain(|ch, _| {
+            scopes
+                .iter()
+                .any(|s| s.cargo_home.as_deref() == Some(ch.as_path()))
+        });
+        self.bin_info
+            .retain(|k, _| scopes.iter().any(|s| &s.bin_key == k));
+        self.vci_cache_dir_canon
+            .retain(|vci_dir, _| scopes.iter().any(|s| s.matches_cache_root(vci_dir)));
+        self.cache_bucket
+            .retain(|(root, _), _| scopes.iter().any(|s| s.matches_cache_root(root)));
+        self.cache_root_exists
+            .retain(|root, _| scopes.iter().any(|s| s.matches_cache_root(root)));
+        self.direct_versions_written.retain(|(bucket_dir, _)| {
+            bucket_dir
+                .parent()
+                .is_some_and(|root| scopes.iter().any(|s| s.matches_cache_root(root)))
+        });
+    }
+}
+
+/// Scope-refcounted concurrent probe wave cache shared across parallel Cargo
+/// workspaces inside one `vci plan`/`vci run` invocation. Every cached entry
+/// has an exact scope-ownership predicate and is evicted immediately when its
+/// owning [`CargoWaveGuard`] drops (and cleared completely when the wave ends),
+/// so sequential adapter calls and parallel unit tests in distinct directories
+/// never observe stale filesystem metadata.
+struct CargoProbeWave {
+    state: RwLock<CargoProbeWaveState>,
+}
+
+impl CargoProbeWave {
+    fn new() -> Self {
+        Self {
+            state: RwLock::new(CargoProbeWaveState::default()),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, CargoProbeWaveState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, CargoProbeWaveState> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn enter(&self, project_dir: &Utf8Path, cargo: &OsStr, env: &ChildEnv) -> CargoWaveGuard {
+        let mut cache_roots = Vec::with_capacity(3);
+        if let Some(r) = cargo_explicit_xdg_cache_root(env) {
+            push_unique_utf8(&mut cache_roots, r.join("vci"));
+        }
+        if let Some(r) = cargo_default_user_cache_root(env) {
+            push_unique_utf8(&mut cache_roots, r.join("vci"));
+        }
+        let bin_key = WaveBinKey {
+            cargo: cargo.to_os_string(),
+            path_env: CargoAdapter::child_var(env, "PATH"),
+            rustc_env: CargoAdapter::child_var(env, "RUSTC"),
+        };
+        let mut st = self.write();
+        st.next_id = st.next_id.wrapping_add(1);
+        let id = st.next_id;
+        st.active_scopes.push(WaveScope {
+            id,
+            project_dir: project_dir.to_owned(),
+            cargo_home: cargo_home(env),
+            bin_key,
+            cache_roots,
+        });
+        CargoWaveGuard { id }
+    }
+
+    fn exit(&self, id: u64) {
+        let mut st = self.write();
+        if let Some(pos) = st.active_scopes.iter().position(|s| s.id == id) {
+            st.active_scopes.swap_remove(pos);
+        }
+        st.evict_unowned();
+    }
+
+    fn register_cache_root(&self, project_dir: &Utf8Path, root: &Utf8Path) {
+        let mut st = self.write();
+        for scope in &mut st.active_scopes {
+            if scope.project_dir == project_dir && !scope.matches_cache_root(root) {
+                scope.cache_roots.push(root.to_owned());
+            }
+        }
+    }
+
+    fn get_dot_cargo(&self, dir: &Utf8Path) -> Option<DotCargoDirProbe> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.dot_cargo.get(dir).copied())
+            .flatten()
+    }
+
+    fn insert_dot_cargo(&self, dir: &Utf8Path, probe: DotCargoDirProbe) {
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.project_dir.starts_with(dir))
+        {
+            st.dot_cargo.insert(dir.to_owned(), probe);
+        }
+    }
+
+    fn get_dot_git(&self, dir: &Utf8Path) -> Option<DotGitEntryProbe> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.dot_git.get(dir).copied())
+            .flatten()
+    }
+
+    fn insert_dot_git(&self, dir: &Utf8Path, probe: DotGitEntryProbe) {
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.project_dir.starts_with(dir))
+        {
+            st.dot_git.insert(dir.to_owned(), probe);
+        }
+    }
+
+    fn get_plain_commondir_absent(&self, repo_root: &Utf8Path) -> Option<bool> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.plain_commondir_absent.get(repo_root).copied())
+            .flatten()
+    }
+
+    fn insert_plain_commondir_absent(&self, repo_root: &Utf8Path, absent: bool) {
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.project_dir.starts_with(repo_root))
+        {
+            st.plain_commondir_absent
+                .insert(repo_root.to_owned(), absent);
+        }
+    }
+
+    fn get_cargo_home_configs(&self, ch_dir: &Path) -> Option<CargoHomeProbeList> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.cargo_home_configs.get(ch_dir).cloned())
+            .flatten()
+    }
+
+    fn insert_cargo_home_configs(&self, ch_dir: &Path, entries: &CargoHomeProbeList) {
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.cargo_home.as_deref() == Some(ch_dir))
+        {
+            st.cargo_home_configs
+                .insert(ch_dir.to_path_buf(), entries.clone());
+        }
+    }
+
+    fn get_bin_info(&self, key: &WaveBinKey) -> Option<SharedBinInfo> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.bin_info.get(key).cloned())
+            .flatten()
+    }
+
+    fn insert_bin_info(&self, key: WaveBinKey, info: &SharedBinInfo) {
+        let mut st = self.write();
+        if st.active_scopes.iter().any(|s| s.bin_key == key) {
+            st.bin_info.insert(key, info.clone());
+        }
+    }
+
+    fn get_vci_cache_dir_canon(&self, vci_dir: &Utf8Path) -> Option<WaveCanonVciDir> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.vci_cache_dir_canon.get(vci_dir).cloned())
+            .flatten()
+    }
+
+    fn insert_vci_cache_dir_canon(&self, vci_dir: &Utf8Path, res: &WaveCanonVciDir) {
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.matches_cache_root(vci_dir))
+        {
+            st.vci_cache_dir_canon
+                .insert(vci_dir.to_owned(), res.clone());
+        }
+    }
+
+    fn get_cache_bucket(&self, root: &Utf8Path, bucket: &'static str) -> Option<WaveBucketProbe> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.cache_bucket.get(&(root.to_owned(), bucket)).cloned())
+            .flatten()
+    }
+
+    fn insert_cache_bucket(&self, root: &Utf8Path, bucket: &'static str, probe: &WaveBucketProbe) {
+        let mut st = self.write();
+        if st.active_scopes.iter().any(|s| s.matches_cache_root(root)) {
+            st.cache_bucket
+                .insert((root.to_owned(), bucket), probe.clone());
+        }
+    }
+
+    fn get_cache_root_exists(&self, root: &Utf8Path) -> Option<bool> {
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.cache_root_exists.get(root).copied())
+            .flatten()
+    }
+
+    fn insert_cache_root_exists(&self, root: &Utf8Path, exists: bool) {
+        let mut st = self.write();
+        if st.active_scopes.iter().any(|s| s.matches_cache_root(root)) {
+            st.cache_root_exists.insert(root.to_owned(), exists);
+        }
+    }
+
+    fn invalidate_cache_bucket(&self, root: &Utf8Path, bucket: &str) {
+        let mut st = self.write();
+        if st.active_scopes.is_empty() {
+            return;
+        }
+        st.cache_bucket
+            .retain(|(r, b), _| !(r == root && *b == bucket));
+        st.cache_root_exists.remove(root);
+        st.vci_cache_dir_canon.remove(root);
+    }
+
+    fn has_direct_versions_written(&self, dirs: &[Utf8PathBuf], key: &str) -> bool {
+        let st = self.read();
+        !st.active_scopes.is_empty()
+            && dirs.iter().any(|d| {
+                st.direct_versions_written
+                    .contains(&(d.clone(), key.to_owned()))
+            })
+    }
+
+    fn record_direct_versions_written(&self, bucket_dir: &Utf8Path, key: &str) {
+        let mut st = self.write();
+        if let Some(root) = bucket_dir.parent() {
+            if st.active_scopes.iter().any(|s| s.matches_cache_root(root)) {
+                st.direct_versions_written
+                    .insert((bucket_dir.to_owned(), key.to_owned()));
+            }
+            st.cache_bucket
+                .retain(|(r, b), _| !(r == root && *b == CARGO_DIRECT_VERSIONS_CACHE_BUCKET));
+            st.cache_root_exists.remove(root);
+            st.vci_cache_dir_canon.remove(root);
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_dot_cargo(&self, dir: &Utf8Path) -> bool {
+        self.read().dot_cargo.contains_key(dir)
+    }
+
+    #[cfg(test)]
+    fn contains_dot_git(&self, dir: &Utf8Path) -> bool {
+        self.read().dot_git.contains_key(dir)
+    }
+
+    #[cfg(test)]
+    fn contains_cache_bucket(&self, root: &Utf8Path, bucket: &'static str) -> bool {
+        self.read()
+            .cache_bucket
+            .contains_key(&(root.to_owned(), bucket))
+    }
+}
+
+fn cargo_probe_wave() -> &'static CargoProbeWave {
+    static WAVE: OnceLock<CargoProbeWave> = OnceLock::new();
+    WAVE.get_or_init(CargoProbeWave::new)
+}
+
+struct CargoWaveGuard {
+    id: u64,
+}
+
+impl CargoWaveGuard {
+    fn enter(project_dir: &Utf8Path, cargo: &OsStr, env: &ChildEnv) -> Self {
+        cargo_probe_wave().enter(project_dir, cargo, env)
+    }
+}
+
+impl Drop for CargoWaveGuard {
+    fn drop(&mut self) {
+        cargo_probe_wave().exit(self.id);
+    }
+}
+
+fn dot_git_entry_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, DotGitEntryProbe> {
+    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, DotGitEntryProbe>> = OnceLock::new();
     SF.get_or_init(ValueSingleFlight::new)
 }
 
-/// Lean `.git` ancestor discovery for an already-canonical project directory.
-/// Avoids redundant per-ancestor `statx(dir)` and uncontended `futex` wakeups
-/// on plain repositories while delegating worktrees (`.git` file or
-/// `commondir`), symlinked `.git` entries, and unexpected I/O errors to
-/// [`find_git_repo_from_canonical`].
-fn find_git_repo_direct(canonical_start: &Utf8Path) -> Option<GitRepo> {
-    git_repo_direct_single_flight().run_or_wait(canonical_start.to_owned(), || {
-        for dir in canonical_start.ancestors() {
-            let dot_git = dir.join(".git");
-            match std::fs::symlink_metadata(dot_git.as_std_path()) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Ok(meta) if meta.file_type().is_dir() => {
-                    match std::fs::read_to_string(dot_git.join("commondir").as_std_path()) {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            return Some(GitRepo {
-                                root: dir.to_owned(),
-                                raw_root: dir.to_owned(),
-                                common_dir: dot_git,
-                            });
+fn probe_dot_git_entry_shared(dir: &Utf8Path) -> DotGitEntryProbe {
+    if let Some(hit) = cargo_probe_wave().get_dot_git(dir) {
+        return hit;
+    }
+    let res = dot_git_entry_single_flight().run_or_wait(dir.to_owned(), || {
+        let dot_git = dir.join(".git");
+        match std::fs::symlink_metadata(dot_git.as_std_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DotGitEntryProbe::Absent,
+            Ok(meta) if meta.file_type().is_dir() => DotGitEntryProbe::PlainDir,
+            _ => DotGitEntryProbe::Complex,
+        }
+    });
+    cargo_probe_wave().insert_dot_git(dir, res);
+    res
+}
+
+fn plain_commondir_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, bool> {
+    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, bool>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn probe_plain_commondir_absent_shared(repo_root: &Utf8Path) -> bool {
+    if let Some(hit) = cargo_probe_wave().get_plain_commondir_absent(repo_root) {
+        return hit;
+    }
+    let res = plain_commondir_single_flight().run_or_wait(repo_root.to_owned(), || {
+        matches!(
+            std::fs::read_to_string(repo_root.join(".git/commondir").as_std_path()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    });
+    cargo_probe_wave().insert_plain_commondir_absent(repo_root, res);
+    res
+}
+
+fn bin_info_single_flight() -> &'static ValueSingleFlight<WaveBinKey, SharedBinInfo> {
+    static SF: OnceLock<ValueSingleFlight<WaveBinKey, SharedBinInfo>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn vci_cache_dir_canon_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, WaveCanonVciDir> {
+    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, WaveCanonVciDir>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn resolve_vci_cache_dir_canon_shared(vci_dir: &Utf8Path) -> WaveCanonVciDir {
+    if let Some(hit) = cargo_probe_wave().get_vci_cache_dir_canon(vci_dir) {
+        return hit;
+    }
+    let res = vci_cache_dir_canon_single_flight().run_or_wait(vci_dir.to_owned(), || {
+        match std::fs::canonicalize(vci_dir.as_std_path()) {
+            Ok(canon) => WaveCanonVciDir {
+                canon: Some(canon),
+                exists: Some(true),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut cur = vci_dir.as_std_path();
+                let mut tail: Vec<&OsStr> = Vec::new();
+                let resolved = loop {
+                    match std::fs::canonicalize(cur) {
+                        Ok(mut base) => {
+                            for seg in tail.into_iter().rev() {
+                                base.push(seg);
+                            }
+                            break Some(base);
                         }
-                        _ => return find_git_repo_from_canonical(canonical_start),
+                        Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => {
+                            let Some(name) = cur.file_name() else {
+                                break None;
+                            };
+                            tail.push(name);
+                            let Some(parent) = cur.parent() else {
+                                break None;
+                            };
+                            cur = parent;
+                        }
+                        Err(_) => break None,
                     }
+                };
+                WaveCanonVciDir {
+                    canon: resolved,
+                    exists: Some(false),
                 }
-                _ => return find_git_repo_from_canonical(canonical_start),
+            }
+            Err(_) => WaveCanonVciDir {
+                canon: None,
+                exists: None,
+            },
+        }
+    });
+    cargo_probe_wave().insert_vci_cache_dir_canon(vci_dir, &res);
+    res
+}
+
+fn cache_bucket_single_flight()
+-> &'static ValueSingleFlight<(Utf8PathBuf, &'static str), WaveBucketProbe> {
+    static SF: OnceLock<ValueSingleFlight<(Utf8PathBuf, &'static str), WaveBucketProbe>> =
+        OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn probe_cache_bucket_shared(root: &Utf8Path, bucket: &'static str) -> WaveBucketProbe {
+    if let Some(hit) = cargo_probe_wave().get_cache_bucket(root, bucket) {
+        return hit;
+    }
+    let res = cache_bucket_single_flight().run_or_wait((root.to_owned(), bucket), || {
+        let dir = root.join(bucket);
+        let lmeta = match std::fs::symlink_metadata(dir.as_std_path()) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return WaveBucketProbe::Absent,
+            Err(_) => return WaveBucketProbe::NotDirOrError,
+        };
+        if lmeta.file_type().is_symlink() {
+            let Ok(canon) = canonicalize_path_cached(dir.as_std_path()) else {
+                return WaveBucketProbe::NotDirOrError;
+            };
+            if std::fs::metadata(&canon).is_ok_and(|m| m.is_dir()) {
+                WaveBucketProbe::SymlinkDir(canon)
+            } else {
+                WaveBucketProbe::NotDirOrError
+            }
+        } else if lmeta.is_dir() {
+            WaveBucketProbe::Dir
+        } else {
+            WaveBucketProbe::NotDirOrError
+        }
+    });
+    cargo_probe_wave().insert_cache_bucket(root, bucket, &res);
+    res
+}
+
+fn cache_root_exists_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, bool> {
+    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, bool>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn probe_cache_root_exists_shared(root: &Utf8Path) -> bool {
+    if let Some(hit) = cargo_probe_wave().get_cache_root_exists(root) {
+        return hit;
+    }
+    let res = cache_root_exists_single_flight().run_or_wait(root.to_owned(), || {
+        !matches!(
+            std::fs::symlink_metadata(root.as_std_path()),
+            Err(re) if re.kind() == std::io::ErrorKind::NotFound
+        )
+    });
+    cargo_probe_wave().insert_cache_root_exists(root, res);
+    res
+}
+
+fn direct_versions_write_single_flight() -> &'static ValueSingleFlight<(Utf8PathBuf, String), bool>
+{
+    static SF: OnceLock<ValueSingleFlight<(Utf8PathBuf, String), bool>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn write_direct_versions_cache_shared(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    entry: &toolchain::DirectVersionsCacheEntry,
+) -> bool {
+    let Some(primary_dir) = dirs.first() else {
+        return false;
+    };
+    if cargo_probe_wave().has_direct_versions_written(dirs, key) {
+        return true;
+    }
+    direct_versions_write_single_flight().run_or_wait((primary_dir.clone(), key.to_owned()), || {
+        if cargo_probe_wave().has_direct_versions_written(dirs, key) {
+            return true;
+        }
+        if let Some(written_path) = toolchain::write_direct_versions_cache(dirs, entry) {
+            if let Some(bucket_dir) = written_path.parent() {
+                cargo_probe_wave().record_direct_versions_written(bucket_dir, key);
+            }
+            true
+        } else {
+            // `write_cache` returns `None` when proof timestamps are still
+            // within the 1-second racy window or writing failed; return
+            // `true` so callers don't spawn a redundant fallback thread.
+            true
+        }
+    })
+}
+
+/// Walk canonical ancestors from `canonical_start` upward to locate the
+/// innermost `.git` entry without eagerly opening `<root>/.git/commondir`.
+/// Plain `.git` directories stop immediately (`GitRootEntry::PlainDir`);
+/// worktree `.git` files, symlinked `.git` entries, and unexpected I/O errors
+/// delegate to [`find_git_repo_from_canonical`].
+fn find_git_root_entry(canonical_start: &Utf8Path) -> Option<GitRootEntry> {
+    for dir in canonical_start.ancestors() {
+        match probe_dot_git_entry_shared(dir) {
+            DotGitEntryProbe::Absent => continue,
+            DotGitEntryProbe::PlainDir => return Some(GitRootEntry::PlainDir(dir.to_owned())),
+            DotGitEntryProbe::Complex => {
+                return find_git_repo_from_canonical(canonical_start).map(GitRootEntry::Complex);
             }
         }
-        None
-    })
+    }
+    None
+}
+
+/// Lean `.git` ancestor discovery for an already-canonical project directory.
+/// Reuses wave-shared per-ancestor `.git` and `commondir` probes on plain
+/// repositories while delegating worktrees (`.git` file or `commondir`),
+/// symlinked `.git` entries, and unexpected I/O errors to
+/// [`find_git_repo_from_canonical`].
+#[cfg(test)]
+fn find_git_repo_direct(canonical_start: &Utf8Path) -> Option<GitRepo> {
+    match find_git_root_entry(canonical_start)? {
+        GitRootEntry::Complex(repo) => Some(repo),
+        GitRootEntry::PlainDir(dir) => {
+            if probe_plain_commondir_absent_shared(&dir) {
+                let common_dir = dir.join(".git");
+                Some(GitRepo {
+                    root: dir.clone(),
+                    raw_root: dir,
+                    common_dir,
+                })
+            } else {
+                find_git_repo_from_canonical(canonical_start)
+            }
+        }
+    }
 }
 
 /// Per-adapter memoization of environment-independent ancestor filesystem
@@ -6364,15 +7019,12 @@ fn find_git_repo_direct(canonical_start: &Utf8Path) -> Option<GitRepo> {
 struct AncestorProbeCache {
     project_dir: Utf8PathBuf,
     raw_project_dir: Utf8PathBuf,
+    git_root_entry: OnceLock<Option<GitRootEntry>>,
     git_repo: OnceLock<Option<GitRepo>>,
     raw_git_repo: OnceLock<Option<GitRepo>>,
     repo_root: OnceLock<Utf8PathBuf>,
     dot_cargo: OnceLock<AncestorDotCargoScan>,
     toolchain_scan: Mutex<ToolchainFileScan>,
-    /// Memoized `.git` presence at shallow LCA ancestors (`(dir, has_dot_git)`)
-    /// so outside-clone containment checks can prove `canon` is outside
-    /// `repo_root` without walking `project_dir`'s `.git` tree.
-    lca_dot_git: Mutex<Vec<(Utf8PathBuf, bool)>>,
 }
 
 impl AncestorProbeCache {
@@ -6380,18 +7032,37 @@ impl AncestorProbeCache {
         Self {
             project_dir: project_dir.to_owned(),
             raw_project_dir: raw_project_dir.to_owned(),
+            git_root_entry: OnceLock::new(),
             git_repo: OnceLock::new(),
             raw_git_repo: OnceLock::new(),
             repo_root: OnceLock::new(),
             dot_cargo: OnceLock::new(),
             toolchain_scan: Mutex::new(ToolchainFileScan::default()),
-            lca_dot_git: Mutex::new(Vec::new()),
         }
+    }
+
+    fn git_root_entry(&self) -> Option<&GitRootEntry> {
+        self.git_root_entry
+            .get_or_init(|| find_git_root_entry(&self.project_dir))
+            .as_ref()
     }
 
     fn git_repo(&self) -> Option<&GitRepo> {
         self.git_repo
-            .get_or_init(|| find_git_repo_direct(&self.project_dir))
+            .get_or_init(|| match self.git_root_entry()? {
+                GitRootEntry::Complex(repo) => Some(repo.clone()),
+                GitRootEntry::PlainDir(dir) => {
+                    if probe_plain_commondir_absent_shared(dir) {
+                        Some(GitRepo {
+                            root: dir.clone(),
+                            raw_root: dir.clone(),
+                            common_dir: dir.join(".git"),
+                        })
+                    } else {
+                        find_git_repo_from_canonical(&self.project_dir)
+                    }
+                }
+            })
             .as_ref()
     }
 
@@ -6410,44 +7081,25 @@ impl AncestorProbeCache {
                 if let Some(root) = ReceiptSharedGuard::current_repo_root(&self.project_dir) {
                     return root;
                 }
-                if let Some(git) = self.git_repo() {
-                    return git.raw_root.clone();
+                match self.git_root_entry() {
+                    Some(GitRootEntry::PlainDir(dir)) => dir.clone(),
+                    Some(GitRootEntry::Complex(repo)) => repo.raw_root.clone(),
+                    None => {
+                        if self.raw_project_dir == self.project_dir {
+                            self.project_dir.clone()
+                        } else {
+                            repo_root_of(&self.project_dir)
+                        }
+                    }
                 }
-                repo_root_of(&self.project_dir)
             })
             .as_path()
     }
 
-    fn any_dot_git_at_or_above(&self, lca: &Utf8Path) -> bool {
-        for anc in lca.ancestors() {
-            let cached = lock(&self.lca_dot_git)
-                .iter()
-                .find(|(d, _)| d == anc)
-                .map(|(_, present)| *present);
-            let present = match cached {
-                Some(b) => b,
-                None => {
-                    let b = !matches!(
-                        std::fs::symlink_metadata(anc.join(".git").as_std_path()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                    );
-                    let mut guard = lock(&self.lca_dot_git);
-                    if !guard.iter().any(|(d, _)| d == anc) {
-                        guard.push((anc.to_owned(), b));
-                    }
-                    b
-                }
-            };
-            if present {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Check whether canonical path `canon` lies inside the working tree while
-    /// avoiding eager `.git` discovery when `lca(project_dir, canon)` is
-    /// shallow and has no `.git` entry at or above it.
+    /// Check whether canonical path `canon` lies inside the working tree.
+    /// Resolves `repo_root` directly from `project_dir` upward (0 `commondir`
+    /// reads and wave-shared across sibling workspaces) instead of walking
+    /// shallow LCA ancestors above the repository root.
     fn is_canon_inside_clone_lazy(&self, canon: &Path) -> bool {
         if canon.starts_with(self.project_dir.as_std_path())
             || canon.starts_with(self.raw_project_dir.as_std_path())
@@ -6473,17 +7125,6 @@ impl AncestorProbeCache {
         }
         if let Some(rr) = ReceiptSharedGuard::current_repo_root(&self.project_dir) {
             return is_canon_inside_clone(canon, &self.project_dir, &self.raw_project_dir, &rr);
-        }
-        if let Some(canon_utf8) = Utf8Path::from_path(canon) {
-            match common_utf8_ancestor(&self.project_dir, canon_utf8) {
-                None => return false,
-                Some(lca) if lca != self.project_dir && lca.components().count() <= 3 => {
-                    if !self.any_dot_git_at_or_above(&lca) {
-                        return false;
-                    }
-                }
-                Some(_) => {}
-            }
         }
         is_canon_inside_clone(
             canon,
@@ -6685,13 +7326,20 @@ fn push_unique_utf8(out: &mut Vec<Utf8PathBuf>, p: Utf8PathBuf) {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SharedBinInfo {
     cargo_path: Option<PathBuf>,
     cargo_canon: Option<PathBuf>,
     rustc: OsString,
     rustc_path: Option<PathBuf>,
     rustc_canon: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheRootState {
+    FirstMiss,
+    Absent,
+    Exists,
 }
 
 #[derive(Debug)]
@@ -6720,10 +7368,10 @@ struct SharedEnvCtx {
     git_common_root: OnceLock<Option<Utf8PathBuf>>,
     xdg_first_roots: OnceLock<Vec<Utf8PathBuf>>,
     local_probe_roots: OnceLock<Vec<Utf8PathBuf>>,
-    /// Memoized existence of each parent cache root (`false` = `ENOENT`,
-    /// `true` = exists) so a missing root skips all remaining bucket probes
-    /// and an existing root is never re-statted on missing buckets.
-    cache_root_exists: Mutex<Vec<(Utf8PathBuf, bool)>>,
+    /// Memoized existence of each parent cache root (`FirstMiss` defers
+    /// `statx(root)` until a second bucket is probed against `root`; `Absent`
+    /// skips all remaining bucket probes; `Exists` avoids re-statting `root`).
+    cache_root_exists: Mutex<Vec<(Utf8PathBuf, CacheRootState)>>,
     missing_cache_buckets: Mutex<Vec<Utf8PathBuf>>,
     resolved_target_dir: OnceLock<Option<(Utf8PathBuf, bool)>>,
 }
@@ -6792,78 +7440,97 @@ impl SharedEnvCtx {
             let cargo = self.cargo.as_os_str();
             let env = &self.env;
             let path_env = CargoAdapter::child_var(env, "PATH");
-            let cargo_str = Utf8PathBuf::from(cargo.to_string_lossy().into_owned());
-            let cargo_cached = if cargo_str.components().count() > 1 {
-                Path::new(cargo)
-                    .is_absolute()
-                    .then(|| cargo_bin_cache().resolve_with_path(cargo, None, false))
-                    .flatten()
-            } else {
-                cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), false)
+            let rustc_env = CargoAdapter::child_var(env, "RUSTC");
+            let wave_key = WaveBinKey {
+                cargo: self.cargo.clone(),
+                path_env: path_env.clone(),
+                rustc_env: rustc_env.clone(),
             };
-            let (cargo_path_for_sibling, cargo_exec_checked) =
-                if let Some(entry) = cargo_cached.as_ref() {
-                    let exec_ok = entry.resolved.is_absolute() && entry.is_executable;
-                    (
-                        Utf8PathBuf::from_path_buf(entry.resolved.clone()).ok(),
-                        exec_ok,
-                    )
-                } else if cargo_str.components().count() > 1 {
-                    (Some(cargo_str), false)
+            if let Some(hit) = cargo_probe_wave().get_bin_info(&wave_key) {
+                return hit;
+            }
+            let info = bin_info_single_flight().run_or_wait(wave_key.clone(), || {
+                let cargo_str = Utf8PathBuf::from(cargo.to_string_lossy().into_owned());
+                let cargo_cached = if cargo_str.components().count() > 1 {
+                    Path::new(cargo)
+                        .is_absolute()
+                        .then(|| cargo_bin_cache().resolve_with_path(cargo, None, false))
+                        .flatten()
                 } else {
-                    (None, false)
+                    cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), false)
                 };
-            let cargo_sibling_link_target = cargo_cached.as_ref().and_then(|e| {
-                let lt = e.link_target.as_deref()?;
-                (cargo_exec_checked
-                    && e.canonical.is_some()
-                    && lt.components().count() == 1
-                    && matches!(
-                        lt.components().next(),
-                        Some(std::path::Component::Normal(_))
-                    ))
-                .then_some(lt)
-            });
-            let mut rustc_canon_from_cache: Option<Option<PathBuf>> = None;
-            let (rustc, rustc_path): (OsString, Option<PathBuf>) = if let Some(r) =
-                CargoAdapter::child_var(env, "RUSTC")
-            {
-                let r_os: OsString = r.into();
-                let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
-                let rp = entry.as_ref().map(|e| e.resolved.clone());
-                rustc_canon_from_cache = entry.map(|e| e.canonical);
-                (r_os, rp)
-            } else if let Some(c) = cargo_path_for_sibling.as_ref() {
-                let r = c.with_file_name(if c.extension() == Some("exe") {
-                    "rustc.exe"
-                } else {
-                    "rustc"
-                });
-                // When `cargo` is already a verified executable symlink to a
-                // single sibling filename (e.g. `cargo -> rustup`), check
-                // `readlink(rustc)` first: matching the exact same target
-                // proves `rustc` resolves to that already-verified executable
-                // and shares its canonical path with zero extra `statx`.
-                if let Some(expected_lt) = cargo_sibling_link_target
-                    && r.as_std_path().is_absolute()
-                    && !has_shims_component(r.as_std_path())
-                    && let Ok(rl) = std::fs::read_link(r.as_std_path())
-                    && rl.as_path() == expected_lt
-                {
-                    rustc_canon_from_cache =
-                        Some(cargo_cached.as_ref().and_then(|e| e.canonical.clone()));
-                    let r_os = OsString::from(r.as_str());
-                    (r_os, Some(r.into_std_path_buf()))
-                } else if let Ok(meta) = std::fs::metadata(r.as_std_path())
-                    && meta.is_file()
-                {
-                    let r_os = OsString::from(r.as_str());
-                    let rp = if r.as_std_path().is_absolute() && is_executable_meta(&meta) {
-                        Some(r.into_std_path_buf())
+                let (cargo_path_for_sibling, cargo_exec_checked) =
+                    if let Some(entry) = cargo_cached.as_ref() {
+                        let exec_ok = entry.resolved.is_absolute() && entry.is_executable;
+                        (
+                            Utf8PathBuf::from_path_buf(entry.resolved.clone()).ok(),
+                            exec_ok,
+                        )
+                    } else if cargo_str.components().count() > 1 {
+                        (Some(cargo_str), false)
                     } else {
-                        resolve_executable_path(&r_os, env)
+                        (None, false)
                     };
+                let cargo_sibling_link_target = cargo_cached.as_ref().and_then(|e| {
+                    let lt = e.link_target.as_deref()?;
+                    (cargo_exec_checked
+                        && e.canonical.is_some()
+                        && lt.components().count() == 1
+                        && matches!(
+                            lt.components().next(),
+                            Some(std::path::Component::Normal(_))
+                        ))
+                    .then_some(lt)
+                });
+                let mut rustc_canon_from_cache: Option<Option<PathBuf>> = None;
+                let (rustc, rustc_path): (OsString, Option<PathBuf>) = if let Some(r) =
+                    rustc_env.clone()
+                {
+                    let r_os: OsString = r.into();
+                    let entry =
+                        cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
+                    let rp = entry.as_ref().map(|e| e.resolved.clone());
+                    rustc_canon_from_cache = entry.map(|e| e.canonical);
                     (r_os, rp)
+                } else if let Some(c) = cargo_path_for_sibling.as_ref() {
+                    let r = c.with_file_name(if c.extension() == Some("exe") {
+                        "rustc.exe"
+                    } else {
+                        "rustc"
+                    });
+                    // When `cargo` is already a verified executable symlink to a
+                    // single sibling filename (e.g. `cargo -> rustup`), check
+                    // `readlink(rustc)` first: matching the exact same target
+                    // proves `rustc` resolves to that already-verified executable
+                    // and shares its canonical path with zero extra `statx`.
+                    if let Some(expected_lt) = cargo_sibling_link_target
+                        && r.as_std_path().is_absolute()
+                        && !has_shims_component(r.as_std_path())
+                        && let Ok(rl) = std::fs::read_link(r.as_std_path())
+                        && rl.as_path() == expected_lt
+                    {
+                        rustc_canon_from_cache =
+                            Some(cargo_cached.as_ref().and_then(|e| e.canonical.clone()));
+                        let r_os = OsString::from(r.as_str());
+                        (r_os, Some(r.into_std_path_buf()))
+                    } else if let Ok(meta) = std::fs::metadata(r.as_std_path())
+                        && meta.is_file()
+                    {
+                        let r_os = OsString::from(r.as_str());
+                        let rp = if r.as_std_path().is_absolute() && is_executable_meta(&meta) {
+                            Some(r.into_std_path_buf())
+                        } else {
+                            resolve_executable_path(&r_os, env)
+                        };
+                        (r_os, rp)
+                    } else {
+                        let r_os: OsString = "rustc".into();
+                        let entry =
+                            cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
+                        let rp = entry.as_ref().map(|e| e.resolved.clone());
+                        rustc_canon_from_cache = entry.map(|e| e.canonical);
+                        (r_os, rp)
+                    }
                 } else {
                     let r_os: OsString = "rustc".into();
                     let entry =
@@ -6871,66 +7538,62 @@ impl SharedEnvCtx {
                     let rp = entry.as_ref().map(|e| e.resolved.clone());
                     rustc_canon_from_cache = entry.map(|e| e.canonical);
                     (r_os, rp)
-                }
-            } else {
-                let r_os: OsString = "rustc".into();
-                let entry = cargo_bin_cache().resolve_with_path(&r_os, path_env.as_deref(), true);
-                let rp = entry.as_ref().map(|e| e.resolved.clone());
-                rustc_canon_from_cache = entry.map(|e| e.canonical);
-                (r_os, rp)
-            };
-
-            let (cargo_path, cargo_canon, cargo_link_target) =
-                if cargo_exec_checked && let Some(entry) = cargo_cached {
-                    (Some(entry.resolved), entry.canonical, entry.link_target)
-                } else if let Some(cp) = cargo_path_for_sibling.as_ref()
-                    && cp.as_std_path().is_absolute()
-                    && is_executable_file(cp.as_std_path())
-                {
-                    let p = cp.as_std_path().to_path_buf();
-                    let canon = (!has_shims_component(&p))
-                        .then(|| canonicalize_path_cached(&p).ok())
-                        .flatten();
-                    let link = std::fs::read_link(&p).ok();
-                    (Some(p), canon, link)
-                } else if let Some(entry) =
-                    cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), true)
-                {
-                    (Some(entry.resolved), entry.canonical, entry.link_target)
-                } else {
-                    (None, None, None)
                 };
-            let rustc_canon = if let Some(cached_canon) = rustc_canon_from_cache {
-                cached_canon
-            } else {
-                rustc_path.as_deref().and_then(|p| {
-                    if has_shims_component(p) {
-                        return None;
-                    }
-                    // Sibling rustup proxies (`cargo` and `rustc` in the same dir
-                    // pointing to the exact same symlink target, e.g. `"rustup"`)
-                    // share the same canonical target without re-walking parent dirs.
-                    if let (Some(cp), Some(cc), Some(cl)) = (
-                        cargo_path.as_deref(),
-                        cargo_canon.as_ref(),
-                        cargo_link_target.as_ref(),
-                    ) && cp.parent() == p.parent()
-                        && let Ok(rl) = std::fs::read_link(p)
-                        && cl == &rl
-                    {
-                        return Some(cc.clone());
-                    }
-                    canonicalize_path_cached(p).ok()
-                })
-            };
 
-            SharedBinInfo {
-                cargo_path,
-                cargo_canon,
-                rustc,
-                rustc_path,
-                rustc_canon,
-            }
+                let (cargo_path, cargo_canon, cargo_link_target) =
+                    if cargo_exec_checked && let Some(entry) = cargo_cached {
+                        (Some(entry.resolved), entry.canonical, entry.link_target)
+                    } else if let Some(cp) = cargo_path_for_sibling.as_ref()
+                        && cp.as_std_path().is_absolute()
+                        && is_executable_file(cp.as_std_path())
+                    {
+                        let p = cp.as_std_path().to_path_buf();
+                        let canon = (!has_shims_component(&p))
+                            .then(|| canonicalize_path_cached(&p).ok())
+                            .flatten();
+                        let link = std::fs::read_link(&p).ok();
+                        (Some(p), canon, link)
+                    } else if let Some(entry) =
+                        cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), true)
+                    {
+                        (Some(entry.resolved), entry.canonical, entry.link_target)
+                    } else {
+                        (None, None, None)
+                    };
+                let rustc_canon = if let Some(cached_canon) = rustc_canon_from_cache {
+                    cached_canon
+                } else {
+                    rustc_path.as_deref().and_then(|p| {
+                        if has_shims_component(p) {
+                            return None;
+                        }
+                        // Sibling rustup proxies (`cargo` and `rustc` in the same dir
+                        // pointing to the exact same symlink target, e.g. `"rustup"`)
+                        // share the same canonical target without re-walking parent dirs.
+                        if let (Some(cp), Some(cc), Some(cl)) = (
+                            cargo_path.as_deref(),
+                            cargo_canon.as_ref(),
+                            cargo_link_target.as_ref(),
+                        ) && cp.parent() == p.parent()
+                            && let Ok(rl) = std::fs::read_link(p)
+                            && cl == &rl
+                        {
+                            return Some(cc.clone());
+                        }
+                        canonicalize_path_cached(p).ok()
+                    })
+                };
+
+                SharedBinInfo {
+                    cargo_path,
+                    cargo_canon,
+                    rustc,
+                    rustc_path,
+                    rustc_canon,
+                }
+            });
+            cargo_probe_wave().insert_bin_info(wave_key, &info);
+            info
         })
     }
 
@@ -6966,19 +7629,18 @@ impl SharedEnvCtx {
             .is_some_and(|(p, exists)| !*exists && p == target_dir)
     }
 
-    fn record_cache_root_exists(&self, root: &Utf8Path, exists: bool) {
+    fn record_cache_root_state(&self, root: &Utf8Path, state: CacheRootState) {
         let mut root_state = lock(&self.cache_root_exists);
         if let Some((_, cur)) = root_state.iter_mut().find(|(r, _)| r == root) {
-            *cur = exists;
+            *cur = state;
         } else {
-            root_state.push((root.to_owned(), exists));
+            root_state.push((root.to_owned(), state));
         }
     }
 
     /// Validate a candidate user cache root (`<root>/vci`) strictly outside the
-    /// working tree with one `canonicalize_path_cached` call (eliminating the
-    /// prior `statx(FOLLOW)` + later `statx(NOFOLLOW)` duplicates) and record
-    /// its existence in `self.cache_root_exists`.
+    /// working tree with one wave-shared canonicalization call and record its
+    /// existence in `self.cache_root_exists`.
     fn resolve_vci_cache_dir_lazy(&self, root: Utf8PathBuf) -> Option<Utf8PathBuf> {
         let vci_dir = root.join("vci");
         if vci_dir.starts_with(&self.project_dir) || vci_dir.starts_with(&self.raw_project_dir) {
@@ -6989,47 +7651,27 @@ impl SharedEnvCtx {
         {
             return None;
         }
-        match std::fs::canonicalize(vci_dir.as_std_path()) {
-            Ok(canon) => {
-                if self.is_canon_inside_clone_lazy(&canon) {
-                    return None;
-                }
-                self.record_cache_root_exists(&vci_dir, true);
-                Some(vci_dir)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut cur = vci_dir.as_std_path();
-                let mut tail: Vec<&OsStr> = Vec::new();
-                let resolved = loop {
-                    match std::fs::canonicalize(cur) {
-                        Ok(mut base) => {
-                            for seg in tail.into_iter().rev() {
-                                base.push(seg);
-                            }
-                            break Some(base);
-                        }
-                        Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => {
-                            let Some(name) = cur.file_name() else {
-                                break None;
-                            };
-                            tail.push(name);
-                            let Some(parent) = cur.parent() else {
-                                break None;
-                            };
-                            cur = parent;
-                        }
-                        Err(_) => break None,
-                    }
-                };
-                if let Some(res) = resolved
-                    && self.is_canon_inside_clone_lazy(&res)
+        let resolved = resolve_vci_cache_dir_canon_shared(&vci_dir);
+        match resolved.exists {
+            Some(true) => {
+                if let Some(canon) = resolved.canon.as_deref()
+                    && self.is_canon_inside_clone_lazy(canon)
                 {
                     return None;
                 }
-                self.record_cache_root_exists(&vci_dir, false);
+                self.record_cache_root_state(&vci_dir, CacheRootState::Exists);
                 Some(vci_dir)
             }
-            Err(_) => {
+            Some(false) => {
+                if let Some(canon) = resolved.canon.as_deref()
+                    && self.is_canon_inside_clone_lazy(canon)
+                {
+                    return None;
+                }
+                self.record_cache_root_state(&vci_dir, CacheRootState::Absent);
+                Some(vci_dir)
+            }
+            None => {
                 if self.is_canon_inside_clone_lazy(vci_dir.as_std_path()) {
                     return None;
                 }
@@ -7063,7 +7705,14 @@ impl SharedEnvCtx {
 
     fn git_common_cache_root(&self) -> Option<&Utf8Path> {
         self.git_common_root
-            .get_or_init(|| self.ancestors.git_repo().map(|g| g.common_dir.join("vci")))
+            .get_or_init(|| {
+                let root = self
+                    .ancestors
+                    .git_repo()
+                    .map(|g| g.common_dir.join("vci"))?;
+                cargo_probe_wave().register_cache_root(&self.project_dir, &root);
+                Some(root)
+            })
             .as_deref()
     }
 
@@ -7102,6 +7751,9 @@ impl SharedEnvCtx {
             .iter()
             .filter_map(|root| {
                 let dir = root.join(bucket);
+                // Invalidate any wave-cached bucket/root absence before
+                // creating or writing into `dir`.
+                cargo_probe_wave().invalidate_cache_bucket(root, bucket);
                 // If an earlier read on this same `SharedEnvCtx` already
                 // observed `ENOENT` for `dir` or its parent `root`, it cannot
                 // be a symlink pointing inside the clone; clear both caches
@@ -7110,10 +7762,10 @@ impl SharedEnvCtx {
                     let mut root_state = lock(&self.cache_root_exists);
                     if let Some(pos) = root_state
                         .iter()
-                        .position(|(r, exists)| r == root && !*exists)
+                        .position(|(r, state)| r == root && *state != CacheRootState::Exists)
                     {
-                        root_state.swap_remove(pos);
-                        true
+                        let state = root_state.swap_remove(pos).1;
+                        state == CacheRootState::Absent
                     } else {
                         false
                     }
@@ -7142,72 +7794,65 @@ impl SharedEnvCtx {
             .collect()
     }
 
-    /// Check a single cache `root`/`bucket` directory, memoizing `ENOENT`
-    /// roots & bucket dirs across read/write checks on the same `SharedEnvCtx`.
-    fn cache_dir_existing_for_root(&self, root: &Utf8Path, bucket: &str) -> Option<Utf8PathBuf> {
-        if lock(&self.cache_root_exists)
+    /// Check a single cache `root`/`bucket` directory, sharing probes across
+    /// concurrent workspaces in the active wave and deferring `statx(root)`
+    /// until a second bucket is actually probed against `root`.
+    fn cache_dir_existing_for_root(
+        &self,
+        root: &Utf8Path,
+        bucket: &'static str,
+    ) -> Option<Utf8PathBuf> {
+        let cur_root_state = lock(&self.cache_root_exists)
             .iter()
-            .any(|(r, exists)| r == root && !*exists)
-        {
+            .find(|(r, _)| r == root)
+            .map(|(_, state)| *state);
+        if cur_root_state == Some(CacheRootState::Absent) {
             return None;
         }
         let dir = root.join(bucket);
         if lock(&self.missing_cache_buckets).iter().any(|d| d == &dir) {
             return None;
         }
-        let lmeta = match std::fs::symlink_metadata(dir.as_std_path()) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let root_known = lock(&self.cache_root_exists)
-                    .iter()
-                    .find(|(r, _)| r == root)
-                    .map(|(_, exists)| *exists);
-                let exists = match root_known {
-                    Some(b) => b,
-                    None => {
-                        let b = !matches!(
-                            std::fs::symlink_metadata(root.as_std_path()),
-                            Err(re) if re.kind() == std::io::ErrorKind::NotFound
-                        );
-                        let mut root_state = lock(&self.cache_root_exists);
-                        if !root_state.iter().any(|(r, _)| r == root) {
-                            root_state.push((root.to_owned(), b));
-                        }
-                        b
-                    }
-                };
+        if cur_root_state == Some(CacheRootState::FirstMiss) {
+            let exists = probe_cache_root_exists_shared(root);
+            self.record_cache_root_state(
+                root,
                 if exists {
-                    let mut missing = lock(&self.missing_cache_buckets);
-                    if !missing.iter().any(|d| d == &dir) {
-                        missing.push(dir);
-                    }
+                    CacheRootState::Exists
+                } else {
+                    CacheRootState::Absent
+                },
+            );
+            if !exists {
+                return None;
+            }
+        }
+        match probe_cache_bucket_shared(root, bucket) {
+            WaveBucketProbe::Absent => {
+                if cur_root_state.is_none() {
+                    self.record_cache_root_state(root, CacheRootState::FirstMiss);
                 }
-                return None;
+                let mut missing = lock(&self.missing_cache_buckets);
+                if !missing.iter().any(|d| d == &dir) {
+                    missing.push(dir);
+                }
+                None
             }
-            Err(_) => return None,
-        };
-        if lmeta.file_type().is_symlink() {
-            let canon = canonicalize_path_cached(dir.as_std_path()).ok()?;
-            if self.is_canon_inside_clone_lazy(&canon)
-                || !std::fs::metadata(&canon).is_ok_and(|m| m.is_dir())
-            {
-                return None;
+            WaveBucketProbe::Dir => Some(dir),
+            WaveBucketProbe::SymlinkDir(canon) => {
+                (!self.is_canon_inside_clone_lazy(&canon)).then_some(dir)
             }
-            Some(dir)
-        } else if lmeta.is_dir() {
-            Some(dir)
-        } else {
-            None
+            WaveBucketProbe::NotDirOrError => None,
         }
     }
 
     /// Return only the safe cache directories for `bucket` that already exist
     /// as directories on disk, memoizing `ENOENT` roots & bucket dirs across
-    /// read/write checks on the same `SharedEnvCtx`.
+    /// read/write checks on the same `SharedEnvCtx` and active probe wave.
     fn cache_dirs_existing(
         &self,
         env: &ChildEnv,
-        bucket: &str,
+        bucket: &'static str,
         portable: bool,
     ) -> Vec<Utf8PathBuf> {
         self.cache_roots_for(env, portable)
@@ -9007,7 +9652,7 @@ impl CargoAdapter {
         &self,
         env: &ChildEnv,
         ctx: &SharedEnvCtx,
-        bucket: &str,
+        bucket: &'static str,
         portable: bool,
     ) -> bool {
         if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
@@ -9121,8 +9766,13 @@ impl CargoAdapter {
         if dirs.is_empty() {
             return false;
         }
-        toolchain::write_direct_versions_cache(&dirs, entry);
-        true
+        let p = &entry.proof;
+        let key = toolchain::direct_versions_cache_key(
+            Utf8Path::new(&p.sysroot),
+            &p.toolchain_name,
+            &p.host,
+        );
+        write_direct_versions_cache_shared(&dirs, &key, entry)
     }
 
     #[cfg(test)]
@@ -12243,7 +12893,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         )
         .expect("verified Linux x86_64 toolchain inspection");
         if inspected.plain_cfg.is_some() {
-            let spawned = a.spawn_direct_probe(direct, &env, &ctx, true);
+            let spawned = a.spawn_direct_probe(direct, &env, &ctx, true, true);
             assert!(
                 spawned.cargo_vv.is_none()
                     && spawned.rustc_vv.is_none()
@@ -13664,6 +14314,365 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(
             find_git_repo_direct(&non_git),
             find_git_repo_from_canonical(&non_git)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_probe_cache_handles_nested_git_worktrees_symlinks_and_dangling_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+
+        // 1. Nested `.git` repo inside an outer `.git` repo: containment must
+        //    resolve to the innermost nested repo root without missing it, and
+        //    paths in the outer repo outside the nested repo must be outside.
+        let outer = root.join("outer");
+        let nested = outer.join("nested");
+        let nested_ws = nested.join("crates/app");
+        let outer_sibling = outer.join("other-cache");
+        let nested_cache = nested.join("inside-cache");
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested_ws).unwrap();
+        std::fs::create_dir_all(&outer_sibling).unwrap();
+        std::fs::create_dir_all(&nested_cache).unwrap();
+
+        let anc_nested = AncestorProbeCache::new(&nested_ws, &nested_ws);
+        assert!(
+            anc_nested.is_canon_inside_clone_lazy(nested_cache.as_std_path()),
+            "path inside nested repo root must be treated as inside clone"
+        );
+        assert!(
+            !anc_nested.is_canon_inside_clone_lazy(outer_sibling.as_std_path()),
+            "path in outer repo outside nested repo root must be outside nested clone"
+        );
+        assert!(
+            !anc_nested.is_canon_inside_clone_lazy(Path::new("/usr/local/rustup")),
+            "shallow-LCA path outside clone must be outside"
+        );
+        assert_eq!(anc_nested.repo_root(), nested.as_path());
+        // `repo_root()` / `is_canon_inside_clone_lazy()` must not eagerly read `commondir`.
+        assert!(anc_nested.git_repo.get().is_none());
+        assert_eq!(
+            anc_nested.git_repo().unwrap().common_dir,
+            nested.join(".git")
+        );
+
+        // 2. Linked worktree (`.git` file pointing to `main/.git/worktrees/wt1`):
+        //    `repo_root()` resolves to the worktree root and `git_repo().common_dir`
+        //    resolves to `main/.git`.
+        let main_git = root.join("main-repo/.git");
+        let wt_git = main_git.join("worktrees/wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        let wt = root.join("wt1");
+        let wt_ws = wt.join("pkg");
+        let wt_inside = wt.join("cache-in-wt");
+        let wt_outside = root.join("outside-wt");
+        std::fs::create_dir_all(&wt_ws).unwrap();
+        std::fs::create_dir_all(&wt_inside).unwrap();
+        std::fs::create_dir_all(&wt_outside).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {wt_git}\n")).unwrap();
+
+        let anc_wt = AncestorProbeCache::new(&wt_ws, &wt_ws);
+        assert!(anc_wt.is_canon_inside_clone_lazy(wt_inside.as_std_path()));
+        assert!(!anc_wt.is_canon_inside_clone_lazy(wt_outside.as_std_path()));
+        assert_eq!(anc_wt.repo_root(), wt.as_path());
+        assert_eq!(anc_wt.git_repo().unwrap().common_dir, main_git);
+
+        // 3. Dangling `.git` symlink inside a real repo must fall back cleanly
+        //    to the enclosing real `.git` directory.
+        let dangling_repo = root.join("dangling-repo");
+        let dangling_sub = dangling_repo.join("sub");
+        let dangling_ws = dangling_sub.join("pkg");
+        std::fs::create_dir_all(dangling_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&dangling_ws).unwrap();
+        std::os::unix::fs::symlink(root.join("does-not-exist"), dangling_sub.join(".git")).unwrap();
+
+        let anc_dangling = AncestorProbeCache::new(&dangling_ws, &dangling_ws);
+        assert_eq!(anc_dangling.repo_root(), dangling_repo.as_path());
+        assert!(anc_dangling.is_canon_inside_clone_lazy(dangling_repo.join("other").as_std_path()));
+        assert!(!anc_dangling.is_canon_inside_clone_lazy(wt_outside.as_std_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_wave_memoizes_within_wave_and_evicts_dropped_scopes_for_dot_cargo_and_buckets() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let root_a = Utf8PathBuf::from_path_buf(tmp_a.path().canonicalize().unwrap()).unwrap();
+        let root_b = Utf8PathBuf::from_path_buf(tmp_b.path().canonicalize().unwrap()).unwrap();
+
+        let repo_a = root_a.join("repo");
+        let ws_a1 = repo_a.join("demo/ws1");
+        let ws_a2 = repo_a.join("demo/ws2");
+        let xdg_a = root_a.join("xdg");
+        let xdg_a_vci = xdg_a.join("vci");
+        std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+        std::fs::create_dir_all(&ws_a1).unwrap();
+        std::fs::create_dir_all(&ws_a2).unwrap();
+        std::fs::create_dir_all(&xdg_a_vci).unwrap();
+
+        let repo_b = root_b.join("repo");
+        let ws_b = repo_b.join("ws");
+        let xdg_b = root_b.join("xdg");
+        std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        std::fs::create_dir_all(&xdg_b).unwrap();
+
+        let env_a: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), xdg_a.as_str().into())]);
+        let env_b: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), xdg_b.as_str().into())]);
+
+        // Hold an unrelated concurrent scope B (simulating a parallel test).
+        let guard_b = CargoWaveGuard::enter(&ws_b, OsStr::new("cargo"), &env_b);
+        {
+            let _guard_a1 = CargoWaveGuard::enter(&ws_a1, OsStr::new("cargo"), &env_a);
+            let _guard_a2 = CargoWaveGuard::enter(&ws_a2, OsStr::new("cargo"), &env_a);
+
+            // Within the active wave, shared `.cargo`, `.git`, and cache bucket probes populate wave state.
+            assert_eq!(
+                probe_dot_cargo_dir_shared(&repo_a),
+                DotCargoDirProbe::Absent
+            );
+            assert!(cargo_probe_wave().contains_dot_cargo(&repo_a));
+
+            assert_eq!(
+                probe_dot_git_entry_shared(&repo_a),
+                DotGitEntryProbe::PlainDir
+            );
+            assert!(cargo_probe_wave().contains_dot_git(&repo_a));
+
+            let ctx_a = SharedEnvCtx::compute(&ws_a1, &ws_a1, OsStr::new("cargo"), &env_a);
+            assert_eq!(
+                ctx_a.cache_dir_existing_for_root(&xdg_a_vci, CARGO_DIRECT_VERSIONS_CACHE_BUCKET),
+                None
+            );
+            assert!(
+                cargo_probe_wave()
+                    .contains_cache_bucket(&xdg_a_vci, CARGO_DIRECT_VERSIONS_CACHE_BUCKET)
+            );
+
+            // `cache_dirs` write path must immediately invalidate cached bucket absence.
+            let _ = ctx_a.cache_dirs(&env_a, CARGO_DIRECT_VERSIONS_CACHE_BUCKET, true);
+            assert!(
+                !cargo_probe_wave()
+                    .contains_cache_bucket(&xdg_a_vci, CARGO_DIRECT_VERSIONS_CACHE_BUCKET)
+            );
+            // Re-populate bucket absence before dropping A's guards.
+            assert_eq!(
+                ctx_a.cache_dir_existing_for_root(&xdg_a_vci, CARGO_DIRECT_VERSIONS_CACHE_BUCKET),
+                None
+            );
+            assert!(
+                cargo_probe_wave()
+                    .contains_cache_bucket(&xdg_a_vci, CARGO_DIRECT_VERSIONS_CACHE_BUCKET)
+            );
+        }
+
+        // Even while unrelated scope B is STILL active, every entry owned only by A
+        // must have been evicted immediately upon A's guard drops.
+        assert!(!cargo_probe_wave().contains_dot_cargo(&repo_a));
+        assert!(!cargo_probe_wave().contains_dot_git(&repo_a));
+        assert!(
+            !cargo_probe_wave()
+                .contains_cache_bucket(&xdg_a_vci, CARGO_DIRECT_VERSIONS_CACHE_BUCKET)
+        );
+
+        // Mutating `.cargo` and cache buckets in A after A's wave ends must be
+        // observed immediately by the next sequential call (even while B stays active).
+        std::fs::create_dir_all(repo_a.join(".cargo")).unwrap();
+        std::fs::create_dir_all(xdg_a_vci.join(CARGO_DIRECT_VERSIONS_CACHE_BUCKET)).unwrap();
+        {
+            let _guard_a_next = CargoWaveGuard::enter(&ws_a1, OsStr::new("cargo"), &env_a);
+            assert_eq!(probe_dot_cargo_dir_shared(&repo_a), DotCargoDirProbe::Dir);
+            let ctx_next = SharedEnvCtx::compute(&ws_a1, &ws_a1, OsStr::new("cargo"), &env_a);
+            assert_eq!(
+                ctx_next
+                    .cache_dir_existing_for_root(&xdg_a_vci, CARGO_DIRECT_VERSIONS_CACHE_BUCKET),
+                Some(xdg_a_vci.join(CARGO_DIRECT_VERSIONS_CACHE_BUCKET))
+            );
+        }
+
+        // Removing `.cargo` again must also be seen immediately on the next wave.
+        std::fs::remove_dir(repo_a.join(".cargo")).unwrap();
+        {
+            let _guard_a_del = CargoWaveGuard::enter(&ws_a1, OsStr::new("cargo"), &env_a);
+            assert_eq!(
+                probe_dot_cargo_dir_shared(&repo_a),
+                DotCargoDirProbe::Absent
+            );
+        }
+        drop(guard_b);
+        assert!(!cargo_probe_wave().contains_dot_cargo(&repo_b));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_workspace_concurrent_wave_shares_direct_versions_bucket_and_isolates_rustflags() {
+        let Some(ws_src) = std::env::current_dir().ok().and_then(|d| {
+            d.ancestors()
+                .map(|a| a.join("demo/cargo-app"))
+                .find(|p| p.join("Cargo.toml").is_file())
+        }) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let repo = root.join("repo");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        fn copy_dir_no_target(src: &Path, dst: &Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                if name == "target" {
+                    continue;
+                }
+                let src_p = entry.path();
+                let dst_p = dst.join(name);
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir_no_target(&src_p, &dst_p);
+                } else {
+                    std::fs::copy(&src_p, &dst_p).unwrap();
+                }
+            }
+        }
+
+        let mut workspaces = Vec::new();
+        for idx in 0..4 {
+            let ws = repo.join(format!("demo/ws-{idx}"));
+            copy_dir_no_target(&ws_src, ws.as_std_path());
+            workspaces.push(ws);
+        }
+        // Give workspace 3 its own `.cargo/config.toml` RUSTFLAGS to prove
+        // shared toolchain/bucket probing still isolates per-workspace cfg.
+        std::fs::create_dir_all(workspaces[3].join(".cargo")).unwrap();
+        std::fs::write(
+            workspaces[3].join(".cargo/config.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"vci_multi_ws_iso\"]\n",
+        )
+        .unwrap();
+
+        let mut base_vars: Vec<(OsString, OsString)> = vec![
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ("CARGO_NET_OFFLINE".into(), "true".into()),
+        ];
+        for k in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                base_vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(base_vars);
+
+        // Wave 1 (cold XDG): 3 plain sibling workspaces run concurrently,
+        // sharing `.git`/`.cargo`/bucket probes and coalescing the single
+        // `cargo-direct-versions-v1` write without creating fallback buckets.
+        let barrier1 = std::sync::Barrier::new(3);
+        let plain_results: Vec<ToolVersions> = std::thread::scope(|sc| {
+            let handles: Vec<_> = workspaces[..3]
+                .iter()
+                .map(|ws| {
+                    let env_ref = &env;
+                    let b_ref = &barrier1;
+                    sc.spawn(move || {
+                        let adapter = CargoAdapter::new(ws);
+                        b_ref.wait();
+                        let files = adapter.list_test_files(env_ref).unwrap();
+                        assert!(!files.is_empty());
+                        let tv = adapter.tool_versions_with_env(env_ref).unwrap();
+                        adapter.flush_pending_cache_writes();
+                        tv
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for tv in &plain_results[1..] {
+            assert_eq!(tv, &plain_results[0]);
+        }
+
+        // Eligible Linux x86_64 cold wave populates `cargo-direct-versions-v1`
+        // without creating fallback `cargo-probe-v2` / `cargo-direct-tc-v1` dirs.
+        let a0 = CargoAdapter::new(&workspaces[0]);
+        let ctx0 = a0.shared_ctx(&env);
+        let eligible = ctx0.direct_toolchain(&env).is_some_and(|d| {
+            a0.direct_version_inspection_eligible(d, &env, &ctx0)
+                .is_some()
+        });
+        if eligible {
+            let dv_dir = xdg.join("vci").join(CARGO_DIRECT_VERSIONS_CACHE_BUCKET);
+            assert!(
+                dv_dir.is_dir(),
+                "cold wave must populate cargo-direct-versions-v1"
+            );
+            assert!(
+                !xdg.join("vci").join(CARGO_PROBE_CACHE_BUCKET).exists(),
+                "eligible cold wave must not create fallback cargo-probe-v2"
+            );
+            assert!(
+                !xdg.join("vci").join(CARGO_DIRECT_TC_CACHE_BUCKET).exists(),
+                "eligible cold wave must not create fallback cargo-direct-tc-v1"
+            );
+        }
+
+        // Wave 2 (warm XDG): all 4 workspaces run concurrently; workspace 3
+        // reuses the shared `cargo-direct-versions-v1` entry while preserving
+        // its per-workspace `.cargo/config.toml` RUSTFLAGS isolation.
+        let barrier2 = std::sync::Barrier::new(4);
+        let results: Vec<ToolVersions> = std::thread::scope(|sc| {
+            let handles: Vec<_> = workspaces
+                .iter()
+                .map(|ws| {
+                    let env_ref = &env;
+                    let b_ref = &barrier2;
+                    sc.spawn(move || {
+                        let adapter = CargoAdapter::new(ws);
+                        b_ref.wait();
+                        let files = adapter.list_test_files(env_ref).unwrap();
+                        assert!(!files.is_empty());
+                        let tv = adapter.tool_versions_with_env(env_ref).unwrap();
+                        adapter.flush_pending_cache_writes();
+                        tv
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for tv in &results[..3] {
+            assert_eq!(tv, &plain_results[0]);
+        }
+        assert_eq!(results[3].runner, results[0].runner);
+        assert_eq!(results[3].cargo, results[0].cargo);
+        assert_eq!(results[3].rust_host, results[0].rust_host);
+        assert!(!results[0].rust_cfg.iter().any(|c| c == "vci_multi_ws_iso"));
+        assert!(
+            results[3].rust_cfg.iter().any(|c| c == "vci_multi_ws_iso"),
+            "workspace 3 must preserve its per-workspace .cargo/config.toml rustflags"
+        );
+        if eligible {
+            assert!(
+                !xdg.join("vci").join(CARGO_PROBE_CACHE_BUCKET).exists(),
+                "warm custom-RUSTFLAGS wave must reuse cargo-direct-versions-v1 without cargo-probe-v2"
+            );
+        }
+
+        // After the wave finishes, no wave entries for `repo` or `xdg` remain.
+        assert!(!cargo_probe_wave().contains_dot_cargo(&repo));
+        assert!(!cargo_probe_wave().contains_dot_git(&repo));
+        assert!(
+            !cargo_probe_wave()
+                .contains_cache_bucket(&xdg.join("vci"), CARGO_DIRECT_VERSIONS_CACHE_BUCKET)
         );
     }
 }
