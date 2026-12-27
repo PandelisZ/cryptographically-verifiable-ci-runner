@@ -149,7 +149,8 @@ pub(super) fn read_direct_versions_cache(
 pub(super) fn write_direct_versions_cache(
     _dirs: &[Utf8PathBuf],
     _entry: &DirectVersionsCacheEntry,
-) {
+) -> Option<Utf8PathBuf> {
+    None
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -184,8 +185,11 @@ pub(super) fn read_direct_versions_cache(
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) fn write_direct_versions_cache(dirs: &[Utf8PathBuf], entry: &DirectVersionsCacheEntry) {
-    linux_x86_64::write_cache(dirs, entry);
+pub(super) fn write_direct_versions_cache(
+    dirs: &[Utf8PathBuf],
+    entry: &DirectVersionsCacheEntry,
+) -> Option<Utf8PathBuf> {
+    linux_x86_64::write_cache(dirs, entry)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -3621,19 +3625,20 @@ mod linux_x86_64 {
         Some(entry.versions)
     }
 
-    pub(super) fn write_cache(dirs: &[Utf8PathBuf], entry: &DirectVersionsCacheEntry) {
+    pub(super) fn write_cache(
+        dirs: &[Utf8PathBuf],
+        entry: &DirectVersionsCacheEntry,
+    ) -> Option<Utf8PathBuf> {
         if dirs.is_empty() {
-            return;
+            return None;
         }
-        let Some(now) = now_unix_timespec() else {
-            return;
-        };
+        let now = now_unix_timespec()?;
         let p = &entry.proof;
         if !direct_versions_proof_is_stable(p, now) {
-            return;
+            return None;
         }
         let key = direct_versions_cache_key(Utf8Path::new(&p.sysroot), &p.toolchain_name, &p.host);
-        let _ = write_checked_cache_returning_path(dirs, &key, entry);
+        write_checked_cache_returning_path(dirs, &key, entry)
     }
 
     #[cfg(test)]
