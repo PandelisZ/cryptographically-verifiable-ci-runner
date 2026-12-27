@@ -2745,6 +2745,200 @@ mod linux_x86_64 {
         if !sysroot.is_absolute() || !toolchain_name.ends_with(&host_suffix) {
             return None;
         }
+        let key: InspectDirectKey = (
+            sysroot.to_owned(),
+            toolchain_name.to_owned(),
+            host.to_owned(),
+        );
+        if let Some(cached) = inspected_direct_versions_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            if now_unix_timespec().is_some_and(|now| proof_is_stable_for_cache(&cached.proof, now))
+                && verify_direct_versions_proof(
+                    &cached.proof,
+                    sysroot,
+                    toolchain_name,
+                    host,
+                    precomputed,
+                )
+            {
+                return Some(cached);
+            }
+            inspected_direct_versions_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+
+        inspect_direct_single_flight().run_or_wait(key.clone(), || {
+            let entry = inspect_with_proof_uncached(sysroot, toolchain_name, host, precomputed);
+            if let Some(ref e) = entry
+                && now_unix_timespec().is_some_and(|now| proof_is_stable_for_cache(&e.proof, now))
+            {
+                let mut guard = inspected_direct_versions_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= MAX_MEM_DIRECT_VERSIONS_ENTRIES && !guard.contains_key(&key) {
+                    guard.clear();
+                }
+                guard.insert(key.clone(), e.clone());
+            }
+            entry
+        })
+    }
+
+    type InspectDirectKey = (Utf8PathBuf, String, String);
+
+    fn inspected_direct_versions_cache()
+    -> &'static Mutex<HashMap<InspectDirectKey, DirectVersionsCacheEntry>> {
+        static CACHE: OnceLock<Mutex<HashMap<InspectDirectKey, DirectVersionsCacheEntry>>> =
+            OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn proof_is_stable_for_cache(p: &DirectVersionsProof, now: (i64, u32)) -> bool {
+        stat_is_stable_for_cache(&p.sysroot_stat, now)
+            && stat_is_stable_for_cache(&p.bin_dir_stat, now)
+            && stat_is_stable_for_cache(&p.lib_dir_stat, now)
+            && stat_is_stable_for_cache(&p.rustlib_dir_stat, now)
+            && stat_is_stable_for_cache(&p.manifest_stat, now)
+            && stat_is_stable_for_cache(&p.cargo_stat, now)
+            && stat_is_stable_for_cache(&p.rustc_stat, now)
+            && stat_is_stable_for_cache(&p.driver_stat, now)
+            && stat_is_stable_for_cache(&p.llvm_stat, now)
+            && stat_is_stable_for_cache(&p.manifest_rustc_stat, now)
+            && stat_is_stable_for_cache(&p.manifest_cargo_stat, now)
+            && p.rustlib_host_lib_stat
+                .as_ref()
+                .is_none_or(|st| stat_is_stable_for_cache(st, now))
+    }
+
+    type InspectFlightSlot =
+        std::sync::Arc<(Mutex<Option<Option<DirectVersionsCacheEntry>>>, Condvar)>;
+
+    struct InspectSingleFlight {
+        inflight: Mutex<HashMap<InspectDirectKey, InspectFlightSlot>>,
+    }
+
+    impl InspectSingleFlight {
+        fn new() -> Self {
+            Self {
+                inflight: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn run_or_wait(
+            &self,
+            key: InspectDirectKey,
+            compute: impl FnOnce() -> Option<DirectVersionsCacheEntry>,
+        ) -> Option<DirectVersionsCacheEntry> {
+            let waiter = {
+                let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = guard.get(&key) {
+                    Some(std::sync::Arc::clone(slot))
+                } else {
+                    guard.insert(
+                        key.clone(),
+                        std::sync::Arc::new((Mutex::new(None), Condvar::new())),
+                    );
+                    None
+                }
+            };
+            if let Some(slot) = waiter {
+                let (m, cv) = &*slot;
+                let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
+                while done.is_none() {
+                    let still_inflight = self
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                        .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &slot));
+                    if !still_inflight && done.is_none() {
+                        break;
+                    }
+                    done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(val) = done.as_ref() {
+                    return val.clone();
+                }
+                return compute();
+            }
+
+            struct Cleanup<'a> {
+                sf: &'a InspectSingleFlight,
+                key: InspectDirectKey,
+                completed: bool,
+            }
+            impl Cleanup<'_> {
+                fn finish(
+                    mut self,
+                    value: Option<DirectVersionsCacheEntry>,
+                ) -> Option<DirectVersionsCacheEntry> {
+                    self.completed = true;
+                    let slot = {
+                        let mut guard = self.sf.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.remove(&self.key)
+                    };
+                    if let Some(slot) = slot
+                        && std::sync::Arc::strong_count(&slot) > 1
+                    {
+                        let (m, cv) = &*slot;
+                        let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
+                        *done = Some(value.clone());
+                        drop(done);
+                        cv.notify_all();
+                    }
+                    value
+                }
+            }
+            impl Drop for Cleanup<'_> {
+                fn drop(&mut self) {
+                    if self.completed {
+                        return;
+                    }
+                    let slot = {
+                        let mut guard = self.sf.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.remove(&self.key)
+                    };
+                    if let Some(slot) = slot
+                        && std::sync::Arc::strong_count(&slot) > 1
+                    {
+                        let (m, cv) = &*slot;
+                        let _done = m.lock().unwrap_or_else(|e| e.into_inner());
+                        drop(_done);
+                        cv.notify_all();
+                    }
+                }
+            }
+            let cleanup = Cleanup {
+                sf: self,
+                key,
+                completed: false,
+            };
+            let value = compute();
+            cleanup.finish(value)
+        }
+    }
+
+    fn inspect_direct_single_flight() -> &'static InspectSingleFlight {
+        static SF: OnceLock<InspectSingleFlight> = OnceLock::new();
+        SF.get_or_init(InspectSingleFlight::new)
+    }
+
+    fn inspect_with_proof_uncached(
+        sysroot: &Utf8Path,
+        toolchain_name: &str,
+        host: &str,
+        precomputed: Option<&PrecomputedDirStats>,
+    ) -> Option<DirectVersionsCacheEntry> {
+        let host_suffix = format!("-{host}");
+        if !sysroot.is_absolute() || !toolchain_name.ends_with(&host_suffix) {
+            return None;
+        }
         let bin_dir = sysroot.join("bin");
         let lib_dir = sysroot.join("lib");
         let rustlib = lib_dir.join("rustlib");
@@ -3284,6 +3478,95 @@ mod linux_x86_64 {
         read_cache_with_stats(dirs, sysroot, toolchain_name, host, None)
     }
 
+    #[derive(serde::Deserialize)]
+    struct DirectVersionsEnvelope {
+        version: u32,
+        sha256: String,
+        payload: String,
+    }
+
+    /// Read a checked `DirectVersionsCacheEntry` in one `openat(O_NOFOLLOW)` +
+    /// `fstat` + single stack-buffer `read`, reusing the `fstat` fingerprint so
+    /// warm reads do not issue a duplicate `statx` or trailing `read() -> 0`.
+    fn read_checked_direct_versions_with_stat(
+        dirs: &[Utf8PathBuf],
+        key: &str,
+    ) -> Option<(
+        DirectVersionsCacheEntry,
+        Utf8PathBuf,
+        Option<StatFingerprint>,
+    )> {
+        use sha2::{Digest as _, Sha256};
+        use std::io::Read as _;
+
+        let fname = format!("{key}.json");
+        for dir in dirs {
+            let path = dir.join(&fname);
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path.as_std_path())
+            {
+                Ok(f) => f,
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    if let Some((entry, p)) = read_checked_cache_with_path::<DirectVersionsCacheEntry>(
+                        std::slice::from_ref(dir),
+                        key,
+                    ) {
+                        return Some((entry, p, None));
+                    }
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let stat = stat_from_meta(&meta);
+            let mut stack_buf = [0u8; 8192];
+            let n = loop {
+                match file.read(&mut stack_buf) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break usize::MAX,
+                }
+            };
+            if n == usize::MAX {
+                continue;
+            }
+            let owned;
+            let bytes: &[u8] = if n < stack_buf.len() {
+                &stack_buf[..n]
+            } else {
+                let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+                let mut v = Vec::with_capacity(cap);
+                v.extend_from_slice(&stack_buf[..n]);
+                if file.read_to_end(&mut v).is_err() {
+                    continue;
+                }
+                owned = v;
+                &owned
+            };
+            let Ok(env) = serde_json::from_slice::<DirectVersionsEnvelope>(bytes) else {
+                continue;
+            };
+            if env.version != crate::cache_util::PROBE_CACHE_ENVELOPE_VERSION {
+                continue;
+            }
+            let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
+            if actual != env.sha256 {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<DirectVersionsCacheEntry>(&env.payload) {
+                return Some((entry, path, Some(stat)));
+            }
+        }
+        None
+    }
+
     pub(super) fn read_cache_with_stats(
         dirs: &[Utf8PathBuf],
         sysroot: &Utf8Path,
@@ -3324,14 +3607,13 @@ mod linux_x86_64 {
             guard.remove(&map_key);
         }
 
-        let (entry, cache_path) =
-            read_checked_cache_with_path::<DirectVersionsCacheEntry>(dirs, &key)?;
+        let (entry, cache_path, cache_stat) = read_checked_direct_versions_with_stat(dirs, &key)?;
         if !verify_direct_versions_proof(&entry.proof, sysroot, toolchain_name, host, precomputed) {
             return None;
         }
         if let Some(now) = now_unix_timespec()
             && direct_versions_proof_is_stable(&entry.proof, now)
-            && let Some(cache_stat) = stat_regular_file_no_symlink(cache_path.as_std_path())
+            && let Some(cache_stat) = cache_stat
             && stat_is_stable_for_cache(&cache_stat, now)
         {
             store_mem_direct_versions(dirs, key, cache_path, cache_stat, entry.clone());
@@ -3351,12 +3633,7 @@ mod linux_x86_64 {
             return;
         }
         let key = direct_versions_cache_key(Utf8Path::new(&p.sysroot), &p.toolchain_name, &p.host);
-        if let Some(cache_path) = write_checked_cache_returning_path(dirs, &key, entry)
-            && let Some(cache_stat) = stat_regular_file_no_symlink(cache_path.as_std_path())
-            && stat_is_stable_for_cache(&cache_stat, now)
-        {
-            store_mem_direct_versions(dirs, key, cache_path, cache_stat, entry.clone());
-        }
+        let _ = write_checked_cache_returning_path(dirs, &key, entry);
     }
 
     #[cfg(test)]
