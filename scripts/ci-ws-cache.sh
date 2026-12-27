@@ -659,16 +659,20 @@ elif mode == "unit-linux":
         manifest = os.path.join("crates", crate, "Cargo.toml")
         if os.path.isfile(manifest):
             lock_inputs.append(manifest)
-    # unit-linux-ws preserves vci-core artifacts plus vci-adapter's incremental
-    # query cache (target/debug/incremental/vci_adapter-*), so key ws-cache on
-    # both vci-core and vci-adapter (and node-test/list.js included by
-    # vci-adapter) so adapter merges refresh the incremental cache on main.
+    # unit-linux-ws-bin coalesces prebuilt .vci-ci-unit-{adapter,core} binaries
+    # with vci-core artifacts and vci-adapter's incremental query cache
+    # (target/debug/incremental/vci_adapter-*), keyed strictly on --lib inputs
+    # (excluding crates/*/tests/**) so non-lib changes exact-hit.
     unit_paths = [
         "Cargo.toml",
         "Cargo.lock",
-        "crates/vci-core",
-        "crates/vci-adapter",
     ]
+    for crate in crates:
+        base = os.path.join("crates", crate)
+        for rel in ("Cargo.toml", "build.rs", "src"):
+            cand = os.path.join(base, rel)
+            if os.path.exists(cand):
+                unit_paths.append(cand)
     if os.path.exists("js/vitest-plugin/src/node-test/list.js"):
         unit_paths.append("js/vitest-plugin/src/node-test/list.js")
     src_inputs = git_files(unit_paths)
@@ -722,7 +726,17 @@ if deps_prefix:
     deps_key = f"{deps_restore_key}{lock_hash}"
     print(f"deps_key={deps_key}")
     print(f"deps_restore_key={deps_restore_key}")
-restore_key = f"{prefix}-{runner_os}-{env_hash}-{lock_hash}-"
+if mode == "unit-linux":
+    try:
+        ldd_ver = subprocess.check_output(
+            ["ldd", "--version"], text=True, stderr=subprocess.STDOUT
+        ).splitlines()[0]
+    except Exception:
+        ldd_ver = ""
+    libc_hash = hashlib.sha256(ldd_ver.encode()).hexdigest()[:12]
+    restore_key = f"{prefix}-{runner_os}-{runner_arch}-{env_hash}-{libc_hash}-{lock_hash}-"
+else:
+    restore_key = f"{prefix}-{runner_os}-{env_hash}-{lock_hash}-"
 key = f"{restore_key}{src_hash}"
 print(f"key={key}")
 print(f"restore_key={restore_key}")
