@@ -2840,8 +2840,13 @@ mod linux_x86_64 {
                 .is_none_or(|st| stat_is_stable_for_cache(st, now))
     }
 
-    type InspectFlightSlot =
-        std::sync::Arc<(Mutex<Option<Option<DirectVersionsCacheEntry>>>, Condvar)>;
+    enum InspectFlightState {
+        Running,
+        Ready(Option<Box<DirectVersionsCacheEntry>>),
+        Aborted,
+    }
+
+    type InspectFlightSlot = std::sync::Arc<(Mutex<InspectFlightState>, Condvar)>;
 
     struct InspectSingleFlight {
         inflight: Mutex<HashMap<InspectDirectKey, InspectFlightSlot>>,
@@ -2866,29 +2871,24 @@ mod linux_x86_64 {
                 } else {
                     guard.insert(
                         key.clone(),
-                        std::sync::Arc::new((Mutex::new(None), Condvar::new())),
+                        std::sync::Arc::new((
+                            Mutex::new(InspectFlightState::Running),
+                            Condvar::new(),
+                        )),
                     );
                     None
                 }
             };
             if let Some(slot) = waiter {
                 let (m, cv) = &*slot;
-                let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
-                while done.is_none() {
-                    let still_inflight = self
-                        .inflight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&key)
-                        .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &slot));
-                    if !still_inflight && done.is_none() {
-                        break;
-                    }
-                    done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                let mut state = m.lock().unwrap_or_else(|e| e.into_inner());
+                while matches!(*state, InspectFlightState::Running) {
+                    state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
-                if let Some(val) = done.as_ref() {
-                    return val.clone();
+                if let InspectFlightState::Ready(val) = &*state {
+                    return val.as_deref().cloned();
                 }
+                drop(state);
                 return compute();
             }
 
@@ -2911,9 +2911,9 @@ mod linux_x86_64 {
                         && std::sync::Arc::strong_count(&slot) > 1
                     {
                         let (m, cv) = &*slot;
-                        let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
-                        *done = Some(value.clone());
-                        drop(done);
+                        let mut state = m.lock().unwrap_or_else(|e| e.into_inner());
+                        *state = InspectFlightState::Ready(value.clone().map(Box::new));
+                        drop(state);
                         cv.notify_all();
                     }
                     value
@@ -2932,8 +2932,9 @@ mod linux_x86_64 {
                         && std::sync::Arc::strong_count(&slot) > 1
                     {
                         let (m, cv) = &*slot;
-                        let _done = m.lock().unwrap_or_else(|e| e.into_inner());
-                        drop(_done);
+                        let mut state = m.lock().unwrap_or_else(|e| e.into_inner());
+                        *state = InspectFlightState::Aborted;
+                        drop(state);
                         cv.notify_all();
                     }
                 }
