@@ -415,3 +415,220 @@ fn open_isolated_zero_stale_state_across_ref_pack_and_alternates_mutations() {
         Some(b"one\n".as_slice())
     );
 }
+
+#[test]
+fn wal_read_snapshot_consistency_across_concurrent_writers() {
+    use vci_git::GitMetaStore;
+    use vci_store::AttestationStore as _;
+    let tmp = TempDir::new().unwrap();
+    let root = utf8(&tmp);
+    git(&root, &["init", "-q", "-b", "main"]);
+    write(&root, "seed.txt", "seed\n");
+    git(&root, &["add", "seed.txt"]);
+    git(&root, &["commit", "-q", "-m", "seed"]);
+
+    let repo = open_repo(&root);
+    let store = AttestStore::new(&repo);
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+    let units: Vec<String> = (0..12).map(|i| format!("pkg/u_{i:02}")).collect();
+    {
+        let g = store.batch().unwrap();
+        for (i, u) in units.iter().enumerate() {
+            store
+                .put_hinted(
+                    u,
+                    SIGNER,
+                    &hex64(100 + i),
+                    Some(&hint),
+                    format!(r#"{{"v":0,"u":{i}}}"#).as_bytes(),
+                )
+                .unwrap();
+        }
+        let _ = g.finish().unwrap();
+    }
+
+    let root_arc = std::sync::Arc::new(root.clone());
+    let units_arc = std::sync::Arc::new(units.clone());
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // 1 writer thread mutating rows continuously while 4 reader threads hammer
+    // every consolidated WAL read-snapshot path concurrently (`list_units`,
+    // `read_units`, `list_all`) with zero exchange-lock contention.
+    let mut writers = Vec::new();
+    {
+        let r = std::sync::Arc::clone(&root_arc);
+        let u = std::sync::Arc::clone(&units_arc);
+        writers.push(std::thread::spawn(move || {
+            let repo = open_repo(&r);
+            let st = AttestStore::new(&repo);
+            for round in 1..=30usize {
+                let idx = round % u.len();
+                let h = KeyHint {
+                    issued: 1_700_000_000 + (round as i64) * 10,
+                    tree: None,
+                };
+                st.put_hinted(
+                    &u[idx],
+                    SIGNER,
+                    &hex64(1000 + round),
+                    Some(&h),
+                    format!(r#"{{"w":0,"r":{round}}}"#).as_bytes(),
+                )
+                .unwrap();
+            }
+        }));
+    }
+
+    let mut readers = Vec::new();
+    for _ in 0..4usize {
+        let r = std::sync::Arc::clone(&root_arc);
+        let u = std::sync::Arc::clone(&units_arc);
+        let stop_flag = std::sync::Arc::clone(&stop);
+        readers.push(std::thread::spawn(move || {
+            let repo = open_repo(&r);
+            let gms = GitMetaStore::new(repo);
+            let unit_refs: Vec<&str> = u.iter().map(String::as_str).collect();
+            let mut iters = 0usize;
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) || iters < 6 {
+                let listed = gms.list_units(&unit_refs).unwrap();
+                assert_eq!(listed.len(), unit_refs.len());
+                for (i, group) in listed.iter().enumerate() {
+                    assert!(
+                        !group.is_empty(),
+                        "unit {} must never vanish under concurrent writes",
+                        unit_refs[i]
+                    );
+                }
+                let read_res = gms.read_units(&unit_refs).unwrap();
+                assert_eq!(read_res.len(), unit_refs.len());
+                for (i, group) in read_res.iter().enumerate() {
+                    assert!(
+                        !group.is_empty(),
+                        "read_units group {} must be non-empty",
+                        unit_refs[i]
+                    );
+                    for entry in group {
+                        assert!(
+                            entry.error.is_none(),
+                            "WAL snapshot read must not error: {:?}",
+                            entry.error
+                        );
+                        assert!(
+                            entry.bytes.starts_with(b"{") && entry.bytes.ends_with(b"}"),
+                            "WAL snapshot must never return torn payload"
+                        );
+                    }
+                }
+                let _ = gms.list_all().unwrap();
+                iters += 1;
+            }
+        }));
+    }
+
+    for w in writers {
+        w.join().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+
+    let final_listed = store.list(None).unwrap();
+    assert_eq!(final_listed.len(), 12 + 30);
+    let con = rusqlite::Connection::open(root.join(".git/git-meta.sqlite")).unwrap();
+    let check: String = con
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+}
+
+#[test]
+fn ref_cache_and_config_invalidation_across_local_push_and_remote_edits() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let bare1 = base.join("bare1.git");
+    let bare2 = base.join("bare2.git");
+    let clone_a = base.join("clone-a");
+    let clone_b = base.join("clone-b");
+    std::fs::create_dir_all(&bare1).unwrap();
+    std::fs::create_dir_all(&bare2).unwrap();
+    std::fs::create_dir_all(&clone_a).unwrap();
+
+    git(&bare1, &["init", "--bare", "-q", "-b", "main"]);
+    git(&bare2, &["init", "--bare", "-q", "-b", "main"]);
+    git(&clone_a, &["init", "-q", "-b", "main"]);
+    write(&clone_a, "f.txt", "seed\n");
+    git(&clone_a, &["add", "f.txt"]);
+    git(&clone_a, &["commit", "-q", "-m", "seed"]);
+    git(&clone_a, &["remote", "add", "origin", bare1.as_str()]);
+    git(&clone_a, &["push", "-q", "-u", "origin", "main"]);
+    git(&clone_a, &["remote", "add", "mirror", bare2.as_str()]);
+    git(&clone_a, &["push", "-q", "mirror", "main"]);
+    git(&base, &["clone", "-q", bare1.as_str(), clone_b.as_str()]);
+    for d in [&clone_a, &clone_b] {
+        git(d, &["config", "remote.origin.meta", "true"]);
+        git(
+            d,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/meta/main:refs/meta/remotes/main",
+            ],
+        );
+    }
+
+    let repo_a = open_repo(&clone_a);
+    let store_a = AttestStore::new(&repo_a);
+    let repo_b = open_repo(&clone_b);
+    let store_b = AttestStore::new(&repo_b);
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+
+    // Push #1 to bare1, fetch in clone_b, pack refs on bare1, push #2 to bare1.
+    store_a
+        .put_hinted("pkg/a", SIGNER, &hex64(1), Some(&hint), br#"{"n":1}"#)
+        .unwrap();
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store_b.list(None).unwrap().len(), 1);
+
+    git(&bare1, &["pack-refs", "--all"]);
+    store_a
+        .put_hinted("pkg/b", SIGNER, &hex64(2), Some(&hint), br#"{"n":2}"#)
+        .unwrap();
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store_b.list(None).unwrap().len(), 2);
+
+    // Retarget `origin` in `.git/config` to `bare2` while reusing the same `Repo`/`AttestStore`!
+    // Config cache must invalidate immediately and push to `bare2`.
+    git(&clone_a, &["remote", "set-url", "origin", bare2.as_str()]);
+    store_a
+        .put_hinted("pkg/c", SIGNER, &hex64(3), Some(&hint), br#"{"n":3}"#)
+        .unwrap();
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    let bare1_tree = git(&bare1, &["rev-parse", "refs/meta/main^{tree}"]);
+    let bare2_tree = git(&bare2, &["rev-parse", "refs/meta/main^{tree}"]);
+    assert_ne!(
+        bare1_tree, bare2_tree,
+        "retargeted origin push must land in bare2, not stale bare1"
+    );
+    assert_db_clean(&clone_a);
+    assert_db_clean(&clone_b);
+    git(&bare1, &["fsck", "--full", "--no-dangling"]);
+    git(&bare2, &["fsck", "--full", "--no-dangling"]);
+}

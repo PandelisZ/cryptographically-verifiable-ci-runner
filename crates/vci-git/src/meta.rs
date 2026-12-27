@@ -199,6 +199,7 @@ pub(crate) fn clear_config_stamp_cache() {
     CONFIG_STAMP_CACHE.with(|c| {
         *c.borrow_mut() = None;
     });
+    crate::gix_read::clear_scoped_config_stamps();
 }
 
 fn config_file_meta(path: &Utf8Path) -> Option<ConfigFileMeta> {
@@ -234,6 +235,34 @@ fn config_file_meta(path: &Utf8Path) -> Option<ConfigFileMeta> {
 /// `None` when a file exists and cannot be read, or the git directory is
 /// unknown: the caller then asks git instead of trusting a cache.
 fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
+    let mut env_key = Vec::new();
+    for name in [
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_GLOBAL",
+        "HOME",
+        "XDG_CONFIG_HOME",
+    ] {
+        env_key.extend_from_slice(name.as_bytes());
+        env_key.push(b'=');
+        if let Some(v) = std::env::var_os(name) {
+            env_key.push(1);
+            env_key.extend_from_slice(v.as_encoded_bytes());
+        } else {
+            env_key.push(0);
+        }
+        env_key.push(0);
+    }
+    push_config_env_overrides(&mut env_key, |name| std::env::var_os(name))?;
+    if let Some(cached) = crate::gix_read::scoped_config_stamp_get(repo.root(), &env_key) {
+        return cached;
+    }
+    let res = config_stamp_uncached(repo);
+    crate::gix_read::scoped_config_stamp_put(repo.root(), env_key, res.clone());
+    res
+}
+
+fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
     // Prefer `Repo`'s OnceLock-cached git dir paths over reopening a fresh
     // `gix` repository handle on every cache probe.
     let (git_dir, common) = match (repo.git_dir().ok(), repo.common_git_dir().ok()) {
@@ -5425,29 +5454,80 @@ impl Reader {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
-        let prefix = format!("{}:", vci_store::RUN_OBJECT_PREFIX);
-        let upper = prefix_upper(&prefix);
-        let mut stmt = db
-            .prepare_cached(
-                "SELECT key, last_timestamp FROM metadata
-                 WHERE target_type = ?1 AND target_value = '' AND key >= ?2 AND key < ?3
-                   AND value_type = 'string'",
-            )
-            .map_err(|e| sql_err(path, e))?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params![TargetType::Project.as_str(), prefix, upper],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .map_err(|e| sql_err(path, e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (key, at) = r.map_err(|e| sql_err(path, e))?;
-            if vci_store::parse_run_object_key(&key).is_some() {
-                out.push((key, at));
-            }
+        run_object_links_on(path, &db)
+    }
+
+    /// Batch equivalent of [`Reader::run_state_keys`] across multiple prefixes
+    /// under a single `BEGIN DEFERRED` WAL read snapshot.
+    pub(crate) fn run_state_keys_batch(
+        &self,
+        prefixes: &[&str],
+    ) -> Result<Vec<Vec<String>>, GitError> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some((path, db)) = self.borrow_db()? else {
+            return Ok(vec![Vec::new(); prefixes.len()]);
+        };
+        let _rtx = ReadTxGuard::new(&db);
+        let mut out = Vec::with_capacity(prefixes.len());
+        for &prefix in prefixes {
+            READER_QUERIES.with(|n| n.set(n.get() + 1));
+            out.push(run_state_keys_on(path, &db, prefix)?);
         }
         Ok(out)
+    }
+
+    /// Read both run-state links and run-object links under a single
+    /// `BEGIN DEFERRED` WAL read snapshot.
+    pub(crate) fn run_links_snapshot(
+        &self,
+        state_prefix: &str,
+    ) -> Result<RunLinksSnapshot, GitError> {
+        let Some((path, db)) = self.borrow_db()? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let _rtx = ReadTxGuard::new(&db);
+        READER_QUERIES.with(|n| n.set(n.get() + 1));
+        let state = run_state_keys_on(path, &db, state_prefix)?;
+        READER_QUERIES.with(|n| n.set(n.get() + 1));
+        let objs = run_object_links_on(path, &db)?;
+        Ok((state, objs))
+    }
+
+    /// Read expired state object keys and stale run-state links under a single
+    /// `BEGIN DEFERRED` WAL read snapshot (`store.rs:prune_state` fallback).
+    pub(crate) fn prune_state_snapshot(
+        &self,
+        cutoff: i64,
+        all_links_prefix: &str,
+    ) -> Result<(Vec<String>, Vec<String>), GitError> {
+        let Some((path, db)) = self.borrow_db()? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let _rtx = ReadTxGuard::new(&db);
+        READER_QUERIES.with(|n| n.set(n.get() + 1));
+        let keys: Vec<String> = object_rows_on(path, &db)?
+            .iter()
+            .filter(|row| row.kind == ObjectKind::State && row.put_at < cutoff)
+            .map(|row| object_key(row.kind, &row.id))
+            .collect();
+        READER_QUERIES.with(|n| n.set(n.get() + 1));
+        let links = run_state_keys_on(path, &db, all_links_prefix)?;
+        let stale_links = if links.is_empty() {
+            Vec::new()
+        } else {
+            READER_QUERIES.with(|n| n.set(n.get() + 1));
+            let runs = attestation_hints_on(path, &db)?;
+            links
+                .into_iter()
+                .filter(|k| {
+                    vci_store::parse_run_state_key(k)
+                        .is_some_and(|(_, h, _)| !runs.contains(&vci_store::hint_segment(&h)))
+                })
+                .collect()
+        };
+        Ok((keys, stale_links))
     }
 
     /// What [`crate::gc::decide`] reads: every attestation key, run link
@@ -5466,6 +5546,36 @@ impl Reader {
             return Ok((crate::gc::Keys::default(), None));
         };
         let _rtx = ReadTxGuard::new(&db);
+        Self::gc_keys_with_snapshot_on(path, &db)
+    }
+
+    /// Check the O(1) GC clean gate and, on miss, collect full GC keys + DB
+    /// snapshot inside the SAME `BEGIN DEFERRED` WAL read transaction (avoids
+    /// a second `unixShmLock` / `unixFileSize` round trip when the gate misses).
+    pub(crate) fn check_gc_clean_or_keys(
+        &self,
+        now_secs: i64,
+        ttl: i64,
+        grace_secs: i64,
+        legacy_reads_max: usize,
+    ) -> Result<GcCleanOrKeys, GitError> {
+        let Some((path, db)) = self.borrow_db()? else {
+            return Ok(GcCleanOrKeys::Clean(vci_store::Collected::default()));
+        };
+        let _rtx = ReadTxGuard::new(&db);
+        if let Some(clean) =
+            Self::check_gc_clean_on(path, &db, now_secs, ttl, grace_secs, legacy_reads_max)?
+        {
+            return Ok(GcCleanOrKeys::Clean(clean));
+        }
+        let (keys, snap) = Self::gc_keys_with_snapshot_on(path, &db)?;
+        Ok(GcCleanOrKeys::Keys(keys, snap))
+    }
+
+    fn gc_keys_with_snapshot_on(
+        path: &Utf8Path,
+        db: &rusqlite::Connection,
+    ) -> Result<(crate::gc::Keys, Option<GcDbSnapshot>), GitError> {
         READER_QUERIES.with(|n| n.set(n.get() + 1));
         let (row_count, max_id): (i64, i64) = db
             .prepare_cached("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM metadata")
@@ -5630,17 +5740,14 @@ impl Reader {
     /// legacy_unread, blocked)` counts; fails closed (`Ok(None)`) on any
     /// missing table/row, DELETE/UPDATE/REPLACE, TTL/grace expiry, legacy
     /// record, orphan object, or delta > 2048 rows.
-    pub(crate) fn check_gc_clean(
-        &self,
+    fn check_gc_clean_on(
+        path: &Utf8Path,
+        db: &rusqlite::Connection,
         now_secs: i64,
         ttl: i64,
         grace_secs: i64,
         legacy_reads_max: usize,
     ) -> Result<Option<vci_store::Collected>, GitError> {
-        let Some((path, db)) = self.borrow_db()? else {
-            return Ok(Some(vci_store::Collected::default()));
-        };
-        let _rtx = ReadTxGuard::new(&db);
         struct GcCleanRow {
             state_min_newest: i64,
             grace_min_issued: i64,
@@ -6122,6 +6229,118 @@ impl Reader {
     ) -> Result<Vec<StoredEnvelope>, GitError> {
         let _s = vci_core::span!(debug, "vci.git_meta", op = "reader.candidates");
         self.candidates_on(&target_for(test_id), &vci_core::test_key(test_id), read)
+    }
+
+    /// Batch equivalent of [`Reader::candidates_reading`] across multiple
+    /// `test_ids` under a single `BEGIN DEFERRED` SQLite WAL read snapshot.
+    /// The read transaction and pooled DB connection are released before any
+    /// blob reads or decoding so no SQLite WAL read-mark is ever held across
+    /// git ODB I/O or external subprocesses.
+    pub fn candidates_reading_batch(
+        &self,
+        test_ids: &[&str],
+        read: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Vec<StoredEnvelope>>, GitError> {
+        let _s = vci_core::span!(
+            debug,
+            "vci.git_meta",
+            op = "reader.candidates_batch",
+            count = test_ids.len()
+        );
+        if test_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        struct UnitSpec {
+            tk: String,
+            ty: String,
+            value: String,
+            prefix: String,
+            upper: String,
+        }
+        let specs: Vec<UnitSpec> = test_ids
+            .iter()
+            .map(|id| {
+                let target = target_for(id);
+                let tk = vci_core::test_key(id);
+                let prefix = format!("{KEY_PREFIX}:{tk}:");
+                let upper = format!("{KEY_PREFIX}:{tk};");
+                let ty = target.target_type().as_str().to_owned();
+                let value = target.value().unwrap_or("").to_owned();
+                UnitSpec {
+                    tk,
+                    ty,
+                    value,
+                    prefix,
+                    upper,
+                }
+            })
+            .collect();
+        let all_rows: Vec<Vec<Row>> = {
+            let Some((path, db)) = self.borrow_db()? else {
+                return Ok(vec![Vec::new(); test_ids.len()]);
+            };
+            let _rtx = ReadTxGuard::new(&db);
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised
+                     FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key >= ?3 AND key < ?4",
+                )
+                .map_err(|e| sql_err(path, e))?;
+            let mut per_unit = Vec::with_capacity(specs.len());
+            for spec in &specs {
+                READER_QUERIES.with(|n| n.set(n.get() + 1));
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params![&spec.ty, &spec.value, &spec.prefix, &spec.upper],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, bool>(5)?,
+                                r.get::<_, bool>(6)?,
+                            ))
+                        },
+                    )
+                    .map_err(|e| sql_err(path, e))?;
+                let mut unit_rows = Vec::new();
+                for r in rows {
+                    let (ty, value, key, v, vt, is_git_ref, is_promised) =
+                        r.map_err(|e| sql_err(path, e))?;
+                    let Ok(ty) = TargetType::from_str(&ty) else {
+                        continue;
+                    };
+                    let target = if ty == TargetType::Project {
+                        Target::project()
+                    } else {
+                        Target::from_parts(ty, Some(value))
+                    };
+                    unit_rows.push(Row {
+                        target,
+                        key,
+                        value: v,
+                        value_type: vt,
+                        is_git_ref,
+                        is_promised,
+                    });
+                }
+                per_unit.push(unit_rows);
+            }
+            per_unit
+        };
+        let mut out = Vec::with_capacity(specs.len());
+        for (spec, rows) in specs.iter().zip(all_rows) {
+            let mut unit: Vec<StoredEnvelope> = rows
+                .into_iter()
+                .filter_map(|r| self.decode_reading(r, &read))
+                .filter(|e| e.test_key == spec.tk)
+                .collect();
+            unit.sort_by(|a, b| a.key.cmp(&b.key));
+            out.push(unit);
+        }
+        Ok(out)
     }
 
     /// [`Reader::candidates_reading`] for the unit with test key `tk` on
@@ -6654,6 +6873,15 @@ pub(crate) struct GcDbSnapshot {
     pub(crate) max_id: i64,
     pub(crate) max_log_rowid: i64,
 }
+
+/// Outcome of [`Reader::check_gc_clean_or_keys`] inside a single WAL read
+/// snapshot.
+pub(crate) enum GcCleanOrKeys {
+    Clean(vci_store::Collected),
+    Keys(crate::gc::Keys, Option<GcDbSnapshot>),
+}
+
+pub(crate) type RunLinksSnapshot = (Vec<String>, Vec<(String, i64)>);
 
 /// Parameters persisted in the 1-row `vci_gc_clean` cache table after a clean
 /// [`vci_store::AttestationStore::collect_objects`] pass.
@@ -8287,6 +8515,35 @@ pub(crate) fn run_state_keys_on(
         let key = r.map_err(|e| sql_err(path, e))?;
         if key.starts_with(prefix) && vci_store::parse_run_state_key(&key).is_some() {
             out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn run_object_links_on(
+    path: &Utf8Path,
+    db: &rusqlite::Connection,
+) -> Result<Vec<(String, i64)>, GitError> {
+    let prefix = format!("{}:", vci_store::RUN_OBJECT_PREFIX);
+    let upper = prefix_upper(&prefix);
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT key, last_timestamp FROM metadata
+             WHERE target_type = ?1 AND target_value = '' AND key >= ?2 AND key < ?3
+               AND value_type = 'string'",
+        )
+        .map_err(|e| sql_err(path, e))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![TargetType::Project.as_str(), prefix, upper],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .map_err(|e| sql_err(path, e))?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (key, at) = r.map_err(|e| sql_err(path, e))?;
+        if vci_store::parse_run_object_key(&key).is_some() {
+            out.push((key, at));
         }
     }
     Ok(out)
