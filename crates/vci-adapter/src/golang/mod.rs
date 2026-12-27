@@ -249,6 +249,7 @@ struct GoEnv {
 }
 
 type ModulesFlightSlot = Arc<OnceLock<Result<InstalledExternals, String>>>;
+type DirEntriesArc = Arc<[(String, DirEntryKind)]>;
 
 #[derive(Debug, Clone)]
 struct DirectModulesCache {
@@ -279,12 +280,14 @@ pub struct GoAdapter {
     project_dir: Utf8PathBuf,
     project_dir_is_canonical: bool,
     git_repo: OnceLock<Option<GitRepo>>,
-    repo_root: Utf8PathBuf,
+    repo_root: OnceLock<Utf8PathBuf>,
     go: OsString,
     probe: OnceLock<Result<GoEnv, String>>,
     direct_probe_flight: Mutex<()>,
     direct_modules_flight: Mutex<()>,
+    root_entries: OnceLock<Option<DirEntriesArc>>,
     ancestor_go_work: OnceLock<bool>,
+    ancestor_go_work_sum: OnceLock<bool>,
     vendor_present: OnceLock<bool>,
     direct_go_mod: OnceLock<Option<Arc<Vec<u8>>>>,
     goroot_env_sha256: Mutex<Option<(String, Option<String>)>>,
@@ -362,11 +365,10 @@ impl GoAdapter {
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
         let raw_project_dir = project_dir.to_owned();
-        let (project_dir, project_dir_is_canonical) = match canonicalize_utf8_cached(project_dir) {
+        let (project_dir, project_dir_is_canonical) = match fast_canonicalize_utf8(project_dir) {
             Ok(canon) => (canon, true),
             Err(_) => (project_dir.to_owned(), false),
         };
-        let repo_root = repo_root_of(&project_dir);
         let go = std::env::var_os(GO_BIN_ENV)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "go".into());
@@ -375,12 +377,14 @@ impl GoAdapter {
             project_dir,
             project_dir_is_canonical,
             git_repo: OnceLock::new(),
-            repo_root,
+            repo_root: OnceLock::new(),
             go,
             probe: OnceLock::new(),
             direct_probe_flight: Mutex::new(()),
             direct_modules_flight: Mutex::new(()),
+            root_entries: OnceLock::new(),
             ancestor_go_work: OnceLock::new(),
+            ancestor_go_work_sum: OnceLock::new(),
             vendor_present: OnceLock::new(),
             direct_go_mod: OnceLock::new(),
             goroot_env_sha256: Mutex::new(None),
@@ -393,6 +397,22 @@ impl GoAdapter {
             #[cfg(test)]
             spawns: AtomicUsize::new(0),
         }
+    }
+
+    fn repo_root(&self) -> &Utf8Path {
+        self.repo_root
+            .get_or_init(|| repo_root_of(&self.project_dir))
+            .as_path()
+    }
+
+    fn root_entries(&self) -> Option<&[(String, DirEntryKind)]> {
+        self.root_entries
+            .get_or_init(|| {
+                read_dir_entries_fast(&self.project_dir)
+                    .ok()
+                    .map(Into::into)
+            })
+            .as_deref()
     }
 
     fn resolve_go_bin_id_cached(&self, env: &ChildEnv) -> Option<NativeBinaryIdentity> {
@@ -1544,15 +1564,11 @@ fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(hex::encode(Sha256::digest(&bytes)))
 }
 
-fn stat_fingerprint_no_follow(path: &Path) -> Option<StatFingerprint> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
+fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        Some(StatFingerprint {
+        StatFingerprint {
             dev: meta.dev(),
             ino: meta.ino(),
             size: meta.len(),
@@ -1561,7 +1577,7 @@ fn stat_fingerprint_no_follow(path: &Path) -> Option<StatFingerprint> {
             ctime_sec: meta.ctime(),
             ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
             mode: meta.mode(),
-        })
+        }
     }
     #[cfg(not(unix))]
     {
@@ -1570,7 +1586,7 @@ fn stat_fingerprint_no_follow(path: &Path) -> Option<StatFingerprint> {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .unwrap_or_default();
-        Some(StatFingerprint {
+        StatFingerprint {
             dev: 0,
             ino: 0,
             size: meta.len(),
@@ -1579,7 +1595,320 @@ fn stat_fingerprint_no_follow(path: &Path) -> Option<StatFingerprint> {
             ctime_sec: 0,
             ctime_nsec: 0,
             mode: 0,
+        }
+    }
+}
+
+fn stat_fingerprint_no_follow(path: &Path) -> Option<StatFingerprint> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(stat_fingerprint_from_meta(&meta))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn readlink_proc_fd_linux(fd: std::os::fd::RawFd) -> Option<PathBuf> {
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let proc_fd = format!("/proc/self/fd/{fd}");
+    let c_proc = CString::new(proc_fd).ok()?;
+    let mut cap = 256usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `c_proc` is NUL-terminated and `buf` has `cap` writable bytes.
+        let n = unsafe { libc::readlink(c_proc.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            return None;
+        }
+        let n = usize::try_from(n).ok()?;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Some(PathBuf::from(OsStr::from_bytes(&buf)));
+        }
+        if cap >= 64 * 1024 {
+            return None;
+        }
+        cap *= 2;
+    }
+}
+
+fn fast_canonicalize_utf8(path: &Utf8Path) -> std::io::Result<Utf8PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        if let Ok(c_path) = CString::new(path.as_std_path().as_os_str().as_bytes()) {
+            // SAFETY: `c_path` is NUL-terminated; `O_PATH` resolves every
+            // symlink component in one kernel walk without reading file pages.
+            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                // SAFETY: `fd` is a freshly opened owned descriptor.
+                let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+                let resolved = readlink_proc_fd_linux(fd);
+                drop(owned);
+                if let Some(canon) = resolved
+                    && let Ok(utf8) = Utf8PathBuf::from_path_buf(canon)
+                {
+                    return Ok(utf8);
+                }
+            }
+        }
+    }
+    canonicalize_utf8_cached(path)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegularReadErr {
+    NotFound,
+    NotRegular,
+    Io,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirEntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+pub(crate) fn read_regular_non_symlink_with_stat(
+    path: &Path,
+) -> Result<(StatFingerprint, Vec<u8>), RegularReadErr> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::io::Read as _;
+        use std::mem::MaybeUninit;
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| RegularReadErr::Io)?;
+        // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW` rejects symlinks
+        // atomically with `ELOOP` without a preceding `lstat` syscall.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(match err.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR) => RegularReadErr::NotFound,
+                Some(libc::ELOOP | libc::EISDIR) => RegularReadErr::NotRegular,
+                _ => RegularReadErr::Io,
+            });
+        }
+        // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata().map_err(|_| RegularReadErr::Io)?;
+        if !meta.is_file() {
+            return Err(RegularReadErr::NotRegular);
+        }
+        let stat = stat_fingerprint_from_meta(&meta);
+        let file_len = meta.len();
+
+        const SMALL_STACK_CAP: usize = 8 * 1024;
+        if file_len > 0 && (file_len as usize) < SMALL_STACK_CAP {
+            let req = (file_len as usize) + 1;
+            let mut stack_buf = MaybeUninit::<[u8; SMALL_STACK_CAP]>::uninit();
+            let buf_ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
+            let first_n = loop {
+                // SAFETY: `fd` is open for reading and `req <= SMALL_STACK_CAP`.
+                let n = unsafe { libc::read(fd, buf_ptr, req) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(RegularReadErr::Io);
+                }
+                break usize::try_from(n).map_err(|_| RegularReadErr::Io)?;
+            };
+            // SAFETY: kernel initialized the first `first_n` bytes of `stack_buf`.
+            let first_slice =
+                unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>().cast_const(), first_n) };
+            if first_n == file_len as usize {
+                return Ok((stat, first_slice.to_vec()));
+            }
+            let mut data = Vec::with_capacity((file_len as usize).max(first_n));
+            data.extend_from_slice(first_slice);
+            file.read_to_end(&mut data)
+                .map_err(|_| RegularReadErr::Io)?;
+            return Ok((stat, data));
+        }
+
+        let mut data = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0).min(1024 * 1024));
+        file.read_to_end(&mut data)
+            .map_err(|_| RegularReadErr::Io)?;
+        Ok((stat, data))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RegularReadErr::NotFound);
+            }
+            Err(_) => return Err(RegularReadErr::Io),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(RegularReadErr::NotRegular);
+        }
+        let stat = stat_fingerprint_from_meta(&meta);
+        let bytes = std::fs::read(path).map_err(|_| RegularReadErr::Io)?;
+        Ok((stat, bytes))
+    }
+}
+
+pub(crate) fn read_regular_non_symlink_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
+    read_regular_non_symlink_with_stat(path)
+        .map(|(_, bytes)| bytes)
+        .map_err(|e| match e {
+            RegularReadErr::NotFound => "stat failed",
+            RegularReadErr::NotRegular => "not a regular non-symlink file",
+            RegularReadErr::Io => "read failed",
         })
+}
+
+pub(crate) fn read_dir_entries_fast(
+    dir: &Utf8Path,
+) -> Result<Vec<(String, DirEntryKind)>, &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::mem::MaybeUninit;
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let c_path = CString::new(dir.as_std_path().as_os_str().as_bytes())
+            .map_err(|_| "read_dir failed")?;
+        // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` rejects
+        // symlinks and non-directories atomically without a separate `stat`.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY,
+            )
+        };
+        if fd < 0 {
+            return Err("read_dir failed");
+        }
+        // SAFETY: `fd` is a freshly opened owned directory descriptor.
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
+        let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+        let buf_len = std::mem::size_of::<[u64; 512]>();
+        let mut out = Vec::new();
+
+        loop {
+            // SAFETY: `fd` is open and `[buf_ptr, buf_ptr + buf_len)` is writable.
+            let nread = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
+            if nread < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                drop(owned);
+                return Err("dir entry error");
+            }
+            if nread == 0 {
+                break;
+            }
+            let total = usize::try_from(nread).map_err(|_| "dir entry error")?;
+            if total > buf_len {
+                drop(owned);
+                return Err("dir entry error");
+            }
+            // SAFETY: kernel initialized `total` bytes in `aligned_buf`.
+            let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
+            let mut pos = 0usize;
+            while pos < total {
+                if pos + 19 > total {
+                    drop(owned);
+                    return Err("dir entry error");
+                }
+                let reclen = usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
+                if reclen < 19 || pos + reclen > total {
+                    drop(owned);
+                    return Err("dir entry error");
+                }
+                let d_type = bytes[pos + 18];
+                let raw_name = &bytes[pos + 19..pos + reclen];
+                let name_end = raw_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(raw_name.len());
+                let raw_name = &raw_name[..name_end];
+                pos += reclen;
+
+                if raw_name.is_empty() || raw_name == b"." || raw_name == b".." {
+                    continue;
+                }
+                let Ok(name) = std::str::from_utf8(raw_name) else {
+                    drop(owned);
+                    return Err("non-utf8 entry name");
+                };
+                let kind = match d_type {
+                    libc::DT_REG => DirEntryKind::File,
+                    libc::DT_DIR => DirEntryKind::Dir,
+                    libc::DT_LNK => DirEntryKind::Symlink,
+                    libc::DT_UNKNOWN => {
+                        let Ok(m) = std::fs::symlink_metadata(dir.join(name)) else {
+                            drop(owned);
+                            return Err("file_type error");
+                        };
+                        let ft = m.file_type();
+                        if ft.is_symlink() {
+                            DirEntryKind::Symlink
+                        } else if ft.is_dir() {
+                            DirEntryKind::Dir
+                        } else if ft.is_file() {
+                            DirEntryKind::File
+                        } else {
+                            DirEntryKind::Other
+                        }
+                    }
+                    _ => DirEntryKind::Other,
+                };
+                out.push((name.to_owned(), kind));
+            }
+        }
+        drop(owned);
+        Ok(out)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let meta = std::fs::symlink_metadata(dir).map_err(|_| "read_dir failed")?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("read_dir failed");
+        }
+        let rd = std::fs::read_dir(dir).map_err(|_| "read_dir failed")?;
+        let mut out = Vec::new();
+        for ent in rd {
+            let ent = ent.map_err(|_| "dir entry error")?;
+            let fname = ent.file_name();
+            let Some(name) = fname.to_str() else {
+                return Err("non-utf8 entry name");
+            };
+            let ft = ent.file_type().map_err(|_| "file_type error")?;
+            let kind = if ft.is_symlink() {
+                DirEntryKind::Symlink
+            } else if ft.is_dir() {
+                DirEntryKind::Dir
+            } else if ft.is_file() {
+                DirEntryKind::File
+            } else {
+                DirEntryKind::Other
+            };
+            out.push((name.to_owned(), kind));
+        }
+        Ok(out)
     }
 }
 
@@ -2415,7 +2744,7 @@ impl GoAdapter {
             }
         }
         let go_id = self.resolve_go_bin_id_cached(env)?;
-        let repo_root = self.repo_root.clone();
+        let repo_root = self.repo_root().to_owned();
 
         let go_mod_path = self.project_dir.join("go.mod");
         let go_mod_meta = std::fs::symlink_metadata(&go_mod_path).ok()?;
@@ -2503,10 +2832,23 @@ impl GoAdapter {
 
         let mut found_ancestor_work = false;
         let mut has_ancestor_go_work = false;
+        let mut has_ancestor_go_work_sum = false;
+        let known_no_go_work_sum = self.ancestor_go_work_sum.get() == Some(&false);
+        let cached_root_entries = self.root_entries.get().and_then(Option::as_deref);
         h.update(b"ancestor-go-work:\0");
         for ancestor in self.project_dir.ancestors() {
+            let is_project_dir = ancestor == self.project_dir;
             for name in ["go.work", "go.work.sum"] {
                 if known_no_go_work && name == "go.work" {
+                    continue;
+                }
+                if known_no_go_work_sum && name == "go.work.sum" {
+                    continue;
+                }
+                if is_project_dir
+                    && let Some(entries) = cached_root_entries
+                    && !entries.iter().any(|(n, _)| n == name)
+                {
                     continue;
                 }
                 let p = ancestor.join(name);
@@ -2516,6 +2858,8 @@ impl GoAdapter {
                         found_ancestor_work = true;
                         if name == "go.work" {
                             has_ancestor_go_work = true;
+                        } else {
+                            has_ancestor_go_work_sum = true;
                         }
                         portable = false;
                         hash_str(&mut h, "work-path", p.as_str());
@@ -2527,6 +2871,9 @@ impl GoAdapter {
         }
         if !known_no_go_work {
             let _ = self.ancestor_go_work.set(has_ancestor_go_work);
+        }
+        if !known_no_go_work_sum {
+            let _ = self.ancestor_go_work_sum.set(has_ancestor_go_work_sum);
         }
         if !found_ancestor_work {
             h.update(b"none\0");
@@ -2665,7 +3012,7 @@ impl GoAdapter {
         };
         let mut vars = go.vars.clone();
         let fixed_root = if key.portable {
-            let repo_root = &self.repo_root;
+            let repo_root = self.repo_root();
             if is_inside_clone(
                 Path::new(goroot),
                 &self.project_dir,
@@ -2770,7 +3117,7 @@ impl GoAdapter {
         let Some(goroot_check) = self.capture_goroot_check_cached(goroot) else {
             return;
         };
-        let repo_root = &self.repo_root;
+        let repo_root = self.repo_root();
         if key.portable {
             if is_inside_clone(
                 Path::new(goroot),
@@ -2895,7 +3242,7 @@ impl GoAdapter {
                 Path::new(goroot),
                 &self.project_dir,
                 &self.raw_project_dir,
-                &self.repo_root,
+                self.repo_root(),
             ) {
                 return;
             }
@@ -3036,7 +3383,7 @@ impl GoAdapter {
             return;
         };
         let gomodcache_canon = canonicalize_path_cached(Path::new(gomodcache)).ok();
-        let repo_root = &self.repo_root;
+        let repo_root = self.repo_root();
         if key.portable {
             if is_inside_clone(
                 Path::new(goroot),
@@ -3177,7 +3524,7 @@ impl GoAdapter {
         &self,
         parsed: &golist::DirectGoMod,
         go: &GoEnv,
-        sum_already_verified: bool,
+        preloaded_go_sum: Option<&[u8]>,
     ) -> Result<InstalledExternals, &'static str> {
         let _s = vci_core::span!(info, "vci.adapter.go_direct_gomod");
         fast_list_probed_ok(go)?;
@@ -3198,15 +3545,22 @@ impl GoAdapter {
         if gomodcache.is_empty() || !Utf8Path::new(gomodcache).is_absolute() {
             return Err("invalid GOMODCACHE");
         }
-        let sum_path = self.project_dir.join("go.sum");
-        if !sum_already_verified {
-            let sum_meta = std::fs::symlink_metadata(&sum_path).map_err(|_| "missing go.sum")?;
-            if sum_meta.file_type().is_symlink() || !sum_meta.is_file() {
-                return Err("go.sum is not regular file");
+        let owned_sum;
+        let sum_bytes = match preloaded_go_sum {
+            Some(bytes) => bytes,
+            None => {
+                let sum_path = self.project_dir.join("go.sum");
+                owned_sum = read_regular_non_symlink_with_stat(sum_path.as_std_path())
+                    .map_err(|e| match e {
+                        RegularReadErr::NotFound => "missing go.sum",
+                        RegularReadErr::NotRegular => "go.sum is not regular file",
+                        RegularReadErr::Io => "unreadable go.sum",
+                    })?
+                    .1;
+                owned_sum.as_slice()
             }
-        }
-        let sum_bytes = std::fs::read(&sum_path).map_err(|_| "unreadable go.sum")?;
-        let go_sum = golist::parse_go_sum(&sum_bytes)?;
+        };
+        let go_sum = golist::parse_go_sum(sum_bytes)?;
 
         let dl_root = Utf8Path::new(gomodcache).join("cache/download");
         let mut out: InstalledExternals = BTreeMap::new();
@@ -3221,11 +3575,13 @@ impl GoAdapter {
                 return Err("cached .info not regular file");
             }
             let mod_file = mod_dir.join(format!("{esc_ver}.mod"));
-            let meta = std::fs::symlink_metadata(&mod_file).map_err(|_| "cached .mod missing")?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("cached .mod not regular file");
-            }
-            let mod_bytes = std::fs::read(&mod_file).map_err(|_| "unreadable cached .mod")?;
+            let mod_bytes = read_regular_non_symlink_with_stat(mod_file.as_std_path())
+                .map_err(|e| match e {
+                    RegularReadErr::NotFound => "cached .mod missing",
+                    RegularReadErr::NotRegular => "cached .mod not regular file",
+                    RegularReadErr::Io => "unreadable cached .mod",
+                })?
+                .1;
             let actual_h1 = golist::gomod_h1_hash(&mod_bytes);
             let sum_key = (mod_path.clone(), format!("{mod_ver}/go.mod"));
             let Some(expected_hashes) = go_sum.get(&sum_key) else {
@@ -3335,7 +3691,7 @@ impl GoAdapter {
     ) -> Result<InstalledExternals, AdapterError> {
         if let Ok(parsed) = self.direct_gomod_precheck(env, cache_parts)
             && let Ok(go) = self.probe_with_key(env, probe_key.clone())
-            && let Ok(modules) = self.resolve_direct_gomod(&parsed, &go, true)
+            && let Ok(modules) = self.resolve_direct_gomod(&parsed, &go, None)
         {
             if let Some(key) = cache_key
                 && let Some(goroot) = go.vars.get("GOROOT")
@@ -4067,7 +4423,7 @@ impl GoAdapter {
         if probe_cache_disabled(env, GO_PROBE_CACHE_ENV) {
             return None;
         }
-        let repo_root = &self.repo_root;
+        let repo_root = self.repo_root();
         let gomodcache_path = (!gomodcache.is_empty()).then(|| Path::new(gomodcache));
         for dir in self.cache_dirs_for(env, GO_OVERLAY_CACHE_BUCKET, true) {
             if is_inside_clone_canonical(
@@ -4336,7 +4692,14 @@ const DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES: usize = 16;
 impl GoAdapter {
     fn has_ancestor_go_work(&self) -> bool {
         *self.ancestor_go_work.get_or_init(|| {
-            for ancestor in self.project_dir.ancestors() {
+            let mut ancestors = self.project_dir.ancestors();
+            if let Some(entries) = self.root_entries() {
+                if entries.iter().any(|(name, _)| name == "go.work") {
+                    return true;
+                }
+                let _ = ancestors.next();
+            }
+            for ancestor in ancestors {
                 match std::fs::symlink_metadata(ancestor.join("go.work")) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     _ => return true,
@@ -4348,6 +4711,9 @@ impl GoAdapter {
 
     fn has_vendor_dir(&self) -> bool {
         *self.vendor_present.get_or_init(|| {
+            if let Some(entries) = self.root_entries() {
+                return entries.iter().any(|(name, _)| name == "vendor");
+            }
             !matches!(
                 std::fs::symlink_metadata(self.project_dir.join("vendor")),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound
@@ -4359,11 +4725,9 @@ impl GoAdapter {
         self.direct_go_mod
             .get_or_init(|| {
                 let go_mod_path = self.project_dir.join("go.mod");
-                let meta = std::fs::symlink_metadata(&go_mod_path).ok()?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return None;
-                }
-                std::fs::read(&go_mod_path).ok().map(Arc::new)
+                read_regular_non_symlink_bytes(go_mod_path.as_std_path())
+                    .ok()
+                    .map(Arc::new)
             })
             .clone()
     }
@@ -4418,12 +4782,6 @@ impl GoAdapter {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let go_mod_sha256: [u8; 32] = Sha256::digest(go_mod_bytes).into();
-        let go_sum_stat = if parsed.requires.is_empty() {
-            None
-        } else {
-            let sum_path = self.project_dir.join("go.sum");
-            Some(stat_fingerprint_no_follow(sum_path.as_std_path())?)
-        };
         let gomodcache = go.vars.get("GOMODCACHE").map(String::as_str).unwrap_or("");
         {
             let guard = self
@@ -4432,13 +4790,30 @@ impl GoAdapter {
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(cached) = guard.as_ref()
                 && cached.go_mod_sha256 == go_mod_sha256
-                && cached.go_sum_stat == go_sum_stat
                 && cached.gomodcache == gomodcache
             {
-                return Some(cached.modules.clone());
+                let sum_matches = if parsed.requires.is_empty() {
+                    cached.go_sum_stat.is_none()
+                } else {
+                    let sum_path = self.project_dir.join("go.sum");
+                    stat_fingerprint_no_follow(sum_path.as_std_path())
+                        .is_some_and(|st| cached.go_sum_stat.as_ref() == Some(&st))
+                };
+                if sum_matches {
+                    return Some(cached.modules.clone());
+                }
             }
         }
-        let mods = self.resolve_direct_gomod(parsed, go, true).ok()?;
+        let (go_sum_stat, sum_bytes) = if parsed.requires.is_empty() {
+            (None, None)
+        } else {
+            let sum_path = self.project_dir.join("go.sum");
+            let (st, bytes) = read_regular_non_symlink_with_stat(sum_path.as_std_path()).ok()?;
+            (Some(st), Some(bytes))
+        };
+        let mods = self
+            .resolve_direct_gomod(parsed, go, sum_bytes.as_deref())
+            .ok()?;
         let mut guard = self
             .direct_modules_mem
             .lock()
@@ -4538,6 +4913,7 @@ impl Adapter for GoAdapter {
                     &self.project_dir,
                     Some(&go_mod_bytes),
                     Some(false),
+                    self.root_entries(),
                     GO_LIST_MAX_DIRS,
                     GO_LIST_MAX_GO_FILES,
                     GO_LIST_MAX_GO_BYTES,
@@ -4650,6 +5026,7 @@ impl Adapter for GoAdapter {
                             .as_ref()
                             .map_or_else(|| self.has_vendor_dir(), |p| p.vendor_present),
                     ),
+                    self.root_entries(),
                     GO_LIST_MAX_DIRS,
                     GO_LIST_MAX_GO_FILES,
                     GO_LIST_MAX_GO_BYTES,
@@ -5611,12 +5988,14 @@ replace ( example.com/inline => ./inline )
             project_dir: clone_a.clone(),
             project_dir_is_canonical: true,
             git_repo: OnceLock::new(),
-            repo_root: repo_root_of(&clone_a),
+            repo_root: OnceLock::new(),
             go: poison_go.clone().into_os_string(),
             probe: OnceLock::new(),
             direct_probe_flight: Mutex::new(()),
             direct_modules_flight: Mutex::new(()),
+            root_entries: OnceLock::new(),
             ancestor_go_work: OnceLock::new(),
+            ancestor_go_work_sum: OnceLock::new(),
             vendor_present: OnceLock::new(),
             direct_go_mod: OnceLock::new(),
             goroot_env_sha256: Mutex::new(None),
@@ -5633,12 +6012,14 @@ replace ( example.com/inline => ./inline )
             project_dir: clone_b.clone(),
             project_dir_is_canonical: true,
             git_repo: OnceLock::new(),
-            repo_root: repo_root_of(&clone_b),
+            repo_root: OnceLock::new(),
             go: poison_go.into_os_string(),
             probe: OnceLock::new(),
             direct_probe_flight: Mutex::new(()),
             direct_modules_flight: Mutex::new(()),
+            root_entries: OnceLock::new(),
             ancestor_go_work: OnceLock::new(),
+            ancestor_go_work_sum: OnceLock::new(),
             vendor_present: OnceLock::new(),
             direct_go_mod: OnceLock::new(),
             goroot_env_sha256: Mutex::new(None),
@@ -8861,7 +9242,9 @@ replace ( example.com/inline => ./inline )
         let env: ChildEnv = Some(vars);
 
         let a = GoAdapter::new(&proj);
-        assert_eq!(a.repo_root, repo);
+        // `repo_root` and `git_repo` stay lazy until a cache/fallback path needs them.
+        assert!(a.repo_root.get().is_none());
+        assert_eq!(a.repo_root(), repo);
         // `git_repo` stays lazy until `cache_dirs_for` needs it.
         assert!(a.git_repo.get().is_none());
 
@@ -8919,5 +9302,113 @@ replace ( example.com/inline => ./inline )
             a_off.ancestor_go_work.get().is_none(),
             "GOWORK=off should not unnecessarily walk ancestors for go.work"
         );
+    }
+
+    #[test]
+    fn memoizes_root_entries_repo_root_go_work_sum_and_embed_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("demo/go-app");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(proj.join("c/data")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::write(proj.join("go.mod"), "module example.com/memo\n\ngo 1.22\n").unwrap();
+        std::fs::write(proj.join("c/data/msg.txt"), "hello\n").unwrap();
+        std::fs::write(
+            proj.join("c/c.go"),
+            "package c\n\nimport _ \"embed\"\n\n//go:embed data/*.txt\nvar msg string\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("c/c_test.go"),
+            "package c\n\nimport \"testing\"\n\nfunc TestC(t *testing.T) { _ = msg }\n",
+        )
+        .unwrap();
+
+        let mut vars: Vec<(OsString, OsString)> = Vec::new();
+        for k in ["PATH", "HOME", "GOPATH", "GOMODCACHE", "GOROOT"] {
+            if let Some(v) = std::env::var_os(k) {
+                vars.push((k.into(), v));
+            }
+        }
+        vars.push(("XDG_CACHE_HOME".into(), xdg.as_str().into()));
+        let env: ChildEnv = Some(vars);
+
+        let a = GoAdapter::new(&proj);
+        assert!(a.repo_root.get().is_none());
+        assert!(a.root_entries.get().is_none());
+        assert!(a.ancestor_go_work.get().is_none());
+        assert!(a.ancestor_go_work_sum.get().is_none());
+        assert!(a.vendor_present.get().is_none());
+
+        // Fast-list precheck populates root_entries + vendor_present + ancestor_go_work
+        // while keeping repo_root and git_repo untouched.
+        assert!(!a.has_vendor_dir());
+        assert!(!a.has_ancestor_go_work());
+        assert!(a.root_entries.get().is_some());
+        assert!(a.repo_root.get().is_none());
+        assert!(a.git_repo.get().is_none());
+
+        // Embed dir cache matches live scan_module_test_dirs.
+        let go_mod_bytes = a.direct_go_mod_bytes().unwrap();
+        let preloaded = golist::scan_module_test_dirs_with_gomod(
+            &proj,
+            Some(&go_mod_bytes),
+            Some(false),
+            a.root_entries(),
+            GO_LIST_MAX_DIRS,
+            GO_LIST_MAX_GO_FILES,
+            GO_LIST_MAX_GO_BYTES,
+        )
+        .unwrap();
+        let live = golist::scan_module_test_dirs(
+            &proj,
+            GO_LIST_MAX_DIRS,
+            GO_LIST_MAX_GO_FILES,
+            GO_LIST_MAX_GO_BYTES,
+        )
+        .unwrap();
+        assert_eq!(preloaded, live);
+        assert_eq!(preloaded, vec![proj.join("c")]);
+
+        // Nested go.mod inside embed dir fails closed even via dir_cache.
+        std::fs::write(proj.join("c/data/go.mod"), "module example.com/nested\n").unwrap();
+        assert!(
+            golist::scan_module_test_dirs_with_gomod(
+                &proj,
+                Some(&go_mod_bytes),
+                Some(false),
+                a.root_entries(),
+                GO_LIST_MAX_DIRS,
+                GO_LIST_MAX_GO_FILES,
+                GO_LIST_MAX_GO_BYTES,
+            )
+            .is_err()
+        );
+        std::fs::remove_file(proj.join("c/data/go.mod")).unwrap();
+
+        // go_cache_key_parts_with_hints memoizes ancestor_go_work_sum and changes
+        // the key when go.work.sum is added in an ancestor on a fresh adapter.
+        let key_no_sum = a
+            .go_cache_key_parts(&env)
+            .unwrap()
+            .finish_tagged(&a, GO_PROBE_CACHE_TAG);
+        assert_eq!(a.ancestor_go_work_sum.get(), Some(&false));
+        let key_hinted = a
+            .go_cache_key_parts_with_hints(&env, true, true)
+            .unwrap()
+            .finish_tagged(&a, GO_PROBE_CACHE_TAG);
+        assert_eq!(key_no_sum, key_hinted);
+
+        std::fs::write(repo.join("go.work.sum"), "example.com/x v1.0.0 h1:abc=\n").unwrap();
+        let a_sum = GoAdapter::new(&proj);
+        let key_with_sum = a_sum
+            .go_cache_key_parts(&env)
+            .unwrap()
+            .finish_tagged(&a_sum, GO_PROBE_CACHE_TAG);
+        assert_eq!(a_sum.ancestor_go_work_sum.get(), Some(&true));
+        assert_ne!(key_no_sum, key_with_sum);
     }
 }

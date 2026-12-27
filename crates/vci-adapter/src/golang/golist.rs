@@ -1580,6 +1580,8 @@ fn simple_star_match(pattern: &str, name: &str) -> bool {
 /// `go list`.
 fn validate_simple_go_embeds(
     pkg_dir: &Utf8Path,
+    pkg_entries: &[(String, super::DirEntryKind)],
+    dir_cache: &mut std::collections::HashMap<Utf8PathBuf, Vec<(String, super::DirEntryKind)>>,
     text: &str,
     body_start: usize,
     imports_embed: bool,
@@ -1643,31 +1645,35 @@ fn validate_simple_go_embeds(
                 return Err("non-trivial go:embed dir segment");
             }
             cur.push(seg);
-            let meta = std::fs::symlink_metadata(&cur).map_err(|_| "go:embed dir missing")?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err("go:embed dir not regular dir");
+            if !dir_cache.contains_key(&cur) {
+                let scanned = super::read_dir_entries_fast(&cur)
+                    .map_err(|_| "go:embed dir missing or not regular dir")?;
+                dir_cache.insert(cur.clone(), scanned);
             }
-            match std::fs::symlink_metadata(cur.join("go.mod")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err("go:embed dir crosses nested go.mod"),
+            let entries = dir_cache
+                .get(&cur)
+                .ok_or("go:embed dir missing or not regular dir")?;
+            if entries.iter().any(|(name, _)| name == "go.mod") {
+                return Err("go:embed dir crosses nested go.mod");
             }
         }
-        let rd = std::fs::read_dir(&cur).map_err(|_| "go:embed read_dir failed")?;
+        let target_entries: &[(String, super::DirEntryKind)] = if cur == pkg_dir {
+            pkg_entries
+        } else {
+            dir_cache
+                .get(&cur)
+                .map(Vec::as_slice)
+                .ok_or("go:embed read_dir failed")?
+        };
         let mut matched = 0usize;
-        for ent in rd {
-            let ent = ent.map_err(|_| "go:embed entry error")?;
-            let fname = ent.file_name();
-            let Some(name) = fname.to_str() else {
-                return Err("go:embed non-utf8 entry");
-            };
+        for (name, kind) in target_entries {
             if name == "go.mod" && cur != pkg_dir {
                 return Err("go:embed target contains go.mod");
             }
             if !simple_star_match(file_pat, name) {
                 continue;
             }
-            let ft = ent.file_type().map_err(|_| "go:embed file_type error")?;
-            if ft.is_symlink() || !ft.is_file() {
+            if *kind != super::DirEntryKind::File {
                 return Err("go:embed matched non-regular file");
             }
             if name.starts_with('.')
@@ -2122,15 +2128,16 @@ pub(crate) fn scan_module_test_dirs(
     max_go_files: usize,
     max_go_bytes: u64,
 ) -> Result<Vec<Utf8PathBuf>, &'static str> {
-    scan_module_test_dirs_with_gomod(root, None, None, max_dirs, max_go_files, max_go_bytes)
+    scan_module_test_dirs_with_gomod(root, None, None, None, max_dirs, max_go_files, max_go_bytes)
 }
 
 /// Like [`scan_module_test_dirs`], reusing an already-validated `go.mod` byte
-/// slice and `vendor_present` check from `go_cache_key_parts` when available.
+/// slice, `vendor_present` check, and pre-scanned root entries when available.
 pub(crate) fn scan_module_test_dirs_with_gomod(
     root: &Utf8Path,
     preloaded_go_mod: Option<&[u8]>,
     prechecked_vendor_present: Option<bool>,
+    preloaded_root_entries: Option<&[(String, super::DirEntryKind)]>,
     max_dirs: usize,
     max_go_files: usize,
     max_go_bytes: u64,
@@ -2140,13 +2147,9 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
         Some(bytes) => std::str::from_utf8(bytes).map_err(|_| "unreadable go.mod")?,
         None => {
             let go_mod_path = root.join("go.mod");
-            let go_mod_meta =
-                std::fs::symlink_metadata(&go_mod_path).map_err(|_| "missing go.mod")?;
-            if go_mod_meta.file_type().is_symlink() || !go_mod_meta.is_file() {
-                return Err("go.mod is not regular file");
-            }
-            owned_go_mod =
-                std::fs::read_to_string(&go_mod_path).map_err(|_| "unreadable go.mod")?;
+            let bytes = super::read_regular_non_symlink_bytes(go_mod_path.as_std_path())
+                .map_err(|_| "unreadable go.mod")?;
+            owned_go_mod = String::from_utf8(bytes).map_err(|_| "unreadable go.mod")?;
             owned_go_mod.as_str()
         }
     };
@@ -2163,6 +2166,8 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
 
     let mut test_dirs: Vec<Utf8PathBuf> = Vec::new();
     let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
+    let mut dir_cache: std::collections::HashMap<Utf8PathBuf, Vec<(String, super::DirEntryKind)>> =
+        std::collections::HashMap::new();
     let mut dirs_seen = 0usize;
     let mut go_files_seen = 0usize;
     let mut go_bytes_seen = 0u64;
@@ -2173,49 +2178,53 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
             return Err("too many directories");
         }
         let is_root = dir == root;
-        let rd = std::fs::read_dir(&dir).map_err(|_| "read_dir failed")?;
+        let owned_entries;
+        let entries: &[(String, super::DirEntryKind)] =
+            if is_root && let Some(pre) = preloaded_root_entries {
+                pre
+            } else if let Some(cached) = dir_cache.remove(&dir) {
+                owned_entries = cached;
+                owned_entries.as_slice()
+            } else {
+                owned_entries = super::read_dir_entries_fast(&dir)?;
+                owned_entries.as_slice()
+            };
         let mut subdirs: Vec<Utf8PathBuf> = Vec::new();
         let mut go_entries: Vec<(String, Utf8PathBuf)> = Vec::new();
         let mut has_native_file = false;
 
-        for ent in rd {
-            let ent = ent.map_err(|_| "dir entry error")?;
-            let fname = ent.file_name();
-            let Some(name) = fname.to_str() else {
-                return Err("non-utf8 entry name");
-            };
+        for (name, kind) in entries {
             if name == ".git" {
                 continue;
             }
-            let ft = ent.file_type().map_err(|_| "file_type error")?;
-            if ft.is_symlink() {
-                return Err("symlink in module tree");
-            }
-            if ft.is_dir() {
-                if name == "vendor" {
-                    return Err("vendor dir present");
-                }
-                if name.starts_with('.') || name.starts_with('_') || name == "testdata" {
-                    continue;
-                }
-                subdirs.push(dir.join(name));
-            } else if ft.is_file() {
-                if !is_root && name == "go.mod" {
-                    return Err("nested go.mod");
-                }
-                if name.starts_with('.') || name.starts_with('_') {
-                    continue;
-                }
-                if name.ends_with(".go") {
-                    if platform_file_name(name) {
-                        return Err("platform-suffixed go file");
+            match kind {
+                super::DirEntryKind::Symlink => return Err("symlink in module tree"),
+                super::DirEntryKind::Dir => {
+                    if name == "vendor" {
+                        return Err("vendor dir present");
                     }
-                    go_entries.push((name.to_owned(), dir.join(name)));
-                } else if is_native_or_non_go_build_file(name) {
-                    has_native_file = true;
+                    if name.starts_with('.') || name.starts_with('_') || name == "testdata" {
+                        continue;
+                    }
+                    subdirs.push(dir.join(name));
                 }
-            } else {
-                return Err("irregular file in module tree");
+                super::DirEntryKind::File => {
+                    if !is_root && name == "go.mod" {
+                        return Err("nested go.mod");
+                    }
+                    if name.starts_with('.') || name.starts_with('_') {
+                        continue;
+                    }
+                    if name.ends_with(".go") {
+                        if platform_file_name(name) {
+                            return Err("platform-suffixed go file");
+                        }
+                        go_entries.push((name.clone(), dir.join(name)));
+                    } else if is_native_or_non_go_build_file(name) {
+                        has_native_file = true;
+                    }
+                }
+                super::DirEntryKind::Other => return Err("irregular file in module tree"),
             }
         }
 
@@ -2233,7 +2242,8 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
                 if go_files_seen > max_go_files {
                     return Err("too many go files");
                 }
-                let bytes = std::fs::read(&path).map_err(|_| "read go file failed")?;
+                let bytes = super::read_regular_non_symlink_bytes(path.as_std_path())
+                    .map_err(|_| "read go file failed")?;
                 go_bytes_seen = go_bytes_seen.saturating_add(bytes.len() as u64);
                 if go_bytes_seen > max_go_bytes {
                     return Err("too many go bytes");
@@ -2243,6 +2253,8 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
                 let header = parse_go_file_header(text)?;
                 validate_simple_go_embeds(
                     &dir,
+                    entries,
+                    &mut dir_cache,
                     text,
                     header.body_start,
                     header.imports_embed,

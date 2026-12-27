@@ -1707,6 +1707,7 @@ impl std::fmt::Debug for ExplicitXdgSync {
 #[derive(Clone)]
 struct VitestProbeSnapshot {
     wave: u64,
+    project_dir: Utf8PathBuf,
     stop_root: Utf8PathBuf,
     project_rel: String,
     vitest_pj_path: Utf8PathBuf,
@@ -1773,6 +1774,58 @@ struct VitestFsCacheSync {
 impl VitestFsCacheSync {
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, VitestFsCache>> {
         self.inner.lock()
+    }
+
+    fn active_probe_snapshot_for(&self, root: &Utf8Path) -> Option<Arc<VitestProbeSnapshot>> {
+        let guard = self.lock().ok()?;
+        let wave = guard.current_wave()?;
+        let snap = guard.probe_snapshot.as_ref()?;
+        (snap.wave == wave && snap.project_dir == root).then(|| Arc::clone(snap))
+    }
+
+    /// Check whether `dir` contains a `__snapshots__` entry using an already
+    /// captured `VitestFsCache::dirs` snapshot (wave-verified or stat-matched).
+    /// Returns `None` when `dir` is not cached or fails stat validation.
+    fn has_snapshots_dir_cached(&self, dir: &Utf8Path, now: Option<(i64, u32)>) -> Option<bool> {
+        let dir_path = dir.as_std_path();
+        {
+            let guard = self.lock().ok()?;
+            let entry = guard.dirs.get(dir_path)?;
+            if let Some(wave) = guard.current_wave()
+                && entry.verified_wave == Some(wave)
+            {
+                return Some(
+                    entry
+                        .entries
+                        .iter()
+                        .any(|(name, _)| name == "__snapshots__"),
+                );
+            }
+        }
+        let now_ts = now?;
+        let lmeta = std::fs::symlink_metadata(dir_path).ok()?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+            return None;
+        }
+        let st = stat_fingerprint_from_meta(&lmeta);
+        if !stat_is_stable_for_cache(&st, now_ts) {
+            return None;
+        }
+        let mut guard = self.lock().ok()?;
+        let wave = guard.current_wave();
+        let entry = guard.dirs.get_mut(dir_path)?;
+        if entry.stat != st {
+            return None;
+        }
+        if let Some(w) = wave {
+            entry.verified_wave = Some(w);
+        }
+        Some(
+            entry
+                .entries
+                .iter()
+                .any(|(name, _)| name == "__snapshots__"),
+        )
     }
 }
 
@@ -3565,7 +3618,7 @@ fn capture_vite_pj_portable_cached(
 
     // Not found in any ancestor of `project_dir` (including above `stop_root`).
     // Mirror Vitest/collector fallback: walk up from `vitest`'s canonical dir.
-    let real = canonicalize_utf8_cached(vitest_pj.parent()?).ok()?;
+    let real = fast_canonicalize_utf8(vitest_pj.parent()?).ok()?;
     let mut fallback_probes = Vec::new();
     let mut portable = true;
     for dir in real.ancestors() {
@@ -4999,6 +5052,14 @@ impl VitestAdapter {
         shared_fs_bridge::lookup_dir(dir, dev, ino, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)
     }
 
+    /// Check whether `dir` has a `__snapshots__` entry using this adapter's
+    /// wave-verified or stat-validated directory snapshot cache.
+    #[doc(hidden)]
+    pub fn has_snapshots_dir_cached(&self, dir: &Utf8Path) -> Option<bool> {
+        self.fs_cache
+            .has_snapshots_dir_cached(dir, current_unix_time())
+    }
+
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
         let raw_project_dir = project_dir.to_owned();
@@ -5842,6 +5903,26 @@ impl VitestAdapter {
     }
 
     fn vitest_bin(&self) -> Result<Utf8PathBuf, AdapterError> {
+        if let Some(snap) = self.fs_cache.active_probe_snapshot_for(&self.project_dir)
+            && let Some(dir) = snap.vitest_pj_path.parent()
+        {
+            let cand = dir.join("vitest.mjs");
+            let cached_present = self
+                .fs_cache
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    let wave = g.current_wave()?;
+                    let ent = g.files.get(cand.as_std_path())?;
+                    (ent.verified_wave == Some(wave)
+                        && !matches!(ent.check, PortableFileCheck::Absent))
+                    .then_some(true)
+                })
+                .unwrap_or(false);
+            if cached_present || cand.as_std_path().exists() {
+                return Ok(cand);
+            }
+        }
         walk_up_find(&self.project_dir, "node_modules/vitest/vitest.mjs").ok_or_else(|| {
             AdapterError::NotFound(format!(
                 "vitest is not installed (no node_modules/vitest/vitest.mjs above {})",
@@ -6486,6 +6567,7 @@ impl VitestAdapter {
         )?;
         let snap = Arc::new(VitestProbeSnapshot {
             wave: wave.unwrap_or(0),
+            project_dir: self.project_dir.clone(),
             stop_root,
             project_rel,
             vitest_pj_path,
@@ -8863,12 +8945,38 @@ mod static_list {
             return false;
         };
         let now = current_unix_time();
+        let active_probe = cache.and_then(|c| c.active_probe_snapshot_for(root));
         let package = vitest_dir.join("package.json");
-        let Some(pj_src) = read_cached_utf8_or_disk(package.as_std_path(), cache, now) else {
-            return false;
-        };
-        let Ok(pj) = serde_json::from_str::<Value>(&pj_src) else {
-            return false;
+        let pj: Value = if let Some(ref snap) = active_probe {
+            if snap.vitest_pj_path != package {
+                return false;
+            }
+            if let Some(ref bytes) = snap.vitest_pj_bytes {
+                let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+                    return false;
+                };
+                v
+            } else {
+                let Some(pj_src) = read_cached_utf8_or_disk(package.as_std_path(), cache, now)
+                else {
+                    return false;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&pj_src) else {
+                    return false;
+                };
+                v
+            }
+        } else {
+            let Some(pj_src) = read_cached_utf8_or_disk(package.as_std_path(), cache, now) else {
+                return false;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&pj_src) else {
+                return false;
+            };
+            if walk_up_find(root, "node_modules/vitest/package.json").as_ref() != Some(&package) {
+                return false;
+            }
+            v
         };
         let Some(version) = pj["version"].as_str() else {
             return false;
@@ -8878,7 +8986,6 @@ mod static_list {
         };
         if pj["name"] != "vitest"
             || !(4..6).contains(&vitest_major)
-            || walk_up_find(root, "node_modules/vitest/package.json").as_ref() != Some(&package)
             || read_cached_utf8_or_disk(bin.as_std_path(), cache, now)
                 .as_deref()
                 .map(str::trim)
@@ -8886,18 +8993,38 @@ mod static_list {
         {
             return false;
         }
-        let vite_pj = walk_up_find(root, "node_modules/vite/package.json").or_else(|| {
-            let real = canonicalize_utf8_cached(vitest_dir).ok()?;
-            walk_up_find(&real, "node_modules/vite/package.json")
-        });
-        let Some(vite_pj) = vite_pj else {
-            return false;
-        };
-        let Some(vite_src) = read_cached_utf8_or_disk(vite_pj.as_std_path(), cache, now) else {
-            return false;
-        };
-        let Ok(vite_json) = serde_json::from_str::<Value>(&vite_src) else {
-            return false;
+        let vite_json: Value = if let Some(ref snap) = active_probe {
+            if let Some(ref bytes) = snap.vite_pj_bytes {
+                let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+                    return false;
+                };
+                v
+            } else {
+                let Some(vite_src) =
+                    read_cached_utf8_or_disk(snap.vite_pj_path.as_std_path(), cache, now)
+                else {
+                    return false;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&vite_src) else {
+                    return false;
+                };
+                v
+            }
+        } else {
+            let vite_pj = walk_up_find(root, "node_modules/vite/package.json").or_else(|| {
+                let real = fast_canonicalize_utf8(vitest_dir).ok()?;
+                walk_up_find(&real, "node_modules/vite/package.json")
+            });
+            let Some(vite_pj) = vite_pj else {
+                return false;
+            };
+            let Some(vite_src) = read_cached_utf8_or_disk(vite_pj.as_std_path(), cache, now) else {
+                return false;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&vite_src) else {
+                return false;
+            };
+            v
         };
         let Some(vite_ver) = vite_json["version"].as_str() else {
             return false;
@@ -8984,14 +9111,12 @@ mod static_list {
             return None;
         }
         let package = bin.parent()?.join("package.json");
-        let pj: Value = if snap.vitest_pj_path == package
-            && let Some(ref bytes) = snap.vitest_pj_bytes
-        {
+        if snap.vitest_pj_path != package {
+            return None;
+        }
+        let pj: Value = if let Some(ref bytes) = snap.vitest_pj_bytes {
             serde_json::from_slice(bytes).ok()?
         } else {
-            if walk_up_find(root, "node_modules/vitest/package.json")? != package {
-                return None;
-            }
             read_json(&package).ok()?
         };
         let bin_matches = if snap.vitest_bin_path == bin
@@ -9193,34 +9318,57 @@ impl Adapter for VitestAdapter {
                 .and_then(|s| s.node_cached_elf_version.as_ref())
                 .map(|o| o.as_deref()),
         )?;
+        let fallback_probe = if snapshot.is_none()
+            && cfg!(unix)
+            && !probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
+        {
+            current_unix_time().and_then(|now| self.capture_or_reuse_probe_snapshot(now))
+        } else {
+            None
+        };
+        let mut resolved_vitest_pj: Option<Utf8PathBuf> = None;
         let runner = if let Some(snap) = snapshot.as_ref()
             && let Some(ref bytes) = snap.vitest_pj_bytes
         {
             package_version_from_bytes(&snap.vitest_pj_path, bytes)?
+        } else if let Some(probe) = fallback_probe.as_ref()
+            && let Some(ref bytes) = probe.vitest_pj_bytes
+        {
+            package_version_from_bytes(&probe.vitest_pj_path, bytes)?
         } else {
-            let vitest_pj = match snapshot.as_ref() {
-                Some(snap) => snap.vitest_pj_path.clone(),
-                None => walk_up_find(&self.project_dir, "node_modules/vitest/package.json")
+            let vitest_pj = match (snapshot.as_ref(), fallback_probe.as_ref()) {
+                (Some(snap), _) => snap.vitest_pj_path.clone(),
+                (None, Some(probe)) => probe.vitest_pj_path.clone(),
+                (None, None) => walk_up_find(&self.project_dir, "node_modules/vitest/package.json")
                     .ok_or_else(|| AdapterError::NotFound("vitest package.json".into()))?,
             };
-            package_version(&vitest_pj)?
+            let ver = package_version(&vitest_pj)?;
+            resolved_vitest_pj = Some(vitest_pj);
+            ver
         };
         let bundler = if let Some(snap) = snapshot.as_ref()
             && let Some(ref bytes) = snap.vite_pj_bytes
         {
             package_version_from_bytes(&snap.vite_pj_path, bytes)?
+        } else if let Some(probe) = fallback_probe.as_ref()
+            && let Some(ref bytes) = probe.vite_pj_bytes
+        {
+            package_version_from_bytes(&probe.vite_pj_path, bytes)?
         } else {
             // Same lookup order as the collector: vite resolved from the project
             // root first, then from vitest's own location.
-            let vite_pj = match snapshot.as_ref() {
-                Some(snap) => snap.vite_pj_path.clone(),
-                None => {
-                    let vitest_pj =
-                        walk_up_find(&self.project_dir, "node_modules/vitest/package.json")
-                            .ok_or_else(|| AdapterError::NotFound("vitest package.json".into()))?;
+            let vite_pj = match (snapshot.as_ref(), fallback_probe.as_ref()) {
+                (Some(snap), _) => snap.vite_pj_path.clone(),
+                (None, Some(probe)) => probe.vite_pj_path.clone(),
+                (None, None) => {
+                    let vitest_pj = match resolved_vitest_pj {
+                        Some(p) => p,
+                        None => walk_up_find(&self.project_dir, "node_modules/vitest/package.json")
+                            .ok_or_else(|| AdapterError::NotFound("vitest package.json".into()))?,
+                    };
                     walk_up_find(&self.project_dir, "node_modules/vite/package.json")
                         .or_else(|| {
-                            let real = canonicalize_utf8_cached(vitest_pj.parent()?).ok()?;
+                            let real = fast_canonicalize_utf8(vitest_pj.parent()?).ok()?;
                             walk_up_find(&real, "node_modules/vite/package.json")
                         })
                         .ok_or_else(|| AdapterError::NotFound("vite package.json".into()))?
@@ -12167,5 +12315,143 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(tmp_leftovers.is_empty(), "zero .tmp leftovers after flush");
+    }
+
+    #[test]
+    fn probe_snapshot_routes_native_config_loader_and_snapshots_dir_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let vitest_dir = root.join("node_modules/vitest");
+        let vite_dir = root.join("node_modules/vite");
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&vitest_dir).unwrap();
+        std::fs::create_dir_all(&vite_dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            vitest_dir.join("package.json"),
+            r#"{"name":"vitest","version":"5.0.2"}"#,
+        )
+        .unwrap();
+        let bin = vitest_dir.join("vitest.mjs");
+        std::fs::write(&bin, "#!/usr/bin/env node\nimport './dist/cli.js'\n").unwrap();
+        std::fs::write(
+            vite_dir.join("package.json"),
+            r#"{"name":"vite","version":"6.2.0"}"#,
+        )
+        .unwrap();
+        let test_file = src_dir.join("a.test.ts");
+        std::fs::write(&test_file, "export {};\n").unwrap();
+        #[cfg(unix)]
+        {
+            let old = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as libc::time_t
+                - 10;
+            let ts = [
+                libc::timespec {
+                    tv_sec: old,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: old,
+                    tv_nsec: 0,
+                },
+            ];
+            let c_src = std::ffi::CString::new(src_dir.as_str()).unwrap();
+            unsafe {
+                assert_eq!(
+                    libc::utimensat(libc::AT_FDCWD, c_src.as_ptr(), ts.as_ptr(), 0),
+                    0
+                );
+            }
+        }
+
+        let adapter = VitestAdapter::new(&root);
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            root.join("xdg").into_os_string(),
+        )]);
+
+        // Wave 1: capture probe snapshot + src dir snapshot without __snapshots__.
+        {
+            let _op = adapter.begin_snapshot_op(&env);
+            let now = current_unix_time().unwrap();
+            let stable_now = (now.0 + 10, 0);
+            let snap = adapter
+                .capture_or_reuse_probe_snapshot(stable_now)
+                .expect("probe snapshot");
+            assert_eq!(snap.project_dir, root);
+            assert!(
+                adapter
+                    .fs_cache
+                    .active_probe_snapshot_for(&root)
+                    .is_some_and(|s| Arc::ptr_eq(&s, &snap))
+            );
+            assert_eq!(adapter.vitest_bin().unwrap(), bin);
+            assert!(static_list::supports_native_config_loader_cached(
+                &root,
+                &bin,
+                Some(&adapter.fs_cache),
+            ));
+            // Mismatched bin path must fail closed even via active snapshot.
+            let fake_bin = root.join("other/vitest.mjs");
+            assert!(!static_list::supports_native_config_loader_cached(
+                &root,
+                &fake_bin,
+                Some(&adapter.fs_cache),
+            ));
+
+            // Prime src/ in VitestFsCache::dirs (stable timestamp), verify __snapshots__ absent.
+            assert!(
+                read_dir_snapshot_cached(
+                    src_dir.as_std_path(),
+                    Some(&adapter.fs_cache),
+                    Some(stable_now),
+                )
+                .is_some()
+            );
+            assert_eq!(
+                adapter
+                    .fs_cache
+                    .has_snapshots_dir_cached(&src_dir, Some(stable_now)),
+                Some(false)
+            );
+            // snapshot_candidates still reports the canonical .snap path for Merkle parity.
+            assert_eq!(
+                adapter.snapshot_candidates(&test_file),
+                vec![src_dir.join("__snapshots__/a.test.ts.snap")]
+            );
+        }
+
+        // Between waves, create src/__snapshots__/a.test.ts.snap.
+        std::fs::create_dir_all(src_dir.join("__snapshots__")).unwrap();
+        std::fs::write(src_dir.join("__snapshots__/a.test.ts.snap"), "// snap\n").unwrap();
+
+        // Wave 2: fresh read_dir sees __snapshots__ and reports Some(true).
+        {
+            let _op = adapter.begin_snapshot_op(&env);
+            let now = current_unix_time().unwrap();
+            let stable_now = (now.0 + 10, 0);
+            assert!(
+                read_dir_snapshot_cached(
+                    src_dir.as_std_path(),
+                    Some(&adapter.fs_cache),
+                    Some(stable_now),
+                )
+                .is_some()
+            );
+            assert_eq!(
+                adapter
+                    .fs_cache
+                    .has_snapshots_dir_cached(&src_dir, Some(stable_now)),
+                Some(true)
+            );
+            assert_eq!(
+                adapter.snapshot_candidates(&test_file),
+                vec![src_dir.join("__snapshots__/a.test.ts.snap")]
+            );
+        }
     }
 }
