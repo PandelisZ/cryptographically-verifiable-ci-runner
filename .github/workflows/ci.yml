@@ -2828,8 +2828,10 @@ jobs:
       # Start the read-only refs/meta/main pre-fetch immediately alongside key
       # computation (never pushes) so its network round-trip overlaps with cache
       # restores on both exact-hit and compile paths. Consolidate otel-bin +
-      # otel-ws into a single otel-ws-bin-v11 restore (exact hit skips deps and
-      # compile; prefix hit restores workspace rlibs in one step), and coalesce
+      # otel-ws (plus bounded incremental caches for vci-adapter, vci-git, and
+      # vci-cli) into a single otel-ws-bin-v12 restore (exact hit skips deps and
+      # compile; prefix hit restores workspace rlibs + incremental sessions in
+      # one step), and coalesce
       # otelcol-contrib + demo-setup-v1 into a single overlapped otel-runtime-v1
       # restore (down from 5 sequential restores to 2 on bins-hit / 3 on miss).
       - name: Prepare OpenTelemetry toolchain and cache keys
@@ -2870,7 +2872,7 @@ jobs:
           fi
           printf '%s\n' "$prep_out" | grep -E '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
           bin_suffix="${bin_key#otel-bin-v10-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-}"
-          ws_bin_restore_key="otel-ws-bin-v11-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
+          ws_bin_restore_key="otel-ws-bin-v12-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
           printf 'ws_bin_key=%s%s\n' "$ws_bin_restore_key" "$bin_suffix" >> "$GITHUB_OUTPUT"
           printf 'ws_bin_restore_key=%s\n' "$ws_bin_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
@@ -2881,6 +2883,9 @@ jobs:
             target/release/build/vci-*
             target/release/deps/libvci_*
             target/release/.fingerprint/vci-*
+            target/release/incremental/vci_adapter-*
+            target/release/incremental/vci_git-*
+            target/release/incremental/vci-*
             target/release/.vci-ci-src-manifest.tsv
           key: ${{ steps.otel-key.outputs.ws_bin_key }}
           restore-keys: |
@@ -2999,7 +3004,7 @@ jobs:
         run: scripts/ci-otel-build.sh wait
       # On PRs and bins-cache hits no post-build cache saves run, so execute
       # smoke synchronously in one step; on main bins-cache misses launch smoke
-      # in the background so the combined otel-ws-bin-v11 save overlaps with the
+      # in the background so the combined otel-ws-bin-v12 save overlaps with the
       # fetch and collector round-trip.
       - name: Run smoke fetch, span capture, and plan check
         if: github.event_name == 'pull_request' || steps.otel-ws-bin-cache.outputs.cache-hit == 'true'
@@ -3023,13 +3028,16 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "1"
+          ZSTD_CLEVEL: "-1"
         with:
           path: |
             target/release/vci
             target/release/build/vci-*
             target/release/deps/libvci_*
             target/release/.fingerprint/vci-*
+            target/release/incremental/vci_adapter-*
+            target/release/incremental/vci_git-*
+            target/release/incremental/vci-*
             target/release/.vci-ci-src-manifest.tsv
           key: ${{ steps.otel-key.outputs.ws_bin_key }}
       - name: Wait for smoke plan and span capture

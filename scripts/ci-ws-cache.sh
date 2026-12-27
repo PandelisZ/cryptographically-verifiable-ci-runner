@@ -1072,10 +1072,22 @@ for prefix in inc_prefixes:
             d for d in glob.glob(os.path.join(crate_dir, "s-*"))
             if os.path.isdir(d) and not d.endswith("-working")
         )
+        kept_lock = None
         if len(sessions) > 1:
             ranked_s = sorted(sessions, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
             for stale in ranked_s[1:]:
                 rm_tree(stale)
+            sessions = ranked_s[:1]
+        if sessions:
+            parts = os.path.basename(sessions[0]).split("-")
+            if len(parts) >= 3:
+                kept_lock = "-".join(parts[:3]) + ".lock"
+        for lock_path in glob.glob(os.path.join(crate_dir, "s-*.lock")):
+            if kept_lock is None or os.path.basename(lock_path) != kept_lock:
+                try:
+                    os.unlink(lock_path)
+                except OSError:
+                    pass
 
 if mode == "vci-git":
     for crate in ("vci-core", "vci-store", "vci-git"):
