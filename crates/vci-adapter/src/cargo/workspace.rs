@@ -12,14 +12,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::{
-    CargoAdapter, Dependency, Metadata, Package, SharedEnvCtx, Target, Workspace, canonical,
-    child_vars, config, is_clean_portable_ws_root,
+    CARGO_DIRECT_WORKSPACE_CACHE_BUCKET, CARGO_PROBE_CACHE_ENV, CargoAdapter, Dependency, Metadata,
+    Package, SharedEnvCtx, Target, Workspace, canonical, child_vars, config,
+    is_clean_portable_ws_root, now_unix_timespec, stat_is_stable_for_cache,
 };
 use crate::ChildEnv;
+use crate::cache_util::{
+    StatFingerprint, probe_cache_disabled, read_checked_cache, stat_fingerprint_from_meta,
+    write_checked_cache,
+};
 use crate::golang::normalise;
 use crate::pytest::env_var_pub;
 
@@ -144,14 +152,327 @@ fn resolve_path_rel(base: &Utf8Path, val: &str) -> Option<Utf8PathBuf> {
     Some(normalise(&abs))
 }
 
+fn plan_recheck_enabled(env: &ChildEnv) -> bool {
+    let is_recheck =
+        |v: Option<OsString>| v.is_some_and(|val| !val.is_empty() && val != OsStr::new("0"));
+    is_recheck(env_var_pub(env, "VCI_PLAN_RECHECK"))
+        || is_recheck(std::env::var_os("VCI_PLAN_RECHECK"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum DirectStampKind {
+    /// Non-symlink regular file whose contents affect `Workspace` (manifests).
+    File(StatFingerprint),
+    /// Non-symlink regular file whose existence/type affects `Workspace`.
+    RegularFile,
+    /// Non-symlink directory whose immediate entries were scanned.
+    DirStrict(StatFingerprint),
+    /// Non-symlink intermediate directory traversed on the way to a descendant.
+    DirNonSymlink,
+    /// Path observed absent (`ENOENT`).
+    Absent,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DirectWorkspaceCacheEntry {
+    workspace_root: String,
+    is_standalone: bool,
+    recorded_at_sec: i64,
+    recorded_at_nsec: u32,
+    meta: Metadata,
+    stamps: Vec<(String, DirectStampKind)>,
+}
+
+struct DirectStampTracker {
+    root: Utf8PathBuf,
+    stamps: BTreeMap<String, DirectStampKind>,
+    cacheable: bool,
+}
+
+impl DirectStampTracker {
+    fn new(root: &Utf8Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            stamps: BTreeMap::new(),
+            cacheable: true,
+        }
+    }
+
+    fn rel_key(&self, path: &Utf8Path) -> Option<String> {
+        let rel = path.strip_prefix(&self.root).ok()?;
+        let s = rel.as_str();
+        if s.is_empty() {
+            return Some(String::new());
+        }
+        if !is_clean_cache_rel_path(s) {
+            return None;
+        }
+        Some(s.to_owned())
+    }
+
+    fn record(&mut self, path: &Utf8Path, kind: DirectStampKind) {
+        if !self.cacheable {
+            return;
+        }
+        let Some(rel) = self.rel_key(path) else {
+            self.cacheable = false;
+            return;
+        };
+        match self.stamps.get_mut(&rel) {
+            None => {
+                self.stamps.insert(rel, kind);
+            }
+            Some(existing) => match (existing, kind) {
+                (DirectStampKind::File(a), DirectStampKind::File(b)) => {
+                    if *a != b {
+                        self.cacheable = false;
+                    }
+                }
+                (e @ DirectStampKind::RegularFile, DirectStampKind::File(b)) => {
+                    *e = DirectStampKind::File(b);
+                }
+                (DirectStampKind::File(_), DirectStampKind::RegularFile)
+                | (DirectStampKind::RegularFile, DirectStampKind::RegularFile)
+                | (DirectStampKind::DirNonSymlink, DirectStampKind::DirNonSymlink)
+                | (DirectStampKind::Absent, DirectStampKind::Absent) => {}
+                (DirectStampKind::DirStrict(a), DirectStampKind::DirStrict(b)) => {
+                    if *a != b {
+                        self.cacheable = false;
+                    }
+                }
+                (e @ DirectStampKind::DirNonSymlink, DirectStampKind::DirStrict(b)) => {
+                    *e = DirectStampKind::DirStrict(b);
+                }
+                (DirectStampKind::DirStrict(_), DirectStampKind::DirNonSymlink) => {}
+                _ => {
+                    self.cacheable = false;
+                }
+            },
+        }
+    }
+
+    fn record_file(&mut self, path: &Utf8Path, fp: StatFingerprint) {
+        self.record(path, DirectStampKind::File(fp));
+    }
+
+    fn record_regular_file(&mut self, path: &Utf8Path) {
+        self.record(path, DirectStampKind::RegularFile);
+    }
+
+    fn record_dir_strict(&mut self, path: &Utf8Path, fp: StatFingerprint) {
+        self.record(path, DirectStampKind::DirStrict(fp));
+    }
+
+    fn record_dir_non_symlink(&mut self, path: &Utf8Path) {
+        self.record(path, DirectStampKind::DirNonSymlink);
+    }
+
+    fn record_absent(&mut self, path: &Utf8Path) {
+        self.record(path, DirectStampKind::Absent);
+    }
+
+    fn finalize(self, recorded_at: (i64, u32)) -> Option<Vec<(String, DirectStampKind)>> {
+        if !self.cacheable || self.stamps.is_empty() {
+            return None;
+        }
+        let strict_dirs: BTreeSet<&str> = self
+            .stamps
+            .iter()
+            .filter_map(|(k, v)| matches!(v, DirectStampKind::DirStrict(_)).then_some(k.as_str()))
+            .collect();
+        let mut out = Vec::with_capacity(self.stamps.len());
+        for (rel, kind) in &self.stamps {
+            if !rel.is_empty()
+                && matches!(kind, DirectStampKind::RegularFile | DirectStampKind::Absent)
+            {
+                let parent = match rel.rsplit_once('/') {
+                    Some((p, _)) => p,
+                    None => "",
+                };
+                if strict_dirs.contains(parent) {
+                    continue;
+                }
+            }
+            match kind {
+                DirectStampKind::File(st) | DirectStampKind::DirStrict(st)
+                    if !stat_is_stable_for_cache(st, recorded_at) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+            out.push((rel.clone(), kind.clone()));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+fn is_clean_cache_rel_path(rel: &str) -> bool {
+    if rel.is_empty() {
+        return true;
+    }
+    if rel.starts_with('/') || rel.ends_with('/') || rel.contains('\\') {
+        return false;
+    }
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn direct_workspace_cache_key(root: &Utf8Path) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-cargo-direct-workspace-v1\0");
+    h.update(root.as_str().as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn validate_direct_workspace_cache_entry(
+    root: &Utf8Path,
+    entry: &DirectWorkspaceCacheEntry,
+    now: (i64, u32),
+) -> bool {
+    if entry.workspace_root != root.as_str() || entry.stamps.is_empty() {
+        return false;
+    }
+    let recorded_at = (entry.recorded_at_sec, entry.recorded_at_nsec);
+    if entry.is_standalone
+        && let Some(parent) = root.parent()
+    {
+        for anc in parent.ancestors() {
+            match std::fs::symlink_metadata(anc.join("Cargo.toml").as_std_path()) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return false,
+            }
+        }
+    }
+    for (rel, kind) in &entry.stamps {
+        if !is_clean_cache_rel_path(rel) {
+            return false;
+        }
+        let p = if rel.is_empty() {
+            root.to_owned()
+        } else {
+            root.join(rel)
+        };
+        match kind {
+            DirectStampKind::File(expected) => {
+                let Ok(lmeta) = std::fs::symlink_metadata(p.as_std_path()) else {
+                    return false;
+                };
+                if !lmeta.file_type().is_file() {
+                    return false;
+                }
+                let cur = stat_fingerprint_from_meta(&lmeta);
+                if &cur != expected
+                    || !stat_is_stable_for_cache(expected, recorded_at)
+                    || !stat_is_stable_for_cache(&cur, now)
+                {
+                    return false;
+                }
+            }
+            DirectStampKind::RegularFile => {
+                let Ok(lmeta) = std::fs::symlink_metadata(p.as_std_path()) else {
+                    return false;
+                };
+                if !lmeta.file_type().is_file() {
+                    return false;
+                }
+            }
+            DirectStampKind::DirStrict(expected) => {
+                let Ok(lmeta) = std::fs::symlink_metadata(p.as_std_path()) else {
+                    return false;
+                };
+                if !lmeta.file_type().is_dir() {
+                    return false;
+                }
+                let cur = stat_fingerprint_from_meta(&lmeta);
+                if &cur != expected
+                    || !stat_is_stable_for_cache(expected, recorded_at)
+                    || !stat_is_stable_for_cache(&cur, now)
+                {
+                    return false;
+                }
+            }
+            DirectStampKind::DirNonSymlink => {
+                let Ok(lmeta) = std::fs::symlink_metadata(p.as_std_path()) else {
+                    return false;
+                };
+                if !lmeta.file_type().is_dir() {
+                    return false;
+                }
+            }
+            DirectStampKind::Absent => match std::fs::symlink_metadata(p.as_std_path()) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return false,
+            },
+        }
+    }
+    true
+}
+
+fn read_direct_workspace_cache(
+    root: &Utf8Path,
+    target_dir: &Utf8Path,
+    env: &ChildEnv,
+    ctx: &SharedEnvCtx,
+) -> Option<Workspace> {
+    if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) || plan_recheck_enabled(env) {
+        return None;
+    }
+    let now = now_unix_timespec()?;
+    let key = direct_workspace_cache_key(root);
+    let try_dir = |dir: Utf8PathBuf| -> Option<Workspace> {
+        let entry = read_checked_cache::<DirectWorkspaceCacheEntry>(&[dir], &key)?;
+        if !validate_direct_workspace_cache_entry(root, &entry, now) {
+            return None;
+        }
+        let mut meta = entry.meta;
+        meta.workspace_root = root.to_string();
+        meta.target_directory = target_dir.to_string();
+        Some(Workspace {
+            meta,
+            root: root.to_owned(),
+            target_dir: target_dir.to_owned(),
+            root_manifest_bytes: None,
+            member_manifest_bytes: BTreeMap::new(),
+            members_canonical: true,
+        })
+    };
+
+    let primary = ctx.primary_xdg_cache_root(env);
+    if let Some(cache_root) = primary
+        && let Some(dir) =
+            ctx.cache_dir_existing_for_root(cache_root, CARGO_DIRECT_WORKSPACE_CACHE_BUCKET)
+        && let Some(ws) = try_dir(dir)
+    {
+        return Some(ws);
+    }
+    if let Some(git_root) = ctx.git_common_cache_root()
+        && primary != Some(git_root)
+        && let Some(dir) =
+            ctx.cache_dir_existing_for_root(git_root, CARGO_DIRECT_WORKSPACE_CACHE_BUCKET)
+        && let Some(ws) = try_dir(dir)
+    {
+        return Some(ws);
+    }
+    None
+}
+
 /// Attempt to discover `Workspace` directly from `Cargo.toml` manifests.
 /// Returns `None` on any unsupported, ambiguous, or complex feature so the
 /// caller falls back cleanly to `cargo metadata --no-deps`.
 pub(crate) fn try_load_direct_workspace(
     adapter: &CargoAdapter,
     env: &ChildEnv,
-    ctx: &SharedEnvCtx,
+    ctx: &Arc<SharedEnvCtx>,
 ) -> Option<Workspace> {
+    try_load_direct_workspace_with_source(adapter, env, ctx).map(|(ws, _)| ws)
+}
+
+fn try_load_direct_workspace_with_source(
+    adapter: &CargoAdapter,
+    env: &ChildEnv,
+    ctx: &Arc<SharedEnvCtx>,
+) -> Option<(Workspace, bool)> {
     #[cfg(not(unix))]
     {
         let _ = (adapter, env, ctx);
@@ -186,8 +507,17 @@ pub(crate) fn try_load_direct_workspace(
 
         let target_dir = ctx.target_dir(env)?.to_owned();
 
+        if let Some(ws) = read_direct_workspace_cache(root, &target_dir, env, ctx) {
+            return Some((ws, true));
+        }
+
+        let parse_start = now_unix_timespec();
+        let mut tracker = DirectStampTracker::new(root);
+
         let root_manifest_path = root.join("Cargo.toml");
-        let root_text = read_regular_file_no_symlink_to_string(root_manifest_path.as_std_path())?;
+        let (root_text, root_stat) =
+            read_regular_file_no_symlink_to_string_with_stat(root_manifest_path.as_std_path())?;
+        tracker.record_file(&root_manifest_path, root_stat);
         let root_table: toml::Table = toml::from_str(&root_text).ok()?;
 
         if root_table.contains_key("cargo-features")
@@ -204,7 +534,7 @@ pub(crate) fn try_load_direct_workspace(
                     return None;
                 }
             }
-            let dirs = resolve_workspace_members(root, &root_table, ws_tbl)?;
+            let dirs = resolve_workspace_members(root, &root_table, ws_tbl, &mut tracker)?;
             let ws_pkg = ws_tbl.get("package").and_then(toml::Value::as_table);
             let ws_deps = ws_tbl.get("dependencies").and_then(toml::Value::as_table);
             (dirs, ws_pkg, ws_deps)
@@ -248,6 +578,7 @@ pub(crate) fn try_load_direct_workspace(
                 ws_deps,
                 &member_dir_set,
                 is_standalone,
+                &mut tracker,
             )?;
             if !seen_ids.insert(pkg.id.clone()) {
                 return None;
@@ -265,19 +596,46 @@ pub(crate) fn try_load_direct_workspace(
             workspace_root: root.to_string(),
             target_directory: target_dir.to_string(),
         };
-        Some(Workspace {
+        let ws = Workspace {
             meta,
             root: root.clone(),
             target_dir,
             root_manifest_bytes: Some(std::sync::Arc::new(root_text.into_bytes())),
             member_manifest_bytes,
             members_canonical: true,
-        })
+        };
+
+        if !probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV)
+            && !plan_recheck_enabled(env)
+            && let Some(recorded_at) = parse_start
+            && let Some(stamps) = tracker.finalize(recorded_at)
+        {
+            let key = direct_workspace_cache_key(root);
+            let entry = DirectWorkspaceCacheEntry {
+                workspace_root: root.to_string(),
+                is_standalone,
+                recorded_at_sec: recorded_at.0,
+                recorded_at_nsec: recorded_at.1,
+                meta: ws.meta.clone(),
+                stamps,
+            };
+            let env_owned = env.clone();
+            let ctx_owned = Arc::clone(ctx);
+            adapter.spawn_cache_write(move || {
+                let dirs =
+                    ctx_owned.cache_dirs(&env_owned, CARGO_DIRECT_WORKSPACE_CACHE_BUCKET, true);
+                if !dirs.is_empty() {
+                    write_checked_cache(&dirs, &key, &entry);
+                }
+            });
+        }
+
+        Some((ws, false))
     }
 }
 
 #[cfg(unix)]
-fn read_regular_file_no_symlink_to_string(p: &Path) -> Option<String> {
+fn read_regular_file_no_symlink_to_string_with_stat(p: &Path) -> Option<(String, StatFingerprint)> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -290,6 +648,7 @@ fn read_regular_file_no_symlink_to_string(p: &Path) -> Option<String> {
     if !meta.file_type().is_file() {
         return None;
     }
+    let fp = stat_fingerprint_from_meta(&meta);
     let mut stack_buf = [0u8; 8192];
     let n = loop {
         match file.read(&mut stack_buf) {
@@ -307,15 +666,17 @@ fn read_regular_file_no_symlink_to_string(p: &Path) -> Option<String> {
         file.read_to_end(&mut out).ok()?;
         out
     };
-    String::from_utf8(bytes).ok()
+    Some((String::from_utf8(bytes).ok()?, fp))
 }
 
 #[cfg(not(unix))]
-fn read_regular_file_no_symlink_to_string(p: &Path) -> Option<String> {
-    if !is_regular_file_no_symlink(p) {
+fn read_regular_file_no_symlink_to_string_with_stat(p: &Path) -> Option<(String, StatFingerprint)> {
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if !meta.file_type().is_file() {
         return None;
     }
-    std::fs::read_to_string(p).ok()
+    let fp = stat_fingerprint_from_meta(&meta);
+    Some((std::fs::read_to_string(p).ok()?, fp))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,7 +705,7 @@ struct PkgDirEntries {
 /// irrelevant names) to eliminate per-crate `statx` ENOENT probes for
 /// `README*`, `examples`, `tests`, `benches`, `build.rs`, and `src`.
 #[cfg(target_os = "linux")]
-fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<PkgDirEntries> {
+fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<(PkgDirEntries, StatFingerprint)> {
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::io::AsRawFd as _;
 
@@ -353,6 +714,11 @@ fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<PkgDirEntries> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(pkg_dir)
         .ok()?;
+    let dir_meta = dir_file.metadata().ok()?;
+    if !dir_meta.file_type().is_dir() {
+        return None;
+    }
+    let dir_fp = stat_fingerprint_from_meta(&dir_meta);
     let fd = dir_file.as_raw_fd();
     let mut entries = PkgDirEntries::default();
     let mut buf = [0u8; 4096];
@@ -401,24 +767,29 @@ fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<PkgDirEntries> {
             pos += reclen;
         }
     }
-    Some(entries)
+    Some((entries, dir_fp))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<PkgDirEntries> {
-    if !is_dir_no_symlink(pkg_dir) {
+fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<(PkgDirEntries, StatFingerprint)> {
+    let dir_meta = std::fs::symlink_metadata(pkg_dir).ok()?;
+    if !dir_meta.file_type().is_dir() {
         return None;
     }
-    Some(PkgDirEntries {
-        readme_md: Some(EntryKind::Unknown),
-        readme_txt: Some(EntryKind::Unknown),
-        readme: Some(EntryKind::Unknown),
-        src: Some(EntryKind::Unknown),
-        examples: Some(EntryKind::Unknown),
-        tests: Some(EntryKind::Unknown),
-        benches: Some(EntryKind::Unknown),
-        build_rs: Some(EntryKind::Unknown),
-    })
+    let dir_fp = stat_fingerprint_from_meta(&dir_meta);
+    Some((
+        PkgDirEntries {
+            readme_md: Some(EntryKind::Unknown),
+            readme_txt: Some(EntryKind::Unknown),
+            readme: Some(EntryKind::Unknown),
+            src: Some(EntryKind::Unknown),
+            examples: Some(EntryKind::Unknown),
+            tests: Some(EntryKind::Unknown),
+            benches: Some(EntryKind::Unknown),
+            build_rs: Some(EntryKind::Unknown),
+        },
+        dir_fp,
+    ))
 }
 
 fn is_regular_file_no_symlink(p: &Path) -> bool {
@@ -430,26 +801,37 @@ fn is_dir_no_symlink(p: &Path) -> bool {
 }
 
 /// Verify no path component strictly between `root` and `descendant` (inclusive
-/// of `descendant`) is a symlink.
-fn no_symlinks_under(root: &Utf8Path, descendant: &Utf8Path) -> bool {
-    let Ok(rel) = descendant.strip_prefix(root) else {
-        return false;
-    };
+/// of `descendant`) is a symlink, recording each checked directory and returning
+/// the final `descendant`'s stat fingerprint when `descendant != root`.
+fn no_symlinks_under(
+    root: &Utf8Path,
+    descendant: &Utf8Path,
+    tracker: &mut DirectStampTracker,
+) -> Option<Option<StatFingerprint>> {
+    let rel = descendant.strip_prefix(root).ok()?;
     let mut cur = root.to_owned();
+    let mut last_fp = None;
     for comp in rel.components() {
         cur.push(comp.as_str());
-        if !is_dir_no_symlink(cur.as_std_path()) {
-            return false;
+        let meta = std::fs::symlink_metadata(cur.as_std_path()).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
         }
+        tracker.record_dir_non_symlink(&cur);
+        last_fp = Some(stat_fingerprint_from_meta(&meta));
     }
-    true
+    Some(last_fp)
 }
 
 /// Verify no intermediate path component strictly between `root` and
 /// `descendant` (excluding `descendant` itself) is a symlink.
-fn no_intermediate_symlinks_under(root: &Utf8Path, descendant: &Utf8Path) -> bool {
+fn no_intermediate_symlinks_under(
+    root: &Utf8Path,
+    descendant: &Utf8Path,
+    tracker: &mut DirectStampTracker,
+) -> bool {
     match descendant.parent() {
-        Some(parent) if parent != root => no_symlinks_under(root, parent),
+        Some(parent) if parent != root => no_symlinks_under(root, parent, tracker).is_some(),
         Some(_) => true,
         None => false,
     }
@@ -466,6 +848,7 @@ fn resolve_workspace_members(
     root: &Utf8Path,
     root_table: &toml::Table,
     ws_tbl: &toml::Table,
+    tracker: &mut DirectStampTracker,
 ) -> Option<Vec<Utf8PathBuf>> {
     let mut members: BTreeSet<Utf8PathBuf> = BTreeSet::new();
     let has_root_pkg = root_table.get("package").is_some_and(toml::Value::is_table);
@@ -500,9 +883,20 @@ fn resolve_workspace_members(
                 } else {
                     normalise(&root.join(base_rel))
                 };
-                if !base_dir.starts_with(root) || !no_symlinks_under(root, &base_dir) {
+                if !base_dir.starts_with(root) {
                     return None;
                 }
+                let base_fp = match no_symlinks_under(root, &base_dir, tracker)? {
+                    Some(fp) => fp,
+                    None => {
+                        let meta = std::fs::symlink_metadata(base_dir.as_std_path()).ok()?;
+                        if !meta.file_type().is_dir() {
+                            return None;
+                        }
+                        stat_fingerprint_from_meta(&meta)
+                    }
+                };
+                tracker.record_dir_strict(&base_dir, base_fp);
                 let mut matched = 0usize;
                 for ent in base_dir.read_dir_utf8().ok()? {
                     let ent = ent.ok()?;
@@ -516,15 +910,19 @@ fn resolve_workspace_members(
                     }
                     let dir = ent.path().to_owned();
                     let manifest = dir.join("Cargo.toml");
-                    if manifest.exists() {
-                        if name.starts_with('.') {
-                            return None;
+                    match std::fs::symlink_metadata(manifest.as_std_path()) {
+                        Ok(m) => {
+                            if name.starts_with('.') || !m.file_type().is_file() {
+                                return None;
+                            }
+                            tracker.record_regular_file(&manifest);
+                            members.insert(dir);
+                            matched += 1;
                         }
-                        if !is_regular_file_no_symlink(manifest.as_std_path()) {
-                            return None;
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            tracker.record_absent(&manifest);
                         }
-                        members.insert(dir);
-                        matched += 1;
+                        Err(_) => return None,
                     }
                 }
                 if matched == 0 {
@@ -536,13 +934,15 @@ fn resolve_workspace_members(
                     return None;
                 }
                 if has_exclude {
-                    if dir != root && !no_symlinks_under(root, &dir) {
+                    if dir != root && no_symlinks_under(root, &dir, tracker).is_none() {
                         return None;
                     }
-                    if !is_regular_file_no_symlink(dir.join("Cargo.toml").as_std_path()) {
+                    let manifest = dir.join("Cargo.toml");
+                    if !is_regular_file_no_symlink(manifest.as_std_path()) {
                         return None;
                     }
-                } else if dir != root && !no_intermediate_symlinks_under(root, &dir) {
+                    tracker.record_regular_file(&manifest);
+                } else if dir != root && !no_intermediate_symlinks_under(root, &dir, tracker) {
                     return None;
                 }
                 members.insert(dir);
@@ -589,11 +989,13 @@ fn parse_member_package(
     ws_deps: Option<&toml::Table>,
     member_dirs: &BTreeSet<Utf8PathBuf>,
     is_standalone: bool,
+    tracker: &mut DirectStampTracker,
 ) -> Option<(Package, Option<Vec<u8>>)> {
     // Open `pkg_dir` once with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (proving
     // `pkg_dir` is a non-symlink directory) and scan top-level entries for
     // `README*`, `src`, `examples`, `tests`, `benches`, and `build.rs`.
-    let dir_entries = scan_pkg_dir_no_symlink(pkg_dir.as_std_path())?;
+    let (dir_entries, dir_fp) = scan_pkg_dir_no_symlink(pkg_dir.as_std_path())?;
+    tracker.record_dir_strict(pkg_dir, dir_fp);
     let manifest_path = pkg_dir.join("Cargo.toml");
     let owned_table: toml::Table;
     let raw_bytes: Option<Vec<u8>>;
@@ -603,7 +1005,9 @@ fn parse_member_package(
             t
         }
         None => {
-            let text = read_regular_file_no_symlink_to_string(manifest_path.as_std_path())?;
+            let (text, fp) =
+                read_regular_file_no_symlink_to_string_with_stat(manifest_path.as_std_path())?;
+            tracker.record_file(&manifest_path, fp);
             owned_table = toml::from_str(&text).ok()?;
             raw_bytes = Some(text.into_bytes());
             &owned_table
@@ -652,7 +1056,7 @@ fn parse_member_package(
     let dependencies =
         parse_all_dependencies(ws_root, pkg_dir, tbl, ws_deps, member_dirs, is_standalone)?;
     let features = parse_features(tbl, &dependencies)?;
-    let targets = discover_targets(pkg_dir, &name, pkg, tbl, &dir_entries)?;
+    let targets = discover_targets(pkg_dir, &name, pkg, tbl, &dir_entries, tracker)?;
     if targets.is_empty() {
         return None;
     }
@@ -1161,6 +1565,7 @@ fn discover_targets(
     pkg: &toml::Table,
     tbl: &toml::Table,
     dir_entries: &PkgDirEntries,
+    tracker: &mut DirectStampTracker,
 ) -> Option<Vec<Target>> {
     let mut targets = Vec::new();
     let autolib = opt_bool(pkg, "autolib", true)?;
@@ -1168,6 +1573,28 @@ fn discover_targets(
     let autoexamples = opt_bool(pkg, "autoexamples", true)?;
     let autotests = opt_bool(pkg, "autotests", true)?;
     let autobenches = opt_bool(pkg, "autobenches", true)?;
+
+    let need_auto_src = (tbl.get("lib").is_none() && autolib) || autobins;
+    let auto_src_present = if need_auto_src {
+        match dir_entries.src {
+            None => false,
+            Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => return None,
+            Some(EntryKind::Dir | EntryKind::Unknown) => {
+                let src_dir = pkg_dir.join("src");
+                match std::fs::symlink_metadata(src_dir.as_std_path()) {
+                    Ok(m) if m.file_type().is_dir() => {
+                        tracker.record_dir_strict(&src_dir, stat_fingerprint_from_meta(&m));
+                        true
+                    }
+                    Ok(_) => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => return None,
+                }
+            }
+        }
+    } else {
+        false
+    };
 
     // 1) Library target.
     if let Some(lib_val) = tbl.get("lib") {
@@ -1179,10 +1606,11 @@ fn discover_targets(
             Some(v) => v.as_str()?,
             None => "src/lib.rs",
         };
-        let src = resolve_target_src_with_entries(pkg_dir, rel_path, Some(dir_entries))?;
+        let src = resolve_target_src_with_entries(pkg_dir, rel_path, Some(dir_entries), tracker)?;
         if !is_regular_file_no_symlink(src.as_std_path()) {
             return None;
         }
+        tracker.record_regular_file(&src);
         let name = match lt.get("name") {
             Some(v) => v.as_str()?.to_owned(),
             None => pkg_name.replace('-', "_"),
@@ -1212,27 +1640,24 @@ fn discover_targets(
             doctest,
             required_features,
         });
-    } else if autolib {
-        match dir_entries.src {
-            None => {}
-            Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => return None,
-            Some(EntryKind::Dir | EntryKind::Unknown) => {
-                let default_lib = pkg_dir.join("src/lib.rs");
-                match std::fs::symlink_metadata(default_lib.as_std_path()) {
-                    Ok(m) if m.file_type().is_file() => {
-                        targets.push(Target {
-                            name: pkg_name.replace('-', "_"),
-                            kind: vec!["lib".to_owned()],
-                            test: true,
-                            doctest: true,
-                            required_features: Vec::new(),
-                        });
-                    }
-                    Ok(_) => return None,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return None,
-                }
+    } else if autolib && auto_src_present {
+        let default_lib = pkg_dir.join("src/lib.rs");
+        match std::fs::symlink_metadata(default_lib.as_std_path()) {
+            Ok(m) if m.file_type().is_file() => {
+                tracker.record_regular_file(&default_lib);
+                targets.push(Target {
+                    name: pkg_name.replace('-', "_"),
+                    kind: vec!["lib".to_owned()],
+                    test: true,
+                    doctest: true,
+                    required_features: Vec::new(),
+                });
             }
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracker.record_absent(&default_lib);
+            }
+            Err(_) => return None,
         }
     }
 
@@ -1242,7 +1667,9 @@ fn discover_targets(
         pkg_name,
         tbl.get("bin"),
         autobins,
+        auto_src_present,
         dir_entries,
+        tracker,
         &mut targets,
     )?;
 
@@ -1255,6 +1682,7 @@ fn discover_targets(
         "example",
         false,
         dir_entries.examples,
+        tracker,
         &mut targets,
     )?;
 
@@ -1267,6 +1695,7 @@ fn discover_targets(
         "test",
         true,
         dir_entries.tests,
+        tracker,
         &mut targets,
     )?;
 
@@ -1279,6 +1708,7 @@ fn discover_targets(
         "bench",
         false,
         dir_entries.benches,
+        tracker,
         &mut targets,
     )?;
 
@@ -1286,10 +1716,11 @@ fn discover_targets(
     match pkg.get("build") {
         Some(toml::Value::Boolean(false)) => {}
         Some(toml::Value::String(rel)) => {
-            let src = resolve_target_src_with_entries(pkg_dir, rel, Some(dir_entries))?;
+            let src = resolve_target_src_with_entries(pkg_dir, rel, Some(dir_entries), tracker)?;
             if !is_regular_file_no_symlink(src.as_std_path()) {
                 return None;
             }
+            tracker.record_regular_file(&src);
             let stem = src.file_stem()?;
             targets.push(Target {
                 name: format!("build-script-{stem}"),
@@ -1335,14 +1766,19 @@ fn discover_targets(
     Some(targets)
 }
 
-fn resolve_target_src(pkg_dir: &Utf8Path, rel: &str) -> Option<Utf8PathBuf> {
-    resolve_target_src_with_entries(pkg_dir, rel, None)
+fn resolve_target_src(
+    pkg_dir: &Utf8Path,
+    rel: &str,
+    tracker: &mut DirectStampTracker,
+) -> Option<Utf8PathBuf> {
+    resolve_target_src_with_entries(pkg_dir, rel, None, tracker)
 }
 
 fn resolve_target_src_with_entries(
     pkg_dir: &Utf8Path,
     rel: &str,
     dir_entries: Option<&PkgDirEntries>,
+    tracker: &mut DirectStampTracker,
 ) -> Option<Utf8PathBuf> {
     if !is_safe_rel_pattern(rel) {
         return None;
@@ -1364,19 +1800,24 @@ fn resolve_target_src_with_entries(
                     _ => false,
                 }
         });
-        if !verified_top_dir && !no_symlinks_under(pkg_dir, parent) {
+        if verified_top_dir {
+            tracker.record_dir_non_symlink(parent);
+        } else if no_symlinks_under(pkg_dir, parent, tracker).is_none() {
             return None;
         }
     }
     Some(abs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_bin_targets(
     pkg_dir: &Utf8Path,
     pkg_name: &str,
     explicit: Option<&toml::Value>,
     autobins: bool,
+    auto_src_present: bool,
     dir_entries: &PkgDirEntries,
+    tracker: &mut DirectStampTracker,
     out: &mut Vec<Target>,
 ) -> Option<()> {
     let mut claimed_paths: BTreeSet<Utf8PathBuf> = BTreeSet::new();
@@ -1391,13 +1832,19 @@ fn discover_bin_targets(
                 return None;
             }
             let src = if let Some(pv) = t.get("path") {
-                let p = resolve_target_src_with_entries(pkg_dir, pv.as_str()?, Some(dir_entries))?;
+                let p = resolve_target_src_with_entries(
+                    pkg_dir,
+                    pv.as_str()?,
+                    Some(dir_entries),
+                    tracker,
+                )?;
                 if !is_regular_file_no_symlink(p.as_std_path()) {
                     return None;
                 }
+                tracker.record_regular_file(&p);
                 p
             } else {
-                infer_bin_path(pkg_dir, pkg_name, &name)?
+                infer_bin_path(pkg_dir, pkg_name, &name, tracker)?
             };
             let test = opt_bool(t, "test", true)?;
             let doctest = opt_bool(t, "doctest", false)?;
@@ -1414,19 +1861,14 @@ fn discover_bin_targets(
         }
     }
 
-    if !autobins {
+    if !autobins || !auto_src_present {
         return Some(());
-    }
-
-    match dir_entries.src {
-        None => return Some(()),
-        Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => return None,
-        Some(EntryKind::Dir | EntryKind::Unknown) => {}
     }
 
     let main_rs = pkg_dir.join("src/main.rs");
     match std::fs::symlink_metadata(main_rs.as_std_path()) {
         Ok(m) if m.file_type().is_file() => {
+            tracker.record_regular_file(&main_rs);
             if !claimed_paths.contains(&main_rs) && !claimed_names.contains(pkg_name) {
                 claimed_paths.insert(main_rs);
                 claimed_names.insert(pkg_name.to_owned());
@@ -1440,11 +1882,20 @@ fn discover_bin_targets(
             }
         }
         Ok(_) => return None,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracker.record_absent(&main_rs);
+        }
         Err(_) => return None,
     }
 
-    let auto = scan_auto_target_dir(pkg_dir, "src/bin", &claimed_paths, &claimed_names, false)?;
+    let auto = scan_auto_target_dir(
+        pkg_dir,
+        "src/bin",
+        &claimed_paths,
+        &claimed_names,
+        false,
+        tracker,
+    )?;
     for name in auto {
         out.push(Target {
             name,
@@ -1457,7 +1908,12 @@ fn discover_bin_targets(
     Some(())
 }
 
-fn infer_bin_path(pkg_dir: &Utf8Path, pkg_name: &str, bin_name: &str) -> Option<Utf8PathBuf> {
+fn infer_bin_path(
+    pkg_dir: &Utf8Path,
+    pkg_name: &str,
+    bin_name: &str,
+    tracker: &mut DirectStampTracker,
+) -> Option<Utf8PathBuf> {
     let mut candidates = vec![
         pkg_dir.join(format!("src/bin/{bin_name}.rs")),
         pkg_dir.join(format!("src/bin/{bin_name}/main.rs")),
@@ -1466,16 +1922,25 @@ fn infer_bin_path(pkg_dir: &Utf8Path, pkg_name: &str, bin_name: &str) -> Option<
         candidates.push(pkg_dir.join("src/main.rs"));
     }
     let mut found = Vec::new();
+    let mut absent = Vec::new();
     for c in candidates {
         match std::fs::symlink_metadata(c.as_std_path()) {
             Ok(m) if m.file_type().is_file() => found.push(c),
             Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => absent.push(c),
             Err(_) => return None,
         }
     }
     if found.len() == 1 {
-        found.into_iter().next()
+        let hit = found.into_iter().next()?;
+        if !no_intermediate_symlinks_under(pkg_dir, &hit, tracker) {
+            return None;
+        }
+        tracker.record_regular_file(&hit);
+        for a in absent {
+            tracker.record_absent(&a);
+        }
+        Some(hit)
     } else {
         None
     }
@@ -1490,6 +1955,7 @@ fn discover_dir_targets(
     kind_name: &str,
     default_test: bool,
     dir_hint: Option<EntryKind>,
+    tracker: &mut DirectStampTracker,
     out: &mut Vec<Target>,
 ) -> Option<()> {
     let mut claimed_paths: BTreeSet<Utf8PathBuf> = BTreeSet::new();
@@ -1507,13 +1973,14 @@ fn discover_dir_targets(
                 return None;
             }
             let src = if let Some(pv) = t.get("path") {
-                let p = resolve_target_src(pkg_dir, pv.as_str()?)?;
+                let p = resolve_target_src(pkg_dir, pv.as_str()?, tracker)?;
                 if !is_regular_file_no_symlink(p.as_std_path()) {
                     return None;
                 }
+                tracker.record_regular_file(&p);
                 p
             } else {
-                infer_dir_target_path(pkg_dir, dir_rel, &name)?
+                infer_dir_target_path(pkg_dir, dir_rel, &name, tracker)?
             };
             let test = opt_bool(t, "test", default_test)?;
             let doctest = opt_bool(t, "doctest", false)?;
@@ -1547,6 +2014,7 @@ fn discover_dir_targets(
         &claimed_paths,
         &claimed_names,
         dir_verified,
+        tracker,
     )?;
     for name in auto {
         out.push(Target {
@@ -1560,22 +2028,36 @@ fn discover_dir_targets(
     Some(())
 }
 
-fn infer_dir_target_path(pkg_dir: &Utf8Path, dir_rel: &str, name: &str) -> Option<Utf8PathBuf> {
+fn infer_dir_target_path(
+    pkg_dir: &Utf8Path,
+    dir_rel: &str,
+    name: &str,
+    tracker: &mut DirectStampTracker,
+) -> Option<Utf8PathBuf> {
     let candidates = [
         pkg_dir.join(format!("{dir_rel}/{name}.rs")),
         pkg_dir.join(format!("{dir_rel}/{name}/main.rs")),
     ];
     let mut found = Vec::new();
+    let mut absent = Vec::new();
     for c in candidates {
         match std::fs::symlink_metadata(c.as_std_path()) {
             Ok(m) if m.file_type().is_file() => found.push(c),
             Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => absent.push(c),
             Err(_) => return None,
         }
     }
     if found.len() == 1 {
-        found.into_iter().next()
+        let hit = found.into_iter().next()?;
+        if !no_intermediate_symlinks_under(pkg_dir, &hit, tracker) {
+            return None;
+        }
+        tracker.record_regular_file(&hit);
+        for a in absent {
+            tracker.record_absent(&a);
+        }
+        Some(hit)
     } else {
         None
     }
@@ -1587,19 +2069,23 @@ fn scan_auto_target_dir(
     claimed_paths: &BTreeSet<Utf8PathBuf>,
     claimed_names: &BTreeSet<String>,
     dir_verified: bool,
+    tracker: &mut DirectStampTracker,
 ) -> Option<Vec<String>> {
     let dir = pkg_dir.join(dir_rel);
-    if !dir_verified {
-        match std::fs::symlink_metadata(dir.as_std_path()) {
-            Ok(m) if m.file_type().is_dir() => {}
-            Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-            Err(_) => return None,
+    let dir_meta = match std::fs::symlink_metadata(dir.as_std_path()) {
+        Ok(m) if m.file_type().is_dir() => m,
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracker.record_absent(&dir);
+            return Some(Vec::new());
         }
-        if dir_rel.contains('/') && !no_symlinks_under(pkg_dir, &dir) {
-            return None;
-        }
+        Err(_) => return None,
+    };
+    if !dir_verified && dir_rel.contains('/') && no_symlinks_under(pkg_dir, &dir, tracker).is_none()
+    {
+        return None;
     }
+    tracker.record_dir_strict(&dir, stat_fingerprint_from_meta(&dir_meta));
 
     let mut names: BTreeSet<String> = BTreeSet::new();
     for ent in dir.read_dir_utf8().ok()? {
@@ -1628,6 +2114,7 @@ fn scan_auto_target_dir(
             let main = p.join("main.rs");
             match std::fs::symlink_metadata(main.as_std_path()) {
                 Ok(m) if m.file_type().is_file() => {
+                    tracker.record_regular_file(&main);
                     if !claimed_paths.contains(&main)
                         && !claimed_names.contains(fname)
                         && !names.insert(fname.to_owned())
@@ -1636,7 +2123,9 @@ fn scan_auto_target_dir(
                     }
                 }
                 Ok(_) => return None,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracker.record_absent(&main);
+                }
                 Err(_) => return None,
             }
         }
@@ -1705,13 +2194,19 @@ mod tests {
     }
 
     fn assert_direct_matches_cargo_metadata(ws_dir: &Utf8Path, extra_env: &[(&str, &str)]) {
-        let env = base_test_env(extra_env);
+        let tmp_xdg = tempfile::tempdir().unwrap();
+        let xdg_path = canonical(Utf8Path::from_path(tmp_xdg.path()).unwrap());
+        let mut with_xdg = extra_env.to_vec();
+        if !with_xdg.iter().any(|(k, _)| *k == "XDG_CACHE_HOME") {
+            with_xdg.push(("XDG_CACHE_HOME", xdg_path.as_str()));
+        }
+        let env = base_test_env(&with_xdg);
         let a = CargoAdapter::new(ws_dir);
         let ctx = a.shared_ctx(&env);
         let direct_ws = try_load_direct_workspace(&a, &env, &ctx)
             .expect("expected direct workspace discovery to succeed");
 
-        let mut fallback_extra = extra_env.to_vec();
+        let mut fallback_extra = with_xdg;
         fallback_extra.push((CARGO_DIRECT_WORKSPACE_ENV, "0"));
         let fallback_env = base_test_env(&fallback_extra);
         let a_meta = CargoAdapter::new(ws_dir);
@@ -2068,6 +2563,617 @@ required-features = ["with_core"]
         assert_eq!(
             resolve_dep_path(&ws, &pkg_a, "../sym-b", &members, false),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    fn wait_past_racy_window() {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+
+    #[cfg(unix)]
+    fn isolated_cache_env(xdg: &Utf8Path, home: &Utf8Path, extra: &[(&str, &str)]) -> ChildEnv {
+        let mut all = vec![("XDG_CACHE_HOME", xdg.as_str()), ("HOME", home.as_str())];
+        all.extend_from_slice(extra);
+        base_test_env(&all)
+    }
+
+    #[cfg(unix)]
+    fn make_minimal_ws(root: &Utf8Path) -> Utf8PathBuf {
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+        std::fs::write(ws.join("a/src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "version = 4\n").unwrap();
+        ws
+    }
+
+    #[cfg(unix)]
+    fn load_and_flush(ws: &Utf8Path, env: &ChildEnv) -> Option<(Workspace, bool)> {
+        let a = CargoAdapter::new(ws);
+        let ctx = a.shared_ctx(env);
+        let res = try_load_direct_workspace_with_source(&a, env, &ctx);
+        a.flush_pending_cache_writes();
+        res
+    }
+
+    #[cfg(unix)]
+    fn target_names(ws: &Workspace, pkg_name: &str) -> BTreeSet<(Vec<String>, String)> {
+        ws.meta
+            .packages
+            .iter()
+            .find(|p| p.name == pkg_name)
+            .unwrap()
+            .targets
+            .iter()
+            .map(|t| (t.kind.clone(), t.name.clone()))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_workspace_xdg_cache_hit_and_target_dir_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("crates/core-lib/src")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/app/src/bin")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/app/tests/common")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/app/tests/dir_test")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/app/examples")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/app/benches")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/ignored/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"crates/ignored\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("crates/core-lib/Cargo.toml"),
+            "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("crates/core-lib/src/lib.rs"),
+            "pub fn v() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("crates/core-lib/README.md"), "# core\n").unwrap();
+        std::fs::write(
+            ws.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore-lib = { path = \"../core-lib\" }\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("crates/app/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+        std::fs::write(ws.join("crates/app/src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("crates/app/src/bin/helper.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("crates/app/tests/common/mod.rs"), "").unwrap();
+        std::fs::write(ws.join("crates/app/tests/plain.rs"), "#[test] fn p() {}\n").unwrap();
+        std::fs::write(
+            ws.join("crates/app/tests/dir_test/main.rs"),
+            "#[test] fn d() {}\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("crates/app/examples/ex1.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("crates/app/benches/b1.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("crates/app/build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            ws.join("crates/ignored/Cargo.toml"),
+            "[package]\nname = \"ignored\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("crates/ignored/src/lib.rs"), "").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "version = 4\n").unwrap();
+        wait_past_racy_window();
+
+        let env = isolated_cache_env(&xdg, &home, &[]);
+        let (ws1, hit1) = load_and_flush(&ws, &env).expect("cold direct parse");
+        assert!(!hit1, "cold run must parse live");
+
+        let cache_file = xdg
+            .join("vci")
+            .join(CARGO_DIRECT_WORKSPACE_CACHE_BUCKET)
+            .join(format!("{}.json", direct_workspace_cache_key(&ws)));
+        assert!(
+            cache_file.is_file(),
+            "cache file must be persisted at {cache_file}"
+        );
+
+        // Warm hit on a fresh adapter spawns zero background cache writers and matches live metadata.
+        let a2 = CargoAdapter::new(&ws);
+        let ctx2 = a2.shared_ctx(&env);
+        let (ws2, hit2) =
+            try_load_direct_workspace_with_source(&a2, &env, &ctx2).expect("warm cache hit");
+        assert!(hit2, "second run must hit XDG direct-workspace cache");
+        assert!(
+            !a2.bg_cache_writer.has_spawned_worker(),
+            "warm hit must not spawn background cache writer"
+        );
+        assert_eq!(
+            serde_json::to_value(normalize_meta(ws1.meta.clone())).unwrap(),
+            serde_json::to_value(normalize_meta(ws2.meta.clone())).unwrap()
+        );
+
+        // Changing CARGO_TARGET_DIR still hits cache and applies the new target_dir.
+        let custom_td = root.join("custom-target");
+        let env_td = isolated_cache_env(&xdg, &home, &[("CARGO_TARGET_DIR", custom_td.as_str())]);
+        let (ws3, hit3) = load_and_flush(&ws, &env_td).expect("custom target-dir hit");
+        assert!(hit3, "CARGO_TARGET_DIR override must still hit cache");
+        assert_eq!(ws3.target_dir, custom_td);
+        assert_eq!(ws3.meta.target_directory, custom_td.as_str());
+
+        // In-place source content edit does not alter workspace metadata and stays a cache hit.
+        std::fs::write(ws.join("crates/app/src/lib.rs"), "#[test] fn ok2() {}\n").unwrap();
+        let (_, hit4) = load_and_flush(&ws, &env).expect("in-place lib.rs edit hit");
+        assert!(hit4, "in-place src/lib.rs edit must preserve cache hit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_workspace_xdg_cache_invalidates_on_manifest_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let ws = make_minimal_ws(&root);
+        wait_past_racy_window();
+        let env = isolated_cache_env(&xdg, &home, &[]);
+
+        let (ws1, hit1) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit1);
+        assert_eq!(ws1.meta.packages[0].version, "0.1.0");
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // Member manifest edit invalidates immediately.
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.2.0\"\nedition = \"2021\"\n\n[features]\nfeat1 = []\n",
+        )
+        .unwrap();
+        wait_past_racy_window();
+        let (ws2, hit2) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit2, "member Cargo.toml edit must invalidate cache");
+        assert_eq!(ws2.meta.packages[0].version, "0.2.0");
+        assert!(ws2.meta.packages[0].features.contains_key("feat1"));
+        assert!(
+            load_and_flush(&ws, &env).unwrap().1,
+            "re-cached after member edit"
+        );
+
+        // Root manifest edit (adding member b) invalidates immediately.
+        std::fs::create_dir_all(ws.join("b/src")).unwrap();
+        std::fs::write(
+            ws.join("b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("b/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n",
+        )
+        .unwrap();
+        wait_past_racy_window();
+        let (ws3, hit3) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit3, "root Cargo.toml edit must invalidate cache");
+        assert_eq!(ws3.meta.packages.len(), 2);
+        assert!(
+            load_and_flush(&ws, &env).unwrap().1,
+            "re-cached after root edit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_workspace_xdg_cache_invalidates_on_auto_target_and_glob_mutations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let ws = make_minimal_ws(&root);
+        wait_past_racy_window();
+        let env = isolated_cache_env(&xdg, &home, &[]);
+
+        assert!(!load_and_flush(&ws, &env).unwrap().1);
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 1) Creating previously absent `tests/t1.rs` invalidates via pkg_dir stamp.
+        std::fs::create_dir_all(ws.join("a/tests")).unwrap();
+        std::fs::write(ws.join("a/tests/t1.rs"), "#[test] fn t1() {}\n").unwrap();
+        wait_past_racy_window();
+        let (ws_t1, hit) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit, "creating tests/t1.rs must invalidate cache");
+        assert!(target_names(&ws_t1, "a").contains(&(vec!["test".into()], "t1".into())));
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 2) Adding `tests/t2.rs` inside existing `tests/` invalidates via tests dir stamp.
+        std::fs::write(ws.join("a/tests/t2.rs"), "#[test] fn t2() {}\n").unwrap();
+        wait_past_racy_window();
+        let (ws_t2, hit) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit, "adding tests/t2.rs must invalidate cache");
+        assert!(target_names(&ws_t2, "a").contains(&(vec!["test".into()], "t2".into())));
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 3) Renaming `tests/t2.rs` -> `tests/t3.rs` invalidates.
+        std::fs::rename(ws.join("a/tests/t2.rs"), ws.join("a/tests/t3.rs")).unwrap();
+        wait_past_racy_window();
+        let (ws_t3, hit) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit, "renaming tests/t2.rs must invalidate cache");
+        let names = target_names(&ws_t3, "a");
+        assert!(!names.contains(&(vec!["test".into()], "t2".into())));
+        assert!(names.contains(&(vec!["test".into()], "t3".into())));
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 4) Adding helper subdir `tests/common/mod.rs`, then adding `tests/common/main.rs`
+        //    (does NOT touch `tests/` mtime — caught by Absent stamp on `tests/common/main.rs`!).
+        std::fs::create_dir_all(ws.join("a/tests/common")).unwrap();
+        std::fs::write(ws.join("a/tests/common/mod.rs"), "").unwrap();
+        wait_past_racy_window();
+        assert!(!load_and_flush(&ws, &env).unwrap().1);
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        std::fs::write(ws.join("a/tests/common/main.rs"), "#[test] fn cm() {}\n").unwrap();
+        wait_past_racy_window();
+        let (ws_cm, hit) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit, "adding tests/common/main.rs must invalidate cache");
+        assert!(target_names(&ws_cm, "a").contains(&(vec!["test".into()], "common".into())));
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 5) Deleting `tests/common/main.rs` invalidates via RegularFile stamp.
+        std::fs::remove_file(ws.join("a/tests/common/main.rs")).unwrap();
+        wait_past_racy_window();
+        let (ws_del_cm, hit) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit, "deleting tests/common/main.rs must invalidate cache");
+        assert!(!target_names(&ws_del_cm, "a").contains(&(vec!["test".into()], "common".into())));
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 6) Deleting `src/lib.rs` invalidates via `src/` dir stamp.
+        std::fs::remove_file(ws.join("a/src/lib.rs")).unwrap();
+        wait_past_racy_window();
+        let (ws_no_lib, hit) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit, "deleting src/lib.rs must invalidate cache");
+        assert!(!target_names(&ws_no_lib, "a").contains(&(vec!["lib".into()], "a".into())));
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 7) Re-adding `src/lib.rs` invalidates and restores lib target.
+        std::fs::write(ws.join("a/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+        wait_past_racy_window();
+        let (ws_lib_back, hit) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit, "re-adding src/lib.rs must invalidate cache");
+        assert!(target_names(&ws_lib_back, "a").contains(&(vec!["lib".into()], "a".into())));
+
+        // 8) Glob workspace (`members = ["crates/*"]`, `exclude = ["crates/ignored"]`):
+        //    - adding a new member dir invalidates via glob base dir stamp,
+        //    - adding Cargo.toml inside a previously non-crate dir invalidates via Absent stamp,
+        //    - symlink-swapping an excluded crate's Cargo.toml invalidates and fails closed.
+        let gws = root.join("gws");
+        std::fs::create_dir_all(gws.join("crates/m1/src")).unwrap();
+        std::fs::create_dir_all(gws.join("crates/docs")).unwrap();
+        std::fs::create_dir_all(gws.join("crates/ignored/src")).unwrap();
+        std::fs::write(
+            gws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"crates/ignored\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            gws.join("crates/m1/Cargo.toml"),
+            "[package]\nname = \"m1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(gws.join("crates/m1/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            gws.join("crates/ignored/Cargo.toml"),
+            "[package]\nname = \"ignored\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(gws.join("crates/ignored/src/lib.rs"), "").unwrap();
+        std::fs::write(gws.join("Cargo.lock"), "version = 4\n").unwrap();
+        wait_past_racy_window();
+        assert!(!load_and_flush(&gws, &env).unwrap().1);
+        assert!(load_and_flush(&gws, &env).unwrap().1);
+
+        // New glob member dir under `crates/` invalidates immediately.
+        std::fs::create_dir_all(gws.join("crates/m2/src")).unwrap();
+        std::fs::write(
+            gws.join("crates/m2/Cargo.toml"),
+            "[package]\nname = \"m2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(gws.join("crates/m2/src/lib.rs"), "").unwrap();
+        wait_past_racy_window();
+        let (gws2, hit) = load_and_flush(&gws, &env).unwrap();
+        assert!(!hit, "new glob member dir must invalidate cache");
+        assert_eq!(gws2.meta.packages.len(), 2);
+        assert!(load_and_flush(&gws, &env).unwrap().1);
+
+        // Adding Cargo.toml inside pre-existing non-crate dir `crates/docs/` (does not change `crates/` mtime!).
+        std::fs::create_dir_all(gws.join("crates/docs/src")).unwrap();
+        std::fs::write(
+            gws.join("crates/docs/Cargo.toml"),
+            "[package]\nname = \"docs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(gws.join("crates/docs/src/lib.rs"), "").unwrap();
+        wait_past_racy_window();
+        let (gws3, hit) = load_and_flush(&gws, &env).unwrap();
+        assert!(
+            !hit,
+            "adding Cargo.toml to pre-existing subdir must invalidate cache"
+        );
+        assert_eq!(gws3.meta.packages.len(), 3);
+        assert!(load_and_flush(&gws, &env).unwrap().1);
+
+        // Symlink-swapping excluded crate's Cargo.toml invalidates and fails closed.
+        let ext_ign = root.join("ext-ignored-Cargo.toml");
+        std::fs::write(
+            &ext_ign,
+            "[package]\nname = \"ignored\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::remove_file(gws.join("crates/ignored/Cargo.toml")).unwrap();
+        std::os::unix::fs::symlink(&ext_ign, gws.join("crates/ignored/Cargo.toml")).unwrap();
+        assert!(
+            load_and_flush(&gws, &env).is_none(),
+            "symlinked excluded Cargo.toml must invalidate cache and fail closed"
+        );
+
+        // 9) Standalone crate: creating an enclosing parent Cargo.toml invalidates cache.
+        let outer = root.join("outer");
+        let single = outer.join("single");
+        std::fs::create_dir_all(single.join("src")).unwrap();
+        std::fs::write(
+            single.join("Cargo.toml"),
+            "[package]\nname = \"single\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(single.join("src/lib.rs"), "").unwrap();
+        std::fs::write(single.join("Cargo.lock"), "version = 4\n").unwrap();
+        wait_past_racy_window();
+        assert!(!load_and_flush(&single, &env).unwrap().1);
+        assert!(load_and_flush(&single, &env).unwrap().1);
+
+        std::fs::write(
+            outer.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"single\"]\n",
+        )
+        .unwrap();
+        assert!(
+            load_and_flush(&single, &env).is_none(),
+            "enclosing ancestor Cargo.toml must invalidate standalone cache and fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_workspace_xdg_cache_invalidates_on_symlink_swaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let ws = make_minimal_ws(&root);
+        std::fs::create_dir_all(ws.join("a/tests")).unwrap();
+        std::fs::write(ws.join("a/tests/t1.rs"), "#[test] fn t1() {}\n").unwrap();
+        wait_past_racy_window();
+        let env = isolated_cache_env(&xdg, &home, &[]);
+
+        assert!(!load_and_flush(&ws, &env).unwrap().1);
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 1) Symlinked Cargo.toml invalidates and fails closed.
+        let ext_toml = root.join("ext-Cargo.toml");
+        let orig_toml = std::fs::read_to_string(ws.join("a/Cargo.toml")).unwrap();
+        std::fs::write(&ext_toml, &orig_toml).unwrap();
+        std::fs::remove_file(ws.join("a/Cargo.toml")).unwrap();
+        std::os::unix::fs::symlink(&ext_toml, ws.join("a/Cargo.toml")).unwrap();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "symlinked member Cargo.toml must invalidate cache and fail closed"
+        );
+        std::fs::remove_file(ws.join("a/Cargo.toml")).unwrap();
+        std::fs::write(ws.join("a/Cargo.toml"), &orig_toml).unwrap();
+        wait_past_racy_window();
+        assert!(!load_and_flush(&ws, &env).unwrap().1);
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 2) Symlinked `src/lib.rs` invalidates and fails closed.
+        let ext_lib = root.join("ext-lib.rs");
+        std::fs::write(&ext_lib, "#[test] fn ok() {}\n").unwrap();
+        std::fs::remove_file(ws.join("a/src/lib.rs")).unwrap();
+        std::os::unix::fs::symlink(&ext_lib, ws.join("a/src/lib.rs")).unwrap();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "symlinked src/lib.rs must invalidate cache and fail closed"
+        );
+        std::fs::remove_file(ws.join("a/src/lib.rs")).unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+        wait_past_racy_window();
+        assert!(!load_and_flush(&ws, &env).unwrap().1);
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 3) Symlinked `tests/t1.rs` invalidates and fails closed.
+        let ext_test = root.join("ext-t1.rs");
+        std::fs::write(&ext_test, "#[test] fn t1() {}\n").unwrap();
+        std::fs::remove_file(ws.join("a/tests/t1.rs")).unwrap();
+        std::os::unix::fs::symlink(&ext_test, ws.join("a/tests/t1.rs")).unwrap();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "symlinked tests/t1.rs must invalidate cache and fail closed"
+        );
+        std::fs::remove_file(ws.join("a/tests/t1.rs")).unwrap();
+        std::fs::write(ws.join("a/tests/t1.rs"), "#[test] fn t1() {}\n").unwrap();
+        wait_past_racy_window();
+        assert!(!load_and_flush(&ws, &env).unwrap().1);
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 4) Symlinked `src` directory invalidates and fails closed.
+        let ext_src = root.join("ext-src");
+        std::fs::create_dir_all(&ext_src).unwrap();
+        std::fs::write(ext_src.join("lib.rs"), "#[test] fn ok() {}\n").unwrap();
+        std::fs::remove_dir_all(ws.join("a/src")).unwrap();
+        std::os::unix::fs::symlink(&ext_src, ws.join("a/src")).unwrap();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "symlinked src/ dir must invalidate cache and fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_workspace_xdg_cache_corrupt_entry_fallback_and_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let ws = make_minimal_ws(&root);
+        wait_past_racy_window();
+        let env = isolated_cache_env(&xdg, &home, &[]);
+
+        let (ws1, hit1) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit1);
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        let cache_dir = xdg.join("vci").join(CARGO_DIRECT_WORKSPACE_CACHE_BUCKET);
+        let key = direct_workspace_cache_key(&ws);
+        let cache_file = cache_dir.join(format!("{key}.json"));
+
+        // 1) Truncated / garbage bytes fall back cleanly and heal on write.
+        std::fs::write(&cache_file, b"{not valid json!!!").unwrap();
+        let (ws2, hit2) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit2, "corrupt cache file must fall back to live parse");
+        assert_eq!(ws2.meta.packages[0].id, ws1.meta.packages[0].id);
+        assert!(
+            load_and_flush(&ws, &env).unwrap().1,
+            "cache must heal after corrupt entry"
+        );
+
+        // 2) Tampered payload failing SHA-256 envelope falls back cleanly.
+        let raw = std::fs::read_to_string(&cache_file).unwrap();
+        let tampered = raw.replacen("0.1.0", "9.9.9", 1);
+        assert_ne!(raw, tampered);
+        std::fs::write(&cache_file, tampered).unwrap();
+        let (ws3, hit3) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit3, "tampered envelope must fail closed");
+        assert_eq!(ws3.meta.packages[0].version, "0.1.0");
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 3) Valid envelope with malicious `../escape` stamp path is rejected.
+        let bad_entry = DirectWorkspaceCacheEntry {
+            workspace_root: ws.to_string(),
+            is_standalone: false,
+            recorded_at_sec: now_unix_timespec().unwrap().0,
+            recorded_at_nsec: 0,
+            meta: ws1.meta.clone(),
+            stamps: vec![("../escape".into(), DirectStampKind::Absent)],
+        };
+        write_checked_cache(std::slice::from_ref(&cache_dir), &key, &bad_entry);
+        let (_, hit4) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit4, "non-clean stamp rel_path must be rejected");
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 4) Valid envelope with mismatched workspace_root is rejected.
+        let wrong_root = DirectWorkspaceCacheEntry {
+            workspace_root: "/other/workspace".into(),
+            is_standalone: false,
+            recorded_at_sec: now_unix_timespec().unwrap().0,
+            recorded_at_nsec: 0,
+            meta: ws1.meta.clone(),
+            stamps: vec![("Cargo.toml".into(), DirectStampKind::RegularFile)],
+        };
+        write_checked_cache(&[cache_dir], &key, &wrong_root);
+        let (_, hit5) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit5, "mismatched workspace_root must be rejected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_workspace_xdg_cache_respects_plan_recheck_probe_disable_and_racy_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let ws = make_minimal_ws(&root);
+        wait_past_racy_window();
+        let env = isolated_cache_env(&xdg, &home, &[]);
+
+        // Populate warm cache.
+        assert!(!load_and_flush(&ws, &env).unwrap().1);
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 1) VCI_PLAN_RECHECK=1 bypasses warm cache, parses live, and spawns no cache writer.
+        let recheck_env = isolated_cache_env(&xdg, &home, &[("VCI_PLAN_RECHECK", "1")]);
+        let a_recheck = CargoAdapter::new(&ws);
+        let ctx_recheck = a_recheck.shared_ctx(&recheck_env);
+        let (ws_recheck, hit_recheck) =
+            try_load_direct_workspace_with_source(&a_recheck, &recheck_env, &ctx_recheck).unwrap();
+        assert!(!hit_recheck, "VCI_PLAN_RECHECK=1 must bypass XDG cache");
+        assert!(
+            !a_recheck.bg_cache_writer.has_spawned_worker(),
+            "VCI_PLAN_RECHECK=1 must not enqueue background cache writes"
+        );
+        assert_eq!(ws_recheck.meta.packages[0].name, "a");
+
+        // Warm cache remains intact for normal runs.
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 2) VCI_CARGO_PROBE_CACHE=0 bypasses read and writes nothing to fresh XDG dir.
+        let xdg_off = root.join("xdg-off");
+        std::fs::create_dir_all(&xdg_off).unwrap();
+        let off_env = isolated_cache_env(&xdg_off, &home, &[(CARGO_PROBE_CACHE_ENV, "0")]);
+        let (_, hit_off) = load_and_flush(&ws, &off_env).unwrap();
+        assert!(!hit_off);
+        assert!(
+            !xdg_off
+                .join("vci")
+                .join(CARGO_DIRECT_WORKSPACE_CACHE_BUCKET)
+                .exists(),
+            "VCI_CARGO_PROBE_CACHE=0 must not create direct-workspace cache dir"
+        );
+
+        // 3) Racy-timestamp guard rejects an entry whose recorded_at matches file mtime.
+        let lmeta = std::fs::symlink_metadata(ws.join("Cargo.toml").as_std_path()).unwrap();
+        let st = stat_fingerprint_from_meta(&lmeta);
+        let racy_entry = DirectWorkspaceCacheEntry {
+            workspace_root: ws.to_string(),
+            is_standalone: false,
+            recorded_at_sec: st.mtime_sec,
+            recorded_at_nsec: st.mtime_nsec,
+            meta: ws_recheck.meta,
+            stamps: vec![("Cargo.toml".into(), DirectStampKind::File(st))],
+        };
+        let now = now_unix_timespec().unwrap();
+        assert!(
+            !validate_direct_workspace_cache_entry(&ws, &racy_entry, now),
+            "racy recorded_at must fail closed on validation"
         );
     }
 }
