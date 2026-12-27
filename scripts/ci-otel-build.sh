@@ -605,8 +605,11 @@ PY
 }
 
 start() {
+  local tc_bin="${VCI_RUSTUP_TOOLCHAIN_BIN:-}"
   local rustup_pid=""
-  if [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
+  if [ -n "$tc_bin" ] && [ -x "$tc_bin/cargo" ] && [ -x "$tc_bin/rustc" ]; then
+    export PATH="${tc_bin}:${PATH}"
+  elif [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
     rustup default stable --force-non-host >/dev/null &
     rustup_pid=$!
   fi

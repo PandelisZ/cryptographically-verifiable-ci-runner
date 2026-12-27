@@ -552,6 +552,7 @@ prepare_cache() {
   local mode="all"
   local deps_prefix=""
   local toolchain_target=""
+  local fallback_prefix=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --vci-git) mode="vci-git"; shift ;;
@@ -574,8 +575,16 @@ prepare_cache() {
         fi
         shift 2
         ;;
+      --fallback-prefix)
+        fallback_prefix=${2:-}
+        if [ -z "$fallback_prefix" ]; then
+          echo "ci-ws-cache: --fallback-prefix requires a value" >&2
+          exit 2
+        fi
+        shift 2
+        ;;
       *)
-        echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]" >&2
+        echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>] [--fallback-prefix <prefix>]" >&2
         exit 2
         ;;
     esac
@@ -589,13 +598,14 @@ prepare_cache() {
     clean_ws_mode "$mode"
   fi
 
-  python3 - "$prefix" "$mode" "$deps_prefix" "$toolchain_target" <<'PY'
+  python3 - "$prefix" "$mode" "$deps_prefix" "$toolchain_target" "$fallback_prefix" <<'PY'
 import hashlib, os, subprocess, sys
 
 prefix = sys.argv[1]
 mode = sys.argv[2]
 deps_prefix = sys.argv[3]
 toolchain_target = sys.argv[4]
+fallback_prefix = sys.argv[5]
 
 def git_files(paths):
     out = subprocess.check_output(
@@ -716,6 +726,8 @@ restore_key = f"{prefix}-{runner_os}-{env_hash}-{lock_hash}-"
 key = f"{restore_key}{src_hash}"
 print(f"key={key}")
 print(f"restore_key={restore_key}")
+if fallback_prefix:
+    print(f"fallback_restore_key={fallback_prefix}-{runner_os}-{env_hash}-{lock_hash}-")
 PY
 }
 
