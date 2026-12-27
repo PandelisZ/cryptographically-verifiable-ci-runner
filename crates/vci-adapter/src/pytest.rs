@@ -725,6 +725,17 @@ impl CanonCache {
                 dirs.insert(anc.to_path_buf());
             }
         }
+        let wave = pytest_probe_wave();
+        if wave.has_concurrent_siblings() {
+            let prefix = if leaf_is_dir {
+                Some(canon)
+            } else {
+                canon.parent()
+            };
+            if let Some(dir) = prefix {
+                wave.seed_shared_canon_prefix(dir);
+            }
+        }
     }
 
     fn is_known_real_dir(&self, dir: &Path) -> bool {
@@ -923,6 +934,8 @@ impl CanonCache {
                 leaf_stat: None,
             };
         }
+        let wave = pytest_probe_wave();
+        let has_siblings = wave.has_concurrent_siblings();
         let mut tail: Vec<&OsStr> = Vec::with_capacity(8);
         let mut anc = path;
         let mut base_canon: Option<PathBuf> = None;
@@ -939,6 +952,14 @@ impl CanonCache {
             }
             if let Some(hit) = map.get(parent) {
                 base_canon = Some(hit.clone());
+                break;
+            }
+            if has_siblings
+                && wave.is_shared_path(parent)
+                && wave.is_shared_canon_prefix_trusted(parent)
+            {
+                base_canon = Some(parent.to_path_buf());
+                real_dirs.push(parent.to_path_buf());
                 break;
             }
             anc = parent;
@@ -958,6 +979,15 @@ impl CanonCache {
             cur.push(name);
             if let Some(hit) = map.get(&cur) {
                 cur = hit.clone();
+                leaf_stat = None;
+                continue;
+            }
+            if !is_last
+                && has_siblings
+                && wave.is_shared_path(&cur)
+                && wave.is_shared_canon_prefix_trusted(&cur)
+            {
+                real_dirs.push(cur.clone());
                 leaf_stat = None;
                 continue;
             }
@@ -1106,6 +1136,45 @@ fn canonicalize_with_leaf_stat_cached(
     }
 }
 
+/// Fast canonicalize + leaf-stat for paths expected to be symlinks with an
+/// absolute target (such as `.venv/bin/python` -> `<uv-python>/bin/python3.14`).
+/// By POSIX symlink resolution semantics, when `readlink(path)` returns an
+/// absolute target `T`, `realpath(path) == realpath(T)` unconditionally; we
+/// resolve `T` directly (hitting wave-shared canonicalization across sibling
+/// projects) in 1 `readlink` instead of walking intermediate directories with
+/// `lstat`. Non-symlinks (`EINVAL`) and relative targets fall back cleanly to
+/// `canonicalize_with_leaf_stat_cached`.
+fn canonicalize_symlink_target_with_leaf_stat(
+    cache: Option<&CanonCache>,
+    path: &Path,
+) -> std::io::Result<(PathBuf, Option<StatFingerprint>)> {
+    let clean_abs = path.is_absolute()
+        && path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::Normal(_)
+            )
+        });
+    if clean_abs {
+        match std::fs::read_link(path) {
+            Ok(target) if target.is_absolute() => {
+                let (canon, stat) = canonicalize_with_leaf_stat_cached(cache, &target)?;
+                if let Some(c) = cache
+                    && let Ok(mut map) = c.entries.lock()
+                {
+                    map.insert(path.to_path_buf(), canon.clone());
+                }
+                return Ok((canon, stat));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    canonicalize_with_leaf_stat_cached(cache, path)
+}
+
 fn canonicalize_utf8_cached(
     cache: Option<&CanonCache>,
     path: &Utf8Path,
@@ -1124,6 +1193,7 @@ struct CachedPyproject {
     stat: StatFingerprint,
     bytes: Vec<u8>,
     table: Arc<toml::Table>,
+    wave_origin: Option<WaveOrigin>,
 }
 
 struct LoadedPyproject {
@@ -2033,13 +2103,12 @@ fn lookup_config_dir_cached(
     dir: &Utf8Path,
 ) -> Option<ConfigDirPresence> {
     let wave = pytest_probe_wave();
-    // Fast path when `dir` is already in `cache` or the active probe wave:
-    // sibling scopes in the same concurrent wave trust the observation without
-    // re-statting; single-scope / same-thread / recheck paths validate via 1
-    // `stat_non_symlink` and skip `openat`/`getdents64`.
-    let local_hit = cache.lock().ok().and_then(|guard| guard.get(dir).cloned());
-    if local_hit.is_none()
-        && wave.has_concurrent_siblings()
+    // Fast path when `dir` is already in the active probe wave from a
+    // concurrent sibling scope/thread (e.g. `list_test_files` + `run_probe` on
+    // the same adapter, or sibling projects sharing `repo_root`): trust the
+    // observation without re-statting; single-scope / same-thread / recheck
+    // paths validate via 1 `stat_non_symlink` and skip `openat`/`getdents64`.
+    if wave.has_concurrent_siblings()
         && let Some((cached, trusted_sibling)) = wave.get_config_dir_with_trust(dir)
     {
         if trusted_sibling {
@@ -2055,9 +2124,12 @@ fn lookup_config_dir_cached(
             }
             return Some(cached.presence);
         }
-    } else if let Some(cached) = local_hit {
+    } else if let Some(cached) = cache.lock().ok().and_then(|guard| guard.get(dir).cloned()) {
         let cur_stat = stat_non_symlink(dir.as_std_path())?;
         if cached.dir_stat == cur_stat {
+            if wave.has_concurrent_siblings() {
+                wave.insert_config_dir(dir, cached.clone());
+            }
             return Some(cached.presence);
         }
     }
@@ -2419,6 +2491,13 @@ enum WaveCanonEntry {
     NotFound,
 }
 
+#[cfg(unix)]
+#[derive(Clone)]
+enum WaveInodeStat {
+    MatchedInode(StatFingerprint),
+    Unresolved,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PythonBinKey {
     canonical: PathBuf,
@@ -2575,7 +2654,7 @@ impl WaveUvProbe {
 
 #[derive(Clone)]
 struct WaveAncestorUvConfig {
-    dir_stat: StatFingerprint,
+    dir_stat: Option<StatFingerprint>,
     uv_toml_absent: bool,
     pyproject_clean: bool,
     pyproject_stat: Option<StatFingerprint>,
@@ -2583,7 +2662,10 @@ struct WaveAncestorUvConfig {
 
 impl WaveAncestorUvConfig {
     fn is_valid_live(&self, dir: &Utf8Path) -> bool {
-        if stat_non_symlink(dir.as_std_path()).as_ref() != Some(&self.dir_stat) {
+        let Some(ref exp_dir_stat) = self.dir_stat else {
+            return false;
+        };
+        if stat_non_symlink(dir.as_std_path()).as_ref() != Some(exp_dir_stat) {
             return false;
         }
         if let Some(ref exp_st) = self.pyproject_stat
@@ -2850,6 +2932,9 @@ type WaveVciRootEntry = (
 struct SharedFsWaveCache {
     shared_stats: HashMap<(PathBuf, bool), WaveOwned<WavePathStat>>,
     shared_canons: HashMap<PathBuf, WaveOwned<WaveCanonEntry>>,
+    shared_canon_prefixes: HashMap<PathBuf, WaveOwned<()>>,
+    #[cfg(unix)]
+    shared_inodes: HashMap<(u64, u64), WaveOwned<StatFingerprint>>,
 }
 
 #[derive(Default)]
@@ -2861,6 +2946,7 @@ struct PytestProbeWaveState {
     uv_system_config_clean: HashMap<String, bool>,
     uv_ancestor_configs: HashMap<Utf8PathBuf, (Option<WaveOrigin>, WaveAncestorUvConfig)>,
     uv_python_dirs: HashMap<(OsString, String, Utf8PathBuf), WaveUvPythonDir>,
+    uv_repo_python_dirs: HashMap<(OsString, String, Utf8PathBuf), WaveOwned<Option<String>>>,
     config_dirs: HashMap<Utf8PathBuf, (Option<WaveOrigin>, CachedConfigDir)>,
     vci_cache_roots: HashMap<Utf8PathBuf, WaveVciRootEntry>,
     git_repos: HashMap<Utf8PathBuf, (Option<WaveOrigin>, Option<GitRepo>)>,
@@ -2877,6 +2963,7 @@ impl PytestProbeWaveState {
             self.uv_system_config_clean.clear();
             self.uv_ancestor_configs.clear();
             self.uv_python_dirs.clear();
+            self.uv_repo_python_dirs.clear();
             self.config_dirs.clear();
             self.vci_cache_roots.clear();
             self.git_repos.clear();
@@ -2886,6 +2973,9 @@ impl PytestProbeWaveState {
             let mut fs = shared_fs.write().unwrap_or_else(|e| e.into_inner());
             fs.shared_stats.clear();
             fs.shared_canons.clear();
+            fs.shared_canon_prefixes.clear();
+            #[cfg(unix)]
+            fs.shared_inodes.clear();
             return;
         }
         let scopes = &self.active_scopes;
@@ -2902,6 +2992,15 @@ impl PytestProbeWaveState {
                 .iter()
                 .any(|s| s.uv == *uv && s.uv_config_env_fp == *fp && s.project_dir == *proj)
         });
+        self.uv_repo_python_dirs
+            .retain(|(uv, fp, repo), (_, owner, _)| {
+                scopes.iter().any(|s| {
+                    s.uv == *uv
+                        && s.uv_config_env_fp == *fp
+                        && s.project_dir.starts_with(repo)
+                        && owner.as_deref().is_none_or(|o| s.env_owner == *o)
+                })
+            });
         self.config_dirs.retain(|dir, _| {
             scopes
                 .iter()
@@ -2949,6 +3048,21 @@ impl PytestProbeWaveState {
                     .is_none_or(|o| scopes.iter().any(|s| s.env_owner == *o))
             });
         }
+        if !fs.shared_canon_prefixes.is_empty() {
+            fs.shared_canon_prefixes.retain(|_, (_, owner, _)| {
+                owner
+                    .as_deref()
+                    .is_none_or(|o| scopes.iter().any(|s| s.env_owner == *o))
+            });
+        }
+        #[cfg(unix)]
+        if !fs.shared_inodes.is_empty() {
+            fs.shared_inodes.retain(|_, (_, owner, _)| {
+                owner
+                    .as_deref()
+                    .is_none_or(|o| scopes.iter().any(|s| s.env_owner == *o))
+            });
+        }
     }
 }
 
@@ -2970,11 +3084,14 @@ struct PytestProbeWave {
     uv_native_flight: ValueSingleFlight<(OsString, Option<OsString>), Option<NativeBinaryIdentity>>,
     uv_sys_config_flight: ValueSingleFlight<String, bool>,
     uv_ancestor_flight: ValueSingleFlight<Utf8PathBuf, Option<WaveAncestorUvConfig>>,
+    uv_repo_python_dir_flight: ValueSingleFlight<(OsString, String, Utf8PathBuf), Option<String>>,
     config_dir_flight: ValueSingleFlight<Utf8PathBuf, Option<CachedConfigDir>>,
     vci_cache_root_flight: ValueSingleFlight<Utf8PathBuf, VciRootScanState>,
     git_repo_flight: ValueSingleFlight<Utf8PathBuf, Option<GitRepo>>,
     shared_stat_flight: ValueSingleFlight<(PathBuf, bool), WavePathStat>,
     shared_canon_flight: ValueSingleFlight<PathBuf, Option<WaveCanonEntry>>,
+    #[cfg(unix)]
+    shared_inode_flight: ValueSingleFlight<(u64, u64), WaveInodeStat>,
     python_bin_flight: ValueSingleFlight<PythonBinKey, Option<WavePythonBinProbe>>,
 }
 
@@ -2991,11 +3108,14 @@ impl PytestProbeWave {
             uv_native_flight: ValueSingleFlight::default(),
             uv_sys_config_flight: ValueSingleFlight::default(),
             uv_ancestor_flight: ValueSingleFlight::default(),
+            uv_repo_python_dir_flight: ValueSingleFlight::default(),
             config_dir_flight: ValueSingleFlight::default(),
             vci_cache_root_flight: ValueSingleFlight::default(),
             git_repo_flight: ValueSingleFlight::default(),
             shared_stat_flight: ValueSingleFlight::default(),
             shared_canon_flight: ValueSingleFlight::default(),
+            #[cfg(unix)]
+            shared_inode_flight: ValueSingleFlight::default(),
             python_bin_flight: ValueSingleFlight::default(),
         }
     }
@@ -3456,6 +3576,145 @@ impl PytestProbeWave {
         })
     }
 
+    fn get_uv_repo_python_dir_trusted(
+        &self,
+        uv: &OsStr,
+        env_fp: &str,
+        repo_root: &Utf8Path,
+    ) -> Option<Option<String>> {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return None;
+        }
+        let st = self.read();
+        let (origin, owner, dir) = st.uv_repo_python_dirs.get(&(
+            uv.to_os_string(),
+            env_fp.to_owned(),
+            repo_root.to_owned(),
+        ))?;
+        self.can_trust_sibling(*origin, owner.as_deref())
+            .then(|| dir.clone())
+    }
+
+    fn insert_uv_repo_python_dir(
+        &self,
+        uv: &OsStr,
+        env_fp: &str,
+        repo_root: &Utf8Path,
+        dir: Option<String>,
+    ) {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return;
+        }
+        let (origin, owner) = WaveOrigin::current_with_owner();
+        let mut st = self.write();
+        if st.active_scopes.iter().any(|s| {
+            s.uv == uv && s.uv_config_env_fp == env_fp && s.project_dir.starts_with(repo_root)
+        }) {
+            st.uv_repo_python_dirs.insert(
+                (uv.to_os_string(), env_fp.to_owned(), repo_root.to_owned()),
+                (origin, owner, dir),
+            );
+        }
+    }
+
+    fn seed_shared_canon_prefix(&self, dir: &Path) {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut to_insert: Vec<PathBuf> = Vec::new();
+        for anc in dir.ancestors() {
+            if anc.parent().is_none() {
+                break;
+            }
+            if !self.is_shared_path(anc) {
+                continue;
+            }
+            to_insert.push(anc.to_path_buf());
+        }
+        if to_insert.is_empty() {
+            return;
+        }
+        let (origin, owner) = WaveOrigin::current_with_owner();
+        if !self.has_concurrent_siblings() {
+            return;
+        }
+        let mut fs = self.write_shared_fs();
+        for anc in to_insert {
+            fs.shared_canon_prefixes
+                .entry(anc)
+                .or_insert_with(|| (origin, owner.clone(), ()));
+        }
+    }
+
+    fn is_shared_canon_prefix_trusted(&self, path: &Path) -> bool {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return false;
+        }
+        let fs = self.read_shared_fs();
+        let Some((origin, owner, ())) = fs.shared_canon_prefixes.get(path) else {
+            return false;
+        };
+        self.can_trust_sibling(*origin, owner.as_deref())
+    }
+
+    #[cfg(unix)]
+    fn verify_non_symlink_regular_child_in_verified_dir(
+        &self,
+        path: &Path,
+        expected: &StatFingerprint,
+    ) -> bool {
+        #[allow(clippy::unnecessary_cast)]
+        let is_regular = (expected.mode & (libc::S_IFMT as u32)) == (libc::S_IFREG as u32);
+        if !is_regular
+            || expected.dev == 0
+            || expected.ino == 0
+            || !self.has_concurrent_siblings()
+            || self.any_recheck.load(Ordering::Relaxed)
+        {
+            return wave_stat_non_symlink_if_shared(path).as_ref() == Some(expected);
+        }
+        let inode_key = (expected.dev, expected.ino);
+        {
+            let fs = self.read_shared_fs();
+            if let Some((origin, owner, cached)) = fs.shared_inodes.get(&inode_key)
+                && self.can_trust_sibling(*origin, owner.as_deref())
+            {
+                return cached == expected;
+            }
+        }
+        let mut leader_ran = false;
+        let observed = self.shared_inode_flight.run(inode_key, || {
+            leader_ran = true;
+            {
+                let fs = self.read_shared_fs();
+                if let Some((origin, owner, cached)) = fs.shared_inodes.get(&inode_key)
+                    && self.can_trust_sibling(*origin, owner.as_deref())
+                {
+                    return WaveInodeStat::MatchedInode(cached.clone());
+                }
+            }
+            let Some(live) = stat_non_symlink(path) else {
+                return WaveInodeStat::Unresolved;
+            };
+            if live.dev != expected.dev || live.ino != expected.ino {
+                return WaveInodeStat::Unresolved;
+            }
+            let (origin, owner) = WaveOrigin::current_with_owner();
+            if self.has_concurrent_siblings() && !self.any_recheck.load(Ordering::Relaxed) {
+                let mut fs = self.write_shared_fs();
+                fs.shared_inodes
+                    .insert(inode_key, (origin, owner, live.clone()));
+            }
+            WaveInodeStat::MatchedInode(live)
+        });
+        match observed {
+            WaveInodeStat::MatchedInode(live) => &live == expected,
+            WaveInodeStat::Unresolved => {
+                !leader_ran && stat_non_symlink(path).as_ref() == Some(expected)
+            }
+        }
+    }
+
     fn get_shared_canon_trusted(&self, path: &Path) -> Option<WaveCanonEntry> {
         if !self.has_concurrent_siblings() {
             return None;
@@ -3486,6 +3745,25 @@ impl PytestProbeWave {
             let (origin, owner) = WaveOrigin::current_with_owner();
             if self.has_concurrent_siblings() {
                 let mut fs = self.write_shared_fs();
+                if let WaveCanonEntry::Resolved {
+                    ref canon, is_dir, ..
+                } = entry
+                {
+                    let mut it = canon.ancestors();
+                    if !is_dir {
+                        let _ = it.next();
+                    }
+                    for anc in it {
+                        if anc.parent().is_none() {
+                            break;
+                        }
+                        if self.is_shared_path(anc) {
+                            fs.shared_canon_prefixes
+                                .entry(anc.to_path_buf())
+                                .or_insert_with(|| (origin, owner.clone(), ()));
+                        }
+                    }
+                }
                 fs.shared_canons.insert(key, (origin, owner, entry.clone()));
             }
             Some(entry)
@@ -4253,11 +4531,19 @@ impl PytestAdapter {
             match read_file_and_non_symlink_stat(pin_path.as_std_path()) {
                 Ok((bytes, stat_opt)) => {
                     let bytes = Arc::new(bytes);
-                    let next_cached = stat_opt.as_ref().map(|st| CachedPythonVersion::Present {
+                    let flight_res = stat_opt.as_ref().map(|st| CachedPythonVersion::Present {
                         stat: st.clone(),
                         bytes: Arc::clone(&bytes),
                     });
-                    inflight.finish(Some(next_cached.clone()), next_cached);
+                    let persist_cached = stat_opt.as_ref().and_then(|st| {
+                        let stable = current_unix_time()
+                            .is_some_and(|now| stat_is_stable_for_cache(st, now));
+                        stable.then(|| CachedPythonVersion::Present {
+                            stat: st.clone(),
+                            bytes: Arc::clone(&bytes),
+                        })
+                    });
+                    inflight.finish(Some(persist_cached), flight_res);
                     return Ok(LoadedPythonVersion::Present {
                         bytes,
                         stat: stat_opt,
@@ -4306,6 +4592,7 @@ impl PytestAdapter {
                 stat: st.clone(),
                 bytes: bytes.clone(),
                 table: Arc::clone(&table),
+                wave_origin: WaveOrigin::current(),
             });
         }
         Ok(LoadedPyproject {
@@ -4313,6 +4600,24 @@ impl PytestAdapter {
             stat: stat_opt,
             table,
         })
+    }
+
+    /// Return `(<project_dir>/pyproject.toml, stat)` when a concurrent sibling
+    /// thread on this same `PytestAdapter` inside the active wave (e.g.
+    /// `list_test_files` running alongside `run_probe`) already opened
+    /// `pyproject.toml` with `O_NOFOLLOW` and captured its `StatFingerprint`.
+    /// Disabled under `VCI_PLAN_RECHECK=1`, single-scope, or same-thread calls.
+    fn trusted_wave_pyproject_stat(&self) -> Option<(Utf8PathBuf, StatFingerprint)> {
+        let wave = pytest_probe_wave();
+        if !wave.has_concurrent_siblings() || wave.any_recheck.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = self.pyproject_memo.lock().ok()?;
+        let cached = guard.as_ref()?;
+        if !wave.can_trust_sibling(cached.wave_origin, None) {
+            return None;
+        }
+        Some((self.project_dir.join("pyproject.toml"), cached.stat.clone()))
     }
 
     fn snapshot_project_uv_lock(&self) -> Option<LoadedUvLock> {
@@ -4721,6 +5026,10 @@ impl PytestAdapter {
         // probe it directly before touching `<git-common-dir>/vci`, `.git/commondir`,
         // or `$HOME/.cache/vci`.
         let mut checked_xdg_stat_dir: Option<Utf8PathBuf> = None;
+        let trusted_pyproject_stat = self.trusted_wave_pyproject_stat();
+        let trusted_pyproject_ref = trusted_pyproject_stat
+            .as_ref()
+            .map(|(p, st)| (p.as_path(), st));
         if cfg!(unix)
             && cache_enabled
             && let Some(xdg_stat_dir) =
@@ -4737,6 +5046,7 @@ impl PytestAdapter {
                     Some(&self.canon_cache),
                     Some(&|| self.resolve_uv_paths_with_stat(env)),
                     Some(&probe_dir_presences),
+                    trusted_pyproject_ref,
                 )
             {
                 self.record_verified_native_uv(env);
@@ -4779,6 +5089,7 @@ impl PytestAdapter {
                 Some(&self.canon_cache),
                 Some(&|| self.resolve_uv_paths_with_stat(env)),
                 Some(&probe_dir_presences),
+                trusted_pyproject_ref,
             )
         {
             self.record_verified_native_uv(env);
@@ -5640,16 +5951,72 @@ impl PytestAdapter {
             return None;
         }
 
+        let env_fp = uv_config_env_fingerprint(&self.uv, env);
+        let has_custom_xdg_config_dirs =
+            env_var(env, "XDG_CONFIG_DIRS").is_some_and(|v| !v.is_empty());
+        let wave = pytest_probe_wave();
+        let clean_stop = self.lookup_uv_config_clean_stop_root(env);
+        let repo_root = known_git_root
+            .or_else(|| self.git_root())
+            .unwrap_or(self.project_dir.as_path());
+        if !has_custom_xdg_config_dirs
+            && clean_stop.as_deref() == Some(repo_root)
+            && wave.has_concurrent_siblings()
+            && !wave.any_recheck.load(Ordering::Relaxed)
+        {
+            if let Some(cached_dir) =
+                wave.get_uv_repo_python_dir_trusted(&self.uv, &env_fp, repo_root)
+            {
+                return cached_dir.map(|d| (d, None));
+            }
+            let flight_key = (self.uv.clone(), env_fp.clone(), repo_root.to_owned());
+            let resolved = wave.uv_repo_python_dir_flight.run(flight_key, || {
+                if let Some(cached_dir) =
+                    wave.get_uv_repo_python_dir_trusted(&self.uv, &env_fp, repo_root)
+                {
+                    return cached_dir;
+                }
+                let computed = self
+                    .fast_path_uv_python_dir_compute(
+                        env,
+                        &env_fp,
+                        has_custom_xdg_config_dirs,
+                        clean_stop.as_deref(),
+                        repo_root,
+                        dir_presences,
+                    )
+                    .map(|(dir, _)| dir);
+                wave.insert_uv_repo_python_dir(&self.uv, &env_fp, repo_root, computed.clone());
+                computed
+            });
+            return resolved.map(|d| (d, None));
+        }
+
+        self.fast_path_uv_python_dir_compute(
+            env,
+            &env_fp,
+            has_custom_xdg_config_dirs,
+            clean_stop.as_deref(),
+            repo_root,
+            dir_presences,
+        )
+    }
+
+    fn fast_path_uv_python_dir_compute(
+        &self,
+        env: &ChildEnv,
+        env_fp: &str,
+        has_custom_xdg_config_dirs: bool,
+        clean_stop: Option<&Utf8Path>,
+        repo_root: &Utf8Path,
+        dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
+    ) -> Option<(String, Option<LoadedPyproject>)> {
         let is_absent = |p: &Path| -> bool {
             matches!(
                 std::fs::symlink_metadata(p),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound
             )
         };
-
-        let env_fp = uv_config_env_fingerprint(&self.uv, env);
-        let has_custom_xdg_config_dirs =
-            env_var(env, "XDG_CONFIG_DIRS").is_some_and(|v| !v.is_empty());
         let wave = pytest_probe_wave();
         let compute_sys_clean = || -> bool {
             let mut clean = is_absent(Path::new("/etc/uv/uv.toml"));
@@ -5691,21 +6058,21 @@ impl PytestAdapter {
             clean
         };
         let sys_clean = if !has_custom_xdg_config_dirs {
-            if let Some(clean) = wave.get_uv_system_config_clean(&env_fp) {
+            if let Some(clean) = wave.get_uv_system_config_clean(env_fp) {
                 clean
             } else if wave.has_concurrent_siblings() {
-                wave.uv_sys_config_flight.run(env_fp.clone(), || {
-                    if let Some(clean) = wave.get_uv_system_config_clean(&env_fp) {
+                wave.uv_sys_config_flight.run(env_fp.to_owned(), || {
+                    if let Some(clean) = wave.get_uv_system_config_clean(env_fp) {
                         return clean;
                     }
                     let clean = compute_sys_clean();
-                    wave.insert_uv_system_config_clean(&env_fp, clean);
+                    wave.insert_uv_system_config_clean(env_fp, clean);
                     clean
                 })
             } else {
                 let clean = compute_sys_clean();
                 if wave.is_active() {
-                    wave.insert_uv_system_config_clean(&env_fp, clean);
+                    wave.insert_uv_system_config_clean(env_fp, clean);
                 }
                 clean
             }
@@ -5715,7 +6082,6 @@ impl PytestAdapter {
         if !sys_clean {
             return None;
         }
-        let clean_stop = self.lookup_uv_config_clean_stop_root(env);
         if clean_stop.is_none() {
             if let Some(xdg_cfg) = env_var(env, "XDG_CONFIG_HOME").filter(|v| !v.is_empty())
                 && !wave_path_is_absent(&PathBuf::from(xdg_cfg).join("uv").join("uv.toml"))
@@ -5734,22 +6100,16 @@ impl PytestAdapter {
             }
         }
 
-        let repo_root = known_git_root
-            .or_else(|| self.git_root())
-            .unwrap_or(self.project_dir.as_path());
         let mut loaded_project_pyproject: Option<LoadedPyproject> = None;
         for dir in self.project_dir.ancestors() {
-            if clean_stop
-                .as_deref()
-                .is_some_and(|stop| dir.starts_with(stop))
-            {
+            if clean_stop.is_some_and(|stop| dir.starts_with(stop)) {
                 continue;
             }
             // Only scan config dirs inside the repository tree (which are small
             // and shared with `list_test_files` / `collect_direct_venv_optional_paths`).
             // Ancestors strictly above `repo_root` (e.g. `/tmp`, `/home`, `/`)
             // are checked with 2 direct `symlink_metadata` calls and shared
-            // via stat-validated `PytestProbeWave` ancestor records.
+            // via `PytestProbeWave` ancestor records.
             let dir_pres = if let Some(hit) = dir_presences.and_then(|m| m.get(dir).copied()) {
                 Some(hit)
             } else if dir.starts_with(repo_root) {
@@ -5792,10 +6152,17 @@ impl PytestAdapter {
                     if let Some(anc_hit) = wave.get_uv_ancestor_config(dir) {
                         return Some(anc_hit);
                     }
+                    let need_dir_stat =
+                        wave.any_recheck.load(Ordering::Relaxed) || !wave.has_concurrent_siblings();
                     let uv_absent = is_absent(dir.join("uv.toml").as_std_path());
                     if !uv_absent {
+                        let dir_stat = if need_dir_stat {
+                            Some(stat_non_symlink(dir.as_std_path())?)
+                        } else {
+                            None
+                        };
                         let entry = WaveAncestorUvConfig {
-                            dir_stat: stat_non_symlink(dir.as_std_path())?,
+                            dir_stat,
                             uv_toml_absent: false,
                             pyproject_clean: true,
                             pyproject_stat: None,
@@ -5816,7 +6183,11 @@ impl PytestAdapter {
                             }
                             _ => (false, None),
                         };
-                    let dir_stat = stat_non_symlink(dir.as_std_path())?;
+                    let dir_stat = if need_dir_stat {
+                        Some(stat_non_symlink(dir.as_std_path())?)
+                    } else {
+                        None
+                    };
                     let entry = WaveAncestorUvConfig {
                         dir_stat,
                         uv_toml_absent: true,
@@ -17455,7 +17826,7 @@ fn read_direct_venv_from_probe_stat_cache(
     if !cfg!(unix) || stat_dirs.is_empty() {
         return None;
     }
-    let entry: PytestStatCacheEntry = read_checked_cache(stat_dirs, stat_key)?;
+    let entry: PytestStatCacheEntry = read_pytest_checked_cache(stat_dirs, stat_key)?;
     let meta = entry.direct_venv?;
     let cur_stop = git_repo.map(|g| g.root.as_path()).unwrap_or(project_dir);
     if cur_stop.as_str() != entry.stop_root {
@@ -18947,6 +19318,61 @@ fn read_pytest_probe_stat_cache(
 type UvPathsWithStatResolver<'a> =
     &'a dyn Fn() -> Option<(PathBuf, PathBuf, Option<StatFingerprint>)>;
 
+#[cfg(unix)]
+#[derive(Deserialize)]
+struct PytestCheckedCacheEnvelope {
+    version: u32,
+    sha256: String,
+    payload: String,
+}
+
+/// Same checked-envelope validation as `cache_util::read_checked_cache`, using
+/// `read_all_from_file` on Unix so reading a cache file whose length is already
+/// known from `fstat` completes in 1 `read` syscall instead of 2 (`read` +
+/// trailing EOF `read(0)`).
+fn read_pytest_checked_cache<T: for<'de> Deserialize<'de>>(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+) -> Option<T> {
+    #[cfg(unix)]
+    {
+        let fname = format!("{key}.json");
+        for dir in dirs {
+            let path = dir.join(&fname);
+            let Ok(mut f) = std::fs::File::open(path.as_std_path()) else {
+                continue;
+            };
+            let Ok(meta) = f.metadata() else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(bytes) = read_all_from_file(&mut f, meta.len()) else {
+                continue;
+            };
+            let Ok(env) = serde_json::from_slice::<PytestCheckedCacheEnvelope>(&bytes) else {
+                continue;
+            };
+            if env.version != crate::cache_util::PROBE_CACHE_ENVELOPE_VERSION {
+                continue;
+            }
+            let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
+            if actual != env.sha256 {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<T>(&env.payload) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        read_checked_cache(dirs, key)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn read_pytest_probe_stat_cache_with_git(
@@ -18970,6 +19396,7 @@ fn read_pytest_probe_stat_cache_with_git(
         canon_cache,
         wrapped.as_ref().map(|f| f as UvPathsWithStatResolver<'_>),
         None,
+        None,
     )
 }
 
@@ -18983,11 +19410,12 @@ fn read_pytest_probe_stat_cache_with_stop_root(
     canon_cache: Option<&CanonCache>,
     uv_paths_resolver: Option<UvPathsWithStatResolver<'_>>,
     dir_presences: Option<&HashMap<Utf8PathBuf, ConfigDirPresence>>,
+    known_input_stat: Option<(&Utf8Path, &StatFingerprint)>,
 ) -> Option<(EnvProbe, bool)> {
     if !cfg!(unix) {
         return None;
     }
-    let entry: PytestStatCacheEntry = read_checked_cache(dirs, key)?;
+    let entry: PytestStatCacheEntry = read_pytest_checked_cache(dirs, key)?;
     if cur_stop.as_str() != entry.stop_root {
         return None;
     }
@@ -19044,6 +19472,14 @@ fn read_pytest_probe_stat_cache_with_stop_root(
                 }
             }
             Some(exp) => {
+                if let Some((kp, kst)) = known_input_stat
+                    && kp.as_str() == path
+                {
+                    if kst != exp {
+                        return None;
+                    }
+                    continue;
+                }
                 if wave_stat_non_symlink_if_shared(p).as_ref() != Some(exp) {
                     return None;
                 }
@@ -19066,7 +19502,8 @@ fn read_pytest_probe_stat_cache_with_stop_root(
         return None;
     }
     let py_orig = Path::new(&entry.sys_executable);
-    let (py_canon, py_leaf_stat) = canonicalize_with_leaf_stat_cached(canon_cache, py_orig).ok()?;
+    let (py_canon, py_leaf_stat) =
+        canonicalize_symlink_target_with_leaf_stat(canon_cache, py_orig).ok()?;
     if looks_like_shim_path(py_orig, &py_canon) {
         return None;
     }
@@ -19084,6 +19521,7 @@ fn read_pytest_probe_stat_cache_with_stop_root(
         }
     }
 
+    let wave = pytest_probe_wave();
     for check in &entry.sys_path_stats {
         let p = Path::new(&check.path);
         match &check.dir_stat {
@@ -19096,11 +19534,32 @@ fn read_pytest_probe_stat_cache_with_stop_root(
                 if wave_stat_fingerprint_if_shared(p).as_ref() != Some(exp_dir_stat) {
                     return None;
                 }
+                #[cfg(unix)]
+                let mut verified_non_symlink_dirs: Vec<&Path> = Vec::new();
                 for (child_path, exp_child_stat) in &check.child_stats {
-                    if wave_stat_non_symlink_if_shared(Path::new(child_path)).as_ref()
-                        != Some(exp_child_stat)
-                    {
+                    let cp = Path::new(child_path);
+                    #[cfg(unix)]
+                    let parent_verified = cp.parent().is_some_and(|parent| {
+                        verified_non_symlink_dirs.iter().rev().any(|&d| d == parent)
+                    });
+                    #[cfg(unix)]
+                    let matched = if parent_verified {
+                        wave.verify_non_symlink_regular_child_in_verified_dir(cp, exp_child_stat)
+                    } else {
+                        wave_stat_non_symlink_if_shared(cp).as_ref() == Some(exp_child_stat)
+                    };
+                    #[cfg(not(unix))]
+                    let matched =
+                        wave_stat_non_symlink_if_shared(cp).as_ref() == Some(exp_child_stat);
+                    if !matched {
                         return None;
+                    }
+                    #[cfg(unix)]
+                    {
+                        #[allow(clippy::unnecessary_cast)]
+                        if (exp_child_stat.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32) {
+                            verified_non_symlink_dirs.push(cp);
+                        }
                     }
                 }
             }
@@ -27575,7 +28034,7 @@ dependencies = [
         wave.insert_uv_ancestor_config(
             &base,
             WaveAncestorUvConfig {
-                dir_stat: stat_non_symlink(base.as_std_path()).unwrap(),
+                dir_stat: Some(stat_non_symlink(base.as_std_path()).unwrap()),
                 uv_toml_absent: true,
                 pyproject_clean: true,
                 pyproject_stat: None,
@@ -28292,6 +28751,9 @@ dependencies = [
 
         // Hold an unrelated scope (`env_other`) alive across the entire test to
         // verify per-`WaveEnvOwner` isolation & eviction.
+        let _recheck_rd = WAVE_RECHECK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard_other =
             PytestWaveGuard::enter(&proj_other, &proj_other, OsStr::new("uv"), &env_other);
         let dedup_other = pytest_probe_wave().current_write_dedup().unwrap();
@@ -28404,6 +28866,10 @@ dependencies = [
         }
 
         // `VCI_PLAN_RECHECK=1` disables sibling trust even across concurrent threads.
+        drop(_recheck_rd);
+        let _recheck_wr = WAVE_RECHECK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let env_recheck: ChildEnv = Some(vec![
             ("HOME".into(), root.as_str().into()),
             ("XDG_CACHE_HOME".into(), xdg_ab.as_str().into()),
@@ -28623,5 +29089,1000 @@ dependencies = [
         });
         assert_eq!(p3, Some(dir.join("portable-k.json")));
         assert_eq!(writes.load(Ordering::SeqCst), 3);
+    }
+
+    static WAVE_RECHECK_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_wave_canon_prefix_sharing_and_symlink_target_fast_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj_a = repo.join("py_a");
+        let proj_b = repo.join("py_b");
+        let shared_base = root.join("shared_toolchain/python/cpython-3.14.4/bin");
+        let py_real = shared_base.join("python3.14");
+        let py_alt = root.join("shared_toolchain/python/cpython-3.14.5/bin/python3.14");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(&shared_base).unwrap();
+        std::fs::create_dir_all(py_alt.parent().unwrap()).unwrap();
+        std::fs::write(&py_real, b"\x7fELF-py314-a").unwrap();
+        std::fs::write(&py_alt, b"\x7fELF-py314-b-longer").unwrap();
+
+        let venv_py_a = proj_a.join(".venv/bin/python");
+        let venv_py_b = proj_b.join(".venv/bin/python");
+        std::fs::create_dir_all(venv_py_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(venv_py_b.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&py_real, &venv_py_a).unwrap();
+        std::os::unix::fs::symlink(&py_real, &venv_py_b).unwrap();
+
+        let xdg = root.join("xdg-canon");
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ("XDG_CONFIG_HOME".into(), root.join("cfg").as_str().into()),
+            ("XDG_DATA_HOME".into(), root.join("data").as_str().into()),
+        ]);
+
+        // 1. Concurrent siblings share canonical directory prefixes outside `project_dir`
+        //    and resolve absolute symlink targets via `canonicalize_symlink_target_with_leaf_stat`.
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let ea = env.clone();
+                let va = venv_py_a.clone();
+                let pr = py_real.clone();
+                let sb = shared_base.clone();
+                let b1 = Arc::clone(&bar);
+                let ha = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    let cache = CanonCache::default();
+                    cache.seed_canonical_dir(pa.as_std_path());
+                    let res =
+                        canonicalize_symlink_target_with_leaf_stat(Some(&cache), va.as_std_path());
+                    let venv_known = cache.is_known_real_dir(pa.join(".venv").as_std_path());
+                    let shared_sb = pytest_probe_wave().is_shared_path(sb.as_std_path());
+                    b1.wait();
+                    b1.wait();
+                    let (canon, stat) = res.unwrap();
+                    assert_eq!(canon, pr.as_std_path());
+                    assert_eq!(stat, stat_fingerprint(pr.as_std_path()));
+                    assert!(!venv_known);
+                    assert!(shared_sb);
+                });
+
+                let pb = proj_b.clone();
+                let eb = env.clone();
+                let vb = venv_py_b.clone();
+                let pr = py_real.clone();
+                let sb = shared_base.clone();
+                let b2 = Arc::clone(&bar);
+                let hb = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    let prefix_trusted =
+                        pytest_probe_wave().is_shared_canon_prefix_trusted(sb.as_std_path());
+                    let cache = CanonCache::default();
+                    cache.seed_canonical_dir(pb.as_std_path());
+                    let res =
+                        canonicalize_symlink_target_with_leaf_stat(Some(&cache), vb.as_std_path());
+                    let sibling_tool = sb.join("python3.14-config");
+                    std::fs::write(&sibling_tool, b"cfg").unwrap();
+                    let tool_res = cache.canonicalize_with_leaf_stat(sibling_tool.as_std_path());
+                    b2.wait();
+                    assert!(
+                        prefix_trusted,
+                        "sibling thread must trust shared canonical directory prefix seeded by A"
+                    );
+                    let (canon, stat) = res.unwrap();
+                    assert_eq!(canon, pr.as_std_path());
+                    assert_eq!(stat, stat_fingerprint(pr.as_std_path()));
+                    let (tool_canon, _) = tool_res.unwrap();
+                    assert_eq!(tool_canon, sibling_tool.as_std_path());
+                });
+
+                ha.join().unwrap();
+                hb.join().unwrap();
+            });
+        }
+
+        // 2. Wave drop evicts `shared_canon_prefixes` for that WaveEnvOwner.
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let _g = PytestWaveGuard::enter(&proj_a, &proj_a, OsStr::new("uv"), &env);
+            assert!(
+                !pytest_probe_wave().is_shared_canon_prefix_trusted(shared_base.as_std_path()),
+                "shared_canon_prefixes must be evicted after previous wave drops"
+            );
+        }
+
+        // 3. `canonicalize_symlink_target_with_leaf_stat` edge cases:
+        //    repointing, dangling link, relative link, regular file, self-loop, and intermediate symlink escape.
+        let fresh_cache = CanonCache::default();
+        std::fs::remove_file(&venv_py_a).unwrap();
+        std::os::unix::fs::symlink(&py_alt, &venv_py_a).unwrap();
+        let (repointed, repointed_st) =
+            canonicalize_symlink_target_with_leaf_stat(Some(&fresh_cache), venv_py_a.as_std_path())
+                .unwrap();
+        assert_eq!(repointed, py_alt.as_std_path());
+        assert_eq!(repointed_st, stat_fingerprint(py_alt.as_std_path()));
+
+        let dangling = proj_a.join(".venv/bin/dangling");
+        std::os::unix::fs::symlink(root.join("does-not-exist/python"), &dangling).unwrap();
+        let err = canonicalize_symlink_target_with_leaf_stat(None, dangling.as_std_path())
+            .expect_err("dangling symlink must fail with NotFound");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let rel_link = proj_a.join(".venv/bin/rel_python");
+        std::os::unix::fs::symlink("python", &rel_link).unwrap();
+        let (rel_canon, _) =
+            canonicalize_symlink_target_with_leaf_stat(None, rel_link.as_std_path()).unwrap();
+        assert_eq!(rel_canon, py_alt.as_std_path());
+
+        let reg_file = proj_a.join(".venv/bin/copied_python");
+        std::fs::write(&reg_file, b"\x7fELF-copied").unwrap();
+        let (reg_canon, reg_st) =
+            canonicalize_symlink_target_with_leaf_stat(Some(&fresh_cache), reg_file.as_std_path())
+                .unwrap();
+        assert_eq!(reg_canon, reg_file.as_std_path());
+        assert_eq!(
+            reg_st.or_else(|| stat_fingerprint(&reg_canon)),
+            stat_fingerprint(reg_file.as_std_path())
+        );
+
+        let self_loop = proj_a.join(".venv/bin/loop_python");
+        std::os::unix::fs::symlink(&self_loop, &self_loop).unwrap();
+        assert!(
+            canonicalize_symlink_target_with_leaf_stat(None, self_loop.as_std_path()).is_err(),
+            "self-referential symlink loop must return an error without recursing"
+        );
+
+        let outside_venv = root.join("outside_venv/bin");
+        std::fs::create_dir_all(&outside_venv).unwrap();
+        let outside_py = outside_venv.join("python");
+        std::os::unix::fs::symlink(&py_alt, &outside_py).unwrap();
+        let esc_proj = repo.join("py_esc");
+        std::fs::create_dir_all(&esc_proj).unwrap();
+        std::os::unix::fs::symlink(outside_venv.parent().unwrap(), esc_proj.join(".venv")).unwrap();
+        let esc_cache = CanonCache::default();
+        let (esc_canon, _) = canonicalize_symlink_target_with_leaf_stat(
+            Some(&esc_cache),
+            esc_proj.join(".venv/bin/python").as_std_path(),
+        )
+        .unwrap();
+        assert_eq!(esc_canon, py_alt.as_std_path());
+        assert!(!esc_cache.is_known_real_dir(esc_proj.join(".venv").as_std_path()));
+
+        // 4. `VCI_PLAN_RECHECK=1` disables `shared_canon_prefixes` trust across siblings.
+        {
+            let _wr = WAVE_RECHECK_TEST_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut env_recheck = env;
+            if let Some(vars) = &mut env_recheck {
+                vars.push(("VCI_PLAN_RECHECK".into(), "1".into()));
+            }
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let ea = env_recheck.clone();
+                let sb = shared_base.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    pytest_probe_wave().seed_shared_canon_prefix(sb.as_std_path());
+                    b1.wait();
+                    b1.wait();
+                });
+                let pb = proj_b.clone();
+                let eb = env_recheck.clone();
+                let sb = shared_base.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    assert!(
+                        !pytest_probe_wave().is_shared_canon_prefix_trusted(sb.as_std_path()),
+                        "VCI_PLAN_RECHECK=1 must disable shared_canon_prefixes trust"
+                    );
+                    b2.wait();
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_wave_config_dir_trust_first_sharing_and_mutation_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj_a = repo.join("py_a");
+        let proj_b = repo.join("py_b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::write(proj_a.join("pyproject.toml"), "[project]\nname = \"a\"\n").unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                root.join("xdg-cfgdir").as_str().into(),
+            ),
+            (
+                "XDG_CONFIG_HOME".into(),
+                root.join("cfg-cfgdir").as_str().into(),
+            ),
+            (
+                "XDG_DATA_HOME".into(),
+                root.join("data-cfgdir").as_str().into(),
+            ),
+        ]);
+
+        // 1. Sibling thread trusts wave config-dir scan for shared ancestor (`repo`) and
+        //    project dir without requiring a local cache hit; same thread validates live.
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let rp = repo.clone();
+                let ea = env.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    let local = Mutex::new(HashMap::new());
+                    let p_repo = lookup_config_dir_cached(&local, &rp);
+                    let p_a = lookup_config_dir_cached(&local, &pa);
+                    b1.wait();
+                    b1.wait();
+                    assert_eq!(p_repo.unwrap().get("pytest.ini"), None);
+                    assert_eq!(
+                        p_a.unwrap().get("pyproject.toml"),
+                        Some(ConfigEntryPresence::RegularFile)
+                    );
+                });
+                let pb = proj_b.clone();
+                let pa = proj_a.clone();
+                let rp = repo.clone();
+                let eb = env.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    let wave_hit = pytest_probe_wave().get_config_dir_with_trust(&rp);
+                    let local = Mutex::new(HashMap::new());
+                    let p_repo = lookup_config_dir_cached(&local, &rp);
+                    let p_a = lookup_config_dir_cached(&local, &pa);
+                    b2.wait();
+                    assert!(
+                        matches!(wave_hit, Some((_, true))),
+                        "concurrent sibling must receive trusted wave hit for shared ancestor config dir"
+                    );
+                    assert_eq!(p_repo.unwrap().get("pytest.ini"), None);
+                    assert_eq!(
+                        p_a.unwrap().get("pyproject.toml"),
+                        Some(ConfigEntryPresence::RegularFile)
+                    );
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+
+        // 2. After wave drops, mutating `repo` (adding `pytest.ini`) and replacing a subdir
+        //    with a symlink are both detected immediately.
+        std::fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let _g = PytestWaveGuard::enter(&proj_a, &proj_a, OsStr::new("uv"), &env);
+            let local = Mutex::new(HashMap::new());
+            let p_repo = lookup_config_dir_cached(&local, &repo).unwrap();
+            assert_eq!(
+                p_repo.get("pytest.ini"),
+                Some(ConfigEntryPresence::RegularFile),
+                "new wave must observe newly added pytest.ini after wave-drop eviction"
+            );
+
+            // Same-thread mutation with warm local cache must also invalidate via live dir stat.
+            let sub = repo.join("sub_real");
+            let escape_target = root.join("escape_target");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir_all(&escape_target).unwrap();
+            assert!(lookup_config_dir_cached(&local, &sub).is_some());
+            std::fs::remove_dir(&sub).unwrap();
+            std::os::unix::fs::symlink(&escape_target, &sub).unwrap();
+            assert!(
+                lookup_config_dir_cached(&local, &sub).is_none(),
+                "replacing directory with symlink must fail closed on same-thread live stat"
+            );
+        }
+
+        // 3. `VCI_PLAN_RECHECK=1` forces live validation even across concurrent siblings.
+        {
+            let _wr = WAVE_RECHECK_TEST_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut env_recheck = env;
+            if let Some(vars) = &mut env_recheck {
+                vars.push(("VCI_PLAN_RECHECK".into(), "1".into()));
+            }
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let rp = repo.clone();
+                let ea = env_recheck.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    let local = Mutex::new(HashMap::new());
+                    let _ = lookup_config_dir_cached(&local, &rp).unwrap();
+                    b1.wait();
+                    b1.wait();
+                });
+                let pb = proj_b.clone();
+                let rp = repo.clone();
+                let eb = env_recheck.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    let wave_hit = pytest_probe_wave().get_config_dir_with_trust(&rp);
+                    assert!(
+                        !matches!(wave_hit, Some((_, true))),
+                        "VCI_PLAN_RECHECK=1 must disable trusted wave config-dir bypass"
+                    );
+                    b2.wait();
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_wave_ancestor_uv_config_none_dir_stat_and_repo_python_dir_coalescing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj_a = repo.join("py_a");
+        let proj_b = repo.join("py_b");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::write(proj_a.join("pyproject.toml"), "[project]\nname = \"a\"\n").unwrap();
+        std::fs::write(proj_b.join("pyproject.toml"), "[project]\nname = \"b\"\n").unwrap();
+
+        // 1. `WaveAncestorUvConfig` with `dir_stat: None` must fail closed in `is_valid_live()`.
+        let none_stat_entry = WaveAncestorUvConfig {
+            dir_stat: None,
+            uv_toml_absent: true,
+            pyproject_clean: true,
+            pyproject_stat: None,
+        };
+        assert!(
+            !none_stat_entry.is_valid_live(&root),
+            "WaveAncestorUvConfig with dir_stat: None must fail closed when live-validated"
+        );
+
+        let uv_bin = root.join("fake-uv");
+        std::fs::write(&uv_bin, b"#!/bin/sh\n").unwrap();
+        let fake_uv = NativeBinaryIdentity {
+            canonical_path: uv_bin.to_string(),
+            stat: stat_fingerprint(uv_bin.as_std_path()).unwrap(),
+            edge_sha256: "fake-edge".to_owned(),
+        };
+        let xdg_data = root.join("xdg-data");
+        std::fs::create_dir_all(xdg_data.join("uv/python")).unwrap();
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                root.join("xdg-cache-uv").as_str().into(),
+            ),
+            (
+                "XDG_CONFIG_HOME".into(),
+                root.join("xdg-cfg-uv").as_str().into(),
+            ),
+            ("XDG_DATA_HOME".into(), xdg_data.as_str().into()),
+        ]);
+        let expected_py_dir = xdg_data.join("uv/python").to_string();
+
+        // 2. Concurrent sibling scopes sharing `(uv, uv_config_env_fp, repo_root)` populate and
+        //    reuse `uv_repo_python_dirs`.
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let rp = repo.clone();
+                let ea = env.clone();
+                let fuv = fake_uv.clone();
+                let exp = expected_py_dir.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    let adapter = PytestAdapter::new(&pa);
+                    adapter.record_uv_config_clean(&ea, rp);
+                    let dir = adapter.fast_path_uv_python_dir(&ea, Some(&fuv));
+                    b1.wait();
+                    b1.wait();
+                    assert_eq!(dir.as_deref(), Some(exp.as_str()));
+                });
+                let pb = proj_b.clone();
+                let rp = repo.clone();
+                let eb = env.clone();
+                let fuv = fake_uv.clone();
+                let exp = expected_py_dir.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    let env_fp = uv_config_env_fingerprint(OsStr::new("uv"), &eb);
+                    let cached = pytest_probe_wave().get_uv_repo_python_dir_trusted(
+                        OsStr::new("uv"),
+                        &env_fp,
+                        &rp,
+                    );
+                    let adapter = PytestAdapter::new(&pb);
+                    adapter.record_uv_config_clean(&eb, rp);
+                    let dir = adapter.fast_path_uv_python_dir(&eb, Some(&fuv));
+                    b2.wait();
+                    assert_eq!(
+                        cached,
+                        Some(Some(exp.clone())),
+                        "concurrent sibling must hit coalesced repo-level uv_repo_python_dirs entry"
+                    );
+                    assert_eq!(dir.as_deref(), Some(exp.as_str()));
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+
+        // 3. Wave drop evicts `uv_repo_python_dirs`; creating an ancestor `uv.toml` immediately
+        //    invalidates `fast_path_uv_python_dir` in the next wave.
+        std::fs::write(
+            root.join("uv.toml"),
+            "python-install-dir = \"/tmp/custom-uv\"\n",
+        )
+        .unwrap();
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let _g = PytestWaveGuard::enter(&proj_a, &proj_a, OsStr::new("uv"), &env);
+            let adapter = PytestAdapter::new(&proj_a);
+            adapter.record_uv_config_clean(&env, repo.clone());
+            assert!(
+                adapter
+                    .fast_path_uv_python_dir(&env, Some(&fake_uv))
+                    .is_none(),
+                "new ancestor uv.toml must invalidate fast_path_uv_python_dir after wave-drop eviction"
+            );
+        }
+        std::fs::remove_file(root.join("uv.toml")).unwrap();
+
+        // 4. `VCI_PLAN_RECHECK=1` disables `uv_repo_python_dirs` trusted reuse across siblings.
+        {
+            let _wr = WAVE_RECHECK_TEST_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut env_recheck = env;
+            if let Some(vars) = &mut env_recheck {
+                vars.push(("VCI_PLAN_RECHECK".into(), "1".into()));
+            }
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let rp = repo.clone();
+                let ea = env_recheck.clone();
+                let fuv = fake_uv.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    let adapter = PytestAdapter::new(&pa);
+                    adapter.record_uv_config_clean(&ea, rp);
+                    let _ = adapter.fast_path_uv_python_dir(&ea, Some(&fuv));
+                    b1.wait();
+                    b1.wait();
+                });
+                let pb = proj_b.clone();
+                let rp = repo.clone();
+                let eb = env_recheck.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    let env_fp = uv_config_env_fingerprint(OsStr::new("uv"), &eb);
+                    let cached = pytest_probe_wave().get_uv_repo_python_dir_trusted(
+                        OsStr::new("uv"),
+                        &env_fp,
+                        &rp,
+                    );
+                    b2.wait();
+                    assert!(
+                        cached.is_none(),
+                        "VCI_PLAN_RECHECK=1 must bypass uv_repo_python_dirs sibling trust"
+                    );
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_wave_hardlinked_inode_child_validation_and_mutation_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let proj_a = root.join("py_a");
+        let proj_b = root.join("py_b");
+        let dist_a = proj_a.join(".venv/lib/python3.14/site-packages/pkg-1.0.dist-info");
+        let dist_b = proj_b.join(".venv/lib/python3.14/site-packages/pkg-1.0.dist-info");
+        std::fs::create_dir_all(&dist_a).unwrap();
+        std::fs::create_dir_all(&dist_b).unwrap();
+
+        let meta_a = dist_a.join("METADATA");
+        let meta_b = dist_b.join("METADATA");
+        std::fs::write(&meta_a, "Metadata-Version: 2.1\nName: pkg\nVersion: 1.0\n").unwrap();
+        std::fs::hard_link(&meta_a, &meta_b).unwrap();
+        let expected = stat_non_symlink(meta_a.as_std_path()).unwrap();
+        let expected_b = stat_non_symlink(meta_b.as_std_path()).unwrap();
+        assert_eq!(expected.dev, expected_b.dev);
+        assert_eq!(expected.ino, expected_b.ino);
+
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                root.join("xdg-inode").as_str().into(),
+            ),
+            (
+                "XDG_CONFIG_HOME".into(),
+                root.join("cfg-inode").as_str().into(),
+            ),
+            (
+                "XDG_DATA_HOME".into(),
+                root.join("data-inode").as_str().into(),
+            ),
+        ]);
+
+        // 1. Concurrent siblings share hardlinked `(dev, ino)` validation via `shared_inodes`.
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let ea = env.clone();
+                let ma = meta_a.clone();
+                let exp = expected.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    let ok_a = pytest_probe_wave()
+                        .verify_non_symlink_regular_child_in_verified_dir(ma.as_std_path(), &exp);
+                    b1.wait();
+                    b1.wait();
+                    assert!(ok_a);
+                });
+                let pb = proj_b.clone();
+                let eb = env.clone();
+                let mb = meta_b.clone();
+                let exp = expected.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    let has_entry = {
+                        let fs = pytest_probe_wave().read_shared_fs();
+                        fs.shared_inodes.contains_key(&(exp.dev, exp.ino))
+                    };
+                    let ok_b = pytest_probe_wave()
+                        .verify_non_symlink_regular_child_in_verified_dir(mb.as_std_path(), &exp);
+                    b2.wait();
+                    assert!(
+                        has_entry,
+                        "leader must populate shared_inodes for hardlinked regular file"
+                    );
+                    assert!(ok_b);
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+
+        // 2. Wave drop evicts `shared_inodes`, and in-place mutation of the shared inode is
+        //    immediately rejected in the next wave for both leader and sibling.
+        {
+            let fs = pytest_probe_wave().read_shared_fs();
+            assert!(
+                !fs.shared_inodes.contains_key(&(expected.dev, expected.ino)),
+                "shared_inodes entry must be evicted when its WaveEnvOwner scopes drop"
+            );
+        }
+        std::fs::write(
+            &meta_a,
+            "Metadata-Version: 2.1\nName: pkg\nVersion: 1.0-mutated-in-place\n",
+        )
+        .unwrap();
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let ea = env.clone();
+                let ma = meta_a.clone();
+                let exp = expected.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    assert!(
+                        !pytest_probe_wave().verify_non_symlink_regular_child_in_verified_dir(
+                            ma.as_std_path(),
+                            &exp
+                        ),
+                        "in-place mutation of hardlinked inode must fail validation"
+                    );
+                    b1.wait();
+                });
+                let pb = proj_b.clone();
+                let eb = env.clone();
+                let mb = meta_b.clone();
+                let exp = expected.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    assert!(
+                        !pytest_probe_wave().verify_non_symlink_regular_child_in_verified_dir(
+                            mb.as_std_path(),
+                            &exp
+                        ),
+                        "sibling must also reject mutated hardlinked inode"
+                    );
+                    b2.wait();
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+
+        // 3. Replacing `meta_b` with a symlink pointing to `meta_a` changes `dist_b`'s stat
+        //    AND directly fails `verify_non_symlink_regular_child_in_verified_dir` when checked live.
+        let dist_b_before = stat_non_symlink(dist_b.as_std_path()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_file(&meta_b).unwrap();
+        std::os::unix::fs::symlink(&meta_a, &meta_b).unwrap();
+        let dist_b_after = stat_non_symlink(dist_b.as_std_path()).unwrap();
+        assert_ne!(
+            dist_b_before, dist_b_after,
+            "unlinking and symlinking a child must change parent dist-info dir stat"
+        );
+        // Capture `meta_a`'s stat AFTER unlinking `meta_b` (since unlinking a hardlink
+        // updates the shared inode's `ctime` via link-count decrement).
+        let updated = stat_non_symlink(meta_a.as_std_path()).unwrap();
+        {
+            let _wr = WAVE_RECHECK_TEST_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut env_recheck = env;
+            if let Some(vars) = &mut env_recheck {
+                vars.push(("VCI_PLAN_RECHECK".into(), "1".into()));
+            }
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let ea = env_recheck.clone();
+                let ma = meta_a.clone();
+                let exp = updated.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    let ok_a = pytest_probe_wave()
+                        .verify_non_symlink_regular_child_in_verified_dir(ma.as_std_path(), &exp);
+                    b1.wait();
+                    b1.wait();
+                    assert!(ok_a);
+                });
+                let pb = proj_b.clone();
+                let eb = env_recheck.clone();
+                let mb = meta_b.clone();
+                let exp = updated.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    let ok_b = pytest_probe_wave()
+                        .verify_non_symlink_regular_child_in_verified_dir(mb.as_std_path(), &exp);
+                    b2.wait();
+                    assert!(
+                        !ok_b,
+                        "VCI_PLAN_RECHECK=1 must live-stat and reject symlink replacement"
+                    );
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_wave_pyproject_memo_concurrent_sibling_stat_reuse_and_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let proj_a = root.join("py_a");
+        let proj_b = root.join("py_b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let pp_a = proj_a.join("pyproject.toml");
+        std::fs::write(&pp_a, "[project]\nname = \"memo-a\"\n").unwrap();
+        let expected_stat = stat_non_symlink(pp_a.as_std_path()).unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                root.join("xdg-memo").as_str().into(),
+            ),
+            (
+                "XDG_CONFIG_HOME".into(),
+                root.join("cfg-memo").as_str().into(),
+            ),
+            (
+                "XDG_DATA_HOME".into(),
+                root.join("data-memo").as_str().into(),
+            ),
+        ]);
+
+        let mut adapter = PytestAdapter::new(&proj_a);
+        adapter.uv = "uv".into();
+        let adapter = Arc::new(adapter);
+
+        // 1. Same-thread call never trusts its own `pyproject_memo` stat; concurrent sibling
+        //    on a different thread trusts it while the wave is active.
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let ea = env.clone();
+                let ad = Arc::clone(&adapter);
+                let exp = expected_stat.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    let loaded = ad.load_project_pyproject();
+                    let same_thread_trust = ad.trusted_wave_pyproject_stat();
+                    b1.wait();
+                    b1.wait();
+                    assert_eq!(loaded.unwrap().stat.as_ref(), Some(&exp));
+                    assert!(
+                        same_thread_trust.is_none(),
+                        "same thread must not bypass live pyproject.toml stat via pyproject_memo"
+                    );
+                });
+                let pb = proj_b.clone();
+                let eb = env.clone();
+                let ad = Arc::clone(&adapter);
+                let pp_a_c = pp_a.clone();
+                let exp = expected_stat.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    let sibling_trust = ad.trusted_wave_pyproject_stat();
+                    b2.wait();
+                    assert_eq!(
+                        sibling_trust,
+                        Some((pp_a_c, exp)),
+                        "concurrent sibling thread in same wave must reuse O_NOFOLLOW pyproject_memo stat"
+                    );
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+
+        // 2. After wave drop, `trusted_wave_pyproject_stat()` returns `None`.
+        assert!(adapter.trusted_wave_pyproject_stat().is_none());
+
+        // 3. Under `VCI_PLAN_RECHECK=1`, concurrent sibling also refuses memo stat reuse.
+        {
+            let _wr = WAVE_RECHECK_TEST_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut env_recheck = env;
+            if let Some(vars) = &mut env_recheck {
+                vars.push(("VCI_PLAN_RECHECK".into(), "1".into()));
+            }
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let ea = env_recheck.clone();
+                let ad = Arc::clone(&adapter);
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    let _ = ad.load_project_pyproject().unwrap();
+                    b1.wait();
+                    b1.wait();
+                });
+                let pb = proj_b.clone();
+                let eb = env_recheck.clone();
+                let ad = Arc::clone(&adapter);
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    assert!(
+                        ad.trusted_wave_pyproject_stat().is_none(),
+                        "VCI_PLAN_RECHECK=1 must disable pyproject_memo stat reuse"
+                    );
+                    b2.wait();
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_wave_coalescing_high_thread_concurrency_stress() {
+        let _rd = WAVE_RECHECK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let shared_py = root.join("cpython/bin/python3.14");
+        std::fs::create_dir_all(shared_py.parent().unwrap()).unwrap();
+        std::fs::write(&shared_py, b"\x7fELF-stress-py").unwrap();
+
+        let base_meta = root.join("uv-cache/METADATA");
+        std::fs::create_dir_all(base_meta.parent().unwrap()).unwrap();
+        std::fs::write(&base_meta, "Metadata-Version: 2.1\nName: stress\n").unwrap();
+        let meta_stat = stat_non_symlink(base_meta.as_std_path()).unwrap();
+
+        const N_THREADS: usize = 16;
+        let mut projects = Vec::with_capacity(N_THREADS);
+        for i in 0..N_THREADS {
+            let p = repo.join(format!("svc_{i}"));
+            let bin = p.join(".venv/bin");
+            let dist = p.join(".venv/lib/python3.14/site-packages/stress-1.0.dist-info");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(
+                p.join("pyproject.toml"),
+                format!("[project]\nname = \"s{i}\"\n"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&shared_py, bin.join("python")).unwrap();
+            std::fs::hard_link(&base_meta, dist.join("METADATA")).unwrap();
+            projects.push(p);
+        }
+
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                root.join("xdg-stress").as_str().into(),
+            ),
+            (
+                "XDG_CONFIG_HOME".into(),
+                root.join("cfg-stress").as_str().into(),
+            ),
+            (
+                "XDG_DATA_HOME".into(),
+                root.join("data-stress").as_str().into(),
+            ),
+        ]);
+
+        for round in 0..3 {
+            if round == 2 {
+                // Mutate shared hardlinked metadata between waves; every thread in round 2
+                // must reject the stale `meta_stat` and accept the fresh stat.
+                std::fs::write(
+                    &base_meta,
+                    "Metadata-Version: 2.1\nName: stress\nVersion: 2.0-mutated\n",
+                )
+                .unwrap();
+            }
+            let current_meta_stat = stat_non_symlink(base_meta.as_std_path()).unwrap();
+            let bar = Arc::new(std::sync::Barrier::new(N_THREADS));
+            std::thread::scope(|s| {
+                let handles: Vec<_> = projects
+                    .iter()
+                    .map(|proj| {
+                        let proj = proj.clone();
+                        let repo = repo.clone();
+                        let env = env.clone();
+                        let shared_py = shared_py.clone();
+                        let stale_stat = meta_stat.clone();
+                        let cur_stat = current_meta_stat.clone();
+                        let bar = Arc::clone(&bar);
+                        s.spawn(move || {
+                            let _g = PytestWaveGuard::enter(&proj, &proj, OsStr::new("uv"), &env);
+                            bar.wait();
+                            let cache = CanonCache::default();
+                            cache.seed_canonical_dir(proj.as_std_path());
+                            let (canon, _) = canonicalize_symlink_target_with_leaf_stat(
+                                Some(&cache),
+                                proj.join(".venv/bin/python").as_std_path(),
+                            )
+                            .unwrap();
+                            assert_eq!(canon, shared_py.as_std_path());
+
+                            let local_cfg = Mutex::new(HashMap::new());
+                            let rp = lookup_config_dir_cached(&local_cfg, &repo).unwrap();
+                            assert_eq!(rp.get(".git"), Some(ConfigEntryPresence::Dir));
+
+                            let meta_path = proj.join(
+                                ".venv/lib/python3.14/site-packages/stress-1.0.dist-info/METADATA",
+                            );
+                            if round == 2 {
+                                assert!(
+                                    !pytest_probe_wave()
+                                        .verify_non_symlink_regular_child_in_verified_dir(
+                                            meta_path.as_std_path(),
+                                            &stale_stat,
+                                        )
+                                );
+                            }
+                            assert!(
+                                pytest_probe_wave()
+                                    .verify_non_symlink_regular_child_in_verified_dir(
+                                        meta_path.as_std_path(),
+                                        &cur_stat,
+                                    )
+                            );
+                            bar.wait();
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+        }
     }
 }
