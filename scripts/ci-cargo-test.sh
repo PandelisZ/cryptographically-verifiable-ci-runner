@@ -395,10 +395,19 @@ PY
   fi
 
   # Single store_select process shares one OnceLock attested template across all
-  # 8 tests at parent priority (--test-threads=3: a_local_file_url... runs on
-  # thread 1 unstarved while the 7 shorter tests drain across threads 2 and 3).
+  # 8 tests (--test-threads=3: a_local_file_url... runs on thread 1 while the 7
+  # shorter tests drain on threads 2-3). Give it a small CFS lead (-6, or -4
+  # during overlapped bins-cache save) so the serial a_local_file_url chain does
+  # not trail cred_top/cred_rest by +1 s under 16-thread contention.
   if [ "${#select_all[@]}" -gt 0 ]; then
-    "$select_bin" --exact "${select_all[@]}" --test-threads=3 >"$out_select" 2>&1 &
+    (
+      if [ "${VCI_OVERLAP_BINS_SAVE:-0}" = "1" ]; then
+        sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true
+      else
+        sudo -n renice -n -6 -p $$ >/dev/null 2>&1 || true
+      fi
+      exec "$select_bin" --exact "${select_all[@]}" --test-threads=3
+    ) >"$out_select" 2>&1 &
     pid_select=$!
   fi
 
