@@ -11,10 +11,11 @@
 //! `<git common dir>/vci-metrics.jsonl`, or the file `VCI_METRICS` names;
 //! `VCI_METRICS=0` writes nothing. It keeps about the last 4 MB.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 
 const MAX_BYTES: u64 = 4 << 20;
 const MAX_GITFILE_BYTES: u64 = 1 << 20;
+const MAX_COMMON_DIR_CACHE_ENTRIES: usize = 128;
 
 /// Environment variables that affect Git repository discovery.
 #[derive(Default, Debug)]
@@ -43,6 +45,52 @@ impl GitEnv {
             discovery_across_filesystem: std::env::var_os("GIT_DISCOVERY_ACROSS_FILESYSTEM")
                 .is_some_and(|v| parse_git_bool(&v)),
         }
+    }
+
+    fn has_overrides(&self) -> bool {
+        self.git_dir.is_some()
+            || self.git_common_dir.is_some()
+            || self.git_object_directory.is_some()
+            || self.git_ceiling_directories.is_some()
+    }
+}
+
+fn has_git_discovery_env() -> bool {
+    std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_COMMON_DIR").is_some()
+        || std::env::var_os("GIT_OBJECT_DIRECTORY").is_some()
+        || std::env::var_os("GIT_CEILING_DIRECTORIES").is_some()
+}
+
+fn common_dir_cache() -> &'static RwLock<HashMap<PathBuf, Utf8PathBuf>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, Utf8PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn clean_utf8_path(path: &Path) -> Option<Utf8PathBuf> {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        return Some(Utf8PathBuf::from(s));
+    }
+    Utf8PathBuf::from_path_buf(path.to_path_buf()).ok()
+}
+
+/// Record the resolved `common_dir` for `repo_dir` (e.g. from
+/// [`crate::store::open_context`]) so [`log_path`] can reuse it at command
+/// exit without re-walking the filesystem. Skipped whenever Git discovery
+/// override env vars are set in the process environment.
+pub(crate) fn cache_git_common_dir(repo_dir: &Path, common_dir: &Path) {
+    if has_git_discovery_env() {
+        return;
+    }
+    let Some(common) = clean_utf8_path(common_dir) else {
+        return;
+    };
+    if let Ok(mut g) = common_dir_cache().write() {
+        if g.len() >= MAX_COMMON_DIR_CACHE_ENTRIES && !g.contains_key(repo_dir) {
+            g.clear();
+        }
+        g.insert(repo_dir.to_path_buf(), common);
     }
 }
 
@@ -329,6 +377,65 @@ fn find_git_common_dir(cwd: &Path, env: &GitEnv) -> Option<Utf8PathBuf> {
     }
 }
 
+fn lookup_cached_git_common_dir(cwd: &Path, env: &GitEnv) -> Option<Utf8PathBuf> {
+    if env.has_overrides() {
+        return None;
+    }
+    let ancestor_hit = {
+        let g = common_dir_cache().read().ok()?;
+        if let Some(hit) = g.get(cwd) {
+            return Some(hit.clone());
+        }
+        cwd.ancestors()
+            .skip(1)
+            .find_map(|anc| g.get(anc).map(|hit| (anc.to_path_buf(), hit.clone())))
+    };
+    let (anc, common) = ancestor_hit?;
+    #[cfg(unix)]
+    let expected_dev = if !env.discovery_across_filesystem {
+        Some(device_id(&anc)?)
+    } else {
+        None
+    };
+    let mut cur = cwd;
+    while cur != anc {
+        let meta = std::fs::symlink_metadata(cur).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        if let Some(ed) = expected_dev {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.dev() != ed {
+                return None;
+            }
+        }
+        if !matches!(
+            std::fs::symlink_metadata(cur.join(".git")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return None;
+        }
+        if !matches!(
+            std::fs::symlink_metadata(cur.join("HEAD")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return None;
+        }
+        cur = cur.parent()?;
+    }
+    Some(common)
+}
+
+fn resolve_git_common_dir_cached(cwd: &Path, env: &GitEnv) -> Option<Utf8PathBuf> {
+    lookup_cached_git_common_dir(cwd, env).or_else(|| find_git_common_dir(cwd, env))
+}
+
+#[cfg(test)]
+pub(crate) fn lookup_cached_git_common_dir_for_test(cwd: &Path) -> Option<Utf8PathBuf> {
+    lookup_cached_git_common_dir(cwd, &GitEnv::default())
+}
+
 /// Where the log is, or `None` when it is off or there is no repository.
 pub fn log_path() -> Option<Utf8PathBuf> {
     match std::env::var("VCI_METRICS").as_deref() {
@@ -337,7 +444,7 @@ pub fn log_path() -> Option<Utf8PathBuf> {
         _ => {}
     }
     let cwd = std::env::current_dir().ok()?;
-    let dir = find_git_common_dir(&cwd, &GitEnv::from_process())?;
+    let dir = resolve_git_common_dir_cached(&cwd, &GitEnv::from_process())?;
     Some(dir.join("vci-metrics.jsonl"))
 }
 
@@ -375,7 +482,7 @@ pub fn write(args: &[String], exit: i32, secs: f64, store: Option<&str>) {
         "secs": (secs * 1000.0).round() / 1000.0,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+        "cpus": crate::store::available_parallelism(),
         "ci": ci,
         "store": store,
         "steps": steps,
@@ -992,5 +1099,149 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn common_dir_cache_isolates_multiple_repos_subdirs_and_env_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let env = GitEnv::default();
+
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        init_commit_repo(&repo_a);
+        init_commit_repo(&repo_b);
+        let canon_a = canonicalize_clean(&repo_a).unwrap();
+        let canon_b = canonicalize_clean(&repo_b).unwrap();
+        let common_a = canonicalize_clean(&repo_a.join(".git")).unwrap();
+        let common_b = canonicalize_clean(&repo_b.join(".git")).unwrap();
+
+        let wt_a = root.join("wt-a");
+        git_run(
+            &repo_a,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-a",
+                wt_a.to_str().unwrap(),
+            ],
+        );
+        let canon_wt_a = canonicalize_clean(&wt_a).unwrap();
+
+        cache_git_common_dir(&canon_a, &common_a);
+        cache_git_common_dir(&canon_b, &common_b);
+        cache_git_common_dir(&canon_wt_a, &common_a);
+
+        // Exact hits stay strictly isolated across repos and worktrees.
+        assert_eq!(
+            lookup_cached_git_common_dir(&canon_a, &env).as_deref(),
+            Some(
+                Utf8PathBuf::from_path_buf(common_a.clone())
+                    .unwrap()
+                    .as_path()
+            )
+        );
+        assert_eq!(
+            lookup_cached_git_common_dir(&canon_b, &env).as_deref(),
+            Some(
+                Utf8PathBuf::from_path_buf(common_b.clone())
+                    .unwrap()
+                    .as_path()
+            )
+        );
+        assert_eq!(
+            lookup_cached_git_common_dir(&canon_wt_a, &env).as_deref(),
+            Some(
+                Utf8PathBuf::from_path_buf(common_a.clone())
+                    .unwrap()
+                    .as_path()
+            )
+        );
+
+        // Clean subdirectory under repo_a resolves to repo_a's common dir.
+        let sub_a = canon_a.join("pkg").join("src");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        assert_eq!(
+            lookup_cached_git_common_dir(&sub_a, &env),
+            find_git_common_dir(&sub_a, &env)
+        );
+
+        // Inside `.git` (`HEAD` present) and corrupt `.git` file inside repo_a
+        // MUST fail closed in the cache lookup and match `git rev-parse`.
+        assert_eq!(lookup_cached_git_common_dir(&common_a, &env), None);
+        assert_eq!(
+            resolve_git_common_dir_cached(&common_a, &env),
+            real_git_common_dir(&common_a, &env)
+        );
+
+        let corrupt = canon_a.join("corrupt-sub");
+        std::fs::create_dir_all(&corrupt).unwrap();
+        std::fs::write(corrupt.join(".git"), "not a gitfile\n").unwrap();
+        assert_eq!(lookup_cached_git_common_dir(&corrupt, &env), None);
+        assert_eq!(resolve_git_common_dir_cached(&corrupt, &env), None);
+
+        // Nested repo inside repo_a MUST NOT bleed repo_a's cached common_dir.
+        let nested = canon_a.join("nested-repo");
+        init_commit_repo(&nested);
+        let nested_sub = nested.join("inner");
+        std::fs::create_dir_all(&nested_sub).unwrap();
+        assert_eq!(lookup_cached_git_common_dir(&nested_sub, &env), None);
+        assert_eq!(
+            resolve_git_common_dir_cached(&nested_sub, &env),
+            real_git_common_dir(&nested_sub, &env)
+        );
+
+        // Any Git discovery env override bypasses the cache completely.
+        let env_git_dir = GitEnv {
+            git_dir: Some(common_b.clone().into_os_string()),
+            ..Default::default()
+        };
+        assert_eq!(lookup_cached_git_common_dir(&canon_a, &env_git_dir), None);
+        assert_eq!(
+            resolve_git_common_dir_cached(&canon_a, &env_git_dir),
+            real_git_common_dir(&canon_a, &env_git_dir)
+        );
+
+        let env_ceiling = GitEnv {
+            git_ceiling_directories: Some(canon_a.clone().into_os_string()),
+            ..Default::default()
+        };
+        assert_eq!(lookup_cached_git_common_dir(&sub_a, &env_ceiling), None);
+        assert_eq!(resolve_git_common_dir_cached(&sub_a, &env_ceiling), None);
+
+        // Symlinked subdir inside repo_a pointing outside MUST NOT hit repo_a's cache.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-dir");
+            std::fs::create_dir_all(&outside).unwrap();
+            let sym_out = canon_a.join("sym-outside");
+            std::os::unix::fs::symlink(&outside, &sym_out).unwrap();
+            assert_eq!(lookup_cached_git_common_dir(&sym_out, &env), None);
+            assert_eq!(resolve_git_common_dir_cached(&sym_out, &env), None);
+        }
+
+        // Concurrent readers across distinct repos never cross-contaminate.
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..16 {
+                let (dir, expected) = if i % 2 == 0 {
+                    (&canon_a, &common_a)
+                } else {
+                    (&canon_b, &common_b)
+                };
+                handles.push(s.spawn(move || {
+                    for _ in 0..20 {
+                        let got = resolve_git_common_dir_cached(dir, &GitEnv::default())
+                            .expect("resolved");
+                        assert_eq!(got.as_std_path(), expected.as_path());
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }
