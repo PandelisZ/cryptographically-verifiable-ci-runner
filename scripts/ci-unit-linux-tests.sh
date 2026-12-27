@@ -77,10 +77,18 @@ if command -v go >/dev/null 2>&1; then
 fi
 
 # Keep all seven disjoint test buckets ahead of overlapped actions/cache/save@v4
-# tar/zstd workers (nice 0) without starving main cache saves behind 23x CFS
-# weight (matching store-cli's renice -4/-5 budget).
-sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
-ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+# tar/zstd workers (nice 0) on non-ws-save runs; when main is saving the large
+# unit-linux-ws incremental archive (VCI_WS_SAVE=1), yield briefly so the
+# foreground tar|zstdmt burst reads pagecache-hot artifacts and begins its
+# network upload in ~1-2 s instead of starving behind 26 test threads until
+# after all seven buckets finish.
+if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
+  renice -n 4 -p $$ >/dev/null 2>&1 || true
+  ionice -c 2 -n 4 -p $$ >/dev/null 2>&1 || true
+else
+  sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
+  ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+fi
 
 # Prioritize the longest buckets (golang::tests::go_deps_, cargo::receipt::,
 # and nodetest::) on 4 vCPU, give adapter_rest/core/cargo_rest enough worker
