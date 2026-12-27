@@ -70,7 +70,9 @@ pub(crate) fn rails_readonly_plan_snapshot_mode() -> bool {
     {
         static MODE: OnceLock<bool> = OnceLock::new();
         *MODE.get_or_init(|| {
-            if std::env::var_os("VCI_PLAN_RECHECK").as_deref() == Some(OsStr::new("1")) {
+            if std::env::var_os("VCI_PLAN_RECHECK")
+                .is_some_and(|v| !v.is_empty() && v != OsStr::new("0"))
+            {
                 return false;
             }
             matches!(
@@ -1829,6 +1831,10 @@ fn lookup_inproc_probe_script_meta_for_coalesce(
         ProbeMetaFlight::Ready(fp, meta, _) => Some((fp.clone(), meta.clone())),
         _ => None,
     }
+}
+
+pub(crate) fn lookup_inproc_probe_script_stat(path: &Path) -> Option<StatFingerprint> {
+    lookup_inproc_probe_script_meta_for_coalesce(path).map(|(fp, _)| fp)
 }
 
 fn read_probe_script_meta_cached_with_roots_at(
@@ -5184,6 +5190,297 @@ fn cached_available_parallelism() -> usize {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WarmLstatResult {
+    RegularFile(StatFingerprint),
+    Dir(StatFingerprint),
+    Absent,
+    Other,
+}
+
+pub(crate) fn warm_lstat_live(path: &Path) -> WarmLstatResult {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                WarmLstatResult::Other
+            } else if ft.is_file() {
+                WarmLstatResult::RegularFile(stat_fingerprint_from_meta(&meta))
+            } else if ft.is_dir() {
+                WarmLstatResult::Dir(stat_fingerprint_from_meta(&meta))
+            } else {
+                WarmLstatResult::Other
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => WarmLstatResult::Absent,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => WarmLstatResult::Absent,
+        Err(_) => WarmLstatResult::Other,
+    }
+}
+
+/// Process-wide per-path singleflight + snapshot `symlink_metadata` for shared
+/// paths (e.g. `ruby`, `vci_probe.rb`, `$HOME/.bundle/config`, `$HOME/.gemrc`,
+/// `repo/.bundle/config`) during single-shot read-only `vci plan`/`explain`
+/// processes. Always calls `warm_lstat_live` directly outside snapshot mode
+/// (including tests, `vci run`, and `VCI_PLAN_RECHECK=1`).
+pub(crate) fn warm_lstat_shared(path: &Path) -> WarmLstatResult {
+    if !rails_readonly_plan_snapshot_mode() {
+        return warm_lstat_live(path);
+    }
+    type LstatSlot = Arc<(Mutex<Option<WarmLstatResult>>, Condvar)>;
+    static SNAPSHOT: OnceLock<Mutex<HashMap<PathBuf, LstatSlot>>> = OnceLock::new();
+    let map = SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
+    let (slot, is_owner) = {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.get(path) {
+            (Arc::clone(existing), false)
+        } else {
+            if g.len() >= 4096 {
+                g.clear();
+            }
+            let new_slot = Arc::new((Mutex::new(None), Condvar::new()));
+            g.insert(path.to_path_buf(), Arc::clone(&new_slot));
+            (new_slot, true)
+        }
+    };
+    if is_owner {
+        struct Guard {
+            slot: LstatSlot,
+            done: bool,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if !self.done {
+                    let (lock, cv) = &*self.slot;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.is_none() {
+                        *st = Some(WarmLstatResult::Other);
+                    }
+                    cv.notify_all();
+                }
+            }
+        }
+        let mut guard = Guard {
+            slot: Arc::clone(&slot),
+            done: false,
+        };
+        let res = warm_lstat_live(path);
+        {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = Some(res.clone());
+            cv.notify_all();
+        }
+        guard.done = true;
+        res
+    } else {
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.is_none() {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.clone().unwrap_or(WarmLstatResult::Other)
+    }
+}
+
+/// Process-wide per-path singleflight + snapshot `stat_fingerprint` for shared
+/// external (`!is_in_repo`) paths during single-shot read-only `vci plan`/
+/// `explain` processes. Coalesces concurrent `rails` + `rspec` threads even
+/// when their tracked-file batch lists differ. Always calls `stat_fingerprint`
+/// directly outside snapshot mode.
+pub(crate) fn warm_stat_shared(path: &Path) -> Option<StatFingerprint> {
+    if !rails_readonly_plan_snapshot_mode() {
+        return stat_fingerprint(path);
+    }
+    type StatSlot = Arc<(Mutex<Option<Option<StatFingerprint>>>, Condvar)>;
+    static SNAPSHOT: OnceLock<Mutex<HashMap<PathBuf, StatSlot>>> = OnceLock::new();
+    let map = SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
+    let (slot, is_owner) = {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.get(path) {
+            (Arc::clone(existing), false)
+        } else {
+            if g.len() >= 4096 {
+                g.clear();
+            }
+            let new_slot = Arc::new((Mutex::new(None), Condvar::new()));
+            g.insert(path.to_path_buf(), Arc::clone(&new_slot));
+            (new_slot, true)
+        }
+    };
+    if is_owner {
+        struct Guard {
+            slot: StatSlot,
+            done: bool,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if !self.done {
+                    let (lock, cv) = &*self.slot;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.is_none() {
+                        *st = Some(None);
+                    }
+                    cv.notify_all();
+                }
+            }
+        }
+        let mut guard = Guard {
+            slot: Arc::clone(&slot),
+            done: false,
+        };
+        let res = stat_fingerprint(path);
+        {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = Some(res.clone());
+            cv.notify_all();
+        }
+        guard.done = true;
+        res
+    } else {
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.is_none() {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.clone().unwrap_or(None)
+    }
+}
+
+/// Process-wide batch singleflight + snapshot `symlink_metadata` for shared
+/// warm-envelope path lists during single-shot read-only `vci plan`/`explain`
+/// processes. Coalesces concurrent `rails` + `rspec` threads checking the same
+/// shared paths into a single lock/wait instead of per-path futex ping-pong.
+pub(crate) fn warm_lstat_batch_shared(paths: &[PathBuf]) -> Vec<WarmLstatResult> {
+    if !rails_readonly_plan_snapshot_mode() || paths.is_empty() {
+        return paths.iter().map(|p| warm_lstat_live(p)).collect();
+    }
+    type BatchSlot = Arc<(Mutex<Option<Vec<WarmLstatResult>>>, Condvar)>;
+    static BATCH_SNAPSHOT: OnceLock<Mutex<HashMap<Vec<PathBuf>, BatchSlot>>> = OnceLock::new();
+    let map = BATCH_SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
+    let (slot, is_owner) = {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.get(paths) {
+            (Arc::clone(existing), false)
+        } else {
+            if g.len() >= 128 {
+                g.clear();
+            }
+            let new_slot = Arc::new((Mutex::new(None), Condvar::new()));
+            g.insert(paths.to_vec(), Arc::clone(&new_slot));
+            (new_slot, true)
+        }
+    };
+    if is_owner {
+        struct Guard {
+            slot: BatchSlot,
+            len: usize,
+            done: bool,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if !self.done {
+                    let (lock, cv) = &*self.slot;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.is_none() {
+                        *st = Some(vec![WarmLstatResult::Other; self.len]);
+                    }
+                    cv.notify_all();
+                }
+            }
+        }
+        let mut guard = Guard {
+            slot: Arc::clone(&slot),
+            len: paths.len(),
+            done: false,
+        };
+        let res: Vec<WarmLstatResult> = paths.iter().map(|p| warm_lstat_live(p)).collect();
+        {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = Some(res.clone());
+            cv.notify_all();
+        }
+        guard.done = true;
+        res
+    } else {
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.is_none() {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.clone()
+            .unwrap_or_else(|| vec![WarmLstatResult::Other; paths.len()])
+    }
+}
+
+/// Process-wide batch singleflight + snapshot `stat_fingerprint` for shared
+/// external (`!is_in_repo`) warm-envelope path lists during single-shot
+/// read-only `vci plan`/`explain` processes.
+pub(crate) fn warm_stat_batch_shared(paths: &[PathBuf]) -> Vec<Option<StatFingerprint>> {
+    if !rails_readonly_plan_snapshot_mode() || paths.is_empty() {
+        return paths.iter().map(|p| stat_fingerprint(p)).collect();
+    }
+    type BatchSlot = Arc<(Mutex<Option<Vec<Option<StatFingerprint>>>>, Condvar)>;
+    static BATCH_SNAPSHOT: OnceLock<Mutex<HashMap<Vec<PathBuf>, BatchSlot>>> = OnceLock::new();
+    let map = BATCH_SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
+    let (slot, is_owner) = {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.get(paths) {
+            (Arc::clone(existing), false)
+        } else {
+            if g.len() >= 128 {
+                g.clear();
+            }
+            let new_slot = Arc::new((Mutex::new(None), Condvar::new()));
+            g.insert(paths.to_vec(), Arc::clone(&new_slot));
+            (new_slot, true)
+        }
+    };
+    if is_owner {
+        struct Guard {
+            slot: BatchSlot,
+            len: usize,
+            done: bool,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if !self.done {
+                    let (lock, cv) = &*self.slot;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.is_none() {
+                        *st = Some(vec![None; self.len]);
+                    }
+                    cv.notify_all();
+                }
+            }
+        }
+        let mut guard = Guard {
+            slot: Arc::clone(&slot),
+            len: paths.len(),
+            done: false,
+        };
+        let res: Vec<Option<StatFingerprint>> = paths.iter().map(|p| stat_fingerprint(p)).collect();
+        {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = Some(res.clone());
+            cv.notify_all();
+        }
+        guard.done = true;
+        res
+    } else {
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.is_none() {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.clone().unwrap_or_else(|| vec![None; paths.len()])
+    }
+}
+
 /// Coalesce concurrent `stat_fingerprint` batches for identical sets of
 /// external (`!is_in_repo`) paths (e.g. concurrent `rails` + `rspec` verifying
 /// the same system `.so` libraries or shared `bundler` paths during warm
@@ -5194,38 +5491,7 @@ fn cached_available_parallelism() -> usize {
 /// any filesystem mutation between calls always observes fresh metadata.
 pub(crate) fn stat_fingerprints_batch_inflight(paths: &[PathBuf]) -> Vec<Option<StatFingerprint>> {
     if rails_readonly_plan_snapshot_mode() {
-        static SNAPSHOT: OnceLock<Mutex<HashMap<PathBuf, Option<StatFingerprint>>>> =
-            OnceLock::new();
-        let snap = SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut out: Vec<Option<Option<StatFingerprint>>> = Vec::with_capacity(paths.len());
-        let mut missing: Vec<(usize, PathBuf)> = Vec::new();
-        {
-            let g = snap.lock().unwrap_or_else(|e| e.into_inner());
-            for (i, p) in paths.iter().enumerate() {
-                if let Some(hit) = g.get(p) {
-                    out.push(Some(hit.clone()));
-                } else {
-                    out.push(None);
-                    missing.push((i, p.clone()));
-                }
-            }
-        }
-        if missing.is_empty() {
-            return out.into_iter().map(|v| v.unwrap_or(None)).collect();
-        }
-        let miss_paths: Vec<PathBuf> = missing.iter().map(|(_, p)| p.clone()).collect();
-        let computed = stat_fingerprints_batch_inflight_live(&miss_paths);
-        {
-            let mut g = snap.lock().unwrap_or_else(|e| e.into_inner());
-            if g.len().saturating_add(computed.len()) >= 4096 {
-                g.clear();
-            }
-            for ((idx, p), st) in missing.into_iter().zip(computed) {
-                g.insert(p, st.clone());
-                out[idx] = Some(st);
-            }
-        }
-        return out.into_iter().map(|v| v.unwrap_or(None)).collect();
+        return paths.iter().map(|p| warm_stat_shared(p)).collect();
     }
     stat_fingerprints_batch_inflight_live(paths)
 }
@@ -6063,13 +6329,185 @@ fn ruby_exec_xdg_cache_key(program: &OsStr, env: &ChildEnv) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RubyExecWarmWitness {
+    pub(crate) program: String,
+    pub(crate) resolved_path: String,
+    pub(crate) canonical_path: String,
+    pub(crate) stat: StatFingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resolved_parent_dev_ino: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) earlier_dirs: Vec<String>,
+}
+
+/// Metadata-only validation for an embedded [`RubyExecWarmWitness`] inside
+/// `rails-light-warm-v1`. Mirrors [`read_ruby_exec_xdg_cache`] exactly so warm
+/// validation performs zero ELF `openat`/`pread64` reads (0 `mincore(2)` pages
+/// on evicted `/bin/ruby`) while failing closed on any PATH shadowing, symlink
+/// re-pointing, permission drop, parent swap, or racy mtime.
 #[cfg(unix)]
-fn read_ruby_exec_xdg_cache(
+pub(crate) fn ruby_exec_warm_witness_batch_lstat_paths(
+    w: &RubyExecWarmWitness,
+    out: &mut Vec<PathBuf>,
+) -> bool {
+    if w.resolved_path != w.canonical_path || w.program.is_empty() || w.resolved_path.is_empty() {
+        return false;
+    }
+    let resolved = Path::new(&w.resolved_path);
+    let Some(parent) = resolved.parent() else {
+        return false;
+    };
+    for earlier_dir in &w.earlier_dirs {
+        out.push(Path::new(earlier_dir).join(&w.program));
+    }
+    out.push(resolved.to_path_buf());
+    out.push(parent.to_path_buf());
+    true
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_ruby_exec_warm_witness_with_lstats(
+    w: &RubyExecWarmWitness,
+    written_at_sec: i64,
+    now: i64,
+    lstats: &[WarmLstatResult],
+) -> bool {
+    if w.program.is_empty()
+        || w.resolved_path.is_empty()
+        || w.canonical_path.is_empty()
+        || w.resolved_path != w.canonical_path
+        || w.stat.ino == 0
+        || is_stat_racy(&w.stat, written_at_sec)
+        || is_stat_racy(&w.stat, now)
+        || lstats.len() != w.earlier_dirs.len() + 2
+    {
+        return false;
+    }
+    for res in &lstats[..w.earlier_dirs.len()] {
+        if !matches!(res, WarmLstatResult::Absent) {
+            return false;
+        }
+    }
+    let WarmLstatResult::RegularFile(st) = &lstats[w.earlier_dirs.len()] else {
+        return false;
+    };
+    if (st.mode & 0o111) == 0 || *st != w.stat {
+        return false;
+    }
+    let Some((exp_dev, exp_ino)) = w.resolved_parent_dev_ino else {
+        return false;
+    };
+    let WarmLstatResult::Dir(pst) = &lstats[w.earlier_dirs.len() + 1] else {
+        return false;
+    };
+    if pst.dev != exp_dev || pst.ino != exp_ino {
+        return false;
+    }
+    let resolved = Path::new(&w.resolved_path);
+    !looks_like_shim_path(resolved, resolved)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ruby_exec_warm_witness_batch_lstat_paths(
+    _w: &RubyExecWarmWitness,
+    _out: &mut Vec<PathBuf>,
+) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+pub(crate) fn verify_ruby_exec_warm_witness_with_lstats(
+    _w: &RubyExecWarmWitness,
+    _written_at_sec: i64,
+    _now: i64,
+    _lstats: &[WarmLstatResult],
+) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_ruby_exec_warm_witness(
+    w: &RubyExecWarmWitness,
+    written_at_sec: i64,
+    now: i64,
+) -> bool {
+    if w.program.is_empty()
+        || w.resolved_path.is_empty()
+        || w.canonical_path.is_empty()
+        || w.stat.ino == 0
+        || is_stat_racy(&w.stat, written_at_sec)
+        || is_stat_racy(&w.stat, now)
+    {
+        return false;
+    }
+
+    for earlier_dir in &w.earlier_dirs {
+        let cand = Path::new(earlier_dir).join(&w.program);
+        if !matches!(warm_lstat_shared(&cand), WarmLstatResult::Absent) {
+            return false;
+        }
+    }
+
+    let resolved = Path::new(&w.resolved_path);
+    if w.resolved_path == w.canonical_path {
+        let WarmLstatResult::RegularFile(st) = warm_lstat_shared(resolved) else {
+            return false;
+        };
+        if (st.mode & 0o111) == 0 || st != w.stat {
+            return false;
+        }
+        let Some((exp_dev, exp_ino)) = w.resolved_parent_dev_ino else {
+            return false;
+        };
+        let Some(parent) = resolved.parent() else {
+            return false;
+        };
+        let WarmLstatResult::Dir(pst) = warm_lstat_shared(parent) else {
+            return false;
+        };
+        if pst.dev != exp_dev || pst.ino != exp_ino {
+            return false;
+        }
+        if looks_like_shim_path(resolved, resolved) {
+            return false;
+        }
+    } else {
+        let Ok(canon) = std::fs::canonicalize(resolved) else {
+            return false;
+        };
+        if canon.to_string_lossy().as_ref() != w.canonical_path {
+            return false;
+        }
+        if looks_like_shim_path(resolved, &canon) {
+            return false;
+        }
+        let Some(st) = warm_stat_shared(&canon) else {
+            return false;
+        };
+        if (st.mode & 0o111) == 0 || st != w.stat {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+pub(crate) fn verify_ruby_exec_warm_witness(
+    _w: &RubyExecWarmWitness,
+    _written_at_sec: i64,
+    _now: i64,
+) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn read_ruby_exec_xdg_cache_with_witness(
     program: &OsStr,
     env: &ChildEnv,
     cache_roots: &RailsExternalCacheRoots,
     now: i64,
-) -> Option<NativeBinaryIdentity> {
+) -> Option<(NativeBinaryIdentity, RubyExecWarmWitness)> {
     use std::os::unix::fs::MetadataExt as _;
 
     if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
@@ -6138,11 +6576,33 @@ fn read_ruby_exec_xdg_cache(
         }
     }
 
-    Some(NativeBinaryIdentity {
-        canonical_path: entry.canonical_path,
-        stat: entry.stat,
-        edge_sha256: entry.edge_sha256,
-    })
+    let witness = RubyExecWarmWitness {
+        program: entry.program,
+        resolved_path: entry.resolved_path,
+        canonical_path: entry.canonical_path.clone(),
+        stat: entry.stat.clone(),
+        resolved_parent_dev_ino: entry.resolved_parent_dev_ino,
+        earlier_dirs: entry.earlier_dirs,
+    };
+    Some((
+        NativeBinaryIdentity {
+            canonical_path: entry.canonical_path,
+            stat: entry.stat,
+            edge_sha256: entry.edge_sha256,
+        },
+        witness,
+    ))
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_ruby_exec_xdg_cache(
+    program: &OsStr,
+    env: &ChildEnv,
+    cache_roots: &RailsExternalCacheRoots,
+    now: i64,
+) -> Option<NativeBinaryIdentity> {
+    read_ruby_exec_xdg_cache_with_witness(program, env, cache_roots, now).map(|(id, _)| id)
 }
 
 #[allow(clippy::type_complexity)]
@@ -6252,6 +6712,7 @@ fn native_binary_identity_file_and_edges(
     now: i64,
 ) -> Option<(
     NativeBinaryIdentity,
+    Option<RubyExecWarmWitness>,
     Arc<std::fs::File>,
     Arc<RubyElfFileEdges>,
     Option<PendingRubyExecCache>,
@@ -6291,22 +6752,13 @@ fn native_binary_identity_file_and_edges(
     };
 
     #[cfg(unix)]
-    let pending = (|| -> Option<PendingRubyExecCache> {
+    let witness = (|| -> Option<RubyExecWarmWitness> {
         use std::os::unix::fs::MetadataExt as _;
 
-        let roots = cache_roots?;
-        if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
-            return None;
-        }
         let earlier = earlier_dirs?;
         if stat.ino == 0 || is_stat_racy(&stat, now) {
             return None;
         }
-        let cache_dirs = roots.write_dirs(RAILS_RUBY_EXEC_CACHE_BUCKET);
-        if cache_dirs.is_empty() {
-            return None;
-        }
-        let cache_key = ruby_exec_xdg_cache_key(program, env)?;
         let program_str = program.to_str()?.to_owned();
         let resolved_str = resolved.to_str()?.to_owned();
         let resolved_parent_dev_ino = if resolved_str == canonical_str {
@@ -6319,30 +6771,58 @@ fn native_binary_identity_file_and_edges(
         } else {
             None
         };
+        Some(RubyExecWarmWitness {
+            program: program_str,
+            resolved_path: resolved_str,
+            canonical_path: canonical_str,
+            stat,
+            resolved_parent_dev_ino,
+            earlier_dirs: earlier,
+        })
+    })();
+    #[cfg(not(unix))]
+    let witness: Option<RubyExecWarmWitness> = {
+        let _ = earlier_dirs;
+        None
+    };
+
+    #[cfg(unix)]
+    let pending = (|| -> Option<PendingRubyExecCache> {
+        let roots = cache_roots?;
+        if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
+            return None;
+        }
+        let w = witness.as_ref()?;
+        let cache_dirs = roots.write_dirs(RAILS_RUBY_EXEC_CACHE_BUCKET);
+        if cache_dirs.is_empty() {
+            return None;
+        }
+        let cache_key = ruby_exec_xdg_cache_key(program, env)?;
         Some(PendingRubyExecCache {
             cache_dirs,
             cache_key,
             entry: RubyExecXdgCacheEntry {
                 version: RAILS_RUBY_EXEC_CACHE_VERSION,
                 written_at_sec: now,
-                program: program_str,
-                resolved_path: resolved_str,
-                canonical_path: canonical_str,
-                stat,
+                program: w.program.clone(),
+                resolved_path: w.resolved_path.clone(),
+                canonical_path: w.canonical_path.clone(),
+                stat: w.stat.clone(),
                 edge_sha256,
-                resolved_parent_dev_ino,
-                earlier_dirs: earlier,
+                resolved_parent_dev_ino: w.resolved_parent_dev_ino,
+                earlier_dirs: w.earlier_dirs.clone(),
             },
         })
     })();
     #[cfg(not(unix))]
     let pending: Option<PendingRubyExecCache> = {
-        let _ = (cache_roots, earlier_dirs);
+        let _ = cache_roots;
         None
     };
 
     Some((
         id,
+        witness,
         Arc::new(file),
         Arc::new(RubyElfFileEdges {
             head,
@@ -6409,7 +6889,7 @@ fn lookup_ruby_native_exec_edges(
 
 enum RubyNativeExecFlightState {
     InFlight,
-    Ready(NativeBinaryIdentity),
+    Ready(Box<(NativeBinaryIdentity, Option<RubyExecWarmWitness>)>),
     Failed,
 }
 
@@ -6419,6 +6899,28 @@ type RubyNativeExecSlot = Arc<(Mutex<RubyNativeExecFlightState>, Condvar)>;
 fn ruby_native_exec_cache() -> &'static Mutex<HashMap<RubyNativeExecKey, RubyNativeExecSlot>> {
     static CACHE: OnceLock<Mutex<HashMap<RubyNativeExecKey, RubyNativeExecSlot>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Look up the in-process [`RubyExecWarmWitness`] captured when `program` was
+/// resolved on `env`'s `PATH` (from either `rails-ruby-exec-v1` or a fresh
+/// `resolve_and_open_executable_file` resolution).
+pub(crate) fn lookup_ruby_exec_warm_witness(
+    program: &OsStr,
+    env: &ChildEnv,
+) -> Option<RubyExecWarmWitness> {
+    let key: RubyNativeExecKey = (program.to_os_string(), env_var_pub(env, "PATH"));
+    let slot = {
+        let map = ruby_native_exec_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&key).cloned()
+    }?;
+    let (lock, _) = &*slot;
+    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match &*st {
+        RubyNativeExecFlightState::Ready(entry) => entry.1.clone(),
+        _ => None,
+    }
 }
 
 /// Non-blocking check whether another thread is actively resolving `program`
@@ -6440,25 +6942,30 @@ pub(crate) fn ruby_native_executable_is_in_flight(program: &OsStr, env: &ChildEn
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn resolve_ruby_native_executable_uncached(
     program: &OsStr,
     env: &ChildEnv,
     cache_roots: Option<&RailsExternalCacheRoots>,
     now: i64,
-) -> (Option<NativeBinaryIdentity>, Option<PendingRubyExecCache>) {
+) -> (
+    Option<(NativeBinaryIdentity, Option<RubyExecWarmWitness>)>,
+    Option<PendingRubyExecCache>,
+) {
     #[cfg(unix)]
     if let Some(roots) = cache_roots
-        && let Some(hit) = read_ruby_exec_xdg_cache(program, env, roots, now)
+        && let Some((hit, witness)) =
+            read_ruby_exec_xdg_cache_with_witness(program, env, roots, now)
     {
-        return (Some(hit), None);
+        return (Some((hit, Some(witness))), None);
     }
-    let Some((id, file, edges, pending)) =
+    let Some((id, witness, file, edges, pending)) =
         native_binary_identity_file_and_edges(program, env, cache_roots, now)
     else {
         return (None, None);
     };
     store_ruby_native_exec_edges(&id, file, edges);
-    (Some(id), pending)
+    (Some((id, witness)), pending)
 }
 
 /// Process-wide singleflight + stat-validated cache for Ruby native executable
@@ -6497,8 +7004,8 @@ pub(crate) fn resolve_ruby_native_executable_with_roots(
                 let (lock, _) = &**existing;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 match &*st {
-                    RubyNativeExecFlightState::Ready(id) => {
-                        (Arc::clone(existing), false, Some(id.clone()))
+                    RubyNativeExecFlightState::Ready(entry) => {
+                        (Arc::clone(existing), false, Some(entry.0.clone()))
                     }
                     RubyNativeExecFlightState::Failed => {
                         *st = RubyNativeExecFlightState::InFlight;
@@ -6530,11 +7037,11 @@ pub(crate) fn resolve_ruby_native_executable_with_roots(
         let (lock, cv) = &*slot;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         *st = match &fresh {
-            Some(id) => RubyNativeExecFlightState::Ready(id.clone()),
+            Some((id, w)) => RubyNativeExecFlightState::Ready(Box::new((id.clone(), w.clone()))),
             None => RubyNativeExecFlightState::Failed,
         };
         cv.notify_all();
-        return (fresh, pending);
+        return (fresh.map(|(id, _)| id), pending);
     }
 
     if !is_owner {
@@ -6543,22 +7050,24 @@ pub(crate) fn resolve_ruby_native_executable_with_roots(
         while matches!(*st, RubyNativeExecFlightState::InFlight) {
             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        if let RubyNativeExecFlightState::Ready(id) = &*st {
-            return (Some(id.clone()), None);
+        if let RubyNativeExecFlightState::Ready(entry) = &*st {
+            return (Some(entry.0.clone()), None);
         }
         drop(st);
-        return resolve_ruby_native_executable_uncached(program, env, cache_roots, now);
+        let (fresh, pending) =
+            resolve_ruby_native_executable_uncached(program, env, cache_roots, now);
+        return (fresh.map(|(id, _)| id), pending);
     }
 
     let (fresh, pending) = resolve_ruby_native_executable_uncached(program, env, cache_roots, now);
     let (lock, cv) = &*slot;
     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
     *st = match &fresh {
-        Some(id) => RubyNativeExecFlightState::Ready(id.clone()),
+        Some((id, w)) => RubyNativeExecFlightState::Ready(Box::new((id.clone(), w.clone()))),
         None => RubyNativeExecFlightState::Failed,
     };
     cv.notify_all();
-    (fresh, pending)
+    (fresh.map(|(id, _)| id), pending)
 }
 
 #[derive(Clone)]
@@ -7740,6 +8249,45 @@ pub(crate) fn rails_xdg_cache_roots_for(
         project_dir_canonical,
         env,
     )
+}
+
+/// Zero-syscall fast path for locating the primary user XDG cache bucket
+/// (`$XDG_CACHE_HOME/vci/<bucket>` or `$HOME/.cache/vci/<bucket>` /
+/// `$LOCALAPPDATA/vci/<bucket>`), rejecting paths syntactically inside
+/// `project_dir`, `raw_project_dir`, or `repo_root` (if provided).
+pub(crate) fn fast_rails_xdg_bucket_dir(
+    env: &ChildEnv,
+    bucket: &str,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: Option<&Utf8Path>,
+) -> Option<Utf8PathBuf> {
+    let is_safe = |root: &Utf8Path| -> bool {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|c| matches!(c, camino::Utf8Component::ParentDir))
+        {
+            return false;
+        }
+        let vci_dir = root.join("vci");
+        let inside = |base: &Utf8Path| root.starts_with(base) || vci_dir.starts_with(base);
+        !inside(project_dir) && !inside(raw_project_dir) && !repo_root.is_some_and(inside)
+    };
+    let explicit = env_var_pub(env, "XDG_CACHE_HOME")
+        .and_then(|v| Utf8PathBuf::from_path_buf(v.into()).ok())
+        .filter(|p| is_safe(p));
+    let root = explicit.or_else(|| {
+        #[cfg(windows)]
+        let base = env_var_pub(env, "LOCALAPPDATA")
+            .and_then(|v| Utf8PathBuf::from_path_buf(v.into()).ok());
+        #[cfg(not(windows))]
+        let base = env_var_pub(env, "HOME")
+            .and_then(|v| Utf8PathBuf::from_path_buf(v.into()).ok())
+            .map(|h| h.join(".cache"));
+        base.filter(|p| is_safe(p))
+    })?;
+    Some(root.join("vci").join(bucket))
 }
 
 /// Like [`rails_xdg_cache_roots_for`], reusing an already-resolved [`GitRepo`]
@@ -28881,7 +29429,7 @@ end
         let future_now = current_unix_secs() + 10;
         let roots_cold =
             RailsExternalCacheRoots::resolve(&proj, &proj, Some(&proj), None, true, &env);
-        let (id_real, _f, _edges, pending_real) = native_binary_identity_file_and_edges(
+        let (id_real, _w, _f, _edges, pending_real) = native_binary_identity_file_and_edges(
             OsStr::new("fake_ruby_real"),
             &env,
             Some(&roots_cold),
@@ -29010,7 +29558,7 @@ end
 
         // Restore ELF binary and verify symlinked ruby hits and invalidates on retarget.
         make_fake_elf(&ruby_real, 0x44);
-        let (id_sym, _, _, pending_sym) = native_binary_identity_file_and_edges(
+        let (id_sym, _, _, _, pending_sym) = native_binary_identity_file_and_edges(
             OsStr::new("fake_ruby_sym"),
             &env,
             Some(&roots_warm),
@@ -29524,5 +30072,104 @@ end
         let fresh_pool = SharedCanonPool::for_plan_wave();
         assert_eq!(fresh_pool.shared_entry_hits.load(Ordering::Relaxed), 0);
         assert_eq!(fresh_pool.shared_rpath_hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ruby_exec_warm_witness_and_fast_xdg_bucket_dir_fail_closed() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let td = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(td.path()).unwrap();
+        let root_u = Utf8PathBuf::from_path_buf(root.clone()).unwrap();
+        let earlier = root.join("bin_earlier");
+        let bin = root.join("bin_real");
+        std::fs::create_dir_all(&earlier).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let ruby = bin.join("ruby");
+        std::fs::write(&ruby, b"\x7fELF-ruby-witness-test").unwrap();
+        std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let st = stat_fingerprint(&ruby).unwrap();
+        let pst = stat_fingerprint(&bin).unwrap();
+        let written_at = current_unix_secs() + 10;
+        let now = written_at + 10;
+        let witness = RubyExecWarmWitness {
+            program: "ruby".into(),
+            resolved_path: ruby.to_string_lossy().into_owned(),
+            canonical_path: ruby.to_string_lossy().into_owned(),
+            stat: st.clone(),
+            resolved_parent_dev_ino: Some((pst.dev, pst.ino)),
+            earlier_dirs: vec![earlier.to_string_lossy().into_owned()],
+        };
+
+        assert!(verify_ruby_exec_warm_witness(&witness, written_at, now));
+        // Racy timestamp must fail closed.
+        assert!(!verify_ruby_exec_warm_witness(&witness, st.mtime_sec, now));
+
+        // Shadowing earlier PATH entry invalidates.
+        let shadow = earlier.join("ruby");
+        std::fs::write(&shadow, b"#!/bin/sh\n").unwrap();
+        assert!(!verify_ruby_exec_warm_witness(&witness, written_at, now));
+        std::fs::remove_file(&shadow).unwrap();
+        assert!(verify_ruby_exec_warm_witness(&witness, written_at, now));
+
+        // Removing execute bit invalidates.
+        std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!verify_ruby_exec_warm_witness(&witness, written_at, now));
+        std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Replacing ruby with a symlink invalidates even if target is identical.
+        let alt = root.join("ruby_alt");
+        std::fs::write(&alt, b"\x7fELF-ruby-witness-test").unwrap();
+        std::fs::set_permissions(&alt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(&ruby).unwrap();
+        symlink(&alt, &ruby).unwrap();
+        assert!(!verify_ruby_exec_warm_witness(&witness, written_at, now));
+
+        // fast_rails_xdg_bucket_dir rejects in-tree and `..` paths, prefers XDG_CACHE_HOME.
+        let proj = root_u.join("repo/app");
+        let repo = root_u.join("repo");
+        let xdg_out = root_u.join("xdg");
+        let home_out = root_u.join("home");
+        let env_in_tree: ChildEnv = Some(vec![
+            (
+                OsString::from("XDG_CACHE_HOME"),
+                OsString::from(proj.join(".cache").as_str()),
+            ),
+            (OsString::from("HOME"), OsString::from(home_out.as_str())),
+        ]);
+        assert_eq!(
+            fast_rails_xdg_bucket_dir(
+                &env_in_tree,
+                "rails-light-warm-v1",
+                &proj,
+                &proj,
+                Some(&repo)
+            ),
+            Some(home_out.join(".cache/vci/rails-light-warm-v1"))
+        );
+        let env_traversal: ChildEnv = Some(vec![(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from(format!("{xdg_out}/../repo")),
+        )]);
+        assert!(
+            fast_rails_xdg_bucket_dir(
+                &env_traversal,
+                "rails-light-warm-v1",
+                &proj,
+                &proj,
+                Some(&repo)
+            )
+            .is_none()
+        );
+        let env_ok: ChildEnv = Some(vec![(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from(xdg_out.as_str()),
+        )]);
+        assert_eq!(
+            fast_rails_xdg_bucket_dir(&env_ok, "rails-light-warm-v1", &proj, &proj, Some(&repo)),
+            Some(xdg_out.join("vci/rails-light-warm-v1"))
+        );
     }
 }
