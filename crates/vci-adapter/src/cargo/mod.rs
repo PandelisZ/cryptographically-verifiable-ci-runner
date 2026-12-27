@@ -1513,6 +1513,8 @@ impl Drop for CargoBgCacheWriter {
 }
 
 /// The adapter.
+type LockBytesEntry = (Arc<Vec<u8>>, Option<StatFingerprint>);
+
 #[derive(Debug)]
 pub struct CargoAdapter {
     raw_project_dir: Utf8PathBuf,
@@ -1521,7 +1523,7 @@ pub struct CargoAdapter {
     probe: OnceLock<Result<Probe, String>>,
     workspace: OnceLock<Result<Workspace, String>>,
     warmed: OnceLock<Option<String>>,
-    lock_bytes: OnceLock<Result<Arc<Vec<u8>>, String>>,
+    lock_bytes: OnceLock<Result<LockBytesEntry, String>>,
     lock_parsed: OnceLock<Result<Vec<Locked>, String>>,
     shared_ctx: Memo<SharedCtxKey, SharedCtxSlot>,
     /// Lazily-spawned single-thread background writer drained on `Drop` so
@@ -2191,7 +2193,7 @@ impl CargoAdapter {
             let env_owned = env.clone();
             let ctx_owned = Arc::clone(&ctx);
             let ws_owned = ws.clone();
-            let lock_bytes_owned = self.lock_bytes().ok();
+            let lock_bytes_owned = self.lock_bytes_with_stat().ok();
             self.spawn_cache_write(move || {
                 if let Some(lb) = lock_bytes_owned {
                     let _ = writer.lock_bytes.set(Ok(lb));
@@ -2219,6 +2221,7 @@ impl CargoAdapter {
     fn run_probe(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
         let _wave = CargoWaveGuard::enter(&self.project_dir, &self.cargo, env);
         let ctx = self.shared_ctx(env);
+        workspace::preload_direct_workspace_cache_primary_only(self, env, &ctx);
         let direct = ctx.direct_toolchain(env);
 
         // Fast path 0: stat-validated `cargo-direct-versions-v1` XDG cache for
@@ -2699,14 +2702,28 @@ impl CargoAdapter {
     }
 
     fn lock_bytes(&self) -> Result<Arc<Vec<u8>>, String> {
+        self.lock_bytes_with_stat().map(|(bytes, _)| bytes)
+    }
+
+    pub(super) fn lock_bytes_with_stat(
+        &self,
+    ) -> Result<(Arc<Vec<u8>>, Option<StatFingerprint>), String> {
         self.lock_bytes
             .get_or_init(|| {
                 let p = self.project_dir.join("Cargo.lock");
-                let bytes =
-                    read_file_fast(p.as_std_path()).map_err(|e| format!("reading {p}: {e}"))?;
-                Ok(Arc::new(bytes))
+                let (bytes, stat) = read_file_fast_with_stat(p.as_std_path())
+                    .map_err(|e| format!("reading {p}: {e}"))?;
+                Ok((Arc::new(bytes), stat))
             })
             .clone()
+    }
+
+    pub(super) fn seed_lock_bytes(&self, bytes: Vec<u8>, stat: StatFingerprint) {
+        let _ = self.lock_bytes.set(Ok((Arc::new(bytes), Some(stat))));
+    }
+
+    pub(super) fn lock_bytes_is_loaded(&self) -> bool {
+        self.lock_bytes.get().is_some()
     }
 
     pub(super) fn has_lock_file(&self) -> bool {
@@ -5489,6 +5506,7 @@ impl CargoConfigsCtx {
 #[derive(Debug)]
 struct ToolchainFilesAt {
     toml_bytes: Option<Vec<u8>>,
+    toml_stat: Option<StatFingerprint>,
     plain_bytes: Option<Vec<u8>>,
     portable: bool,
 }
@@ -5497,6 +5515,7 @@ struct ToolchainFilesAt {
 struct AncestorToolchainEntry {
     dir: Utf8PathBuf,
     toml_bytes: Option<Vec<u8>>,
+    toml_stat: Option<StatFingerprint>,
     plain_bytes: Option<Vec<u8>>,
     portable: bool,
 }
@@ -5524,6 +5543,7 @@ struct AncestorDotCargoFile {
 struct AncestorDotCargoScan {
     portable: bool,
     hash_ok: bool,
+    root_dot_cargo_absent: bool,
     files: Vec<AncestorDotCargoFile>,
     absent_or_not_dir_parents: Vec<Utf8PathBuf>,
 }
@@ -6354,10 +6374,11 @@ fn toolchain_file_cache() -> &'static RwLock<HashMap<PathBuf, CachedToolchainFil
 }
 
 #[derive(Debug, Clone)]
-struct SharedToolchainDirFiles {
-    toml_bytes: Option<Vec<u8>>,
-    plain_bytes: Option<Vec<u8>>,
-    portable: bool,
+pub(super) struct SharedToolchainDirFiles {
+    pub(super) toml_bytes: Option<Vec<u8>>,
+    pub(super) toml_stat: Option<StatFingerprint>,
+    pub(super) plain_bytes: Option<Vec<u8>>,
+    pub(super) portable: bool,
 }
 
 fn toolchain_dir_single_flight()
@@ -6371,10 +6392,10 @@ fn toolchain_dir_single_flight()
 /// file: zero extra syscalls on cold misses (reuses `fstat` from the open fd
 /// for present non-symlink files, never caches absence), and single-`statx`
 /// reuse for subsequent probes of present non-racy files.
-fn read_optional_toolchain_file_cached(
+fn read_optional_toolchain_file_cached_with_stat(
     path: &Path,
     portable: &mut bool,
-) -> Option<Option<Vec<u8>>> {
+) -> Option<(Option<Vec<u8>>, Option<StatFingerprint>)> {
     let now = now_unix_timespec();
     let cached = toolchain_file_cache()
         .read()
@@ -6387,7 +6408,7 @@ fn read_optional_toolchain_file_cached(
         {
             let cur_stat = stat_fingerprint_from_meta(&lmeta);
             if cur_stat == entry.stat && dir_stat_is_non_racy(&cur_stat, now_ts) {
-                return Some(Some(entry.bytes));
+                return Some((Some(entry.bytes), Some(cur_stat)));
             }
         }
         toolchain_file_cache()
@@ -6397,8 +6418,8 @@ fn read_optional_toolchain_file_cached(
     }
 
     let (bytes_opt, file_stat) = read_optional_for_cache_with_stat(path, portable)?;
-    if let (Some(bytes), Some(stat), Some(now_ts)) = (&bytes_opt, file_stat, now)
-        && dir_stat_is_non_racy(&stat, now_ts)
+    if let (Some(bytes), Some(stat), Some(now_ts)) = (&bytes_opt, file_stat.as_ref(), now)
+        && dir_stat_is_non_racy(stat, now_ts)
     {
         let mut guard = toolchain_file_cache()
             .write()
@@ -6409,43 +6430,67 @@ fn read_optional_toolchain_file_cached(
         guard.insert(
             path.to_path_buf(),
             CachedToolchainFile {
-                stat,
+                stat: stat.clone(),
                 bytes: bytes.clone(),
             },
         );
     }
-    Some(bytes_opt)
+    Some((bytes_opt, file_stat))
 }
 
 fn read_toolchain_dir_files_shared(dir: &Utf8Path) -> Option<SharedToolchainDirFiles> {
+    if let Some(hit) = cargo_probe_wave().get_toolchain_dir_files(dir) {
+        return hit;
+    }
     toolchain_dir_single_flight().run_or_wait(dir.to_owned(), || {
-        let mut entry_portable = true;
-        let toml_bytes = read_optional_toolchain_file_cached(
-            dir.join("rust-toolchain.toml").as_std_path(),
-            &mut entry_portable,
-        )?;
-        let plain_bytes = read_optional_toolchain_file_cached(
-            dir.join("rust-toolchain").as_std_path(),
-            &mut entry_portable,
-        )?;
-        Some(SharedToolchainDirFiles {
-            toml_bytes,
-            plain_bytes,
-            portable: entry_portable,
-        })
+        if let Some(hit) = cargo_probe_wave().get_toolchain_dir_files(dir) {
+            return hit;
+        }
+        let computed = (|| {
+            let mut entry_portable = true;
+            let (toml_bytes, toml_stat) = read_optional_toolchain_file_cached_with_stat(
+                dir.join("rust-toolchain.toml").as_std_path(),
+                &mut entry_portable,
+            )?;
+            let (plain_bytes, _) = read_optional_toolchain_file_cached_with_stat(
+                dir.join("rust-toolchain").as_std_path(),
+                &mut entry_portable,
+            )?;
+            Some(SharedToolchainDirFiles {
+                toml_bytes,
+                toml_stat,
+                plain_bytes,
+                portable: entry_portable,
+            })
+        })();
+        cargo_probe_wave().insert_toolchain_dir_files(dir, &computed);
+        computed
     })
 }
 
 impl AncestorDotCargoScan {
-    fn scan<'a>(project_dir: &Utf8Path, repo_root: impl Fn() -> &'a Utf8Path) -> Self {
+    fn scan<'a>(
+        project_dir: &Utf8Path,
+        root_dot_cargo_absent: bool,
+        repo_root: impl Fn() -> &'a Utf8Path,
+    ) -> Self {
         let mut portable = true;
         let mut hash_ok = true;
+        let mut observed_root_absent = false;
         let mut files = Vec::new();
         let mut absent_or_not_dir_parents = Vec::new();
         let mut resolved_repo_root: Option<&Utf8Path> = None;
 
         for (depth, d) in project_dir.ancestors().enumerate() {
-            match probe_dot_cargo_dir_shared(d) {
+            let probe = if depth == 0 && root_dot_cargo_absent {
+                DotCargoDirProbe::Absent
+            } else {
+                probe_dot_cargo_dir_shared(d)
+            };
+            if depth == 0 && matches!(probe, DotCargoDirProbe::Absent) {
+                observed_root_absent = true;
+            }
+            match probe {
                 DotCargoDirProbe::Absent | DotCargoDirProbe::NotDir => {
                     absent_or_not_dir_parents.push(d.to_owned());
                     continue;
@@ -6485,6 +6530,7 @@ impl AncestorDotCargoScan {
         Self {
             portable,
             hash_ok,
+            root_dot_cargo_absent: observed_root_absent,
             files,
             absent_or_not_dir_parents,
         }
@@ -6565,6 +6611,8 @@ struct CargoProbeWaveState {
     dot_cargo_configs: HashMap<Utf8PathBuf, WaveDotCargoDirConfigs>,
     dot_git: HashMap<Utf8PathBuf, DotGitEntryProbe>,
     plain_commondir_absent: HashMap<Utf8PathBuf, bool>,
+    toolchain_dir_files: HashMap<Utf8PathBuf, Option<SharedToolchainDirFiles>>,
+    enclosing_cargo_toml_absent: HashMap<Utf8PathBuf, bool>,
     cargo_home_configs: HashMap<PathBuf, CargoHomeProbeList>,
     rustup_settings: HashMap<PathBuf, Option<RawRustupSettings>>,
     direct_toolchain_core: HashMap<DirectToolchainCacheKey, Option<ResolvedDirectToolchainCore>>,
@@ -6582,6 +6630,8 @@ impl CargoProbeWaveState {
         self.dot_cargo_configs.clear();
         self.dot_git.clear();
         self.plain_commondir_absent.clear();
+        self.toolchain_dir_files.clear();
+        self.enclosing_cargo_toml_absent.clear();
         self.cargo_home_configs.clear();
         self.rustup_settings.clear();
         self.direct_toolchain_core.clear();
@@ -6607,6 +6657,10 @@ impl CargoProbeWaveState {
             .retain(|dir, _| scopes.iter().any(|s| s.project_dir.starts_with(dir)));
         self.plain_commondir_absent
             .retain(|root, _| scopes.iter().any(|s| s.project_dir.starts_with(root)));
+        self.toolchain_dir_files
+            .retain(|dir, _| scopes.iter().any(|s| s.project_dir.starts_with(dir)));
+        self.enclosing_cargo_toml_absent
+            .retain(|dir, _| scopes.iter().any(|s| s.project_dir.starts_with(dir)));
         self.cargo_home_configs.retain(|ch, _| {
             scopes
                 .iter()
@@ -6691,7 +6745,10 @@ impl CargoProbeWave {
             bin_key,
             cache_roots,
         });
-        CargoWaveGuard { id }
+        CargoWaveGuard {
+            id: Some(id),
+            recheck: false,
+        }
     }
 
     fn exit(&self, id: u64) {
@@ -6703,6 +6760,9 @@ impl CargoProbeWave {
     }
 
     fn register_cache_root(&self, project_dir: &Utf8Path, root: &Utf8Path) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         for scope in &mut st.active_scopes {
             if scope.project_dir == project_dir && !scope.matches_cache_root(root) {
@@ -6712,6 +6772,9 @@ impl CargoProbeWave {
     }
 
     fn get_dot_cargo(&self, dir: &Utf8Path) -> Option<DotCargoDirProbe> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.dot_cargo.get(dir).copied())
@@ -6719,6 +6782,9 @@ impl CargoProbeWave {
     }
 
     fn insert_dot_cargo(&self, dir: &Utf8Path, probe: DotCargoDirProbe) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if st
             .active_scopes
@@ -6730,6 +6796,9 @@ impl CargoProbeWave {
     }
 
     fn get_dot_cargo_configs(&self, dir: &Utf8Path) -> Option<WaveDotCargoDirConfigs> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.dot_cargo_configs.get(dir).cloned())
@@ -6737,6 +6806,9 @@ impl CargoProbeWave {
     }
 
     fn insert_dot_cargo_configs(&self, dir: &Utf8Path, configs: &WaveDotCargoDirConfigs) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if st
             .active_scopes
@@ -6748,6 +6820,9 @@ impl CargoProbeWave {
     }
 
     fn get_rustup_settings(&self, path: &Path) -> Option<Option<RawRustupSettings>> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.rustup_settings.get(path).cloned())
@@ -6755,6 +6830,9 @@ impl CargoProbeWave {
     }
 
     fn insert_rustup_settings(&self, path: &Path, raw: &Option<RawRustupSettings>) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if path.parent().is_some_and(|rh| {
             st.active_scopes
@@ -6769,6 +6847,9 @@ impl CargoProbeWave {
         &self,
         key: &DirectToolchainCacheKey,
     ) -> Option<Option<ResolvedDirectToolchainCore>> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.direct_toolchain_core.get(key).cloned())
@@ -6780,6 +6861,9 @@ impl CargoProbeWave {
         key: DirectToolchainCacheKey,
         core: Option<ResolvedDirectToolchainCore>,
     ) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if key.tc_dir.parent().is_some_and(|rh| {
             st.active_scopes
@@ -6795,6 +6879,9 @@ impl CargoProbeWave {
         key: &WaveDirectVersionsKey,
         precomputed: Option<&toolchain::PrecomputedDirStats>,
     ) -> Option<Option<toolchain::DirectVersions>> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         if st.active_scopes.is_empty() {
             return None;
@@ -6808,6 +6895,9 @@ impl CargoProbeWave {
         key: WaveDirectVersionsKey,
         entry: WaveDirectVersionsEntry,
     ) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if key
             .bucket_dir
@@ -6819,6 +6909,9 @@ impl CargoProbeWave {
     }
 
     fn get_dot_git(&self, dir: &Utf8Path) -> Option<DotGitEntryProbe> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.dot_git.get(dir).copied())
@@ -6826,6 +6919,9 @@ impl CargoProbeWave {
     }
 
     fn insert_dot_git(&self, dir: &Utf8Path, probe: DotGitEntryProbe) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if st
             .active_scopes
@@ -6837,6 +6933,9 @@ impl CargoProbeWave {
     }
 
     fn get_plain_commondir_absent(&self, repo_root: &Utf8Path) -> Option<bool> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.plain_commondir_absent.get(repo_root).copied())
@@ -6844,6 +6943,9 @@ impl CargoProbeWave {
     }
 
     fn insert_plain_commondir_absent(&self, repo_root: &Utf8Path, absent: bool) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if st
             .active_scopes
@@ -6855,7 +6957,59 @@ impl CargoProbeWave {
         }
     }
 
+    fn get_toolchain_dir_files(&self, dir: &Utf8Path) -> Option<Option<SharedToolchainDirFiles>> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.toolchain_dir_files.get(dir).cloned())
+            .flatten()
+    }
+
+    fn insert_toolchain_dir_files(&self, dir: &Utf8Path, files: &Option<SharedToolchainDirFiles>) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.project_dir.starts_with(dir))
+        {
+            st.toolchain_dir_files.insert(dir.to_owned(), files.clone());
+        }
+    }
+
+    fn get_enclosing_cargo_toml_absent(&self, dir: &Utf8Path) -> Option<bool> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.enclosing_cargo_toml_absent.get(dir).copied())
+            .flatten()
+    }
+
+    fn insert_enclosing_cargo_toml_absent(&self, dir: &Utf8Path, absent: bool) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.project_dir.starts_with(dir))
+        {
+            st.enclosing_cargo_toml_absent
+                .insert(dir.to_owned(), absent);
+        }
+    }
+
     fn get_cargo_home_configs(&self, ch_dir: &Path) -> Option<CargoHomeProbeList> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.cargo_home_configs.get(ch_dir).cloned())
@@ -6863,6 +7017,9 @@ impl CargoProbeWave {
     }
 
     fn insert_cargo_home_configs(&self, ch_dir: &Path, entries: &CargoHomeProbeList) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if st
             .active_scopes
@@ -6875,6 +7032,9 @@ impl CargoProbeWave {
     }
 
     fn get_bin_info(&self, key: &WaveBinKey) -> Option<SharedBinInfo> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.bin_info.get(key).cloned())
@@ -6882,6 +7042,9 @@ impl CargoProbeWave {
     }
 
     fn insert_bin_info(&self, key: WaveBinKey, info: &SharedBinInfo) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if st.active_scopes.iter().any(|s| s.bin_key == key) {
             st.bin_info.insert(key, info.clone());
@@ -6889,6 +7052,9 @@ impl CargoProbeWave {
     }
 
     fn get_vci_cache_dir_canon(&self, vci_dir: &Utf8Path) -> Option<WaveCanonVciDir> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.vci_cache_dir_canon.get(vci_dir).cloned())
@@ -6896,6 +7062,9 @@ impl CargoProbeWave {
     }
 
     fn insert_vci_cache_dir_canon(&self, vci_dir: &Utf8Path, res: &WaveCanonVciDir) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if st
             .active_scopes
@@ -6908,6 +7077,9 @@ impl CargoProbeWave {
     }
 
     fn get_cache_bucket(&self, root: &Utf8Path, bucket: &'static str) -> Option<WaveBucketProbe> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.cache_bucket.get(&(root.to_owned(), bucket)).cloned())
@@ -6915,6 +7087,9 @@ impl CargoProbeWave {
     }
 
     fn insert_cache_bucket(&self, root: &Utf8Path, bucket: &'static str, probe: &WaveBucketProbe) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if st.active_scopes.iter().any(|s| s.matches_cache_root(root)) {
             st.cache_bucket
@@ -6923,6 +7098,9 @@ impl CargoProbeWave {
     }
 
     fn get_cache_root_exists(&self, root: &Utf8Path) -> Option<bool> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
         let st = self.read();
         (!st.active_scopes.is_empty())
             .then(|| st.cache_root_exists.get(root).copied())
@@ -6930,6 +7108,9 @@ impl CargoProbeWave {
     }
 
     fn insert_cache_root_exists(&self, root: &Utf8Path, exists: bool) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
         let mut st = self.write();
         if st.active_scopes.iter().any(|s| s.matches_cache_root(root)) {
             st.cache_root_exists.insert(root.to_owned(), exists);
@@ -6960,6 +7141,9 @@ impl CargoProbeWave {
     }
 
     fn has_direct_versions_written(&self, dirs: &[Utf8PathBuf], key: &str) -> bool {
+        if cargo_wave_recheck_active() {
+            return false;
+        }
         let st = self.read();
         !st.active_scopes.is_empty()
             && dirs.iter().any(|d| {
@@ -7034,6 +7218,16 @@ impl CargoProbeWave {
     fn contains_rustup_settings(&self, path: &Path) -> bool {
         self.read().rustup_settings.contains_key(path)
     }
+
+    #[cfg(test)]
+    fn contains_toolchain_dir_files(&self, dir: &Utf8Path) -> bool {
+        self.read().toolchain_dir_files.contains_key(dir)
+    }
+
+    #[cfg(test)]
+    fn contains_enclosing_cargo_toml_absent(&self, dir: &Utf8Path) -> bool {
+        self.read().enclosing_cargo_toml_absent.contains_key(dir)
+    }
 }
 
 fn cargo_probe_wave() -> &'static CargoProbeWave {
@@ -7041,19 +7235,66 @@ fn cargo_probe_wave() -> &'static CargoProbeWave {
     WAVE.get_or_init(CargoProbeWave::new)
 }
 
+thread_local! {
+    static CARGO_WAVE_RECHECK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn cargo_wave_recheck_active() -> bool {
+    CARGO_WAVE_RECHECK_DEPTH.with(|c| c.get() > 0)
+}
+
+fn enclosing_cargo_toml_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, bool> {
+    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, bool>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+pub(super) fn probe_enclosing_cargo_toml_absent_shared(dir: &Utf8Path) -> bool {
+    if let Some(hit) = cargo_probe_wave().get_enclosing_cargo_toml_absent(dir) {
+        return hit;
+    }
+    enclosing_cargo_toml_single_flight().run_or_wait(dir.to_owned(), || {
+        if let Some(hit) = cargo_probe_wave().get_enclosing_cargo_toml_absent(dir) {
+            return hit;
+        }
+        let absent = matches!(
+            std::fs::symlink_metadata(dir.join("Cargo.toml").as_std_path()),
+            Err(e) if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+        );
+        cargo_probe_wave().insert_enclosing_cargo_toml_absent(dir, absent);
+        absent
+    })
+}
+
 struct CargoWaveGuard {
-    id: u64,
+    id: Option<u64>,
+    recheck: bool,
 }
 
 impl CargoWaveGuard {
     fn enter(project_dir: &Utf8Path, cargo: &OsStr, env: &ChildEnv) -> Self {
-        cargo_probe_wave().enter(project_dir, cargo, env)
+        if workspace::plan_recheck_enabled(env) {
+            CARGO_WAVE_RECHECK_DEPTH.with(|c| c.set(c.get() + 1));
+            Self {
+                id: None,
+                recheck: true,
+            }
+        } else {
+            cargo_probe_wave().enter(project_dir, cargo, env)
+        }
     }
 }
 
 impl Drop for CargoWaveGuard {
     fn drop(&mut self) {
-        cargo_probe_wave().exit(self.id);
+        if self.recheck {
+            CARGO_WAVE_RECHECK_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+        if let Some(id) = self.id {
+            cargo_probe_wave().exit(id);
+        }
     }
 }
 
@@ -7324,9 +7565,21 @@ fn write_direct_versions_cache_shared(
 /// Plain `.git` directories stop immediately (`GitRootEntry::PlainDir`);
 /// worktree `.git` files, symlinked `.git` entries, and unexpected I/O errors
 /// delegate to [`find_git_repo_from_canonical`].
-fn find_git_root_entry(canonical_start: &Utf8Path) -> Option<GitRootEntry> {
-    for dir in canonical_start.ancestors() {
-        match probe_dot_git_entry_shared(dir) {
+fn find_git_root_entry_with_root_hint(
+    canonical_start: &Utf8Path,
+    root_dot_git_hint: u8,
+) -> Option<GitRootEntry> {
+    for (depth, dir) in canonical_start.ancestors().enumerate() {
+        let probe = if depth == 0 {
+            match root_dot_git_hint {
+                1 => DotGitEntryProbe::Absent,
+                2 => DotGitEntryProbe::PlainDir,
+                _ => probe_dot_git_entry_shared(dir),
+            }
+        } else {
+            probe_dot_git_entry_shared(dir)
+        };
+        match probe {
             DotGitEntryProbe::Absent => continue,
             DotGitEntryProbe::PlainDir => return Some(GitRootEntry::PlainDir(dir.to_owned())),
             DotGitEntryProbe::Complex => {
@@ -7335,6 +7588,11 @@ fn find_git_root_entry(canonical_start: &Utf8Path) -> Option<GitRootEntry> {
         }
     }
     None
+}
+
+#[cfg(test)]
+fn find_git_root_entry(canonical_start: &Utf8Path) -> Option<GitRootEntry> {
+    find_git_root_entry_with_root_hint(canonical_start, 0)
 }
 
 /// Lean `.git` ancestor discovery for an already-canonical project directory.
@@ -7370,6 +7628,9 @@ fn find_git_repo_direct(canonical_start: &Utf8Path) -> Option<GitRepo> {
 struct AncestorProbeCache {
     project_dir: Utf8PathBuf,
     raw_project_dir: Utf8PathBuf,
+    root_dot_cargo_absent: AtomicBool,
+    /// `0` = unknown, `1` = confirmed absent, `2` = confirmed plain `.git` dir.
+    root_dot_git_hint: std::sync::atomic::AtomicU8,
     git_root_entry: OnceLock<Option<GitRootEntry>>,
     git_repo: OnceLock<Option<GitRepo>>,
     raw_git_repo: OnceLock<Option<GitRepo>>,
@@ -7383,6 +7644,8 @@ impl AncestorProbeCache {
         Self {
             project_dir: project_dir.to_owned(),
             raw_project_dir: raw_project_dir.to_owned(),
+            root_dot_cargo_absent: AtomicBool::new(false),
+            root_dot_git_hint: std::sync::atomic::AtomicU8::new(0),
             git_root_entry: OnceLock::new(),
             git_repo: OnceLock::new(),
             raw_git_repo: OnceLock::new(),
@@ -7392,9 +7655,43 @@ impl AncestorProbeCache {
         }
     }
 
+    fn seed_root_dot_cargo_absent(&self) {
+        self.root_dot_cargo_absent.store(true, Ordering::Release);
+        cargo_probe_wave().insert_dot_cargo(&self.project_dir, DotCargoDirProbe::Absent);
+    }
+
+    fn seed_root_dot_git_absent(&self) {
+        self.root_dot_git_hint.store(1, Ordering::Release);
+        cargo_probe_wave().insert_dot_git(&self.project_dir, DotGitEntryProbe::Absent);
+    }
+
+    fn seed_root_dot_git_plain_dir(&self) {
+        self.root_dot_git_hint.store(2, Ordering::Release);
+        cargo_probe_wave().insert_dot_git(&self.project_dir, DotGitEntryProbe::PlainDir);
+    }
+
+    fn seed_root_toolchain_files(&self, files: SharedToolchainDirFiles) {
+        cargo_probe_wave().insert_toolchain_dir_files(&self.project_dir, &Some(files.clone()));
+        let mut scan = lock(&self.toolchain_scan);
+        if !scan.error && scan.entries.is_empty() {
+            scan.entries.push(AncestorToolchainEntry {
+                dir: self.project_dir.clone(),
+                toml_bytes: files.toml_bytes,
+                toml_stat: files.toml_stat,
+                plain_bytes: files.plain_bytes,
+                portable: files.portable,
+            });
+        }
+    }
+
     fn git_root_entry(&self) -> Option<&GitRootEntry> {
         self.git_root_entry
-            .get_or_init(|| find_git_root_entry(&self.project_dir))
+            .get_or_init(|| {
+                find_git_root_entry_with_root_hint(
+                    &self.project_dir,
+                    self.root_dot_git_hint.load(Ordering::Acquire),
+                )
+            })
             .as_ref()
     }
 
@@ -7477,6 +7774,25 @@ impl AncestorProbeCache {
         if let Some(rr) = ReceiptSharedGuard::current_repo_root(&self.project_dir) {
             return is_canon_inside_clone(canon, &self.project_dir, &self.raw_project_dir, &rr);
         }
+        // `canon` can only lie inside `repo_root` if `repo_root` is an ancestor
+        // of both `project_dir` and `canon` (hence at or above their lowest
+        // common ancestor). When no ancestor of that LCA has a `.git` entry,
+        // `canon` cannot lie inside any git repository containing `project_dir`,
+        // avoiding per-workspace `<project_dir>/.git` stats on warm XDG lookups.
+        if let Some(canon_utf8) = Utf8Path::from_path(canon)
+            && let Some(lca) = lowest_common_ancestor_utf8(&self.project_dir, canon_utf8)
+        {
+            let mut any_dot_git_at_or_above_lca = false;
+            for anc in lca.ancestors() {
+                if !matches!(probe_dot_git_entry_shared(anc), DotGitEntryProbe::Absent) {
+                    any_dot_git_at_or_above_lca = true;
+                    break;
+                }
+            }
+            if !any_dot_git_at_or_above_lca {
+                return false;
+            }
+        }
         is_canon_inside_clone(
             canon,
             &self.project_dir,
@@ -7486,8 +7802,13 @@ impl AncestorProbeCache {
     }
 
     fn dot_cargo(&self) -> &AncestorDotCargoScan {
-        self.dot_cargo
-            .get_or_init(|| AncestorDotCargoScan::scan(&self.project_dir, || self.repo_root()))
+        self.dot_cargo.get_or_init(|| {
+            AncestorDotCargoScan::scan(
+                &self.project_dir,
+                self.root_dot_cargo_absent.load(Ordering::Acquire),
+                || self.repo_root(),
+            )
+        })
     }
 
     fn toolchain_files_at(&self, depth: usize, dir: &Utf8Path) -> Option<ToolchainFilesAt> {
@@ -7501,6 +7822,7 @@ impl AncestorProbeCache {
             let portable = scan.entries[..=depth].iter().all(|e| e.portable);
             return Some(ToolchainFilesAt {
                 toml_bytes: entry.toml_bytes.clone(),
+                toml_stat: entry.toml_stat.clone(),
                 plain_bytes: entry.plain_bytes.clone(),
                 portable,
             });
@@ -7518,6 +7840,7 @@ impl AncestorProbeCache {
             scan.entries.push(AncestorToolchainEntry {
                 dir: anc.to_owned(),
                 toml_bytes: shared.toml_bytes,
+                toml_stat: shared.toml_stat,
                 plain_bytes: shared.plain_bytes,
                 portable: shared.portable,
             });
@@ -7529,6 +7852,7 @@ impl AncestorProbeCache {
         let portable = scan.entries[..=depth].iter().all(|e| e.portable);
         Some(ToolchainFilesAt {
             toml_bytes: entry.toml_bytes.clone(),
+            toml_stat: entry.toml_stat.clone(),
             plain_bytes: entry.plain_bytes.clone(),
             portable,
         })
@@ -7677,6 +8001,17 @@ fn push_unique_utf8(out: &mut Vec<Utf8PathBuf>, p: Utf8PathBuf) {
     }
 }
 
+fn lowest_common_ancestor_utf8(a: &Utf8Path, b: &Utf8Path) -> Option<Utf8PathBuf> {
+    let mut out = Utf8PathBuf::new();
+    for (ca, cb) in a.components().zip(b.components()) {
+        if ca != cb {
+            break;
+        }
+        out.push(ca.as_str());
+    }
+    (!out.as_str().is_empty()).then_some(out)
+}
+
 #[derive(Debug, Clone)]
 struct SharedBinInfo {
     cargo_path: Option<PathBuf>,
@@ -7724,7 +8059,9 @@ struct SharedEnvCtx {
     /// skips all remaining bucket probes; `Exists` avoids re-statting `root`).
     cache_root_exists: Mutex<Vec<(Utf8PathBuf, CacheRootState)>>,
     missing_cache_buckets: Mutex<Vec<Utf8PathBuf>>,
+    root_target_absent: AtomicBool,
     resolved_target_dir: OnceLock<Option<(Utf8PathBuf, bool)>>,
+    direct_ws_cache_preload: OnceLock<Mutex<Option<workspace::PreloadedDirectWorkspaceCache>>>,
 }
 
 impl SharedEnvCtx {
@@ -7774,8 +8111,71 @@ impl SharedEnvCtx {
             local_probe_roots: OnceLock::new(),
             cache_root_exists: Mutex::new(Vec::new()),
             missing_cache_buckets: Mutex::new(Vec::new()),
+            root_target_absent: AtomicBool::new(false),
             resolved_target_dir: OnceLock::new(),
+            direct_ws_cache_preload: OnceLock::new(),
         }
+    }
+
+    pub(super) fn seed_root_dot_cargo_absent(&self) {
+        self.ancestors.seed_root_dot_cargo_absent();
+    }
+
+    pub(super) fn seed_root_dot_git_absent(&self) {
+        self.ancestors.seed_root_dot_git_absent();
+    }
+
+    pub(super) fn seed_root_dot_git_plain_dir(&self) {
+        self.ancestors.seed_root_dot_git_plain_dir();
+    }
+
+    pub(super) fn seed_root_target_absent(&self) {
+        self.root_target_absent.store(true, Ordering::Release);
+    }
+
+    pub(super) fn seed_root_toolchain_files(&self, files: SharedToolchainDirFiles) {
+        self.ancestors.seed_root_toolchain_files(files);
+    }
+
+    pub(super) fn root_toolchain_is_loaded(&self) -> bool {
+        let scan = lock(&self.ancestors.toolchain_scan);
+        scan.error || !scan.entries.is_empty()
+    }
+
+    pub(super) fn observed_root_dot_cargo_absent(&self) -> bool {
+        self.ancestors
+            .dot_cargo
+            .get()
+            .is_some_and(|scan| scan.root_dot_cargo_absent)
+    }
+
+    /// Returns `Some(true)` if `<project_dir>/.git` was observed absent,
+    /// `Some(false)` if it was observed as a plain `.git` directory, or `None`
+    /// if not probed or complex (symlink / worktree `.git` file / error).
+    pub(super) fn observed_root_dot_git(&self) -> Option<bool> {
+        match self.ancestors.git_root_entry.get()? {
+            None => Some(true),
+            Some(GitRootEntry::PlainDir(dir)) if dir == &self.project_dir => Some(false),
+            Some(GitRootEntry::PlainDir(_)) => Some(true),
+            Some(GitRootEntry::Complex(_)) => None,
+        }
+    }
+
+    pub(super) fn observed_default_target_absent(&self) -> bool {
+        self.resolved_target_dir
+            .get()
+            .and_then(|opt| opt.as_ref())
+            .is_some_and(|(p, exists)| !*exists && p == &self.project_dir.join("target"))
+    }
+
+    pub(super) fn root_toolchain_files_for_snapshot(&self) -> Option<SharedToolchainDirFiles> {
+        let at = self.ancestors.toolchain_files_at(0, &self.project_dir)?;
+        Some(SharedToolchainDirFiles {
+            toml_bytes: at.toml_bytes,
+            toml_stat: at.toml_stat,
+            plain_bytes: at.plain_bytes,
+            portable: at.portable,
+        })
     }
 
     fn repo_root(&self) -> &Utf8Path {
@@ -7962,10 +8362,11 @@ impl SharedEnvCtx {
     fn target_dir_with_exists(&self, env: &ChildEnv) -> Option<(&Utf8Path, bool)> {
         self.resolved_target_dir
             .get_or_init(|| {
-                workspace::resolve_target_dir_with_exists(
+                workspace::resolve_target_dir_with_exists_hint(
                     &self.project_dir,
                     env,
                     &self.cargo_configs(env).files,
+                    self.root_target_absent.load(Ordering::Acquire),
                 )
             })
             .as_ref()
@@ -8099,6 +8500,53 @@ impl SharedEnvCtx {
         }
     }
 
+    pub(super) fn cache_dir_for_root_write(
+        &self,
+        root: &Utf8Path,
+        bucket: &str,
+    ) -> Option<Utf8PathBuf> {
+        let dir = root.join(bucket);
+        // Invalidate any wave-cached bucket/root absence before
+        // creating or writing into `dir`.
+        cargo_probe_wave().invalidate_cache_bucket(root, bucket);
+        // If an earlier read on this same `SharedEnvCtx` already
+        // observed `ENOENT` for `dir` or its parent `root`, it cannot
+        // be a symlink pointing inside the clone; clear both caches
+        // because the caller is about to create/write into it.
+        let root_was_missing = {
+            let mut root_state = lock(&self.cache_root_exists);
+            if let Some(pos) = root_state
+                .iter()
+                .position(|(r, state)| r == root && *state != CacheRootState::Exists)
+            {
+                let state = root_state.swap_remove(pos).1;
+                state == CacheRootState::Absent
+            } else {
+                false
+            }
+        };
+        let bucket_was_missing = {
+            let mut missing = lock(&self.missing_cache_buckets);
+            if let Some(pos) = missing.iter().position(|d| d == &dir) {
+                missing.swap_remove(pos);
+                true
+            } else {
+                false
+            }
+        };
+        if !root_was_missing
+            && !bucket_was_missing
+            && let Ok(lmeta) = std::fs::symlink_metadata(dir.as_std_path())
+            && lmeta.file_type().is_symlink()
+        {
+            let canon = canonicalize_path_cached(dir.as_std_path()).ok()?;
+            if self.is_canon_inside_clone_lazy(&canon) {
+                return None;
+            }
+        }
+        Some(dir)
+    }
+
     pub(super) fn cache_dirs(
         &self,
         env: &ChildEnv,
@@ -8108,48 +8556,7 @@ impl SharedEnvCtx {
         let roots = self.cache_roots_for(env, portable);
         roots
             .iter()
-            .filter_map(|root| {
-                let dir = root.join(bucket);
-                // Invalidate any wave-cached bucket/root absence before
-                // creating or writing into `dir`.
-                cargo_probe_wave().invalidate_cache_bucket(root, bucket);
-                // If an earlier read on this same `SharedEnvCtx` already
-                // observed `ENOENT` for `dir` or its parent `root`, it cannot
-                // be a symlink pointing inside the clone; clear both caches
-                // because the caller is about to create/write into it.
-                let root_was_missing = {
-                    let mut root_state = lock(&self.cache_root_exists);
-                    if let Some(pos) = root_state
-                        .iter()
-                        .position(|(r, state)| r == root && *state != CacheRootState::Exists)
-                    {
-                        let state = root_state.swap_remove(pos).1;
-                        state == CacheRootState::Absent
-                    } else {
-                        false
-                    }
-                };
-                let bucket_was_missing = {
-                    let mut missing = lock(&self.missing_cache_buckets);
-                    if let Some(pos) = missing.iter().position(|d| d == &dir) {
-                        missing.swap_remove(pos);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !root_was_missing
-                    && !bucket_was_missing
-                    && let Ok(lmeta) = std::fs::symlink_metadata(dir.as_std_path())
-                    && lmeta.file_type().is_symlink()
-                {
-                    let canon = canonicalize_path_cached(dir.as_std_path()).ok()?;
-                    if self.is_canon_inside_clone_lazy(&canon) {
-                        return None;
-                    }
-                }
-                Some(dir)
-            })
+            .filter_map(|root| self.cache_dir_for_root_write(root, bucket))
             .collect()
     }
 
@@ -8599,9 +9006,9 @@ impl SharedEnvCtx {
                     return None;
                 }
                 let sysroot_std = if !tc_is_symlink {
-                    std::fs::canonicalize(tc_dir).ok()?.join(&dir_name)
+                    canonicalize_path_cached(tc_dir).ok()?.join(&dir_name)
                 } else {
-                    std::fs::canonicalize(&tc_path).ok()?
+                    canonicalize_path_cached(&tc_path).ok()?
                 };
                 let sysroot = Utf8PathBuf::from_path_buf(sysroot_std).ok()?;
                 let cargo_canon = if bin_non_symlink && !cargo_is_symlink {
@@ -8934,6 +9341,58 @@ fn read_file_fast(path: &Path) -> std::io::Result<Vec<u8>> {
     #[cfg(not(unix))]
     {
         std::fs::read(path)
+    }
+}
+
+/// Read a file like [`read_file_fast`] while also returning a
+/// [`StatFingerprint`] when `path` is a non-symlink regular file (zero extra
+/// syscalls via `O_NOFOLLOW | O_NONBLOCK` + `fstat`, falling back to
+/// [`read_file_fast`] with `None` stat on symlinks).
+fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(mut file) => {
+                let meta = file.metadata()?;
+                if meta.file_type().is_file() {
+                    let stat = stat_fingerprint_from_meta(&meta);
+                    let mut stack_buf = [0u8; 8192];
+                    let n = loop {
+                        match file.read(&mut stack_buf) {
+                            Ok(n) => break n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    if n < stack_buf.len() {
+                        return Ok((stack_buf[..n].to_vec(), Some(stat)));
+                    }
+                    let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+                    let mut out = Vec::with_capacity(cap);
+                    out.extend_from_slice(&stack_buf[..n]);
+                    file.read_to_end(&mut out)?;
+                    return Ok((out, Some(stat)));
+                }
+                let mut out = Vec::new();
+                file.read_to_end(&mut out)?;
+                Ok((out, None))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok((read_file_fast(path)?, None)),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let stat = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| stat_fingerprint_from_meta(&m));
+        Ok((std::fs::read(path)?, stat))
     }
 }
 
@@ -15187,7 +15646,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                         let b_ref = &barrier;
                         sc.spawn(move || {
                             b_ref.wait();
-                            AncestorDotCargoScan::scan(ws, || repo_ref.as_path())
+                            AncestorDotCargoScan::scan(ws, false, || repo_ref.as_path())
                         })
                     })
                     .collect();
@@ -15496,5 +15955,140 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         }
         assert!(!cargo_probe_wave().contains_direct_versions_read(&dv_dir));
         drop(guard_b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_probe_wave_deduplicates_shared_ancestor_toolchain_and_enclosing_cargo_toml_and_respects_recheck()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let repo = root.join("repo");
+        let ws0 = repo.join("ws0");
+        let ws1 = repo.join("ws1");
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        let cargo_home = root.join("cargo-home");
+        let rustup_home = root.join("rustup-home");
+        for d in [&ws0, &ws1, &xdg, &home, &cargo_home, &rustup_home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            repo.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.95.0\"\n",
+        )
+        .unwrap();
+
+        let make_env = |extra: &[(&str, &str)]| {
+            let mut pairs: Vec<(&str, &str)> = vec![
+                ("XDG_CACHE_HOME", xdg.as_str()),
+                ("HOME", home.as_str()),
+                ("CARGO_HOME", cargo_home.as_str()),
+                ("RUSTUP_HOME", rustup_home.as_str()),
+            ];
+            pairs.extend_from_slice(extra);
+            Some(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                    .collect(),
+            )
+        };
+        let env = make_env(&[]);
+        let recheck_env = make_env(&[("VCI_PLAN_RECHECK", "1")]);
+
+        {
+            let _g0 = CargoWaveGuard::enter(&ws0, OsStr::new("cargo"), &env);
+            let _g1 = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env);
+
+            let tc = read_toolchain_dir_files_shared(&repo).unwrap();
+            assert!(tc.toml_bytes.is_some());
+            assert!(tc.toml_stat.is_some());
+            assert!(
+                cargo_probe_wave().contains_toolchain_dir_files(&repo),
+                "shared ancestor toolchain files must be memoized in active CargoProbeWave"
+            );
+
+            assert!(probe_enclosing_cargo_toml_absent_shared(&repo));
+            assert!(
+                cargo_probe_wave().contains_enclosing_cargo_toml_absent(&repo),
+                "shared ancestor Cargo.toml absence must be memoized in active CargoProbeWave"
+            );
+
+            // Mutate filesystem while the normal wave is still active, then
+            // enter a VCI_PLAN_RECHECK=1 guard on this thread: recheck MUST
+            // bypass the wave cache and observe the live Cargo.toml immediately.
+            std::fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+            {
+                let _gr = CargoWaveGuard::enter(&ws0, OsStr::new("cargo"), &recheck_env);
+                assert!(
+                    !probe_enclosing_cargo_toml_absent_shared(&repo),
+                    "VCI_PLAN_RECHECK=1 must bypass CargoProbeWave and observe live Cargo.toml"
+                );
+            }
+        }
+
+        // Dropping wave scopes must immediately evict both entries.
+        assert!(!cargo_probe_wave().contains_toolchain_dir_files(&repo));
+        assert!(!cargo_probe_wave().contains_enclosing_cargo_toml_absent(&repo));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_canon_inside_clone_lazy_lca_short_circuit_detects_in_repo_and_skips_ws_git_for_external()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+
+        let repo = root.join("repo");
+        let ws0 = repo.join("ws0");
+        let ext_cache = root.join("ext-cache/vci");
+        let in_cache = repo.join("in-cache/vci");
+        for d in [
+            repo.join(".git"),
+            ws0.clone(),
+            ext_cache.clone(),
+            in_cache.clone(),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let anc = AncestorProbeCache::new(&ws0, &ws0);
+        assert!(
+            !anc.is_canon_inside_clone_lazy(ext_cache.as_std_path()),
+            "cache outside repo must not be treated as inside clone"
+        );
+        assert!(
+            anc.git_root_entry.get().is_none(),
+            "LCA short-circuit must avoid probing ws0/.git for external cache roots"
+        );
+        assert!(
+            anc.is_canon_inside_clone_lazy(in_cache.as_std_path()),
+            "cache inside repo must still be rejected as inside clone"
+        );
+
+        // Nested inner repo inside an outer repo: cache outside inner repo (in
+        // outer repo) must not be treated as inside inner repo.
+        let outer = root.join("outer");
+        let inner = outer.join("inner");
+        let inner_ws = inner.join("ws0");
+        let outer_cache = outer.join("cache/vci");
+        for d in [
+            outer.join(".git"),
+            inner.join(".git"),
+            inner_ws.clone(),
+            outer_cache.clone(),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let anc_inner = AncestorProbeCache::new(&inner_ws, &inner_ws);
+        assert!(
+            !anc_inner.is_canon_inside_clone_lazy(outer_cache.as_std_path()),
+            "inner .git must shield outer cache outside inner repo"
+        );
+        assert!(
+            anc_inner.is_canon_inside_clone_lazy(inner.join("cache/vci").as_std_path()),
+            "cache inside inner repo must be rejected"
+        );
     }
 }
