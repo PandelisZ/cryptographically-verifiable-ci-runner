@@ -50,6 +50,28 @@ use crate::pytest::{ConfigDirLookup, ConfigEntryPresence, PYTEST_CONFIG_NAMES as
 pub(crate) type PyprojectTableLoader<'a> =
     &'a dyn Fn(&Utf8Path) -> Result<Option<Arc<toml::Table>>, String>;
 
+/// Filesystem dependency trace captured during [`list_with_loaders_traced`] so
+/// `PytestAdapter` can embed a strictly stat-validated, fail-closed test-file
+/// listing inside `PytestStatCacheEntry` without adding syscalls to cold runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ListTrace {
+    pub(crate) cacheable: bool,
+    pub(crate) scanned_dirs: BTreeSet<Utf8PathBuf>,
+    pub(crate) read_files: BTreeSet<Utf8PathBuf>,
+    pub(crate) absent_paths: BTreeSet<Utf8PathBuf>,
+}
+
+impl ListTrace {
+    fn new() -> Self {
+        Self {
+            cacheable: true,
+            scanned_dirs: BTreeSet::new(),
+            read_files: BTreeSet::new(),
+            absent_paths: BTreeSet::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirEntryKind {
     Dir,
@@ -487,6 +509,8 @@ struct Opts {
     paths: Vec<String>,
     /// `-c`, `--config-file` or `--rootdir`.
     setup: Option<String>,
+    /// True when an unknown option probed the filesystem for ambiguity.
+    checked_fs_on_unknown: bool,
 }
 
 /// List the test files pytest collects when run without file arguments in
@@ -500,12 +524,29 @@ pub(crate) fn list(
     list_with_loaders(project_dir, pytest_addopts, None, None)
 }
 
+#[cfg(test)]
 pub(crate) fn list_with_loaders(
     project_dir: &Utf8Path,
     pytest_addopts: Option<&str>,
     pyproject_loader: Option<PyprojectTableLoader<'_>>,
     config_dir_lookup: Option<ConfigDirLookup<'_>>,
 ) -> Result<Vec<Utf8PathBuf>, String> {
+    list_with_loaders_traced(
+        project_dir,
+        pytest_addopts,
+        pyproject_loader,
+        config_dir_lookup,
+    )
+    .map(|(files, _)| files)
+}
+
+pub(crate) fn list_with_loaders_traced(
+    project_dir: &Utf8Path,
+    pytest_addopts: Option<&str>,
+    pyproject_loader: Option<PyprojectTableLoader<'_>>,
+    config_dir_lookup: Option<ConfigDirLookup<'_>>,
+) -> Result<(Vec<Utf8PathBuf>, ListTrace), String> {
+    let mut trace = ListTrace::new();
     let env = match pytest_addopts.filter(|s| !s.is_empty()) {
         Some(s) => {
             let toks = shlex_split(s).map_err(|e| format!("PYTEST_ADDOPTS: {e}"))?;
@@ -513,6 +554,9 @@ pub(crate) fn list_with_loaders(
         }
         None => Opts::default(),
     };
+    if env.checked_fs_on_unknown {
+        trace.cacheable = false;
+    }
     if let Some(o) = &env.setup {
         return Err(format!(
             "PYTEST_ADDOPTS sets {o}, which vci's listing of the test files does not follow"
@@ -524,12 +568,18 @@ pub(crate) fn list_with_loaders(
             env.paths.join(" ")
         ));
     }
-    let mut config = locate_config(project_dir, pyproject_loader, config_dir_lookup)?;
+    let mut config = locate_config(project_dir, pyproject_loader, config_dir_lookup, &mut trace)?;
+    if config.rootdir.is_none() {
+        trace.cacheable = false;
+    }
     apply_overrides(&mut config, &env.overrides);
     let ini = match config.args("addopts")? {
         Some(toks) => parse_opts(&toks, project_dir, "addopts")?,
         None => Opts::default(),
     };
+    if ini.checked_fs_on_unknown {
+        trace.cacheable = false;
+    }
     apply_overrides(&mut config, &ini.overrides);
     // pytest's argument order: the ini file's addopts, then PYTEST_ADDOPTS.
     let opts = Opts {
@@ -542,6 +592,7 @@ pub(crate) fn list_with_loaders(
         overrides: vec![],
         paths: ini.paths,
         setup: None,
+        checked_fs_on_unknown: false,
     };
     let python_files = config
         .args("python_files")?
@@ -569,7 +620,7 @@ pub(crate) fn list_with_loaders(
     } else {
         if config.rootdir.as_deref() == Some(project_dir) {
             for t in &testpaths {
-                let mut found = py_glob_with_lmeta(project_dir, t, &mut dir_cache);
+                let mut found = py_glob_with_lmeta(project_dir, t, &mut dir_cache, &mut trace);
                 found.sort_by(|a, b| a.0.cmp(&b.0));
                 args.extend(found);
             }
@@ -604,9 +655,28 @@ pub(crate) fn list_with_loaders(
         found: BTreeMap::new(),
         walking: Vec::new(),
         dir_cache: &mut dir_cache,
+        trace: &mut trace,
     };
     for (a, lmeta) in args {
         let (a_is_canonical, canon_meta) = canonical_lmeta_under(project_dir, &a, lmeta);
+        if a_is_canonical {
+            // Record every intermediate parent directory from `project_dir`
+            // down to `a` so replacing an intermediate dir with a symlink
+            // always invalidates the list cache.
+            if let Ok(rel) = a.strip_prefix(project_dir) {
+                let mut cur = project_dir.to_owned();
+                for comp in rel.components() {
+                    if let camino::Utf8Component::Normal(name) = comp {
+                        cur.push(name);
+                        if cur != a {
+                            w.trace.scanned_dirs.insert(cur.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            w.trace.cacheable = false;
+        }
         let meta = if a_is_canonical {
             canon_meta
         } else {
@@ -614,7 +684,15 @@ pub(crate) fn list_with_loaders(
         };
         match meta {
             Some(m) if m.is_dir() => w.walk(&a, a_is_canonical)?,
-            Some(m) if m.is_file() => w.file(&a, true, a_is_canonical)?,
+            Some(m) if m.is_file() => {
+                if a_is_canonical {
+                    w.trace.read_files.insert(a.clone());
+                    if let Some(parent) = a.parent() {
+                        w.trace.scanned_dirs.insert(parent.to_owned());
+                    }
+                }
+                w.file(&a, true, a_is_canonical)?;
+            }
             _ => return Err(format!("file or directory not found: {a}")),
         }
     }
@@ -624,6 +702,7 @@ pub(crate) fn list_with_loaders(
         let abs = if is_canonical {
             f
         } else {
+            w.trace.cacheable = false;
             f.canonicalize_utf8()
                 .map_err(|e| format!("collected file {f}: {e}"))?
         };
@@ -634,7 +713,7 @@ pub(crate) fn list_with_loaders(
         }
         out.insert(abs);
     }
-    Ok(out.into_iter().collect())
+    Ok((out.into_iter().collect(), trace))
 }
 
 struct Walker<'a> {
@@ -655,11 +734,15 @@ struct Walker<'a> {
     /// again).
     walking: Vec<Utf8PathBuf>,
     dir_cache: &'a mut ReadDirCache,
+    trace: &'a mut ListTrace,
 }
 
 impl Walker<'_> {
     /// `Dir.collect` / `Package.collect`.
     fn walk(&mut self, dir: &Utf8Path, dir_is_canonical: bool) -> Result<(), String> {
+        if !dir_is_canonical {
+            self.trace.cacheable = false;
+        }
         let real = if dir_is_canonical {
             dir.to_owned()
         } else {
@@ -669,17 +752,24 @@ impl Walker<'_> {
             return Ok(());
         }
         self.walking.push(real);
+        self.trace.scanned_dirs.insert(dir.to_owned());
         let entries = self.dir_cache.entries(dir);
         for ent in entries.iter() {
+            if ent.name == "conda-meta" {
+                self.trace.cacheable = false;
+            }
             let path = dir.join(&ent.name);
             // Like `DirEntry.is_dir()` / `is_file()`: symlinks followed.
             let (is_dir, is_file, entry_is_canonical) = match ent.kind {
                 DirEntryKind::Dir => (true, false, dir_is_canonical),
                 DirEntryKind::File => (false, true, dir_is_canonical),
-                DirEntryKind::SymlinkOrUnknown => match std::fs::metadata(path.as_std_path()) {
-                    Ok(m) => (m.is_dir(), m.is_file(), false),
-                    Err(_) => (false, false, false),
-                },
+                DirEntryKind::SymlinkOrUnknown => {
+                    self.trace.cacheable = false;
+                    match std::fs::metadata(path.as_std_path()) {
+                        Ok(m) => (m.is_dir(), m.is_file(), false),
+                        Err(_) => (false, false, false),
+                    }
+                }
             };
             if is_dir {
                 if !self.is_initpath_or_parent(&path) && self.ignored(&path, true) {
@@ -703,7 +793,7 @@ impl Walker<'_> {
     }
 
     /// `pytest_ignore_collect` without conftest.py files.
-    fn ignored(&self, path: &Utf8Path, is_dir: bool) -> bool {
+    fn ignored(&mut self, path: &Utf8Path, is_dir: bool) -> bool {
         if path.file_name() == Some("__pycache__") {
             return true;
         }
@@ -716,9 +806,14 @@ impl Walker<'_> {
         if is_dir && self.norecursedirs.iter().any(|p| fnmatch_ex(p, path)) {
             return true;
         }
-        is_dir
+        if is_dir
             && !self.collect_in_virtualenv
             && (path.join("pyvenv.cfg").is_file() || path.join("conda-meta/history").is_file())
+        {
+            self.trace.cacheable = false;
+            return true;
+        }
+        false
     }
 
     /// `pytest_collect_file` of the python and doctest plugins: does `path`
@@ -730,14 +825,14 @@ impl Walker<'_> {
             // A test module (`python_files`, or named on the command line),
             // or a module with doctests (`--doctest-modules`).
             let module = init || self.python_files.iter().any(|p| fnmatch_ex(p, path));
-            let doctests = || {
-                self.doctest
-                    && self.doctest_modules
-                    && name != "__main__.py"
-                    && !is_setup_py(path)
-                    && contains(&read(path), b">>>")
-            };
-            if module || doctests() {
+            let doctests =
+                if !module && self.doctest && self.doctest_modules && name != "__main__.py" {
+                    self.trace.read_files.insert(path.to_owned());
+                    !is_setup_py(path) && contains(&read(path), b">>>")
+                } else {
+                    false
+                };
+            if module || doctests {
                 self.found
                     .entry(path.to_owned())
                     .and_modify(|c| *c &= is_canonical)
@@ -749,6 +844,7 @@ impl Walker<'_> {
             && ((init && matches!(ext, Some("txt" | "rst")))
                 || self.doctest_glob.iter().any(|g| fnmatch_ex(g, path)));
         if doctest_file {
+            self.trace.read_files.insert(path.to_owned());
             if has_doctest_example(&read(path)) {
                 self.found
                     .entry(path.to_owned())
@@ -824,9 +920,13 @@ fn parse_opts(toks: &[String], cwd: &Utf8Path, what: &str) -> Result<Opts, Strin
     let mut only_paths = false;
     // An option vci does not know, followed by an argument: its value, or a
     // path? A path (it exists) is ambiguous.
-    let unknown_then = |opt: &str, next: Option<&String>| -> Result<bool, String> {
+    let unknown_then = |opt: &str,
+                        next: Option<&String>,
+                        checked: &mut bool|
+     -> Result<bool, String> {
         match next {
             Some(n) if !n.starts_with('-') => {
+                *checked = true;
                 if std::fs::symlink_metadata(absolute(cwd, n.split("::").next().unwrap_or(n)))
                     .is_ok()
                 {
@@ -888,7 +988,9 @@ fn parse_opts(toks: &[String], cwd: &Utf8Path, what: &str) -> Result<Opts, Strin
                     }
                 }
             } else {
-                if inline.is_none() && unknown_then(&name, toks.get(i))? {
+                if inline.is_none()
+                    && unknown_then(&name, toks.get(i), &mut o.checked_fs_on_unknown)?
+                {
                     i += 1;
                 }
                 continue;
@@ -916,7 +1018,9 @@ fn parse_opts(toks: &[String], cwd: &Utf8Path, what: &str) -> Result<Opts, Strin
             let rest: String = chars[j..].iter().collect();
             let attached = rest.strip_prefix('=').unwrap_or(&rest).to_owned();
             if !SHORT_VALUES.contains(&c) {
-                if rest.is_empty() && unknown_then(&format!("-{c}"), toks.get(i))? {
+                if rest.is_empty()
+                    && unknown_then(&format!("-{c}"), toks.get(i), &mut o.checked_fs_on_unknown)?
+                {
                     i += 1;
                 }
                 break;
@@ -953,9 +1057,11 @@ fn locate_config(
     dir: &Utf8Path,
     pyproject_loader: Option<PyprojectTableLoader<'_>>,
     config_dir_lookup: Option<ConfigDirLookup<'_>>,
+    trace: &mut ListTrace,
 ) -> Result<Config, String> {
     let mut pyproject: Option<Utf8PathBuf> = None;
     for base in dir.ancestors() {
+        trace.scanned_dirs.insert(base.to_owned());
         let dir_presence = config_dir_lookup.and_then(|lookup| lookup(base));
         for name in CONFIG_NAMES {
             let p = base.join(name);
@@ -963,9 +1069,19 @@ fn locate_config(
                 Some(presence) => match presence.get(name) {
                     None | Some(ConfigEntryPresence::Dir) => false,
                     Some(ConfigEntryPresence::RegularFile) => true,
-                    Some(ConfigEntryPresence::SymlinkOrOther) => p.is_file(),
+                    Some(ConfigEntryPresence::SymlinkOrOther) => {
+                        trace.cacheable = false;
+                        p.is_file()
+                    }
                 },
-                None => p.is_file(),
+                None => match std::fs::symlink_metadata(&p) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        trace.cacheable = false;
+                        p.is_file()
+                    }
+                    Ok(m) => m.is_file(),
+                    Err(_) => false,
+                },
             };
             if !is_file {
                 continue;
@@ -973,6 +1089,7 @@ fn locate_config(
             if *name == "pyproject.toml" && pyproject.is_none() {
                 pyproject = Some(p.clone());
             }
+            trace.read_files.insert(p.clone());
             if let Some(values) = load_config(&p, pyproject_loader)? {
                 return Ok(Config {
                     rootdir: Some(base.to_owned()),
@@ -1362,13 +1479,21 @@ fn py_glob_with_lmeta(
     cwd: &Utf8Path,
     pattern: &str,
     dir_cache: &mut ReadDirCache,
+    trace: &mut ListTrace,
 ) -> Vec<(Utf8PathBuf, Option<std::fs::Metadata>)> {
     let has_magic = |s: &str| s.contains(['*', '?', '[']);
     if !has_magic(pattern) {
         let p = absolute(cwd, pattern);
         return match std::fs::symlink_metadata(&p) {
             Ok(meta) => vec![(p, Some(meta))],
-            Err(_) => vec![],
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                trace.absent_paths.insert(p);
+                vec![]
+            }
+            Err(_) => {
+                trace.cacheable = false;
+                vec![]
+            }
         };
     }
     let (start, rest) = match pattern.strip_prefix('/') {
@@ -1378,6 +1503,9 @@ fn py_glob_with_lmeta(
     let comps: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
     let mut out = Vec::new();
     let start_is_canonical = is_canonical_under(cwd, &start);
+    if !start_is_canonical {
+        trace.cacheable = false;
+    }
     glob_rec(
         &start,
         start_is_canonical,
@@ -1385,6 +1513,7 @@ fn py_glob_with_lmeta(
         &mut out,
         &has_magic,
         dir_cache,
+        trace,
     );
     out.sort();
     out.dedup();
@@ -1406,6 +1535,7 @@ fn glob_rec(
     out: &mut Vec<Utf8PathBuf>,
     has_magic: &dyn Fn(&str) -> bool,
     dir_cache: &mut ReadDirCache,
+    trace: &mut ListTrace,
 ) {
     let Some((c, rest)) = comps.split_first() else {
         out.push(base.to_owned());
@@ -1418,6 +1548,9 @@ fn glob_rec(
         let mut seen: Vec<Utf8PathBuf> = Vec::new();
         let mut stack: Vec<(Utf8PathBuf, bool)> = vec![(base.to_owned(), base_is_canonical)];
         while let Some((d, d_canon)) = stack.pop() {
+            if !d_canon {
+                trace.cacheable = false;
+            }
             let real = if d_canon {
                 d.clone()
             } else {
@@ -1427,10 +1560,14 @@ fn glob_rec(
                 continue;
             }
             seen.push(real);
+            trace.scanned_dirs.insert(d.clone());
             let entries = dir_cache.entries(&d);
             for ent in entries.iter() {
                 if ent.name.starts_with('.') {
                     continue;
+                }
+                if ent.kind == DirEntryKind::SymlinkOrUnknown {
+                    trace.cacheable = false;
                 }
                 let p = d.join(&ent.name);
                 let is_dir = entry_is_dir(&p, ent.kind);
@@ -1447,37 +1584,72 @@ fn glob_rec(
                     out.push(p);
                 }
             } else if is_dir {
-                glob_rec(&p, p_canon, rest, out, has_magic, dir_cache);
+                glob_rec(&p, p_canon, rest, out, has_magic, dir_cache, trace);
             }
         }
     } else if has_magic(c) {
+        trace.scanned_dirs.insert(base.to_owned());
         let entries = dir_cache.entries(base);
         for ent in entries.iter() {
             if ent.name.starts_with('.') && !c.starts_with('.') {
                 continue;
             }
             if fnmatch(c, &ent.name) {
+                if ent.kind == DirEntryKind::SymlinkOrUnknown {
+                    trace.cacheable = false;
+                }
                 let p = base.join(&ent.name);
                 if rest.is_empty() {
                     out.push(p);
                 } else if entry_is_dir(&p, ent.kind) {
                     let child_canon =
                         base_is_canonical && ent.kind != DirEntryKind::SymlinkOrUnknown;
-                    glob_rec(&p, child_canon, rest, out, has_magic, dir_cache);
+                    glob_rec(&p, child_canon, rest, out, has_magic, dir_cache, trace);
                 }
             }
         }
     } else {
         let p = base.join(c);
         if rest.is_empty() {
-            if std::fs::symlink_metadata(&p).is_ok() {
-                out.push(p);
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() {
+                        trace.cacheable = false;
+                    }
+                    out.push(p);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    trace.absent_paths.insert(p);
+                }
+                Err(_) => {
+                    trace.cacheable = false;
+                }
             }
-        } else if let Ok(lmeta) = std::fs::symlink_metadata(&p) {
-            if lmeta.file_type().is_dir() {
-                glob_rec(&p, base_is_canonical, rest, out, has_magic, dir_cache);
-            } else if lmeta.file_type().is_symlink() && p.is_dir() {
-                glob_rec(&p, false, rest, out, has_magic, dir_cache);
+        } else {
+            match std::fs::symlink_metadata(&p) {
+                Ok(lmeta) => {
+                    if lmeta.file_type().is_dir() {
+                        trace.scanned_dirs.insert(p.clone());
+                        glob_rec(
+                            &p,
+                            base_is_canonical,
+                            rest,
+                            out,
+                            has_magic,
+                            dir_cache,
+                            trace,
+                        );
+                    } else if lmeta.file_type().is_symlink() && p.is_dir() {
+                        trace.cacheable = false;
+                        glob_rec(&p, false, rest, out, has_magic, dir_cache, trace);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    trace.absent_paths.insert(p);
+                }
+                Err(_) => {
+                    trace.cacheable = false;
+                }
             }
         }
     }
