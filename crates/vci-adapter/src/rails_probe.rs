@@ -3448,6 +3448,18 @@ fn read_dir_kinds_inflight(dir: &Path) -> Option<Arc<HashMap<OsString, DirEntryK
     type DirKindsResult = Option<Arc<HashMap<OsString, DirEntryKind>>>;
     type DirKindsSlot = Arc<(Mutex<Option<DirKindsResult>>, Condvar)>;
     static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, DirKindsSlot>>> = OnceLock::new();
+    static SNAPSHOT: OnceLock<Mutex<HashMap<PathBuf, DirKindsResult>>> = OnceLock::new();
+
+    if rails_readonly_plan_snapshot_mode()
+        && let Some(hit) = SNAPSHOT
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .cloned()
+    {
+        return hit;
+    }
 
     struct Cleanup {
         key: PathBuf,
@@ -3485,10 +3497,20 @@ fn read_dir_kinds_inflight(dir: &Path) -> Option<Arc<HashMap<OsString, DirEntryK
 
     if is_owner {
         let _cleanup = Cleanup {
-            key,
+            key: key.clone(),
             slot: Arc::clone(&slot),
         };
         let result = read_dir_kinds(dir).map(Arc::new);
+        if rails_readonly_plan_snapshot_mode() {
+            let mut snap = SNAPSHOT
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if snap.len() >= 512 && !snap.contains_key(&key) {
+                snap.clear();
+            }
+            snap.insert(key, result.clone());
+        }
         let (lock, cv) = &*slot;
         {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -13348,6 +13370,59 @@ mod native_ruby_elf {
             Some(parsed)
         }
 
+        /// Opportunistically parse `path` into the process-wide `LdSoCache`
+        /// slot only if no thread has already loaded or claimed it for
+        /// `(path, st)`. Never blocks on another thread's in-flight load.
+        pub(super) fn try_prewarm_if_unclaimed(path: &Path, st: &StatFingerprint) {
+            struct LdPrewarmGuard<'a> {
+                cell: &'a (Mutex<LdFlight>, Condvar),
+                done: bool,
+            }
+            impl Drop for LdPrewarmGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        let mut g = self.cell.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if matches!(*g, LdFlight::InFlight(_, _)) {
+                            *g = LdFlight::Empty;
+                            self.cell.1.notify_all();
+                        }
+                    }
+                }
+            }
+
+            let cell = ld_so_cache_cell();
+            {
+                let mut g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+                match &*g {
+                    LdFlight::Ready(prev_p, prev_st, _) if prev_p == path && prev_st == st => {
+                        return;
+                    }
+                    LdFlight::InFlight(_, _) => return,
+                    LdFlight::Empty | LdFlight::Ready(_, _, _) => {
+                        *g = LdFlight::InFlight(path.to_path_buf(), st.clone());
+                    }
+                }
+            }
+            let mut guard = LdPrewarmGuard { cell, done: false };
+            #[cfg(test)]
+            record_ld_so_cache_disk_read(path);
+            let Some((read_st, bytes)) = read_regular_file_with_stat(path) else {
+                return;
+            };
+            if &read_st != st {
+                return;
+            }
+            let Some(parsed) = Self::from_bytes(bytes).map(std::sync::Arc::new) else {
+                return;
+            };
+            {
+                let mut g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+                *g = LdFlight::Ready(path.to_path_buf(), st.clone(), parsed);
+                cell.1.notify_all();
+                guard.done = true;
+            }
+        }
+
         #[cfg(test)]
         pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
             Self::from_bytes(bytes.to_vec())
@@ -14039,6 +14114,39 @@ mod native_ruby_elf {
             }
 
             Some(out)
+        }
+
+        pub(super) fn ld_path(&self) -> &Path {
+            self.ld_path
+        }
+
+        pub(super) fn ld_stat(&self) -> &StatFingerprint {
+            self.ld_stat
+        }
+
+        pub(super) fn existing_xdg_dirs(&self) -> &[Utf8PathBuf] {
+            self.existing_xdg_dirs
+        }
+
+        pub(super) fn write_xdg_dirs(&self) -> &[Utf8PathBuf] {
+            self.write_xdg_dirs
+        }
+
+        pub(super) fn cache_disabled(&self) -> bool {
+            self.cache_disabled
+        }
+
+        pub(super) fn merge_pending(&mut self, pending: PendingLdSoCache) {
+            if self.cache_disabled
+                || pending.ld_so_cache_path != self.ld_path
+                || &pending.ld_so_cache_stat != self.ld_stat
+            {
+                return;
+            }
+            for (k, v) in pending.entries {
+                self.entries.insert(k, v);
+                self.dirty = true;
+            }
         }
 
         pub(super) fn into_pending(self) -> Option<PendingLdSoCache> {
@@ -15302,6 +15410,202 @@ mod native_ruby_elf {
         Some((e.stat, m))
     }
 
+    #[cfg(test)]
+    pub(super) fn libsqlite3_elf_parse_count(path: &Path) -> usize {
+        libsqlite3_elf_parse_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn libsqlite3_elf_parse_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    fn record_libsqlite3_elf_parse(path: &Path) {
+        *libsqlite3_elf_parse_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(path.to_path_buf())
+            .or_insert(0) += 1;
+    }
+
+    #[derive(Clone)]
+    enum LibSqlite3Flight {
+        InFlight,
+        Ready(String, DynMeta),
+        Failed,
+    }
+
+    type LibSqlite3Key = (PathBuf, StatCacheKey);
+    type LibSqlite3Slot = Arc<(Mutex<LibSqlite3Flight>, Condvar)>;
+    type LibSqlite3Map = Mutex<HashMap<LibSqlite3Key, LibSqlite3Slot>>;
+
+    fn libsqlite3_probe_map() -> &'static LibSqlite3Map {
+        static MAP: OnceLock<LibSqlite3Map> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    struct LibSqlite3Guard {
+        slot: LibSqlite3Slot,
+        done: bool,
+    }
+
+    impl LibSqlite3Guard {
+        fn complete(mut self, result: Option<(String, DynMeta)>) {
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = match result {
+                Some((ver, meta)) => LibSqlite3Flight::Ready(ver, meta),
+                None => LibSqlite3Flight::Failed,
+            };
+            cv.notify_all();
+            self.done = true;
+        }
+    }
+
+    impl Drop for LibSqlite3Guard {
+        fn drop(&mut self) {
+            if !self.done {
+                let (lock, cv) = &*self.slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, LibSqlite3Flight::InFlight) {
+                    *st = LibSqlite3Flight::Failed;
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+
+    /// Look up or ELF-parse a dynamically linked `libsqlite3.so` for both its
+    /// decoded SQLite version (`sqlite3_version` / `sqlite3_libversion`) and
+    /// its `DynMeta` (`PT_INTERP`/`DT_SONAME`/`DT_NEEDED`/`DT_RPATH`/
+    /// `DT_RUNPATH`) via a process-wide `(canonical_path, StatCacheKey)`
+    /// singleflight cache. Fails closed on racy stats, mid-read mutations, or
+    /// malformed version strings, and seeds `SYS_ELF_META` so the subsequent
+    /// `DT_NEEDED` walk never re-opens `libsqlite3.so`.
+    pub(super) fn libsqlite3_version_and_meta_lookup_or_parse(
+        ls_path: &Path,
+        known_stat: Option<&StatFingerprint>,
+        allow_cache: bool,
+        now_sec: i64,
+    ) -> Result<(StatFingerprint, String, DynMeta), &'static str> {
+        let cur_stat = if allow_cache {
+            known_stat.cloned().or_else(|| stat_fingerprint(ls_path))
+        } else {
+            None
+        };
+        let cacheable_stat = cur_stat.filter(|st| st.ino != 0 && !is_stat_racy(st, now_sec));
+
+        let parse_fresh = |known_st: Option<&StatFingerprint>| -> Result<(StatFingerprint, String, DynMeta), &'static str> {
+            #[cfg(test)]
+            record_libsqlite3_elf_parse(ls_path);
+            let Some(ls_elf) = Elf64File::open_with_interp_known_stat(
+                ls_path,
+                DynsymMode::Lookup,
+                false,
+                known_st,
+            ) else {
+                return Err("libsqlite3_elf_parse");
+            };
+            let v = ls_elf
+                .find_dynsym("sqlite3_version")
+                .and_then(|s| ls_elf.read_cstr_at_vaddr(s.st_value, 64))
+                .or_else(|| {
+                    ls_elf
+                        .find_dynsym("sqlite3_libversion")
+                        .and_then(|s| ls_elf.read_x86_64_lea_rip_ret_cstr(s.st_value))
+                });
+            let Some(v) = v else {
+                return Err("libsqlite3_ver_decode");
+            };
+            if !is_dotted_version(&v, 3, 4) {
+                return Err("sqlite_bad_ver");
+            }
+            let meta: DynMeta = (
+                ls_elf.interp,
+                ls_elf.soname,
+                ls_elf.needed,
+                ls_elf.rpaths,
+                ls_elf.runpaths,
+            );
+            Ok((ls_elf.stat, v, meta))
+        };
+
+        if let Some(key_stat) = cacheable_stat {
+            let key: LibSqlite3Key = (ls_path.to_path_buf(), StatCacheKey::from(&key_stat));
+            let (slot, is_owner, already_ready) = {
+                let mut map = libsqlite3_probe_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if map.len() >= 256 && !map.contains_key(&key) {
+                    map.clear();
+                }
+                match map.get(&key) {
+                    Some(existing) => {
+                        let (lock, _) = &**existing;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        match &*st {
+                            LibSqlite3Flight::Ready(v, m) => {
+                                (Arc::clone(existing), false, Some((v.clone(), m.clone())))
+                            }
+                            LibSqlite3Flight::Failed => {
+                                *st = LibSqlite3Flight::InFlight;
+                                (Arc::clone(existing), true, None)
+                            }
+                            LibSqlite3Flight::InFlight => (Arc::clone(existing), false, None),
+                        }
+                    }
+                    None => {
+                        let s = Arc::new((Mutex::new(LibSqlite3Flight::InFlight), Condvar::new()));
+                        map.insert(key, Arc::clone(&s));
+                        (s, true, None)
+                    }
+                }
+            };
+
+            if let Some((ver, meta)) = already_ready {
+                return Ok((key_stat, ver, meta));
+            }
+
+            if !is_owner {
+                let (lock, cv) = &*slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while matches!(*st, LibSqlite3Flight::InFlight) {
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if let LibSqlite3Flight::Ready(ver, meta) = &*st {
+                    return Ok((key_stat, ver.clone(), meta.clone()));
+                }
+                return Err("libsqlite3_elf_parse");
+            }
+
+            let guard = LibSqlite3Guard { slot, done: false };
+            match parse_fresh(Some(&key_stat)) {
+                Ok((st, ver, meta)) => {
+                    if st == key_stat && !is_stat_racy(&st, now_sec) {
+                        sys_elf_meta_seed(ls_path, &st, &meta, now_sec);
+                        guard.complete(Some((ver.clone(), meta.clone())));
+                    } else {
+                        guard.complete(None);
+                    }
+                    return Ok((st, ver, meta));
+                }
+                Err(reason) => {
+                    guard.complete(None);
+                    return Err(reason);
+                }
+            }
+        }
+
+        parse_fresh(known_stat)
+    }
+
     struct PsychYamlProbed {
         psych_canon: PathBuf,
         psych_elf: Elf64File,
@@ -15599,15 +15903,23 @@ mod native_ruby_elf {
             .to_string_lossy()
             .into_owned();
 
-        // Inspect psych.so -> libyaml for yamlVersion.
-        let PsychYamlProbed {
-            psych_canon,
-            psych_elf,
-            yaml_soname,
-            yaml_path,
-            yaml_elf,
-            yaml_ver,
-        } = probe_psych_and_libyaml(Path::new(&rubyarchdir), ld_resolver, &mut canon_cache)?;
+        // Publish independent `psych.so -> libyaml` probing onto `dso_flight`
+        // so an idle concurrent sibling thread overlaps it with our `ruby` /
+        // `libruby` / `encdb` / `transdb` DSO resolution and opens.
+        let published_psych = if let Some(flight) = dso_flight {
+            flight.publish_psych_work(PsychYamlWorkInput {
+                rubyarchdir: PathBuf::from(&rubyarchdir),
+                ruby_bin_dir: ruby_bin_dir.to_path_buf(),
+                ld_path: ld_resolver.ld_path().to_path_buf(),
+                ld_stat: ld_resolver.ld_stat().clone(),
+                existing_xdg_dirs: ld_resolver.existing_xdg_dirs().to_vec(),
+                write_xdg_dirs: ld_resolver.write_xdg_dirs().to_vec(),
+                cache_disabled: ld_resolver.cache_disabled(),
+            });
+            true
+        } else {
+            false
+        };
         let now_sec = current_unix_secs();
 
         // Collect complete transitive DT_NEEDED + PT_INTERP + boot extensions for base Ruby.
@@ -15686,7 +15998,7 @@ mod native_ruby_elf {
             }
         }
 
-        // Boot encoding extensions + psych.so + libyaml.
+        // Boot encoding extensions.
         for boot_ext in [
             Path::new(&rubyarchdir).join("enc").join("encdb.so"),
             Path::new(&rubyarchdir)
@@ -15703,6 +16015,119 @@ mod native_ruby_elf {
                 enqueue_lib(canon, &mut ext_set, &mut visited, &mut queue);
             }
         }
+
+        // Expand `libruby` immediate `DT_NEEDED` before collecting `psych.so` +
+        // `libyaml` so any concurrent helper has maximum overlap for
+        // `probe_psych_and_libyaml`.
+        let mut deferred_queue: VecDeque<PathBuf> = VecDeque::new();
+        while let Some(cur_path) = queue.pop_front() {
+            let Some((interp, soname, needed, rpaths, runpaths)) = mem_meta.remove(&cur_path)
+            else {
+                deferred_queue.push_back(cur_path);
+                continue;
+            };
+            if let Some(sn) = soname {
+                loaded_sonames.insert(sn);
+            }
+            if let Some(ref interp) = interp {
+                let ip = Path::new(interp);
+                if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
+                    loaded_sonames.insert(name.to_owned());
+                }
+                if let Some((ic, maybe_st)) = canon_cache.canonicalize_with_stat(ip) {
+                    let ic_s = ic.to_string_lossy().into_owned();
+                    if !base_ext_stats.contains_key(&ic_s)
+                        && let Some(st) = maybe_st.or_else(|| stat_fingerprint(&ic))
+                    {
+                        base_ext_stats.insert(ic_s, st);
+                    }
+                    ext_set.insert(ic);
+                }
+            }
+            let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
+            let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
+            let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
+            let pending_needed: Vec<&str> = needed
+                .iter()
+                .map(String::as_str)
+                .filter(|s| !s.starts_with("linux-vdso.so") && !loaded_sonames.contains(*s))
+                .collect();
+            if !pending_needed.is_empty() {
+                let Some(resolved_list) = resolve_sonames_batch_for_elf_open(
+                    &pending_needed,
+                    origin,
+                    &rpaths_refs,
+                    &runpaths_refs,
+                    ld_resolver,
+                    &mut canon_cache,
+                ) else {
+                    return Err(if ld_resolver.parse_failed {
+                        "ld_cache_parse"
+                    } else {
+                        "dep_needed_resolve"
+                    });
+                };
+                for (dep_soname, (resolved, opened)) in
+                    pending_needed.into_iter().zip(resolved_list)
+                {
+                    loaded_sonames.insert(dep_soname.to_owned());
+                    if let Some(of) = opened {
+                        opened_files.entry(resolved.clone()).or_insert(of);
+                    }
+                    enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
+                }
+            }
+        }
+
+        // Publish the already-opened `libruby` / `ruby` / boot-ext DSOs for
+        // cooperative parallel ELF parsing BEFORE collecting `psych.so` +
+        // `libyaml` so an idle sibling thread starts draining them immediately
+        // even if `is_owner` runs `probe_psych_and_libyaml` inline.
+        let early_dso_work = if let Some(flight) = dso_flight
+            && deferred_queue.len() >= 2
+        {
+            let items: Vec<(
+                PathBuf,
+                Option<StatFingerprint>,
+                Mutex<Option<OpenedElfFile>>,
+            )> = deferred_queue
+                .iter()
+                .map(|p| {
+                    let opened = opened_files.remove(p);
+                    (p.clone(), canon_cache.cached_stat(p), Mutex::new(opened))
+                })
+                .collect();
+            let work = Arc::new(BaseDsoWork::new(items, now_sec));
+            flight.publish_dso_work(Arc::clone(&work));
+            Some(work)
+        } else {
+            None
+        };
+
+        // Collect `psych.so -> libyaml` result (executed in parallel by an idle
+        // sibling waiter when present, or inline here while the waiter drains
+        // `early_dso_work`).
+        let PsychYamlProbed {
+            psych_canon,
+            psych_elf,
+            yaml_soname,
+            yaml_path,
+            yaml_elf,
+            yaml_ver,
+        } = if published_psych
+            && let Some(flight) = dso_flight
+            && let Some(res) = flight.take_or_wait_psych_work()
+        {
+            let (probed, psych_canon_dirs, psych_pending_ld) = res?;
+            canon_cache.seed_dir_mappings(&psych_canon_dirs);
+            if let Some(p_ld) = psych_pending_ld {
+                ld_resolver.merge_pending(p_ld);
+            }
+            probed
+        } else {
+            probe_psych_and_libyaml(Path::new(&rubyarchdir), ld_resolver, &mut canon_cache)?
+        };
+
         let psych_meta: DynMeta = (
             psych_elf.interp,
             psych_elf.soname,
@@ -15730,12 +16155,8 @@ mod native_ruby_elf {
         enqueue_lib(yaml_path.clone(), &mut ext_set, &mut visited, &mut queue);
         mem_meta.insert(yaml_path, yaml_meta);
 
-        // Process already-parsed (`mem_meta`) roots (`libruby`, `psych`,
-        // `libyaml`) first so their immediate `DT_NEEDED` system DSOs are
-        // queued together; when a concurrent sibling thread is waiting on this
-        // `BaseRubyFlightEntry`, publish the queued DSOs for cooperative
-        // parallel ELF inspection (zero extra OS threads, zero extra syscalls).
-        let mut deferred_queue: VecDeque<PathBuf> = VecDeque::new();
+        // Expand `psych` and `libyaml` `mem_meta` roots so any extra `DT_NEEDED`
+        // not already in `libruby` are also queued.
         while let Some(cur_path) = queue.pop_front() {
             let Some((interp, soname, needed, rpaths, runpaths)) = mem_meta.remove(&cur_path)
             else {
@@ -15796,22 +16217,7 @@ mod native_ruby_elf {
         }
         queue = deferred_queue;
 
-        if let Some(flight) = dso_flight
-            && queue.len() >= 2
-        {
-            let items: Vec<(
-                PathBuf,
-                Option<StatFingerprint>,
-                Mutex<Option<OpenedElfFile>>,
-            )> = queue
-                .iter()
-                .map(|p| {
-                    let opened = opened_files.remove(p);
-                    (p.clone(), canon_cache.cached_stat(p), Mutex::new(opened))
-                })
-                .collect();
-            let work = Arc::new(BaseDsoWork::new(items, now_sec));
-            flight.publish_dso_work(Arc::clone(&work));
+        if let Some(work) = early_dso_work {
             while let Some((p, known_st, opened_cell)) = work.pop_front() {
                 let opened = opened_cell.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let _ = sys_elf_meta_lookup_or_parse_opened(
@@ -15822,7 +16228,9 @@ mod native_ruby_elf {
                     now_sec,
                 );
             }
-            flight.clear_dso_work();
+            if let Some(flight) = dso_flight {
+                flight.clear_dso_work();
+            }
         }
 
         while let Some(cur_path) = queue.pop_front() {
@@ -17278,11 +17686,17 @@ mod native_ruby_elf {
         };
 
         if let Some(val) = cached_ready {
-            if cacheable(&val, now_sec)
-                && stat_fingerprint(&val.located.spec_path).as_ref() == Some(&val.located.spec_stat)
-                && stat_fingerprint(&val.located.rb_path).as_ref() == Some(&val.located.rb_stat)
-                && stat_fingerprint(&val.so_canon).as_ref() == Some(&val.so_elf.stat)
-            {
+            let ready_valid = if rails_readonly_plan_snapshot_mode() {
+                true
+            } else {
+                cacheable(&val, now_sec)
+                    && stat_fingerprint_inflight(&val.located.spec_path).as_ref()
+                        == Some(&val.located.spec_stat)
+                    && stat_fingerprint_inflight(&val.located.rb_path).as_ref()
+                        == Some(&val.located.rb_stat)
+                    && stat_fingerprint_inflight(&val.so_canon).as_ref() == Some(&val.so_elf.stat)
+            };
+            if ready_valid {
                 canon_cache.seed_dir_mappings(&val.canon_dirs);
                 return Ok(val);
             }
@@ -17336,6 +17750,420 @@ mod native_ruby_elf {
             guard.done = true;
         }
         Ok(fresh)
+    }
+
+    #[cfg(test)]
+    pub(super) fn sqlite_needed_closure_walk_count(pending_needed: &[&str]) -> usize {
+        let key: Vec<String> = pending_needed.iter().map(|s| (*s).to_owned()).collect();
+        sqlite_needed_closure_walk_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn sqlite_needed_closure_walk_counts() -> &'static Mutex<HashMap<Vec<String>, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<Vec<String>, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    fn record_sqlite_needed_closure_walk(pending_needed: &[String]) {
+        *sqlite_needed_closure_walk_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(pending_needed.to_vec())
+            .or_insert(0) += 1;
+    }
+
+    #[derive(Clone)]
+    pub(super) struct CachedSqliteNeededClosure {
+        pub(super) extra_ext_paths: Vec<PathBuf>,
+        pub(super) dep_stats: Vec<(PathBuf, StatFingerprint)>,
+        cached_dep_metas: Vec<CachedSysElfMeta>,
+        canon_dirs: Vec<(PathBuf, PathBuf)>,
+    }
+
+    enum SqliteNeededClosureFlight {
+        InFlight(Arc<OnceLock<Option<Arc<CachedSqliteNeededClosure>>>>),
+        Ready(Arc<CachedSqliteNeededClosure>),
+        Failed,
+    }
+
+    type SqliteNeededClosureKey = (String, StatCacheKey, Vec<String>);
+    type SqliteNeededClosureSlot = Arc<(Mutex<SqliteNeededClosureFlight>, Condvar)>;
+    type SqliteNeededClosureMap = Mutex<HashMap<SqliteNeededClosureKey, SqliteNeededClosureSlot>>;
+
+    fn sqlite_needed_closure_map() -> &'static SqliteNeededClosureMap {
+        static MAP: OnceLock<SqliteNeededClosureMap> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    struct SqliteNeededClosureGuard {
+        slot: SqliteNeededClosureSlot,
+        result: Arc<OnceLock<Option<Arc<CachedSqliteNeededClosure>>>>,
+        done: bool,
+    }
+
+    impl Drop for SqliteNeededClosureGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let _ = self.result.set(None);
+                let (lock, cv) = &*self.slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, SqliteNeededClosureFlight::InFlight(_)) {
+                    *st = SqliteNeededClosureFlight::Failed;
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+
+    /// Resolve and memoize the transitive `DT_NEEDED` closure of `sqlite3_native.so`
+    /// across sibling `rails` + `rspec` threads when `sqlite3_native.so` has no
+    /// `DT_RPATH`/`DT_RUNPATH`/`PT_INTERP` and all resolved dependencies lie
+    /// outside `repo_root`.
+    ///
+    /// Uses singleflight deduplication so concurrent `rails` + `rspec` probes
+    /// never race to double-open `libdl.so.2` / `libpthread.so.0` / `libsqlite3.so`,
+    /// and validates cached dependency stats fail-closed outside read-only plan
+    /// snapshot mode.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_sqlite_needed_closure_cached<F>(
+        base_key: &str,
+        ld_so_cache_stat: &StatFingerprint,
+        pending_needed: Vec<String>,
+        base: &BaseRubyProbeData,
+        repo_root: &Path,
+        pre_parsed_libsqlite: Option<(&Path, &StatFingerprint, &DynMeta)>,
+        sqlite_cache_disabled: bool,
+        init_sqlite_ld_dirs: &F,
+        canon_cache: &mut CanonCache,
+    ) -> Result<(Arc<CachedSqliteNeededClosure>, Option<PendingLdSoCache>), &'static str>
+    where
+        F: Fn() -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>),
+    {
+        let now_sec = current_unix_secs();
+        let ld_key = StatCacheKey::from(ld_so_cache_stat);
+        let key: SqliteNeededClosureKey = (base_key.to_owned(), ld_key, pending_needed.clone());
+
+        let compute_fresh = |canon_cache: &mut CanonCache| -> Result<
+            (
+                Arc<CachedSqliteNeededClosure>,
+                Option<PendingLdSoCache>,
+                bool,
+            ),
+            &'static str,
+        > {
+            #[cfg(test)]
+            record_sqlite_needed_closure_walk(&pending_needed);
+
+            let mut loaded_sonames: BTreeSet<String> =
+                base.base_loaded_sonames.iter().cloned().collect();
+            let mut visited: BTreeSet<PathBuf> =
+                base.base_ext_files.iter().map(PathBuf::from).collect();
+            let mut queue: VecDeque<PathBuf> = VecDeque::new();
+            let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
+            let mut pre_stats: HashMap<PathBuf, StatFingerprint> = HashMap::new();
+            let mut opened_files: HashMap<PathBuf, OpenedElfFile> = HashMap::new();
+            let mut extra_ext_paths: Vec<PathBuf> = Vec::new();
+            let mut dep_stats: Vec<(PathBuf, StatFingerprint)> = Vec::new();
+            let mut cached_dep_metas: Vec<CachedSysElfMeta> = Vec::new();
+            let mut all_external_and_non_racy = true;
+
+            if let Some((ls_path, ls_stat, ls_meta)) = pre_parsed_libsqlite {
+                mem_meta.insert(ls_path.to_path_buf(), ls_meta.clone());
+                pre_stats.insert(ls_path.to_path_buf(), ls_stat.clone());
+            }
+
+            let ld_path = Path::new("/etc/ld.so.cache");
+            let mut local_ld_dirs: Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)> = None;
+            let mut local_pending_ld: Option<PendingLdSoCache> = None;
+
+            let mut resolve_batch =
+                |batch: &[&str],
+                 origin: &Path,
+                 rpaths_refs: &[&str],
+                 runpaths_refs: &[&str],
+                 canon_cache: &mut CanonCache|
+                 -> Result<Vec<(PathBuf, Option<OpenedElfFile>)>, &'static str> {
+                    if !sqlite_cache_disabled
+                        && ld_soname_cache_contains_all(ld_path, ld_so_cache_stat, batch)
+                    {
+                        let mut fast_resolver =
+                            LdCacheResolver::new(ld_path, ld_so_cache_stat, &[], &[], false);
+                        return match resolve_sonames_batch_for_elf_open(
+                            batch,
+                            origin,
+                            rpaths_refs,
+                            runpaths_refs,
+                            &mut fast_resolver,
+                            canon_cache,
+                        ) {
+                            Some(list) => Ok(list),
+                            None => Err(if fast_resolver.parse_failed {
+                                "ld_cache_parse"
+                            } else {
+                                "dep_needed_resolve"
+                            }),
+                        };
+                    }
+                    let (w, e) = local_ld_dirs.get_or_insert_with(init_sqlite_ld_dirs);
+                    let mut resolver = LdCacheResolver::new(
+                        ld_path,
+                        ld_so_cache_stat,
+                        e.as_slice(),
+                        w.as_slice(),
+                        sqlite_cache_disabled,
+                    );
+                    let res = match resolve_sonames_batch_for_elf_open(
+                        batch,
+                        origin,
+                        rpaths_refs,
+                        runpaths_refs,
+                        &mut resolver,
+                        canon_cache,
+                    ) {
+                        Some(list) => Ok(list),
+                        None => Err(if resolver.parse_failed {
+                            "ld_cache_parse"
+                        } else {
+                            "dep_needed_resolve"
+                        }),
+                    };
+                    if let Some(p_ld) = resolver.into_pending() {
+                        match local_pending_ld.as_mut() {
+                            Some(existing) => {
+                                for (k, v) in p_ld.entries {
+                                    existing.entries.insert(k, v);
+                                }
+                            }
+                            None => local_pending_ld = Some(p_ld),
+                        }
+                    }
+                    res
+                };
+
+            let initial_refs: Vec<&str> = pending_needed.iter().map(String::as_str).collect();
+            let initial_list = resolve_batch(&initial_refs, Path::new("/"), &[], &[], canon_cache)?;
+            for (dep_soname, (resolved, opened)) in pending_needed.iter().zip(initial_list) {
+                loaded_sonames.insert(dep_soname.clone());
+                if resolved.starts_with(repo_root) {
+                    all_external_and_non_racy = false;
+                }
+                extra_ext_paths.push(resolved.clone());
+                if let Some(of) = opened {
+                    opened_files.entry(resolved.clone()).or_insert(of);
+                }
+                if visited.insert(resolved.clone()) {
+                    queue.push_back(resolved);
+                }
+            }
+
+            while let Some(cur_path) = queue.pop_front() {
+                let allow_cache = !cur_path.starts_with(repo_root);
+                if !allow_cache {
+                    all_external_and_non_racy = false;
+                }
+                let (st, m) = if let Some(m) = mem_meta.remove(&cur_path) {
+                    let st = pre_stats
+                        .remove(&cur_path)
+                        .or_else(|| canon_cache.cached_stat(&cur_path))
+                        .or_else(|| stat_fingerprint(&cur_path))
+                        .ok_or("dep_elf_parse")?;
+                    (st, m)
+                } else {
+                    let known_st = canon_cache.cached_stat(&cur_path);
+                    let opened = opened_files.remove(&cur_path);
+                    sys_elf_meta_lookup_or_parse_opened(
+                        &cur_path,
+                        known_st.as_ref(),
+                        opened,
+                        allow_cache,
+                        now_sec,
+                    )
+                    .ok_or("dep_elf_parse")?
+                };
+                if st.ino == 0 || is_stat_racy(&st, now_sec) {
+                    all_external_and_non_racy = false;
+                } else if allow_cache {
+                    cached_dep_metas.push(CachedSysElfMeta {
+                        canonical_path: cur_path.to_string_lossy().into_owned(),
+                        stat: st.clone(),
+                        interp: m.0.clone(),
+                        soname: m.1.clone(),
+                        needed: m.2.clone(),
+                        rpaths: m.3.clone(),
+                        runpaths: m.4.clone(),
+                    });
+                }
+                dep_stats.push((cur_path.clone(), st));
+                let (interp, soname, needed, rpaths, runpaths) = m;
+                if let Some(sn) = soname {
+                    loaded_sonames.insert(sn);
+                }
+                if let Some(ref interp) = interp {
+                    let ip = Path::new(interp);
+                    if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
+                        loaded_sonames.insert(name.to_owned());
+                    }
+                    if let Some(ic) = canon_cache.canonicalize(ip) {
+                        if ic.starts_with(repo_root) {
+                            all_external_and_non_racy = false;
+                        }
+                        extra_ext_paths.push(ic);
+                    }
+                }
+                let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
+                let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
+                let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
+                let next_pending: Vec<&str> = needed
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| !s.starts_with("linux-vdso.so") && !loaded_sonames.contains(*s))
+                    .collect();
+                if !next_pending.is_empty() {
+                    let resolved_list = resolve_batch(
+                        &next_pending,
+                        origin,
+                        &rpaths_refs,
+                        &runpaths_refs,
+                        canon_cache,
+                    )?;
+                    for (dep_soname, (resolved, opened)) in
+                        next_pending.into_iter().zip(resolved_list)
+                    {
+                        loaded_sonames.insert(dep_soname.to_owned());
+                        if resolved.starts_with(repo_root) {
+                            all_external_and_non_racy = false;
+                        }
+                        extra_ext_paths.push(resolved.clone());
+                        if let Some(of) = opened {
+                            opened_files.entry(resolved.clone()).or_insert(of);
+                        }
+                        if visited.insert(resolved.clone()) {
+                            queue.push_back(resolved);
+                        }
+                    }
+                }
+            }
+
+            let closure = Arc::new(CachedSqliteNeededClosure {
+                extra_ext_paths,
+                dep_stats,
+                cached_dep_metas,
+                canon_dirs: canon_cache.export_dir_mappings(),
+            });
+            let cacheable = all_external_and_non_racy
+                && ld_so_cache_stat.ino != 0
+                && !is_stat_racy(ld_so_cache_stat, now_sec);
+            Ok((closure, local_pending_ld, cacheable))
+        };
+
+        let (slot, is_owner, inflight_res, cached_ready) = {
+            let mut map = sqlite_needed_closure_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 64 && !map.contains_key(&key) {
+                map.clear();
+            }
+            match map.get(&key) {
+                Some(existing) => {
+                    let (lock, _) = &**existing;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*st {
+                        SqliteNeededClosureFlight::Ready(val) => {
+                            (Arc::clone(existing), false, None, Some(Arc::clone(val)))
+                        }
+                        SqliteNeededClosureFlight::InFlight(res) => {
+                            (Arc::clone(existing), false, Some(Arc::clone(res)), None)
+                        }
+                        SqliteNeededClosureFlight::Failed => {
+                            let res = Arc::new(OnceLock::new());
+                            *st = SqliteNeededClosureFlight::InFlight(Arc::clone(&res));
+                            (Arc::clone(existing), true, Some(res), None)
+                        }
+                    }
+                }
+                None => {
+                    let res = Arc::new(OnceLock::new());
+                    let fresh = Arc::new((
+                        Mutex::new(SqliteNeededClosureFlight::InFlight(Arc::clone(&res))),
+                        Condvar::new(),
+                    ));
+                    map.insert(key, Arc::clone(&fresh));
+                    (fresh, true, Some(res), None)
+                }
+            }
+        };
+
+        if let Some(val) = cached_ready {
+            let ready_valid = if rails_readonly_plan_snapshot_mode() {
+                true
+            } else {
+                !is_stat_racy(ld_so_cache_stat, now_sec)
+                    && val.dep_stats.iter().all(|(p, expected)| {
+                        !is_stat_racy(expected, now_sec)
+                            && stat_fingerprint_inflight(p).as_ref() == Some(expected)
+                    })
+            };
+            if ready_valid {
+                canon_cache.seed_dir_mappings(&val.canon_dirs);
+                return Ok((val, None));
+            }
+            let (fresh, pending_ld, cacheable) = compute_fresh(canon_cache)?;
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = if cacheable {
+                SqliteNeededClosureFlight::Ready(Arc::clone(&fresh))
+            } else {
+                SqliteNeededClosureFlight::Failed
+            };
+            cv.notify_all();
+            return Ok((fresh, pending_ld));
+        }
+
+        if !is_owner {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while matches!(*st, SqliteNeededClosureFlight::InFlight(_)) {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(Some(val)) = inflight_res.as_ref().and_then(|r| r.get()) {
+                canon_cache.seed_dir_mappings(&val.canon_dirs);
+                return Ok((Arc::clone(val), None));
+            }
+            if let SqliteNeededClosureFlight::Ready(val) = &*st {
+                canon_cache.seed_dir_mappings(&val.canon_dirs);
+                return Ok((Arc::clone(val), None));
+            }
+            drop(st);
+            let (fresh, pending_ld, _) = compute_fresh(canon_cache)?;
+            return Ok((fresh, pending_ld));
+        }
+
+        let res_cell = inflight_res.expect("owner must have closure flight result");
+        let mut guard = SqliteNeededClosureGuard {
+            slot: Arc::clone(&slot),
+            result: Arc::clone(&res_cell),
+            done: false,
+        };
+        let (fresh, pending_ld, cacheable) = compute_fresh(canon_cache)?;
+        let _ = res_cell.set(Some(Arc::clone(&fresh)));
+        {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = if cacheable {
+                SqliteNeededClosureFlight::Ready(Arc::clone(&fresh))
+            } else {
+                SqliteNeededClosureFlight::Failed
+            };
+            cv.notify_all();
+            guard.done = true;
+        }
+        Ok((fresh, pending_ld))
     }
 
     struct SpeculativeWorkArgs<'a> {
@@ -17700,10 +18528,70 @@ mod native_ruby_elf {
         }
     }
 
+    struct PsychYamlWorkInput {
+        rubyarchdir: PathBuf,
+        ruby_bin_dir: PathBuf,
+        ld_path: PathBuf,
+        ld_stat: StatFingerprint,
+        existing_xdg_dirs: Vec<Utf8PathBuf>,
+        write_xdg_dirs: Vec<Utf8PathBuf>,
+        cache_disabled: bool,
+    }
+
+    type PsychYamlWorkOutput = Result<
+        (
+            PsychYamlProbed,
+            Vec<(PathBuf, PathBuf)>,
+            Option<PendingLdSoCache>,
+        ),
+        &'static str,
+    >;
+
+    enum PsychYamlWorkState {
+        Empty,
+        Pending(Box<PsychYamlWorkInput>),
+        InProgress,
+        Done(Box<PsychYamlWorkOutput>),
+    }
+
+    struct PsychYamlWorkSlot {
+        state: Mutex<PsychYamlWorkState>,
+        cv: Condvar,
+    }
+
+    impl PsychYamlWorkSlot {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(PsychYamlWorkState::Empty),
+                cv: Condvar::new(),
+            }
+        }
+    }
+
+    struct PsychWorkGuard<'a> {
+        slot: &'a PsychYamlWorkSlot,
+        done: bool,
+    }
+
+    impl Drop for PsychWorkGuard<'_> {
+        fn drop(&mut self) {
+            if !self.done {
+                let mut g = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*g, PsychYamlWorkState::InProgress) {
+                    *g = PsychYamlWorkState::Done(Box::new(Err("psych_worker_panicked")));
+                    self.slot.cv.notify_all();
+                }
+            }
+        }
+    }
+
     pub(super) struct BaseRubyFlightEntry {
         pub(super) state: Mutex<BaseRubyFlightState>,
         pub(super) cv: Condvar,
         owner_spec: OwnerSpecSlot,
+        cold_probe_started: std::sync::atomic::AtomicBool,
+        psych_work: PsychYamlWorkSlot,
+        psych_work_available: std::sync::atomic::AtomicBool,
         dso_work: Mutex<Option<Arc<BaseDsoWork>>>,
         dso_work_available: std::sync::atomic::AtomicBool,
     }
@@ -17714,8 +18602,123 @@ mod native_ruby_elf {
                 state: Mutex::new(BaseRubyFlightState::InFlight),
                 cv: Condvar::new(),
                 owner_spec: OwnerSpecSlot::new(),
+                cold_probe_started: std::sync::atomic::AtomicBool::new(false),
+                psych_work: PsychYamlWorkSlot::new(),
+                psych_work_available: std::sync::atomic::AtomicBool::new(false),
                 dso_work: Mutex::new(None),
                 dso_work_available: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn mark_cold_probe_started(&self) {
+            self.cold_probe_started.store(true, Ordering::Release);
+            let _st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+
+        fn publish_psych_work(&self, input: PsychYamlWorkInput) {
+            {
+                let mut g = self
+                    .psych_work
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *g = PsychYamlWorkState::Pending(Box::new(input));
+            }
+            self.psych_work_available.store(true, Ordering::Release);
+            let _st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+
+        fn clear_psych_work(&self) {
+            self.psych_work_available.store(false, Ordering::Release);
+            let mut g = self
+                .psych_work
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(*g, PsychYamlWorkState::Pending(_)) {
+                *g = PsychYamlWorkState::Empty;
+            }
+            self.psych_work.cv.notify_all();
+        }
+
+        fn help_psych_work(&self) {
+            let claimed = {
+                let mut g = self
+                    .psych_work
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match std::mem::replace(&mut *g, PsychYamlWorkState::Empty) {
+                    PsychYamlWorkState::Pending(inp) => {
+                        *g = PsychYamlWorkState::InProgress;
+                        self.psych_work_available.store(false, Ordering::Release);
+                        Some(inp)
+                    }
+                    other => {
+                        *g = other;
+                        self.psych_work_available.store(false, Ordering::Release);
+                        None
+                    }
+                }
+            };
+            let Some(inp) = claimed else {
+                return;
+            };
+            let mut guard = PsychWorkGuard {
+                slot: &self.psych_work,
+                done: false,
+            };
+            let mut local_canon = CanonCache::new();
+            local_canon.seed_canonical_dir(&inp.ruby_bin_dir);
+            let mut local_ld = LdCacheResolver::new(
+                &inp.ld_path,
+                &inp.ld_stat,
+                &inp.existing_xdg_dirs,
+                &inp.write_xdg_dirs,
+                inp.cache_disabled,
+            );
+            let out = probe_psych_and_libyaml(&inp.rubyarchdir, &mut local_ld, &mut local_canon)
+                .map(|probed| {
+                    (
+                        probed,
+                        local_canon.export_dir_mappings(),
+                        local_ld.into_pending(),
+                    )
+                });
+            {
+                let mut g = self
+                    .psych_work
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *g = PsychYamlWorkState::Done(Box::new(out));
+                self.psych_work.cv.notify_all();
+            }
+            guard.done = true;
+        }
+
+        fn take_or_wait_psych_work(&self) -> Option<PsychYamlWorkOutput> {
+            self.psych_work_available.store(false, Ordering::Release);
+            let mut g = self
+                .psych_work
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                match std::mem::replace(&mut *g, PsychYamlWorkState::Empty) {
+                    PsychYamlWorkState::Pending(_) | PsychYamlWorkState::Empty => return None,
+                    PsychYamlWorkState::Done(out) => return Some(*out),
+                    PsychYamlWorkState::InProgress => {
+                        *g = PsychYamlWorkState::InProgress;
+                        g = self
+                            .psych_work
+                            .cv
+                            .wait(g)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
             }
         }
 
@@ -17806,6 +18809,7 @@ mod native_ruby_elf {
         }
 
         pub(super) fn complete(mut self, resolved: Option<Arc<BaseRubyResolved>>) {
+            self.slot.clear_psych_work();
             self.slot.clear_dso_work();
             let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
             *st = match resolved {
@@ -17821,6 +18825,7 @@ mod native_ruby_elf {
     impl Drop for BaseRubyFlightGuard {
         fn drop(&mut self) {
             if !self.completed {
+                self.slot.clear_psych_work();
                 self.slot.clear_dso_work();
                 let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
                 if matches!(*st, BaseRubyFlightState::InFlight) {
@@ -18092,11 +19097,25 @@ mod native_ruby_elf {
                 }
                 steal_guard.done = true;
             }
+            let mut prewarmed_ld = false;
             let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             while matches!(*st, BaseRubyFlightState::InFlight) {
+                if slot.psych_work_available.load(Ordering::Acquire) {
+                    drop(st);
+                    slot.help_psych_work();
+                    st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
                 if slot.dso_work_available.load(Ordering::Acquire) {
                     drop(st);
                     slot.help_drain_dso_work();
+                    st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                if !prewarmed_ld && slot.cold_probe_started.load(Ordering::Acquire) {
+                    prewarmed_ld = true;
+                    drop(st);
+                    LdSoCache::try_prewarm_if_unclaimed(ld_cache_path, ld_so_cache_stat);
                     st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
@@ -18158,6 +19177,7 @@ mod native_ruby_elf {
             &ld_write_dirs,
             false,
         );
+        slot.mark_cold_probe_started();
         let (resolved_raw, pending_rbconfig) = match probe_base_ruby(
             ruby_bin,
             &mut ld_resolver,
@@ -18485,6 +19505,8 @@ mod native_ruby_elf {
 
             let so_rpaths: Vec<&str> = so_elf.rpaths.iter().map(String::as_str).collect();
             let so_runpaths: Vec<&str> = so_elf.runpaths.iter().map(String::as_str).collect();
+            let now_sec_libsqlite = current_unix_secs();
+            let mut pre_parsed_libsqlite: Option<(PathBuf, StatFingerprint, DynMeta)> = None;
             let ver_str = if let Some(ls_soname) = so_elf.libsqlite_soname.as_deref() {
                 if sqlite_ld_resolver.is_none() {
                     let (w, e) = sqlite_ld_dirs.get_or_insert_with(init_sqlite_ld_dirs);
@@ -18510,21 +19532,18 @@ mod native_ruby_elf {
                     }
                     fallback!("libsqlite3_resolve");
                 };
-                let Some(ls_elf) = Elf64File::open_with_interp(&ls_path, DynsymMode::Lookup, false)
-                else {
-                    fallback!("libsqlite3_elf_parse");
+                let ls_known_st = canon_cache.cached_stat(&ls_path);
+                let ls_allow_cache = !ls_path.starts_with(input.repo_root.as_std_path());
+                let (ls_stat, v, ls_meta) = match libsqlite3_version_and_meta_lookup_or_parse(
+                    &ls_path,
+                    ls_known_st.as_ref(),
+                    ls_allow_cache,
+                    now_sec_libsqlite,
+                ) {
+                    Ok(res) => res,
+                    Err(_reason) => fallback!(_reason),
                 };
-                let v = ls_elf
-                    .find_dynsym("sqlite3_version")
-                    .and_then(|s| ls_elf.read_cstr_at_vaddr(s.st_value, 64))
-                    .or_else(|| {
-                        ls_elf
-                            .find_dynsym("sqlite3_libversion")
-                            .and_then(|s| ls_elf.read_x86_64_lea_rip_ret_cstr(s.st_value))
-                    });
-                let Some(v) = v else {
-                    fallback!("libsqlite3_ver_decode");
-                };
+                pre_parsed_libsqlite = Some((ls_path, ls_stat, ls_meta));
                 v
             } else if let Some(ref v) = so_elf.static_ver {
                 v.clone()
@@ -18572,32 +19591,123 @@ mod native_ruby_elf {
             }
 
             // Walk any transitive DT_NEEDED of sqlite3_native.so not already in base Ruby.
-            let mut loaded_sonames: BTreeSet<String> =
-                base.base_loaded_sonames.iter().cloned().collect();
-            let mut visited: BTreeSet<PathBuf> =
-                base.base_ext_files.iter().map(PathBuf::from).collect();
-            let mut queue: VecDeque<PathBuf> = VecDeque::new();
-            let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
-            let mut opened_files: HashMap<PathBuf, OpenedElfFile> = HashMap::new();
+            let base_key_for_coalesce = base_ruby_cache_key(ruby_bin);
             let mut cached_dep_metas: Vec<CachedSysElfMeta> = Vec::new();
-            if visited.insert(so_canon.clone()) {
-                mem_meta.insert(
-                    so_canon.clone(),
-                    (
-                        so_elf.interp,
-                        so_elf.soname,
-                        so_elf.needed,
-                        so_elf.rpaths,
-                        so_elf.runpaths,
-                    ),
-                );
-                queue.push_back(so_canon);
-            }
-            let now_sec = current_unix_secs();
+            let so_in_base_ext = base
+                .base_ext_files
+                .iter()
+                .any(|p| Path::new(p) == so_canon.as_path());
+            let initial_pending_needed: Vec<String> = if !so_in_base_ext
+                && so_elf.rpaths.is_empty()
+                && so_elf.runpaths.is_empty()
+                && so_elf.interp.is_none()
+            {
+                so_elf
+                    .needed
+                    .iter()
+                    .filter(|s| {
+                        !s.starts_with("linux-vdso.so")
+                            && !base.base_loaded_sonames.iter().any(|b| b == *s)
+                            && so_elf.soname.as_deref() != Some(s.as_str())
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
-            while let Some(cur_path) = queue.pop_front() {
-                let (interp, soname, needed, rpaths, runpaths) =
-                    if let Some(m) = mem_meta.remove(&cur_path) {
+            let mut closure_pending_ld: Option<PendingLdSoCache> = None;
+            let used_closure_cache = if !so_in_base_ext
+                && so_elf.rpaths.is_empty()
+                && so_elf.runpaths.is_empty()
+                && so_elf.interp.is_none()
+                && !initial_pending_needed.iter().any(|s| s.contains('/'))
+            {
+                if !initial_pending_needed.is_empty() {
+                    let pre_ls = pre_parsed_libsqlite
+                        .as_ref()
+                        .map(|(p, st, m)| (p.as_path(), st, m));
+                    let (closure, p_ld) = match resolve_sqlite_needed_closure_cached(
+                        &base_key_for_coalesce,
+                        &ld_so_cache_stat,
+                        initial_pending_needed,
+                        base,
+                        input.repo_root.as_std_path(),
+                        pre_ls,
+                        sqlite_cache_disabled,
+                        &init_sqlite_ld_dirs,
+                        &mut canon_cache,
+                    ) {
+                        Ok(c) => c,
+                        Err(_reason) => fallback!(_reason),
+                    };
+                    closure_pending_ld = p_ld;
+                    extra_ext_paths.extend(closure.extra_ext_paths.iter().cloned());
+                    for (dep_p, dep_st) in &closure.dep_stats {
+                        precomputed_stats
+                            .insert(dep_p.to_string_lossy().into_owned(), dep_st.clone());
+                    }
+                    if should_write_sqlite_cache {
+                        cached_dep_metas.extend(closure.cached_dep_metas.iter().cloned());
+                    }
+                }
+                true
+            } else {
+                false
+            };
+
+            if !used_closure_cache {
+                let mut loaded_sonames: BTreeSet<String> =
+                    base.base_loaded_sonames.iter().cloned().collect();
+                let mut visited: BTreeSet<PathBuf> =
+                    base.base_ext_files.iter().map(PathBuf::from).collect();
+                let mut queue: VecDeque<PathBuf> = VecDeque::new();
+                let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
+                let mut pre_stats: HashMap<PathBuf, StatFingerprint> = HashMap::new();
+                let mut opened_files: HashMap<PathBuf, OpenedElfFile> = HashMap::new();
+                if let Some((ls_path, ls_stat, ls_meta)) = pre_parsed_libsqlite {
+                    mem_meta.insert(ls_path.clone(), ls_meta);
+                    pre_stats.insert(ls_path, ls_stat);
+                }
+                if visited.insert(so_canon.clone()) {
+                    mem_meta.insert(
+                        so_canon.clone(),
+                        (
+                            so_elf.interp,
+                            so_elf.soname,
+                            so_elf.needed,
+                            so_elf.rpaths,
+                            so_elf.runpaths,
+                        ),
+                    );
+                    queue.push_back(so_canon.clone());
+                }
+                let now_sec = current_unix_secs();
+
+                while let Some(cur_path) = queue.pop_front() {
+                    let (interp, soname, needed, rpaths, runpaths) = if let Some(m) =
+                        mem_meta.remove(&cur_path)
+                    {
+                        if let Some(st) = pre_stats.remove(&cur_path) {
+                            let allow_cache = !cur_path.starts_with(input.repo_root.as_std_path());
+                            let cur_s = cur_path.to_string_lossy().into_owned();
+                            if should_write_sqlite_cache
+                                && allow_cache
+                                && st.ino != 0
+                                && !is_stat_racy(&st, now_sec)
+                            {
+                                cached_dep_metas.push(CachedSysElfMeta {
+                                    canonical_path: cur_s.clone(),
+                                    stat: st.clone(),
+                                    interp: m.0.clone(),
+                                    soname: m.1.clone(),
+                                    needed: m.2.clone(),
+                                    rpaths: m.3.clone(),
+                                    runpaths: m.4.clone(),
+                                });
+                            }
+                            precomputed_stats.insert(cur_s, st);
+                        }
                         m
                     } else {
                         let known_st = canon_cache.cached_stat(&cur_path);
@@ -18631,97 +19741,114 @@ mod native_ruby_elf {
                         precomputed_stats.insert(cur_s, st);
                         m
                     };
-                if let Some(sn) = soname {
-                    loaded_sonames.insert(sn);
-                }
-                if let Some(ref interp) = interp {
-                    let ip = Path::new(interp);
-                    if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
-                        loaded_sonames.insert(name.to_owned());
+                    if let Some(sn) = soname {
+                        loaded_sonames.insert(sn);
                     }
-                    if let Some(ic) = canon_cache.canonicalize(ip) {
-                        extra_ext_paths.push(ic);
+                    if let Some(ref interp) = interp {
+                        let ip = Path::new(interp);
+                        if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
+                            loaded_sonames.insert(name.to_owned());
+                        }
+                        if let Some(ic) = canon_cache.canonicalize(ip) {
+                            extra_ext_paths.push(ic);
+                        }
                     }
-                }
-                let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
-                let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
-                let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
-                let pending_needed: Vec<&str> = needed
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|s| !s.starts_with("linux-vdso.so") && !loaded_sonames.contains(*s))
-                    .collect();
-                if !pending_needed.is_empty() {
-                    let ld_path = Path::new("/etc/ld.so.cache");
-                    let resolved_list = if sqlite_ld_resolver.is_none()
-                        && !sqlite_cache_disabled
-                        && ld_soname_cache_contains_all(ld_path, &ld_so_cache_stat, &pending_needed)
-                    {
-                        let mut fast_resolver =
-                            LdCacheResolver::new(ld_path, &ld_so_cache_stat, &[], &[], false);
-                        let Some(list) = resolve_sonames_batch_for_elf_open(
-                            &pending_needed,
-                            origin,
-                            &rpaths_refs,
-                            &runpaths_refs,
-                            &mut fast_resolver,
-                            &mut canon_cache,
-                        ) else {
-                            if fast_resolver.parse_failed {
-                                fallback!("ld_cache_parse");
-                            }
-                            fallback!("dep_needed_resolve");
-                        };
-                        list
-                    } else {
-                        if sqlite_ld_resolver.is_none() {
-                            let (w, e) = sqlite_ld_dirs.get_or_insert_with(init_sqlite_ld_dirs);
-                            sqlite_ld_resolver = Some(LdCacheResolver::new(
+                    let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
+                    let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
+                    let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
+                    let pending_needed: Vec<&str> = needed
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|s| !s.starts_with("linux-vdso.so") && !loaded_sonames.contains(*s))
+                        .collect();
+                    if !pending_needed.is_empty() {
+                        let ld_path = Path::new("/etc/ld.so.cache");
+                        let resolved_list = if sqlite_ld_resolver.is_none()
+                            && !sqlite_cache_disabled
+                            && ld_soname_cache_contains_all(
                                 ld_path,
                                 &ld_so_cache_stat,
-                                e.as_slice(),
-                                w.as_slice(),
-                                sqlite_cache_disabled,
-                            ));
-                        }
-                        let resolver = sqlite_ld_resolver.as_mut().unwrap();
-                        let Some(list) = resolve_sonames_batch_for_elf_open(
-                            &pending_needed,
-                            origin,
-                            &rpaths_refs,
-                            &runpaths_refs,
-                            resolver,
-                            &mut canon_cache,
-                        ) else {
-                            if resolver.parse_failed {
-                                fallback!("ld_cache_parse");
+                                &pending_needed,
+                            ) {
+                            let mut fast_resolver =
+                                LdCacheResolver::new(ld_path, &ld_so_cache_stat, &[], &[], false);
+                            let Some(list) = resolve_sonames_batch_for_elf_open(
+                                &pending_needed,
+                                origin,
+                                &rpaths_refs,
+                                &runpaths_refs,
+                                &mut fast_resolver,
+                                &mut canon_cache,
+                            ) else {
+                                if fast_resolver.parse_failed {
+                                    fallback!("ld_cache_parse");
+                                }
+                                fallback!("dep_needed_resolve");
+                            };
+                            list
+                        } else {
+                            if sqlite_ld_resolver.is_none() {
+                                let (w, e) = sqlite_ld_dirs.get_or_insert_with(init_sqlite_ld_dirs);
+                                sqlite_ld_resolver = Some(LdCacheResolver::new(
+                                    ld_path,
+                                    &ld_so_cache_stat,
+                                    e.as_slice(),
+                                    w.as_slice(),
+                                    sqlite_cache_disabled,
+                                ));
                             }
-                            fallback!("dep_needed_resolve");
+                            let resolver = sqlite_ld_resolver.as_mut().unwrap();
+                            let Some(list) = resolve_sonames_batch_for_elf_open(
+                                &pending_needed,
+                                origin,
+                                &rpaths_refs,
+                                &runpaths_refs,
+                                resolver,
+                                &mut canon_cache,
+                            ) else {
+                                if resolver.parse_failed {
+                                    fallback!("ld_cache_parse");
+                                }
+                                fallback!("dep_needed_resolve");
+                            };
+                            list
                         };
-                        list
-                    };
-                    for (dep_soname, (resolved, opened)) in
-                        pending_needed.into_iter().zip(resolved_list)
-                    {
-                        loaded_sonames.insert(dep_soname.to_owned());
-                        extra_ext_paths.push(resolved.clone());
-                        if let Some(of) = opened {
-                            opened_files.entry(resolved.clone()).or_insert(of);
-                        }
-                        if visited.insert(resolved.clone()) {
-                            queue.push_back(resolved);
+                        for (dep_soname, (resolved, opened)) in
+                            pending_needed.into_iter().zip(resolved_list)
+                        {
+                            loaded_sonames.insert(dep_soname.to_owned());
+                            extra_ext_paths.push(resolved.clone());
+                            if let Some(of) = opened {
+                                opened_files.entry(resolved.clone()).or_insert(of);
+                            }
+                            if visited.insert(resolved.clone()) {
+                                queue.push_back(resolved);
+                            }
                         }
                     }
                 }
             }
 
-            let base_key_for_coalesce = base_ruby_cache_key(ruby_bin);
             let owner_writing_base = pending_base_cache
                 .as_ref()
                 .is_some_and(|p| p.base.is_some());
 
-            if let Some(pending_sqlite_ld) =
-                sqlite_ld_resolver.and_then(LdCacheResolver::into_pending)
+            let merged_sqlite_ld = match (
+                sqlite_ld_resolver.and_then(LdCacheResolver::into_pending),
+                closure_pending_ld,
+            ) {
+                (Some(mut a), Some(b)) => {
+                    for (k, v) in b.entries {
+                        a.entries.insert(k, v);
+                    }
+                    Some(a)
+                }
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            if let Some(pending_sqlite_ld) = merged_sqlite_ld
                 && (owner_writing_base
                     || !try_deposit_coalesced_ld_sonames(
                         &base_key_for_coalesce,
@@ -27820,5 +28947,306 @@ end
         std::fs::remove_file(demo.join(".mise.toml")).unwrap();
         let p_rspec3 = probe_ancestor_version_manager_files_cached(&rspec_dir, &repo).unwrap();
         assert_eq!(find_val(&p_rspec3, &demo.join(".mise.toml")), None);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn libsqlite3_version_and_meta_cache_singleflight_seeds_sys_meta_and_invalidates() {
+        use std::sync::Barrier;
+        use std::time::{Duration, SystemTime};
+
+        use native_ruby_elf::{
+            libsqlite3_elf_parse_count, libsqlite3_version_and_meta_lookup_or_parse,
+            sys_elf_meta_lookup_or_parse, sys_elf_meta_parse_count,
+        };
+
+        let Some(src_so) = [
+            "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0",
+            "/lib/x86_64-linux-gnu/libsqlite3.so.0",
+            "/usr/lib64/libsqlite3.so.0",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file()) else {
+            return;
+        };
+
+        let td = tempfile::tempdir().unwrap();
+        let ls_racy = td.path().join("libsqlite3_racy.so");
+        std::fs::copy(src_so, &ls_racy).unwrap();
+        let st_racy = stat_fingerprint(&ls_racy).unwrap();
+
+        // 1) Racy-second stat bypasses cache fail-closed (2 calls => 2 parses).
+        let (s1, v1, m1) = libsqlite3_version_and_meta_lookup_or_parse(
+            &ls_racy,
+            Some(&st_racy),
+            true,
+            st_racy.ctime_sec,
+        )
+        .expect("racy libsqlite3 parse 1");
+        let (s2, v2, m2) = libsqlite3_version_and_meta_lookup_or_parse(
+            &ls_racy,
+            Some(&st_racy),
+            true,
+            st_racy.ctime_sec,
+        )
+        .expect("racy libsqlite3 parse 2");
+        assert_eq!(s1, s2);
+        assert_eq!(v1, v2);
+        assert_eq!(m1, m2);
+        assert_eq!(
+            libsqlite3_elf_parse_count(&ls_racy),
+            2,
+            "racy stat must bypass libsqlite3 cache fail-closed"
+        );
+
+        // 2) Concurrent singleflight parses once across 4 threads and seeds SYS_ELF_META.
+        let ls_conc = td.path().join("libsqlite3_conc.so");
+        std::fs::copy(src_so, &ls_conc).unwrap();
+        let st_conc = stat_fingerprint(&ls_conc).unwrap();
+        let conc_now = st_conc.ctime_sec + 10;
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let b = Arc::clone(&barrier);
+                let p = ls_conc.clone();
+                let st = st_conc.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    libsqlite3_version_and_meta_lookup_or_parse(&p, Some(&st), true, conc_now)
+                        .expect("concurrent libsqlite3 probe")
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for r in &results[1..] {
+            assert_eq!(r.1, results[0].1);
+            assert_eq!(r.2, results[0].2);
+        }
+        assert_eq!(
+            libsqlite3_elf_parse_count(&ls_conc),
+            1,
+            "4 concurrent sibling threads must deduplicate libsqlite3.so ELF parse to 1"
+        );
+
+        // Subsequent cross-project call hits memo cache (0 extra parses).
+        let (_, v_hit, m_hit) =
+            libsqlite3_version_and_meta_lookup_or_parse(&ls_conc, Some(&st_conc), true, conc_now)
+                .expect("memoized libsqlite3 hit");
+        assert_eq!(v_hit, results[0].1);
+        assert_eq!(m_hit, results[0].2);
+        assert_eq!(libsqlite3_elf_parse_count(&ls_conc), 1);
+
+        // DT_NEEDED walk querying SYS_ELF_META for libsqlite3.so must hit seeded entry (0 parses).
+        let (_, sys_meta) = sys_elf_meta_lookup_or_parse(&ls_conc, Some(&st_conc), true, conc_now)
+            .expect("seeded sys_elf_meta hit");
+        assert_eq!(sys_meta, results[0].2);
+        assert_eq!(
+            sys_elf_meta_parse_count(&ls_conc),
+            0,
+            "libsqlite3 probe must seed SYS_ELF_META so DT_NEEDED walk never re-opens libsqlite3.so"
+        );
+
+        // 3) Mutating mtime invalidates fail-closed (+1 parse).
+        let old_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ls_conc)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let st_m1 = stat_fingerprint(&ls_conc).unwrap();
+        libsqlite3_version_and_meta_lookup_or_parse(&ls_conc, None, true, st_m1.ctime_sec + 10)
+            .expect("re-parse after mtime change");
+        assert_eq!(
+            libsqlite3_elf_parse_count(&ls_conc),
+            2,
+            "mtime change must invalidate libsqlite3 cache"
+        );
+
+        // 4) Atomic replace with corrupt bytes (new inode/size) fails closed.
+        let ls_bad = td.path().join("libsqlite3_conc.so.bad");
+        std::fs::write(&ls_bad, b"not-an-elf").unwrap();
+        std::fs::rename(&ls_bad, &ls_conc).unwrap();
+        let st_bad = stat_fingerprint(&ls_conc).unwrap();
+        assert_eq!(
+            libsqlite3_version_and_meta_lookup_or_parse(
+                &ls_conc,
+                None,
+                true,
+                st_bad.ctime_sec + 10,
+            )
+            .err(),
+            Some("libsqlite3_elf_parse")
+        );
+        assert_eq!(libsqlite3_elf_parse_count(&ls_conc), 3);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn sqlite_needed_closure_cache_coalesces_concurrent_siblings_and_invalidates() {
+        use std::sync::Barrier;
+
+        use native_ruby_elf::{
+            CanonCache, resolve_sqlite_needed_closure_cached, sqlite_needed_closure_walk_count,
+        };
+
+        let ld_path = Path::new("/etc/ld.so.cache");
+        let Some(ld_stat) = stat_fingerprint(ld_path) else {
+            return;
+        };
+        // Ensure /etc/ld.so.cache is non-racy for caching.
+        if ld_stat.ino == 0 || is_stat_racy(&ld_stat, current_unix_secs()) {
+            return;
+        }
+
+        let td = tempfile::tempdir().unwrap();
+        let base = BaseRubyProbeData {
+            ruby_version: "3.4.9".to_owned(),
+            ruby_patchlevel: 0,
+            ruby_engine: "ruby".to_owned(),
+            ruby_engine_version: "3.4.9".to_owned(),
+            platform: "x86_64-linux".to_owned(),
+            arch: "x86_64-linux".to_owned(),
+            host_cpu: "x86_64".to_owned(),
+            host_os: "linux".to_owned(),
+            ruby_api_version: "3.4.0".to_owned(),
+            minor_ver: "3.4".to_owned(),
+            default_gem_dir: "/nonexistent".to_owned(),
+            yaml_version: "0.2.5".to_owned(),
+            base_ext_files: Vec::new(),
+            base_loaded_sonames: vec!["libc.so.6".to_owned(), "ld-linux-x86-64.so.2".to_owned()],
+        };
+        let unique_base_key = format!("test-sqlite-closure-{}", std::process::id());
+        let pending = vec!["libdl.so.2".to_owned(), "libpthread.so.0".to_owned()];
+        let before = sqlite_needed_closure_walk_count(&["libdl.so.2", "libpthread.so.0"]);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let b = Arc::clone(&barrier);
+                    let base_ref = &base;
+                    let key_ref = unique_base_key.as_str();
+                    let ld_ref = &ld_stat;
+                    let repo = td.path();
+                    let pending_cl = pending.clone();
+                    s.spawn(move || {
+                        let mut cc = CanonCache::new();
+                        b.wait();
+                        resolve_sqlite_needed_closure_cached(
+                            key_ref,
+                            ld_ref,
+                            pending_cl,
+                            base_ref,
+                            repo,
+                            None,
+                            true,
+                            &|| (Vec::new(), Vec::new()),
+                            &mut cc,
+                        )
+                        .expect("concurrent closure resolve")
+                        .0
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in &results[1..] {
+            assert_eq!(r.extra_ext_paths, results[0].extra_ext_paths);
+            assert_eq!(r.dep_stats, results[0].dep_stats);
+        }
+        assert!(
+            results[0].extra_ext_paths.len() >= 2,
+            "closure should resolve libdl.so.2 and libpthread.so.0"
+        );
+        let after_conc = sqlite_needed_closure_walk_count(&["libdl.so.2", "libpthread.so.0"]);
+        assert_eq!(
+            after_conc - before,
+            1,
+            "4 concurrent sibling threads must deduplicate sqlite DT_NEEDED walk to 1"
+        );
+
+        // Sequential cross-project call with identical stats reuses cached closure (0 extra walks).
+        let mut cc_hit = CanonCache::new();
+        let (hit, _) = resolve_sqlite_needed_closure_cached(
+            &unique_base_key,
+            &ld_stat,
+            pending.clone(),
+            &base,
+            td.path(),
+            None,
+            true,
+            &|| (Vec::new(), Vec::new()),
+            &mut cc_hit,
+        )
+        .expect("sequential closure hit");
+        assert_eq!(hit.extra_ext_paths, results[0].extra_ext_paths);
+        assert_eq!(
+            sqlite_needed_closure_walk_count(&["libdl.so.2", "libpthread.so.0"]),
+            after_conc
+        );
+
+        // Distinct base key misses cache fail-closed (+1 walk).
+        let mut cc_miss = CanonCache::new();
+        let other_key = format!("{unique_base_key}-v2");
+        let _ = resolve_sqlite_needed_closure_cached(
+            &other_key,
+            &ld_stat,
+            pending,
+            &base,
+            td.path(),
+            None,
+            true,
+            &|| (Vec::new(), Vec::new()),
+            &mut cc_miss,
+        )
+        .expect("distinct base key closure walk");
+        assert_eq!(
+            sqlite_needed_closure_walk_count(&["libdl.so.2", "libpthread.so.0"]),
+            after_conc + 1
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn ld_so_cache_try_prewarm_if_unclaimed_loads_once_and_invalidates_on_stat_change() {
+        use std::time::{Duration, SystemTime};
+
+        use native_ruby_elf::{LdSoCache, ld_so_cache_disk_read_count};
+
+        let src = Path::new("/etc/ld.so.cache");
+        if !src.is_file() {
+            return;
+        }
+        let td = tempfile::tempdir().unwrap();
+        let copy = td.path().join("ld.so.cache");
+        std::fs::copy(src, &copy).unwrap();
+        let st1 = stat_fingerprint(&copy).unwrap();
+
+        let before = ld_so_cache_disk_read_count(&copy);
+        LdSoCache::try_prewarm_if_unclaimed(&copy, &st1);
+        assert_eq!(ld_so_cache_disk_read_count(&copy) - before, 1);
+        assert!(LdSoCache::loaded_in_memory(&copy, &st1).is_some());
+
+        // Second prewarm + load_with_stat_at with same stat must be RAM hits (0 extra disk reads).
+        LdSoCache::try_prewarm_if_unclaimed(&copy, &st1);
+        assert!(LdSoCache::load_with_stat_at(&copy, &st1).is_some());
+        assert_eq!(ld_so_cache_disk_read_count(&copy) - before, 1);
+
+        // Mutating mtime invalidates in-memory LdSoCache fail-closed (+1 disk read).
+        let old_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let st2 = stat_fingerprint(&copy).unwrap();
+        assert_ne!(st1, st2);
+        assert!(LdSoCache::loaded_in_memory(&copy, &st2).is_none());
+        LdSoCache::try_prewarm_if_unclaimed(&copy, &st2);
+        assert!(LdSoCache::loaded_in_memory(&copy, &st2).is_some());
+        assert_eq!(ld_so_cache_disk_read_count(&copy) - before, 2);
     }
 }
