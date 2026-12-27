@@ -20,9 +20,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     CARGO_DIRECT_WORKSPACE_CACHE_BUCKET, CARGO_PROBE_CACHE_ENV, CargoAdapter, Dependency, Metadata,
-    Package, SharedEnvCtx, SharedToolchainDirFiles, Target, Workspace, canonical, child_vars,
-    config, is_clean_portable_ws_root, now_unix_timespec, probe_enclosing_cargo_toml_absent_shared,
-    stat_is_stable_for_cache,
+    Package, SharedEnvCtx, SharedToolchainDirFiles, Target, WaveStampLstat, Workspace, canonical,
+    child_vars, config, is_clean_portable_ws_root, now_unix_timespec,
+    probe_enclosing_cargo_toml_absent_shared, stat_is_stable_for_cache, stat_stamp_path_shared,
+    wave_has_overlapping_roots,
 };
 use crate::ChildEnv;
 use crate::cache_util::{
@@ -375,7 +376,7 @@ fn read_checked_direct_workspace_entry(
 ) -> Option<DirectWorkspaceCacheEntry> {
     let path = dir.join(format!("{key}.json"));
     #[cfg(unix)]
-    let bytes = {
+    let (stack_buf, stack_len, heap_buf) = {
         use std::io::Read as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -384,27 +385,34 @@ fn read_checked_direct_workspace_entry(
             .custom_flags(libc::O_NONBLOCK)
             .open(path.as_std_path())
             .ok()?;
-        let mut stack_buf = [0u8; 16384];
+        let mut buf = [0u8; 16384];
         let n = loop {
-            match file.read(&mut stack_buf) {
+            match file.read(&mut buf) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return None,
             }
         };
-        if n < stack_buf.len() {
-            stack_buf[..n].to_vec()
+        if n < buf.len() {
+            (buf, n, None)
         } else {
             let mut out = Vec::with_capacity(32768);
-            out.extend_from_slice(&stack_buf[..n]);
+            out.extend_from_slice(&buf[..n]);
             file.read_to_end(&mut out).ok()?;
-            out
+            (buf, 0, Some(out))
         }
     };
+    #[cfg(unix)]
+    let bytes: &[u8] = match heap_buf.as_deref() {
+        Some(v) => v,
+        None => &stack_buf[..stack_len],
+    };
     #[cfg(not(unix))]
-    let bytes = std::fs::read(path.as_std_path()).ok()?;
+    let bytes_owned = std::fs::read(path.as_std_path()).ok()?;
+    #[cfg(not(unix))]
+    let bytes: &[u8] = &bytes_owned;
 
-    let env = serde_json::from_slice::<CheckedEnvelopeView>(&bytes).ok()?;
+    let env = serde_json::from_slice::<CheckedEnvelopeView>(bytes).ok()?;
     if env.version != PROBE_CACHE_ENVELOPE_VERSION {
         return None;
     }
@@ -426,11 +434,17 @@ fn validate_and_seed_root_snapshot(
     if !stat_is_stable_for_cache(&snap.root_stat, recorded_at) {
         return None;
     }
-    let root_lmeta = std::fs::symlink_metadata(root.as_std_path()).ok()?;
-    if !root_lmeta.file_type().is_dir() {
+    let use_shared = wave_has_overlapping_roots();
+    let stat_path = |p: &Path| {
+        if use_shared {
+            stat_stamp_path_shared(p)
+        } else {
+            WaveStampLstat::probe_live(p)
+        }
+    };
+    let WaveStampLstat::Dir(cur_root) = stat_path(root.as_std_path()) else {
         return None;
-    }
-    let cur_root = stat_fingerprint_from_meta(&root_lmeta);
+    };
     if cur_root != snap.root_stat || !stat_is_stable_for_cache(&cur_root, now) {
         return None;
     }
@@ -465,18 +479,16 @@ fn validate_and_seed_root_snapshot(
             CachedRootFile::Present { stat, text } => {
                 path_buf.push("rust-toolchain.toml");
                 if stat_is_stable_for_cache(stat, recorded_at)
-                    && let Ok(lmeta) = std::fs::symlink_metadata(&path_buf)
-                    && lmeta.file_type().is_file()
+                    && let WaveStampLstat::RegularFile(cur) = stat_path(&path_buf)
+                    && &cur == stat
+                    && stat_is_stable_for_cache(&cur, now)
                 {
-                    let cur = stat_fingerprint_from_meta(&lmeta);
-                    if &cur == stat && stat_is_stable_for_cache(&cur, now) {
-                        ctx.seed_root_toolchain_files(SharedToolchainDirFiles {
-                            toml_bytes: Some(text.as_bytes().to_vec()),
-                            toml_stat: Some(cur),
-                            plain_bytes: None,
-                            portable: true,
-                        });
-                    }
+                    ctx.seed_root_toolchain_files(SharedToolchainDirFiles {
+                        toml_bytes: Some(text.as_bytes().to_vec()),
+                        toml_stat: Some(cur),
+                        plain_bytes: None,
+                        portable: true,
+                    });
                 }
                 path_buf.pop();
             }
@@ -488,13 +500,11 @@ fn validate_and_seed_root_snapshot(
         && stat_is_stable_for_cache(&lock.stat, recorded_at)
     {
         path_buf.push("Cargo.lock");
-        if let Ok(lmeta) = std::fs::symlink_metadata(&path_buf)
-            && lmeta.file_type().is_file()
+        if let WaveStampLstat::RegularFile(cur) = stat_path(&path_buf)
+            && cur == lock.stat
+            && stat_is_stable_for_cache(&cur, now)
         {
-            let cur = stat_fingerprint_from_meta(&lmeta);
-            if cur == lock.stat && stat_is_stable_for_cache(&cur, now) {
-                adapter.seed_lock_bytes(lock.text.as_bytes().to_vec(), cur);
-            }
+            adapter.seed_lock_bytes(lock.text.as_bytes().to_vec(), cur);
         }
         path_buf.pop();
     }
@@ -616,9 +626,31 @@ fn validate_direct_workspace_cache_entry(
             }
         }
     }
+    let use_shared = wave_has_overlapping_roots();
+    let stat_path = |p: &Path| {
+        if use_shared {
+            stat_stamp_path_shared(p)
+        } else {
+            WaveStampLstat::probe_live(p)
+        }
+    };
     let root_std = root.as_std_path();
-    let root_len = root_std.as_os_str().len();
+    #[cfg(unix)]
+    let mut path_bytes: Vec<u8> = {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = root_std.as_os_str().as_bytes();
+        let mut buf = Vec::with_capacity(raw.len() + 64);
+        buf.extend_from_slice(raw);
+        if !buf.ends_with(b"/") {
+            buf.push(b'/');
+        }
+        buf
+    };
+    #[cfg(unix)]
+    let root_prefix_len = path_bytes.len();
+    #[cfg(not(unix))]
     let mut path_buf = root_std.to_path_buf();
+
     for (rel, kind) in &entry.stamps {
         if !is_clean_cache_rel_path(rel) {
             return false;
@@ -640,28 +672,29 @@ fn validate_direct_workspace_cache_entry(
                 _ => return false,
             }
         }
+        #[cfg(unix)]
         let p: &Path = if rel.is_empty() {
             root_std
         } else {
-            let os = path_buf.as_mut_os_string();
-            // Truncate back to `root_std` by rebuilding only when needed; pushing
-            // onto a reused PathBuf avoids per-stamp heap allocation.
-            let _ = os;
+            use std::os::unix::ffi::OsStrExt as _;
+            path_bytes.truncate(root_prefix_len);
+            path_bytes.extend_from_slice(rel.as_bytes());
+            Path::new(OsStr::from_bytes(&path_bytes))
+        };
+        #[cfg(not(unix))]
+        let p: &Path = if rel.is_empty() {
+            root_std
+        } else {
             path_buf.clear();
             path_buf.push(root_std);
             path_buf.push(rel);
-            debug_assert!(path_buf.as_os_str().len() >= root_len);
             path_buf.as_path()
         };
         match kind {
             DirectStampKind::File(expected) => {
-                let Ok(lmeta) = std::fs::symlink_metadata(p) else {
+                let WaveStampLstat::RegularFile(cur) = stat_path(p) else {
                     return false;
                 };
-                if !lmeta.file_type().is_file() {
-                    return false;
-                }
-                let cur = stat_fingerprint_from_meta(&lmeta);
                 if &cur != expected
                     || !stat_is_stable_for_cache(expected, recorded_at)
                     || !stat_is_stable_for_cache(&cur, now)
@@ -670,21 +703,14 @@ fn validate_direct_workspace_cache_entry(
                 }
             }
             DirectStampKind::RegularFile => {
-                let Ok(lmeta) = std::fs::symlink_metadata(p) else {
-                    return false;
-                };
-                if !lmeta.file_type().is_file() {
+                if !matches!(stat_path(p), WaveStampLstat::RegularFile(_)) {
                     return false;
                 }
             }
             DirectStampKind::DirStrict(expected) => {
-                let Ok(lmeta) = std::fs::symlink_metadata(p) else {
+                let WaveStampLstat::Dir(cur) = stat_path(p) else {
                     return false;
                 };
-                if !lmeta.file_type().is_dir() {
-                    return false;
-                }
-                let cur = stat_fingerprint_from_meta(&lmeta);
                 if &cur != expected
                     || !stat_is_stable_for_cache(expected, recorded_at)
                     || !stat_is_stable_for_cache(&cur, now)
@@ -693,17 +719,15 @@ fn validate_direct_workspace_cache_entry(
                 }
             }
             DirectStampKind::DirNonSymlink => {
-                let Ok(lmeta) = std::fs::symlink_metadata(p) else {
-                    return false;
-                };
-                if !lmeta.file_type().is_dir() {
+                if !matches!(stat_path(p), WaveStampLstat::Dir(_)) {
                     return false;
                 }
             }
-            DirectStampKind::Absent => match std::fs::symlink_metadata(p) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return false,
-            },
+            DirectStampKind::Absent => {
+                if !matches!(stat_path(p), WaveStampLstat::NotFound) {
+                    return false;
+                }
+            }
         }
     }
     true

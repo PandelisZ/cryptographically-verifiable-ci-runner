@@ -59,7 +59,7 @@ mod workspace;
 
 use std::borrow::Borrow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::hash::Hash;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -73,8 +73,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+#[cfg(target_os = "linux")]
+use crate::cache_util::stat_and_canonicalize_path_linux;
 use crate::cache_util::{
-    GitRepo, canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo,
+    CanonWaveGuard, GitRepo, canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo,
     find_git_repo_from_canonical, find_git_root_fast, looks_like_shim_path,
     stat_fingerprint_from_meta,
 };
@@ -4764,13 +4766,48 @@ impl CargoBinCache {
         let p = Path::new(program);
         let has_sep = program.to_string_lossy().contains(['/', '\\']);
         let mut first_file_was_executable = !path_has_empty_component(path_env);
+        let mut precomputed_link_target: Option<Option<PathBuf>> = None;
+        let mut precomputed_canonical: Option<Option<PathBuf>> = None;
+
+        #[cfg(target_os = "linux")]
+        let resolve_symlink_target =
+            |cand: &Path| -> Option<(std::fs::Metadata, Option<PathBuf>, Option<PathBuf>)> {
+                let lt = std::fs::read_link(cand).ok();
+                if !has_shims_component(cand)
+                    && let Some(lt_ref) = lt.as_deref()
+                    && let Some(parent) = cand.parent()
+                    && lt_ref.components().count() == 1
+                    && matches!(
+                        lt_ref.components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )
+                {
+                    let (m, canon) = stat_and_canonicalize_path_linux(&parent.join(lt_ref)).ok()?;
+                    return Some((m, lt, Some(canon)));
+                }
+                let m = std::fs::metadata(cand).ok()?;
+                Some((m, lt, None))
+            };
+
         let (resolved, meta, lmeta_opt) = if has_sep {
             if !p.is_absolute() {
                 return None;
             }
             let lmeta = std::fs::symlink_metadata(p).ok()?;
             let (meta, lmeta_opt) = if lmeta.file_type().is_symlink() {
-                (std::fs::metadata(p).ok()?, Some(lmeta))
+                #[cfg(target_os = "linux")]
+                {
+                    let (m, lt, canon) = resolve_symlink_target(p)?;
+                    precomputed_link_target = Some(lt);
+                    if canon.is_some() {
+                        precomputed_canonical = Some(canon);
+                    }
+                    (m, Some(lmeta))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    (std::fs::metadata(p).ok()?, Some(lmeta))
+                }
             } else {
                 (lmeta, None)
             };
@@ -4800,7 +4837,21 @@ impl CargoBinCache {
                     let Ok(lmeta) = std::fs::symlink_metadata(&cand) else {
                         continue;
                     };
+                    let mut cand_lt: Option<Option<PathBuf>> = None;
+                    let mut cand_canon: Option<Option<PathBuf>> = None;
                     let (meta, lmeta_opt) = if lmeta.file_type().is_symlink() {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let Some((m, lt, canon)) = resolve_symlink_target(&cand) else {
+                                continue;
+                            };
+                            cand_lt = Some(lt);
+                            if canon.is_some() {
+                                cand_canon = Some(canon);
+                            }
+                            (m, Some(lmeta))
+                        }
+                        #[cfg(not(target_os = "linux"))]
                         match std::fs::metadata(&cand) {
                             Ok(m) => (m, Some(lmeta)),
                             Err(_) => continue,
@@ -4810,6 +4861,8 @@ impl CargoBinCache {
                     };
                     if meta.is_file() {
                         if is_executable_meta(&meta) {
+                            precomputed_link_target = cand_lt;
+                            precomputed_canonical = cand_canon;
                             found = Some((cand, meta, lmeta_opt));
                             break;
                         }
@@ -4825,7 +4878,21 @@ impl CargoBinCache {
                     let Ok(lmeta) = std::fs::symlink_metadata(&cand) else {
                         continue;
                     };
+                    let mut cand_lt: Option<Option<PathBuf>> = None;
+                    let mut cand_canon: Option<Option<PathBuf>> = None;
                     let (meta, lmeta_opt) = if lmeta.file_type().is_symlink() {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let Some((m, lt, canon)) = resolve_symlink_target(&cand) else {
+                                continue;
+                            };
+                            cand_lt = Some(lt);
+                            if canon.is_some() {
+                                cand_canon = Some(canon);
+                            }
+                            (m, Some(lmeta))
+                        }
+                        #[cfg(not(target_os = "linux"))]
                         match std::fs::metadata(&cand) {
                             Ok(m) => (m, Some(lmeta)),
                             Err(_) => continue,
@@ -4835,6 +4902,8 @@ impl CargoBinCache {
                     };
                     if meta.is_file() {
                         first_file_was_executable &= is_executable_meta(&meta);
+                        precomputed_link_target = cand_lt;
+                        precomputed_canonical = cand_canon;
                         found = Some((cand, meta, lmeta_opt));
                         break;
                     }
@@ -4848,28 +4917,34 @@ impl CargoBinCache {
         let (link_stat, link_target) = match lmeta_opt {
             Some(lm) => (
                 Some(stat_fingerprint_from_meta(&lm)),
-                std::fs::read_link(&resolved).ok(),
+                match precomputed_link_target {
+                    Some(lt) => lt,
+                    None => std::fs::read_link(&resolved).ok(),
+                },
             ),
             None => (None, None),
         };
-        let canonical = (!has_shims_component(&resolved))
-            .then(|| {
-                // When `resolved` is a symlink to a sibling filename in the same
-                // directory (e.g. `cargo -> rustup`), resolve the target path
-                // directly to avoid a duplicate `readlink(resolved)` syscall.
-                if let Some(lt) = link_target.as_deref()
-                    && let Some(parent) = resolved.parent()
-                    && lt.components().count() == 1
-                    && matches!(
-                        lt.components().next(),
-                        Some(std::path::Component::Normal(_))
-                    )
-                {
-                    return std::fs::canonicalize(parent.join(lt)).ok();
-                }
-                std::fs::canonicalize(&resolved).ok()
-            })
-            .flatten();
+        let canonical = match precomputed_canonical {
+            Some(c) => c,
+            None => (!has_shims_component(&resolved))
+                .then(|| {
+                    // When `resolved` is a symlink to a sibling filename in the same
+                    // directory (e.g. `cargo -> rustup`), resolve the target path
+                    // directly to avoid a duplicate `readlink(resolved)` syscall.
+                    if let Some(lt) = link_target.as_deref()
+                        && let Some(parent) = resolved.parent()
+                        && lt.components().count() == 1
+                        && matches!(
+                            lt.components().next(),
+                            Some(std::path::Component::Normal(_))
+                        )
+                    {
+                        return canonicalize_path_cached(&parent.join(lt)).ok();
+                    }
+                    canonicalize_path_cached(&resolved).ok()
+                })
+                .flatten(),
+        };
 
         Some(ResolvedCargoBin {
             resolved,
@@ -5899,13 +5974,13 @@ type ValueFlightSlot<V> = Arc<(Mutex<ValueFlightState<V>>, Condvar)>;
 /// `rust-toolchain{.toml}`, `settings.toml`, or `$RUSTUP_HOME/toolchains/<tc>`)
 /// execute the probe once with zero extra syscalls on cold single-project runs.
 struct ValueSingleFlight<K, V> {
-    inflight: Mutex<HashMap<K, ValueFlightSlot<V>>>,
+    inflight: Mutex<BTreeMap<K, ValueFlightSlot<V>>>,
 }
 
-impl<K: Eq + std::hash::Hash + Clone, V: Clone> ValueSingleFlight<K, V> {
+impl<K: Ord + Clone, V: Clone> ValueSingleFlight<K, V> {
     fn new() -> Self {
         Self {
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -5944,12 +6019,12 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> ValueSingleFlight<K, V> {
             return compute();
         }
 
-        struct Cleanup<'a, K: Eq + std::hash::Hash, V> {
+        struct Cleanup<'a, K: Ord, V> {
             sf: &'a ValueSingleFlight<K, V>,
             key: K,
             completed: bool,
         }
-        impl<K: Eq + std::hash::Hash, V> Cleanup<'_, K, V> {
+        impl<K: Ord, V> Cleanup<'_, K, V> {
             fn finish(mut self, value: V) -> V
             where
                 V: Clone,
@@ -5971,7 +6046,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> ValueSingleFlight<K, V> {
                 value
             }
         }
-        impl<K: Eq + std::hash::Hash, V> Drop for Cleanup<'_, K, V> {
+        impl<K: Ord, V> Drop for Cleanup<'_, K, V> {
             fn drop(&mut self) {
                 if self.completed {
                     return;
@@ -6566,14 +6641,14 @@ enum WaveBucketProbe {
     NotDirOrError,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct WaveBinKey {
     cargo: OsString,
     path_env: Option<String>,
     rustc_env: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct WaveDirectVersionsKey {
     bucket_dir: Utf8PathBuf,
     sysroot: Utf8PathBuf,
@@ -6603,25 +6678,55 @@ impl WaveScope {
     }
 }
 
+const MAX_WAVE_STAMP_LSTATS: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WaveStampLstat {
+    RegularFile(StatFingerprint),
+    Dir(StatFingerprint),
+    NotFound,
+    Other,
+}
+
+impl WaveStampLstat {
+    pub(super) fn probe_live(path: &Path) -> Self {
+        match std::fs::symlink_metadata(path) {
+            Ok(lmeta) => {
+                let ft = lmeta.file_type();
+                if ft.is_file() {
+                    Self::RegularFile(stat_fingerprint_from_meta(&lmeta))
+                } else if ft.is_dir() {
+                    Self::Dir(stat_fingerprint_from_meta(&lmeta))
+                } else {
+                    Self::Other
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::NotFound,
+            Err(_) => Self::Other,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct CargoProbeWaveState {
     next_id: u64,
     active_scopes: Vec<WaveScope>,
-    dot_cargo: HashMap<Utf8PathBuf, DotCargoDirProbe>,
-    dot_cargo_configs: HashMap<Utf8PathBuf, WaveDotCargoDirConfigs>,
-    dot_git: HashMap<Utf8PathBuf, DotGitEntryProbe>,
-    plain_commondir_absent: HashMap<Utf8PathBuf, bool>,
-    toolchain_dir_files: HashMap<Utf8PathBuf, Option<SharedToolchainDirFiles>>,
-    enclosing_cargo_toml_absent: HashMap<Utf8PathBuf, bool>,
-    cargo_home_configs: HashMap<PathBuf, CargoHomeProbeList>,
-    rustup_settings: HashMap<PathBuf, Option<RawRustupSettings>>,
-    direct_toolchain_core: HashMap<DirectToolchainCacheKey, Option<ResolvedDirectToolchainCore>>,
-    bin_info: HashMap<WaveBinKey, SharedBinInfo>,
-    vci_cache_dir_canon: HashMap<Utf8PathBuf, WaveCanonVciDir>,
-    cache_bucket: HashMap<(Utf8PathBuf, &'static str), WaveBucketProbe>,
-    cache_root_exists: HashMap<Utf8PathBuf, bool>,
-    direct_versions_read: HashMap<WaveDirectVersionsKey, WaveDirectVersionsEntry>,
-    direct_versions_written: HashSet<(Utf8PathBuf, String)>,
+    dot_cargo: BTreeMap<Utf8PathBuf, DotCargoDirProbe>,
+    dot_cargo_configs: BTreeMap<Utf8PathBuf, WaveDotCargoDirConfigs>,
+    dot_git: BTreeMap<Utf8PathBuf, DotGitEntryProbe>,
+    plain_commondir_absent: BTreeMap<Utf8PathBuf, bool>,
+    toolchain_dir_files: BTreeMap<Utf8PathBuf, Option<SharedToolchainDirFiles>>,
+    enclosing_cargo_toml_absent: BTreeMap<Utf8PathBuf, bool>,
+    cargo_home_configs: BTreeMap<PathBuf, CargoHomeProbeList>,
+    rustup_settings: BTreeMap<PathBuf, Option<RawRustupSettings>>,
+    direct_toolchain_core: BTreeMap<DirectToolchainCacheKey, Option<ResolvedDirectToolchainCore>>,
+    bin_info: BTreeMap<WaveBinKey, SharedBinInfo>,
+    vci_cache_dir_canon: BTreeMap<Utf8PathBuf, WaveCanonVciDir>,
+    cache_bucket: BTreeMap<(Utf8PathBuf, &'static str), WaveBucketProbe>,
+    cache_root_exists: BTreeMap<Utf8PathBuf, bool>,
+    direct_versions_read: BTreeMap<WaveDirectVersionsKey, WaveDirectVersionsEntry>,
+    direct_versions_written: BTreeSet<(Utf8PathBuf, String)>,
+    stamp_lstats: BTreeMap<PathBuf, WaveStampLstat>,
 }
 
 impl CargoProbeWaveState {
@@ -6641,6 +6746,7 @@ impl CargoProbeWaveState {
         self.cache_root_exists.clear();
         self.direct_versions_read.clear();
         self.direct_versions_written.clear();
+        self.stamp_lstats.clear();
     }
 
     fn evict_unowned(&mut self) {
@@ -6693,6 +6799,12 @@ impl CargoProbeWaveState {
                 .parent()
                 .is_some_and(|root| scopes.iter().any(|s| s.matches_cache_root(root)))
         });
+        self.stamp_lstats.retain(|path, _| {
+            scopes.iter().any(|s| {
+                let pd = s.project_dir.as_std_path();
+                path.starts_with(pd) || pd.starts_with(path)
+            })
+        });
     }
 }
 
@@ -6704,13 +6816,38 @@ impl CargoProbeWaveState {
 /// never observe stale filesystem metadata.
 struct CargoProbeWave {
     state: RwLock<CargoProbeWaveState>,
+    has_overlapping_roots: AtomicBool,
 }
 
 impl CargoProbeWave {
     fn new() -> Self {
         Self {
             state: RwLock::new(CargoProbeWaveState::default()),
+            has_overlapping_roots: AtomicBool::new(false),
         }
+    }
+
+    fn refresh_overlapping_roots(&self, scopes: &[WaveScope]) {
+        let mut overlaps = false;
+        for (i, a) in scopes.iter().enumerate() {
+            for b in &scopes[i + 1..] {
+                if a.project_dir.starts_with(&b.project_dir)
+                    || b.project_dir.starts_with(&a.project_dir)
+                {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if overlaps {
+                break;
+            }
+        }
+        self.has_overlapping_roots
+            .store(overlaps, Ordering::Release);
+    }
+
+    fn has_overlapping_roots(&self) -> bool {
+        !cargo_wave_recheck_active() && self.has_overlapping_roots.load(Ordering::Acquire)
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, CargoProbeWaveState> {
@@ -6734,20 +6871,37 @@ impl CargoProbeWave {
             path_env: CargoAdapter::child_var(env, "PATH"),
             rustc_env: CargoAdapter::child_var(env, "RUSTC"),
         };
+        let ch = cargo_home(env);
+        let rh = rustup_home(env);
+        let mut canon_roots: Vec<PathBuf> = Vec::with_capacity(cache_roots.len() + 3);
+        canon_roots.push(project_dir.as_std_path().to_path_buf());
+        if let Some(ref p) = ch {
+            canon_roots.push(p.clone());
+        }
+        if let Some(ref p) = rh {
+            canon_roots.push(p.clone());
+        }
+        for r in &cache_roots {
+            canon_roots.push(r.as_std_path().to_path_buf());
+        }
         let mut st = self.write();
         st.next_id = st.next_id.wrapping_add(1);
         let id = st.next_id;
         st.active_scopes.push(WaveScope {
             id,
             project_dir: project_dir.to_owned(),
-            cargo_home: cargo_home(env),
-            rustup_home: rustup_home(env),
+            cargo_home: ch,
+            rustup_home: rh,
             bin_key,
             cache_roots,
         });
+        self.refresh_overlapping_roots(&st.active_scopes);
+        drop(st);
+        let canon_wave = CanonWaveGuard::enter(canon_roots);
         CargoWaveGuard {
             id: Some(id),
             recheck: false,
+            _canon_wave: canon_wave,
         }
     }
 
@@ -6756,6 +6910,7 @@ impl CargoProbeWave {
         if let Some(pos) = st.active_scopes.iter().position(|s| s.id == id) {
             st.active_scopes.swap_remove(pos);
         }
+        self.refresh_overlapping_roots(&st.active_scopes);
         st.evict_unowned();
     }
 
@@ -6769,6 +6924,42 @@ impl CargoProbeWave {
                 scope.cache_roots.push(root.to_owned());
             }
         }
+    }
+
+    fn get_stamp_lstat(&self, path: &Path) -> Option<WaveStampLstat> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
+        let st = self.read();
+        if !st.active_scopes.iter().any(|s| {
+            let pd = s.project_dir.as_std_path();
+            path.starts_with(pd) || pd.starts_with(path)
+        }) {
+            return None;
+        }
+        st.stamp_lstats.get(path).cloned()
+    }
+
+    fn insert_stamp_lstat(&self, path: &Path, val: &WaveStampLstat) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
+        let mut st = self.write();
+        if !st.active_scopes.iter().any(|s| {
+            let pd = s.project_dir.as_std_path();
+            path.starts_with(pd) || pd.starts_with(path)
+        }) {
+            return;
+        }
+        if st.stamp_lstats.len() >= MAX_WAVE_STAMP_LSTATS && !st.stamp_lstats.contains_key(path) {
+            st.stamp_lstats.clear();
+        }
+        st.stamp_lstats.insert(path.to_path_buf(), val.clone());
+    }
+
+    #[cfg(test)]
+    fn contains_stamp_lstat(&self, path: &Path) -> bool {
+        self.read().stamp_lstats.contains_key(path)
     }
 
     fn get_dot_cargo(&self, dir: &Utf8Path) -> Option<DotCargoDirProbe> {
@@ -7268,9 +7459,23 @@ pub(super) fn probe_enclosing_cargo_toml_absent_shared(dir: &Utf8Path) -> bool {
     })
 }
 
+pub(super) fn wave_has_overlapping_roots() -> bool {
+    cargo_probe_wave().has_overlapping_roots()
+}
+
+pub(super) fn stat_stamp_path_shared(path: &Path) -> WaveStampLstat {
+    if let Some(hit) = cargo_probe_wave().get_stamp_lstat(path) {
+        return hit;
+    }
+    let val = WaveStampLstat::probe_live(path);
+    cargo_probe_wave().insert_stamp_lstat(path, &val);
+    val
+}
+
 struct CargoWaveGuard {
     id: Option<u64>,
     recheck: bool,
+    _canon_wave: CanonWaveGuard,
 }
 
 impl CargoWaveGuard {
@@ -7280,6 +7485,7 @@ impl CargoWaveGuard {
             Self {
                 id: None,
                 recheck: true,
+                _canon_wave: CanonWaveGuard::recheck_bypass(),
             }
         } else {
             cargo_probe_wave().enter(project_dir, cargo, env)
@@ -7362,7 +7568,7 @@ fn resolve_vci_cache_dir_canon_shared(vci_dir: &Utf8Path) -> WaveCanonVciDir {
         if let Some(hit) = cargo_probe_wave().get_vci_cache_dir_canon(vci_dir) {
             return hit;
         }
-        let res = match std::fs::canonicalize(vci_dir.as_std_path()) {
+        let res = match canonicalize_path_cached(vci_dir.as_std_path()) {
             Ok(canon) => WaveCanonVciDir {
                 canon: Some(canon),
                 exists: Some(true),
@@ -7371,7 +7577,7 @@ fn resolve_vci_cache_dir_canon_shared(vci_dir: &Utf8Path) -> WaveCanonVciDir {
                 let mut cur = vci_dir.as_std_path();
                 let mut tail: Vec<&OsStr> = Vec::new();
                 let resolved = loop {
-                    match std::fs::canonicalize(cur) {
+                    match canonicalize_path_cached(cur) {
                         Ok(mut base) => {
                             for seg in tail.into_iter().rev() {
                                 base.push(seg);
@@ -7859,7 +8065,7 @@ impl AncestorProbeCache {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct DirectToolchainCacheKey {
     tc_dir: PathBuf,
     spec: String,
@@ -9017,7 +9223,7 @@ impl SharedEnvCtx {
                         .join(exe_name("cargo"))
                         .into_std_path_buf()
                 } else {
-                    std::fs::canonicalize(&cargo_path).ok()?
+                    canonicalize_path_cached(&cargo_path).ok()?
                 };
                 let rustc_canon = if bin_non_symlink && !rustc_is_symlink {
                     sysroot
@@ -9025,7 +9231,7 @@ impl SharedEnvCtx {
                         .join(exe_name("rustc"))
                         .into_std_path_buf()
                 } else {
-                    std::fs::canonicalize(&rustc_path).ok()?
+                    canonicalize_path_cached(&rustc_path).ok()?
                 };
                 if is_rustup_proxy_path(&cargo_canon) || is_rustup_proxy_path(&rustc_canon) {
                     return None;
@@ -16090,5 +16296,133 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             anc_inner.is_canon_inside_clone_lazy(inner.join("cache/vci").as_std_path()),
             "cache inside inner repo must be rejected"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_probe_wave_coalesces_stamp_lstats_evicts_on_drop_and_respects_recheck_and_rustup_isolation()
+     {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let root_a = Utf8PathBuf::from_path_buf(tmp_a.path().canonicalize().unwrap()).unwrap();
+        let root_b = Utf8PathBuf::from_path_buf(tmp_b.path().canonicalize().unwrap()).unwrap();
+
+        let ws_a = root_a.join("ws_a");
+        let ws_b = root_b.join("ws_b");
+        let rustup_a = root_a.join("rustup_a");
+        let rustup_b = root_b.join("rustup_b");
+        for d in [
+            ws_a.join("src"),
+            ws_b.join("src"),
+            rustup_a.join("toolchains"),
+            rustup_b.join("toolchains"),
+        ] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        let manifest_a = ws_a.join("Cargo.toml");
+        let manifest_b = ws_b.join("Cargo.toml");
+        std::fs::write(&manifest_a, "[package]\nname = \"a\"\n").unwrap();
+        std::fs::write(&manifest_b, "[package]\nname = \"b\"\n").unwrap();
+        std::fs::write(
+            rustup_a.join("settings.toml"),
+            "version = \"12\"\ndefault_toolchain = \"1.95.0-x86_64-unknown-linux-gnu\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rustup_b.join("settings.toml"),
+            "version = \"12\"\ndefault_toolchain = \"1.101.0-x86_64-unknown-linux-gnu\"\n",
+        )
+        .unwrap();
+
+        let env_a: ChildEnv = Some(vec![
+            ("RUSTUP_HOME".into(), rustup_a.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root_a.join("xdg").as_str().into()),
+        ]);
+        let env_b: ChildEnv = Some(vec![
+            ("RUSTUP_HOME".into(), rustup_b.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root_b.join("xdg").as_str().into()),
+        ]);
+        let env_a_recheck: ChildEnv = Some(vec![
+            ("RUSTUP_HOME".into(), rustup_a.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root_a.join("xdg").as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        let guard_b = CargoWaveGuard::enter(&ws_b, OsStr::new("cargo"), &env_b);
+        {
+            let _guard_a = CargoWaveGuard::enter(&ws_a, OsStr::new("cargo"), &env_a);
+
+            // Stamp lstats cache inside the owning scope.
+            assert!(matches!(
+                stat_stamp_path_shared(manifest_a.as_std_path()),
+                WaveStampLstat::RegularFile(_)
+            ));
+            assert!(cargo_probe_wave().contains_stamp_lstat(manifest_a.as_std_path()));
+
+            assert!(matches!(
+                stat_stamp_path_shared(manifest_b.as_std_path()),
+                WaveStampLstat::RegularFile(_)
+            ));
+            assert!(cargo_probe_wave().contains_stamp_lstat(manifest_b.as_std_path()));
+
+            // Distinct RUSTUP_HOME settings stay strictly isolated in the wave.
+            let (_, state_a) = read_rustup_settings_cached(
+                rustup_a.join("settings.toml").as_std_path(),
+                &ws_a,
+                &ws_a,
+            )
+            .expect("rustup_a settings");
+            let (_, state_b) = read_rustup_settings_cached(
+                rustup_b.join("settings.toml").as_std_path(),
+                &ws_b,
+                &ws_b,
+            )
+            .expect("rustup_b settings");
+            match (state_a, state_b) {
+                (
+                    SettingsState::Parsed {
+                        default_toolchain: da,
+                        ..
+                    },
+                    SettingsState::Parsed {
+                        default_toolchain: db,
+                        ..
+                    },
+                ) => {
+                    assert_ne!(da, db);
+                    assert_eq!(da.as_deref(), Some("1.95.0-x86_64-unknown-linux-gnu"));
+                    assert_eq!(db.as_deref(), Some("1.101.0-x86_64-unknown-linux-gnu"));
+                }
+                other => panic!("expected parsed rustup settings, got {other:?}"),
+            }
+
+            // Replacing `manifest_a` with a symlink is immediately observed under
+            // `VCI_PLAN_RECHECK=1` even while `_guard_a` is live.
+            let other_file = root_a.join("other.toml");
+            std::fs::write(&other_file, "[package]\nname = \"other\"\n").unwrap();
+            std::fs::remove_file(&manifest_a).unwrap();
+            std::os::unix::fs::symlink(&other_file, &manifest_a).unwrap();
+            {
+                let _recheck = CargoWaveGuard::enter(&ws_a, OsStr::new("cargo"), &env_a_recheck);
+                assert_eq!(
+                    stat_stamp_path_shared(manifest_a.as_std_path()),
+                    WaveStampLstat::Other
+                );
+            }
+        }
+
+        // Dropping `_guard_a` evicts `manifest_a` while keeping `manifest_b`.
+        assert!(!cargo_probe_wave().contains_stamp_lstat(manifest_a.as_std_path()));
+        assert!(cargo_probe_wave().contains_stamp_lstat(manifest_b.as_std_path()));
+
+        // Post-drop lookup observes the symlinked `manifest_a` immediately.
+        assert_eq!(
+            stat_stamp_path_shared(manifest_a.as_std_path()),
+            WaveStampLstat::Other
+        );
+        assert!(!cargo_probe_wave().contains_stamp_lstat(manifest_a.as_std_path()));
+
+        drop(guard_b);
+        assert!(!cargo_probe_wave().contains_stamp_lstat(manifest_b.as_std_path()));
     }
 }
