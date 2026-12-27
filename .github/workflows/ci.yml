@@ -111,7 +111,7 @@ jobs:
             vci run --key "$tmp_dir/seed_ed25519" --ttl 1h \
             demo/go-app/a demo/go-app/b demo/go-app/c demo/go-app/d
       - uses: actions/cache/save@v4
-        if: steps.demo-oidc-gocache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.demo-oidc-gocache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -186,7 +186,7 @@ jobs:
         run: vci run --oidc --ttl 1d --summary "$RUNNER_TEMP/run-summary.json"
 
       - uses: actions/cache/save@v4
-        if: steps.demo-oidc-gocache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.demo-oidc-gocache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -390,7 +390,7 @@ jobs:
       # Coalesce the minimal stable rustup toolchain and immutable third-party
       # debug dependencies into a single restore (store-stock-git-toolchain-deps-v1,
       # shared across all four store-stock-git* jobs) and keep the three library
-      # crates in a slim source-keyed overlay (store-stock-git-ws-v5).
+      # crates in a slim source-keyed overlay (store-stock-git-ws-v6).
       - name: Prepare store-stock-git toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -412,11 +412,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v6 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v6 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -446,7 +446,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -471,6 +471,7 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
+            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -501,6 +502,7 @@ jobs:
           scripts/ci-bg.sh start stock-git-main-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            export CARGO_INCREMENTAL=1
             offline=$1
             json_out=$2
             shift 2
@@ -590,7 +592,7 @@ jobs:
             *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
           esac
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.stock-git-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -599,7 +601,7 @@ jobs:
       - name: Wait for git store test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_SAVE_WS_MANIFEST: ${{ github.event_name != 'pull_request' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_SAVE_WS_MANIFEST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait stock-git-main-compile
@@ -628,7 +630,7 @@ jobs:
           rm -f "$json"
       - name: Start git store tests
         env:
-          VCI_CACHE_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_CACHE_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           git_ver=$(git --version)
@@ -656,7 +658,7 @@ jobs:
       # zstd contention and upload time during PR tests while main continues
       # seeding every warm cache key on merge.
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -672,10 +674,11 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
+            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -686,10 +689,10 @@ jobs:
       - name: Wait for git store tests
         run: scripts/ci-bg.sh wait stock-git-main-tests
       - name: Prune workspace artifacts before saving store-stock-git deps cache
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         run: scripts/ci-ws-cache.sh prune-deps --vci-git
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -758,11 +761,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v6 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v6 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -792,7 +795,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -817,6 +820,7 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
+            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -839,6 +843,7 @@ jobs:
           scripts/ci-bg.sh start stock-git-conf-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            export CARGO_INCREMENTAL=1
             offline=$1
             json_out=$2
             shift 2
@@ -920,7 +925,7 @@ jobs:
             *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
           esac
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.stock-git-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -953,7 +958,7 @@ jobs:
           rm -f "$json"
       - name: Start git store conformance tests
         env:
-          VCI_CACHE_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_CACHE_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           git_ver=$(git --version)
@@ -975,7 +980,7 @@ jobs:
             exec scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-conformance
           '
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1043,11 +1048,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v6 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v6 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -1077,7 +1082,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1102,6 +1107,7 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
+            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -1124,6 +1130,7 @@ jobs:
           scripts/ci-bg.sh start stock-git-rewrite-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            export CARGO_INCREMENTAL=1
             offline=$1
             json_out=$2
             shift 2
@@ -1205,7 +1212,7 @@ jobs:
             *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
           esac
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.stock-git-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1238,7 +1245,7 @@ jobs:
           rm -f "$json"
       - name: Start rewrite git store tests
         env:
-          VCI_CACHE_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_CACHE_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           git_ver=$(git --version)
@@ -1298,7 +1305,7 @@ jobs:
               | xargs -0 -n1 -P 4 bash -euo pipefail -c '\''run_item "$1"'\'' _
           '
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1368,11 +1375,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v6 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v6 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -1402,7 +1409,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1427,6 +1434,7 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
+            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -1449,6 +1457,7 @@ jobs:
           scripts/ci-bg.sh start stock-git-lazy-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            export CARGO_INCREMENTAL=1
             offline=$1
             json_out=$2
             shift 2
@@ -1530,7 +1539,7 @@ jobs:
             *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
           esac
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.stock-git-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1563,7 +1572,7 @@ jobs:
           rm -f "$json"
       - name: Start lazy git store tests
         env:
-          VCI_CACHE_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_CACHE_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           git_ver=$(git --version)
@@ -1621,7 +1630,7 @@ jobs:
             exit "$fail"
           '
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1720,7 +1729,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1802,7 +1811,7 @@ jobs:
       - name: Wait for store test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_SAVE_WS_MANIFEST: ${{ github.event_name != 'pull_request' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_SAVE_WS_MANIFEST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP:-/tmp}/store-sqlite-pg-compile.json"
@@ -1963,7 +1972,7 @@ jobs:
             exit "$fail"
           '
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1984,7 +1993,7 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2031,10 +2040,10 @@ jobs:
             exit 1
           fi
       - name: Prune workspace artifacts before saving store-sqlite-postgres deps cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         run: scripts/ci-ws-cache.sh prune-deps --sqlite-postgres
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2147,7 +2156,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2175,7 +2184,7 @@ jobs:
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_SAVE_WS_MANIFEST: ${{ github.event_name != 'pull_request' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_SAVE_WS_MANIFEST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
@@ -2394,7 +2403,7 @@ jobs:
           path: ~/.local/vci-sqld-0.24.32
           key: sqld-0.24.32-${{ runner.os }}-${{ runner.arch }}-71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f-v1
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2406,7 +2415,7 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2415,10 +2424,10 @@ jobs:
       - name: Wait for libSQL store tests
         run: scripts/ci-bg.sh wait stock-git-libsql-tests
       - name: Prune workspace artifacts before saving libsql deps cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         run: scripts/ci-ws-cache.sh prune-deps --libsql
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2584,7 +2593,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: (steps.bins-cache.outputs.cache-hit == 'true' || steps.deps-cache.outputs.cache-matched-key == '') && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && (steps.bins-cache.outputs.cache-hit == 'true' || steps.deps-cache.outputs.cache-matched-key == '') && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit == 'true' || steps.deps-cache.outputs.cache-matched-key == '') && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2684,7 +2693,7 @@ jobs:
       - name: Wait for unit test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_SAVE_WS_MANIFEST: ${{ github.event_name != 'pull_request' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_SAVE_WS_MANIFEST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP:-/tmp}/unit-linux-compile.json"
@@ -2744,10 +2753,10 @@ jobs:
       # starving behind 26 high-priority test threads (PR runs skip all saves).
       - name: Start unit tests of vci-adapter and vci-core
         env:
-          VCI_WS_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_WS_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: scripts/ci-bg.sh start unit-linux-tests -- scripts/ci-unit-linux-tests.sh
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -2762,11 +2771,11 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "1"
+          ZSTD_CLEVEL: "-1"
         with:
           path: |
             target/debug/.vci-ci-unit-adapter
@@ -2775,10 +2784,10 @@ jobs:
       - name: Wait for unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh wait unit-linux-tests
       - name: Prune workspace artifacts before saving unit-linux deps cache
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         run: scripts/ci-ws-cache.sh prune-deps --unit-linux
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2917,7 +2926,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3000,14 +3009,14 @@ jobs:
       - name: Wait for the OpenTelemetry release build
         if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         env:
-          VCI_SAVE_WS_MANIFEST: ${{ github.event_name != 'pull_request' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_SAVE_WS_MANIFEST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: scripts/ci-otel-build.sh wait
       # On PRs and bins-cache hits no post-build cache saves run, so execute
       # smoke synchronously in one step; on main bins-cache misses launch smoke
       # in the background so the combined otel-ws-bin-v12 save overlaps with the
       # fetch and collector round-trip.
       - name: Run smoke fetch, span capture, and plan check
-        if: github.event_name == 'pull_request' || steps.otel-ws-bin-cache.outputs.cache-hit == 'true'
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main' || steps.otel-ws-bin-cache.outputs.cache-hit == 'true'
         env:
           VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
           VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
@@ -3015,7 +3024,7 @@ jobs:
         run: >-
           scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
       - name: Start smoke fetch, span capture, and plan check
-        if: github.event_name != 'pull_request' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         env:
           VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
           VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
@@ -3024,7 +3033,7 @@ jobs:
           scripts/ci-bg.sh start otel-smoke --
           scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -3041,7 +3050,7 @@ jobs:
             target/release/.vci-ci-src-manifest.tsv
           key: ${{ steps.otel-key.outputs.ws_bin_key }}
       - name: Wait for smoke plan and span capture
-        if: github.event_name != 'pull_request' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait otel-smoke
       - uses: actions/upload-artifact@v4
         if: always()
@@ -3053,10 +3062,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Prune workspace artifacts before saving OpenTelemetry deps cache
-        if: github.event_name != 'pull_request' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
         run: scripts/ci-otel-build.sh prune-deps
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3071,7 +3080,7 @@ jobs:
             target/release/.fingerprint
           key: ${{ steps.otel-key.outputs.deps_key }}
       - uses: actions/cache/save@v4
-        if: success() && github.event_name != 'pull_request' && steps.otel-runtime-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-runtime-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -3231,7 +3240,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3361,7 +3370,7 @@ jobs:
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_SAVE_WS_MANIFEST: ${{ github.event_name != 'pull_request' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_SAVE_WS_MANIFEST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
           VCI_BACKENDS_HARNESS_HIT: ${{ (steps.backends-harness-go-cache.outputs.cache-hit == 'true' || steps.backends-harness-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: |
           set -euo pipefail
@@ -3442,17 +3451,17 @@ jobs:
           VCI_STORE_BACKENDS_TEMPLATE_DIR: ${{ runner.temp }}/vci-sb-tmpl
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
-          VCI_WS_SAVE: ${{ github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_WS_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: >-
           rm -rf "${VCI_STORE_BACKENDS_TEMPLATE_DIR}" &&
           scripts/ci-bg.sh start store-cli-tests -- bash -euo pipefail -c
           'if [ "${VCI_WS_SAVE:-0}" = "1" ]; then renice -n 1 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 2 -p $$ >/dev/null 2>&1 || true; else sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; fi; exec scripts/ci-cargo-test.sh --store-cli-lpt'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "1"
+          ZSTD_CLEVEL: "-1"
         with:
           path: |
             target/debug/build/vci-*
@@ -3470,10 +3479,10 @@ jobs:
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
         run: scripts/ci-bg.sh wait store-cli-tests
       - name: Prune workspace artifacts before saving store-cli deps cache
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         run: scripts/ci-ws-cache.sh prune-deps
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3614,7 +3623,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -4027,7 +4036,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -4441,7 +4450,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -4594,7 +4603,7 @@ jobs:
             exit "$fail"
           '
       - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
