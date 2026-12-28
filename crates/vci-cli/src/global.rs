@@ -107,6 +107,23 @@ impl<'a> Collector<'a> {
     }
 
     #[cfg(unix)]
+    fn with_vitest_bridge_root(mut self, root: &Utf8Path) -> Self {
+        self.dir_cache.set_vitest_bridge_root(root.as_std_path());
+        self
+    }
+
+    fn is_snapshot_mode(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dir_cache.snapshot_mode()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[cfg(unix)]
     fn record_direct_file_dep(
         &mut self,
         path: std::path::PathBuf,
@@ -134,11 +151,12 @@ impl<'a> Collector<'a> {
                 #[cfg(unix)]
                 {
                     let std_path = abs.as_std_path();
+                    let snap_mode = self.dir_cache.snapshot_mode();
                     if let Some(cached_exists) =
                         self.dir_cache.lookup_loaded_parent_exists(std_path)
                     {
                         cached_exists
-                    } else if self.dir_cache.snapshot_mode()
+                    } else if snap_mode
                         && let Some(cached_exists) =
                             dir_stat_cache::lookup_direct_exists_snapshot(std_path)
                     {
@@ -146,20 +164,21 @@ impl<'a> Collector<'a> {
                     } else {
                         match std::fs::symlink_metadata(std_path) {
                             Ok(lmeta) if lmeta.file_type().is_file() => {
-                                let fp = dir_stat_cache::FileFingerprint::from_meta(&lmeta);
-                                if fp.is_racy(self.dir_cache.now_sec()) {
-                                    self.obs_cacheable = false;
-                                } else {
-                                    self.record_direct_file_dep(std_path.to_path_buf(), fp);
-                                }
-                                if self.dir_cache.snapshot_mode() {
+                                if snap_mode {
                                     dir_stat_cache::store_direct_exists_snapshot(std_path, true);
+                                } else {
+                                    let fp = dir_stat_cache::FileFingerprint::from_meta(&lmeta);
+                                    if fp.is_racy(self.dir_cache.now_sec()) {
+                                        self.obs_cacheable = false;
+                                    } else {
+                                        self.record_direct_file_dep(std_path.to_path_buf(), fp);
+                                    }
                                 }
                                 true
                             }
                             Ok(lmeta) if !lmeta.file_type().is_symlink() => {
                                 self.obs_cacheable = false;
-                                if self.dir_cache.snapshot_mode() {
+                                if snap_mode {
                                     dir_stat_cache::store_direct_exists_snapshot(std_path, true);
                                 }
                                 true
@@ -171,7 +190,7 @@ impl<'a> Collector<'a> {
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                                 self.obs_cacheable = false;
-                                if self.dir_cache.snapshot_mode() {
+                                if snap_mode {
                                     dir_stat_cache::store_direct_exists_snapshot(std_path, false);
                                 }
                                 false
@@ -1061,17 +1080,23 @@ mod dir_stat_cache {
         }
     }
 
-    type SfSlot<V> = Arc<(Mutex<Option<Option<V>>>, Condvar)>;
+    struct SfState<V> {
+        result: Option<Option<V>>,
+        waiters: usize,
+    }
+
+    type SfSlot<V> = Arc<(Mutex<SfState<V>>, Condvar)>;
 
     /// Panic-safe singleflight backed by a tiny `Vec` so `dir_stat_cache`
     /// never initializes a `HashMap` (`getrandom` syscall) or requires `Ord`
-    /// on fingerprint keys.
+    /// on fingerprint keys. Tracks active waiters so uncontended calls skip
+    /// `Condvar::notify_all()` (`futex(FUTEX_WAKE_PRIVATE)`).
     pub(super) struct LocalSingleflight<K, V> {
         inflight: Mutex<Vec<(K, SfSlot<V>)>>,
     }
 
     impl<K: Eq + Clone, V: Clone> LocalSingleflight<K, V> {
-        const fn new() -> Self {
+        pub(super) const fn new() -> Self {
             Self {
                 inflight: Mutex::new(Vec::new()),
             }
@@ -1091,12 +1116,22 @@ mod dir_stat_cache {
                     let wait_slot = Arc::clone(existing);
                     drop(g);
                     let mut st = wait_slot.0.lock().unwrap_or_else(|p| p.into_inner());
-                    while st.is_none() {
-                        st = wait_slot.1.wait(st).unwrap_or_else(|p| p.into_inner());
+                    if st.result.is_none() {
+                        st.waiters += 1;
+                        while st.result.is_none() {
+                            st = wait_slot.1.wait(st).unwrap_or_else(|p| p.into_inner());
+                        }
+                        st.waiters -= 1;
                     }
-                    return st.clone().flatten();
+                    return st.result.clone().flatten();
                 }
-                let s: SfSlot<V> = Arc::new((Mutex::new(None), Condvar::new()));
+                let s: SfSlot<V> = Arc::new((
+                    Mutex::new(SfState {
+                        result: None,
+                        waiters: 0,
+                    }),
+                    Condvar::new(),
+                ));
                 g.push((key.clone(), Arc::clone(&s)));
                 s
             };
@@ -1117,8 +1152,16 @@ mod dir_stat_cache {
                                 g.swap_remove(pos);
                             }
                         }
-                        *self.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(None);
-                        self.slot.1.notify_all();
+                        if Arc::strong_count(&self.slot) > 1 {
+                            let had_waiters = {
+                                let mut st = self.slot.0.lock().unwrap_or_else(|p| p.into_inner());
+                                st.result = Some(None);
+                                st.waiters > 0
+                            };
+                            if had_waiters {
+                                self.slot.1.notify_all();
+                            }
+                        }
                     }
                 }
             }
@@ -1136,8 +1179,19 @@ mod dir_stat_cache {
                     g.swap_remove(pos);
                 }
             }
-            *guard.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
-            guard.slot.1.notify_all();
+            // Once removed from `inflight`, no new waiter can clone `guard.slot`.
+            // When `Arc::get_mut` succeeds (refcount == 1 with Acquire sync),
+            // zero waiters exist so we skip locking, cloning, and `futex(WAKE)`.
+            if Arc::get_mut(&mut guard.slot).is_none() {
+                let had_waiters = {
+                    let mut st = guard.slot.0.lock().unwrap_or_else(|p| p.into_inner());
+                    st.result = Some(result.clone());
+                    st.waiters > 0
+                };
+                if had_waiters {
+                    guard.slot.1.notify_all();
+                }
+            }
             guard.done = true;
             result
         }
@@ -2175,6 +2229,7 @@ mod dir_stat_cache {
     pub(super) struct LocalDirCache {
         now_sec: i64,
         check_vitest_bridge: bool,
+        vitest_bridge_root: Option<PathBuf>,
         snapshot_mode: bool,
         entries: Vec<(PathBuf, Option<LocalDirEntry>)>,
     }
@@ -2188,9 +2243,22 @@ mod dir_stat_cache {
             Self {
                 now_sec,
                 check_vitest_bridge,
+                vitest_bridge_root: None,
                 snapshot_mode,
                 entries: Vec::with_capacity(6),
             }
+        }
+
+        pub(super) fn set_vitest_bridge_root(&mut self, root: &Path) {
+            self.vitest_bridge_root = Some(root.to_path_buf());
+        }
+
+        fn should_check_vitest_bridge(&self, dir: &Path) -> bool {
+            self.check_vitest_bridge
+                && self
+                    .vitest_bridge_root
+                    .as_deref()
+                    .is_none_or(|root| dir.starts_with(root))
         }
 
         pub(super) fn now_sec(&self) -> i64 {
@@ -2217,7 +2285,7 @@ mod dir_stat_cache {
                 dir,
                 self.now_sec,
                 skip_racy_read_dir,
-                self.check_vitest_bridge,
+                self.should_check_vitest_bridge(dir),
                 self.snapshot_mode,
             );
             self.entries.push((dir.to_path_buf(), loaded));
@@ -2463,10 +2531,17 @@ fn rails_observations(
     project_dir: &Utf8Path,
     candidates: &[Utf8PathBuf],
 ) -> Result<()> {
-    // Cache-list `project_dir` and `project_dir/config` (which holds 4
-    // candidates), avoiding `read_dir` on single-candidate dirs (`bin/`,
-    // `test/`, `config/environments/`).
-    let allow_config_subdir: fn(&str) -> bool = |seg| seg == "config";
+    // In snapshot mode (`vci plan`), `config/` has only 3 direct candidates
+    // (`application.rb`, `boot.rb`, `environment.rb`; `environments/test.rb` is
+    // depth 2), so 3 direct `statx` probes beat a 4-syscall `read_dir` on a
+    // potentially large `config/` tree while still resolving absent `config/`
+    // from `project_dir`'s snapshot in 0 syscalls. In live mode, keep listing
+    // `config/` so absent optional `config/*.rb` candidates remain live-cacheable.
+    let allow_config_subdir: fn(&str) -> bool = if c.is_snapshot_mode() {
+        |_| false
+    } else {
+        |seg| seg == "config"
+    };
 
     for p in candidates {
         c.observe_under(project_dir, p, Some(allow_config_subdir))?;
@@ -2897,6 +2972,9 @@ fn observations_at_mode(
     let compute_uncached =
         |key_ref: Option<&dir_stat_cache::ObsCacheKey>| -> Result<(Collector<'_>, bool)> {
             let mut c = Collector::new_at_mode(repo_root, now_sec, is_vitest, snapshot_mode);
+            if is_vitest {
+                c = c.with_vitest_bridge_root(project_dir);
+            }
             let mut test_dir_has_snapshots_entry = true;
             // vci.toml is not a file input since 2.7.0: what of it a test runs
             // under is recorded as the `vci:config` external (ctx::CONFIG_EXTERNAL).
@@ -5068,5 +5146,157 @@ mod tests {
         assert!(!c_snap2.observe(&target).unwrap());
         let mut c_recheck = Collector::new_at_mode(&root, future, false, false);
         assert!(c_recheck.observe(&target).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_singleflight_coalesces_waiters_and_recovers_after_leader_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Uncontended path executes once and returns result cleanly.
+        let sf = dir_stat_cache::LocalSingleflight::<u32, u32>::new();
+        assert_eq!(sf.run_or_wait(1, || None, || Some(42)), Some(42));
+
+        // 2. Concurrent waiters coalesce behind one leader and all receive the result.
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sf_ref = &sf;
+        let out: Vec<Option<u32>> = std::thread::scope(|s| {
+            let b_leader = Arc::clone(&started);
+            let c_leader = Arc::clone(&calls);
+            let h1 = s.spawn(move || {
+                sf_ref.run_or_wait(
+                    2,
+                    || None,
+                    || {
+                        c_leader.fetch_add(1, Ordering::SeqCst);
+                        b_leader.wait();
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        Some(99)
+                    },
+                )
+            });
+            started.wait();
+            let waiters: Vec<_> = (0..4)
+                .map(|_| {
+                    let c_w = Arc::clone(&calls);
+                    s.spawn(move || {
+                        sf_ref.run_or_wait(
+                            2,
+                            || None,
+                            || {
+                                c_w.fetch_add(1, Ordering::SeqCst);
+                                Some(777)
+                            },
+                        )
+                    })
+                })
+                .collect();
+            let mut results = vec![h1.join().unwrap()];
+            for w in waiters {
+                results.push(w.join().unwrap());
+            }
+            results
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(out.iter().all(|v| *v == Some(99)), "results={out:?}");
+
+        // 3. Leader panic wakes all waiters with `None` and cleans `inflight`.
+        let panic_started = Arc::new(std::sync::Barrier::new(2));
+        let (leader_panicked, waiter_res) = std::thread::scope(|s| {
+            let b = Arc::clone(&panic_started);
+            let h1 = s.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sf_ref.run_or_wait(
+                        3,
+                        || None,
+                        || -> Option<u32> {
+                            b.wait();
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                            panic!("synthetic leader panic");
+                        },
+                    )
+                }))
+                .is_err()
+            });
+            panic_started.wait();
+            let h2 = s.spawn(move || sf_ref.run_or_wait(3, || None, || Some(123)));
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert!(leader_panicked);
+        assert_eq!(waiter_res, None);
+        // Key 3 was cleaned from inflight so a fresh call succeeds.
+        assert_eq!(sf.run_or_wait(3, || None, || Some(321)), Some(321));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rails_snapshot_mode_skips_config_dir_listing_with_exact_parity() {
+        use std::os::unix::fs::symlink;
+
+        let (_t, root) = tmp_repo();
+        let app = root.join("demo/rails-app");
+        write(&app, "Gemfile", "source 'https://rubygems.org'\n");
+        write(&app, "config/application.rb", "module App; end\n");
+        write(&app, "config/boot_real.rb", "# boot\n");
+        symlink(app.join("config/boot_real.rb"), app.join("config/boot.rb")).unwrap();
+        write(&app, "config/environments/test.rb", "# env\n");
+        write(&app, "test/a_test.rb", "");
+
+        let adapter = vci_adapter::RailsAdapter::new(&app);
+        let test_a = app.join("test/a_test.rb");
+        let now = dir_stat_cache::now_unix_secs();
+        let future = now.saturating_add(3600);
+
+        let snap_obs = observations_at_mode(&root, &adapter, &test_a, future, true).unwrap();
+        assert!(
+            !dir_stat_cache::is_cached(app.join("config").as_std_path()),
+            "snapshot mode must not read_dir config/ for only 3 direct probes"
+        );
+        let live_obs = observations_at_mode(&root, &adapter, &test_a, future, false).unwrap();
+        assert_eq!(snap_obs, live_obs);
+        assert_eq!(
+            find(&snap_obs, "demo/rails-app/config/application.rb"),
+            Some(&Observation::Read)
+        );
+        assert_eq!(
+            find(&snap_obs, "demo/rails-app/config/boot.rb"),
+            Some(&Observation::Read)
+        );
+        assert_eq!(
+            find(&snap_obs, "demo/rails-app/config/environment.rb"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(
+            find(&snap_obs, "demo/rails-app/config/environments/test.rb"),
+            Some(&Observation::Read)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vitest_bridge_root_skips_ancestor_dirs_above_project_dir_with_parity() {
+        let (_t, root) = tmp_repo();
+        let app = root.join("demo/vitest-app");
+        write(&app, "package.json", r#"{"name":"app"}"#);
+        write(&app, "tsconfig.json", r#"{}"#);
+        write(&app, "src/a.test.ts", "test('a', () => {});\n");
+
+        let adapter = vci_adapter::VitestAdapter::new(&app);
+        let test_a = app.join("src/a.test.ts");
+        let future = dir_stat_cache::now_unix_secs().saturating_add(3600);
+
+        let snap_obs = observations_at_mode(&root, &adapter, &test_a, future, true).unwrap();
+        let live_obs = observations_at_mode(&root, &adapter, &test_a, future, false).unwrap();
+        assert_eq!(snap_obs, live_obs);
+        assert_eq!(
+            find(&snap_obs, "demo/vitest-app/package.json"),
+            Some(&Observation::Read)
+        );
+        assert_eq!(
+            find(&snap_obs, "demo/package.json"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(find(&snap_obs, "package.json"), Some(&Observation::Probe));
     }
 }
