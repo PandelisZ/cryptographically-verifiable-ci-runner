@@ -736,10 +736,10 @@ else:
         manifest = os.path.join("crates", entry, "Cargo.toml")
         if os.path.isfile(manifest):
             lock_inputs.append(manifest)
-    # store-cli-ws archives workspace library crates (libvci_*) plus the
-    # incremental query caches for vci-git and vci-cli (vci_git-*, vci-*), so
-    # key ws-cache on library + vci-cli src/build.rs inputs (skipping
-    # examples-only and tests-only merges).
+    # store-cli-ws archives workspace library crates (libvci_*) without
+    # target/debug/incremental (all crates build with CARGO_INCREMENTAL=0 at
+    # debug=0, codegen-units=64), keyed on library + vci-cli src/build.rs
+    # inputs (skipping examples-only and tests-only merges).
     src_paths = [
         "Cargo.toml",
         "Cargo.lock",
@@ -1130,47 +1130,11 @@ def rm_file(path):
     except OSError:
         pass
 
-def prune_session_dir(session_dir):
-    # Prune temporary/partial dep-graph or ThinLTO bitcode leftovers and any
-    # unreferenced CGU .o files not present in work-products.bin (fail-closed:
-    # only prune unreferenced .o files when work-products.bin matches at least
-    # one existing .o filename, confirming ASCII filename encoding).
-    o_files = []
-    for entry in sorted(os.listdir(session_dir)):
-        full = os.path.join(session_dir, entry)
-        if not os.path.isfile(full):
-            continue
-        if (
-            entry.endswith(".tmp")
-            or entry.endswith(".part.bin")
-            or entry.endswith(".pre-lto.bc")
-            or entry == "thin-lto-past-keys.bin"
-        ):
-            rm_file(full)
-        elif entry.endswith(".o"):
-            o_files.append((entry, full))
-    if o_files:
-        wp_path = os.path.join(session_dir, "work-products.bin")
-        try:
-            with open(wp_path, "rb") as f:
-                wp_bytes = f.read()
-        except OSError:
-            wp_bytes = b""
-        if wp_bytes:
-            matched = [fn for fn, _ in o_files if fn.encode("ascii", "ignore") in wp_bytes]
-            if matched:
-                keep = set(matched)
-                for fn, full in o_files:
-                    if fn not in keep:
-                        rm_file(full)
-
 if mode == "vci-git":
     # store-stock-git-ws-bin-v8 drops target/debug/incremental (326 MiB raw
     # across libvci_git + vci-git --lib test crate; vci-git builds faster with
     # CARGO_INCREMENTAL=0 at opt-level=0, debug=0, codegen-units=64 while
     # cutting the cache shared by all four store-stock-git* jobs by >55%).
-    inc_prefixes = ()
-    max_crate_dirs = 0
     if os.path.isdir("target/debug/incremental"):
         rm_tree("target/debug/incremental")
 elif mode == "unit-linux":
@@ -1178,8 +1142,6 @@ elif mode == "unit-linux":
     # vci_adapter; real adapter PR diffs rebuild in the same wall time with
     # CARGO_INCREMENTAL=0 at debug=0, codegen-units=64 while cutting the cache
     # from ~172 MiB to ~20 MiB).
-    inc_prefixes = ()
-    max_crate_dirs = 0
     if os.path.isdir("target/debug/incremental"):
         rm_tree("target/debug/incremental")
 elif mode == "otel":
@@ -1187,53 +1149,14 @@ elif mode == "otel":
     # vci_adapter + vci_git; real adapter/git PR diffs rebuild faster with
     # CARGO_INCREMENTAL=0 at opt-level=0, codegen-units=64 while cutting the
     # cache from ~247 MiB to ~95 MiB).
-    inc_prefixes = ()
-    max_crate_dirs = 0
     if os.path.isdir("target/release/incremental"):
         rm_tree("target/release/incremental")
 else:
-    inc_prefixes = ("vci_git", "vci")
-    max_crate_dirs = 1
-
-for prefix in inc_prefixes:
-    crate_dirs = sorted(
-        d for d in glob.glob(f"target/debug/incremental/{prefix}-*")
-        if os.path.isdir(d)
-    )
-    if len(crate_dirs) > max_crate_dirs:
-        ranked = sorted(crate_dirs, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
-        for stale in ranked[max_crate_dirs:]:
-            rm_tree(stale)
-        crate_dirs = ranked[:max_crate_dirs]
-    for crate_dir in crate_dirs:
-        for working in glob.glob(os.path.join(crate_dir, "*-working")):
-            if os.path.isdir(working):
-                rm_tree(working)
-        sessions = sorted(
-            d for d in glob.glob(os.path.join(crate_dir, "s-*"))
-            if os.path.isdir(d) and not d.endswith("-working")
-        )
-        kept_session = None
-        kept_lock = None
-        if len(sessions) > 1:
-            ranked_s = sorted(sessions, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
-            for stale in ranked_s[1:]:
-                rm_tree(stale)
-            sessions = ranked_s[:1]
-        if sessions:
-            kept_session = os.path.basename(sessions[0])
-            prune_session_dir(sessions[0])
-            parts = kept_session.split("-")
-            if len(parts) >= 3:
-                kept_lock = "-".join(parts[:3]) + ".lock"
-        for entry in sorted(os.listdir(crate_dir)):
-            if entry in (kept_session, kept_lock):
-                continue
-            full = os.path.join(crate_dir, entry)
-            if os.path.isdir(full):
-                rm_tree(full)
-            else:
-                rm_file(full)
+    # store-cli-ws-v14 drops target/debug/incremental (vci_git + vci
+    # incremental dirs; all crates build with CARGO_INCREMENTAL=0 at debug=0,
+    # codegen-units=64 while cutting store-cli-ws from ~173 MiB to ~35 MiB).
+    if os.path.isdir("target/debug/incremental"):
+        rm_tree("target/debug/incremental")
 
 if mode == "vci-git":
     for crate in ("vci-core", "vci-store", "vci-git"):
@@ -1463,23 +1386,75 @@ elif mode == "otel":
                             if os.path.isdir(sub):
                                 rm_tree(sub)
 else:
+    # Keep only the newest libvci_*.rlib build-dir hash per workspace library
+    # crate under target/debug/build/vci-* (excluding vci-cli), fail-closed
+    # pruning non-library hash dirs once a live libvci_*.rlib dir is confirmed.
     for crate_dir in sorted(glob.glob("target/debug/build/vci-*")):
         if os.path.basename(crate_dir) == "vci-cli" or not os.path.isdir(crate_dir):
             continue
         lib_hashes = []
+        other_entries = []
         for entry in sorted(os.listdir(crate_dir)):
             sub = os.path.join(crate_dir, entry)
             out_dir = os.path.join(sub, "out")
             if os.path.isdir(out_dir) and glob.glob(os.path.join(out_dir, "libvci_*.rlib")):
                 lib_hashes.append(sub)
-        if len(lib_hashes) > 1:
+            else:
+                other_entries.append(sub)
+        if lib_hashes:
             ranked = sorted(lib_hashes, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
             for stale in ranked[1:]:
                 rm_tree(stale)
+            for other in other_entries:
+                if os.path.isdir(other):
+                    rm_tree(other)
+                else:
+                    rm_file(other)
+
+    deps_dir = "target/debug/deps"
+    if os.path.isdir(deps_dir):
+        crate_mtimes = {}
+        for name in os.listdir(deps_dir):
+            m = re.fullmatch(r"libvci_([a-z0-9_]+)-([0-9a-f]{16})\.rlib", name)
+            if not m:
+                continue
+            p = os.path.join(deps_dir, name)
+            if not os.path.isfile(p):
+                continue
+            try:
+                mt = os.lstat(p).st_mtime_ns
+            except OSError:
+                continue
+            crate, h = m.group(1), m.group(2)
+            prev = crate_mtimes.get(crate)
+            if prev is None or mt > prev[0]:
+                crate_mtimes[crate] = (mt, h)
+        keep_hashes = {c: h for c, (_, h) in crate_mtimes.items()}
+        if keep_hashes:
+            for name in sorted(os.listdir(deps_dir)):
+                m = re.match(r"^libvci_([a-z0-9_]+)-([0-9a-f]{16})(?:\..+)?$", name)
+                if m:
+                    crate, h = m.group(1), m.group(2)
+                    if crate in keep_hashes and h != keep_hashes[crate]:
+                        rm_file(os.path.join(deps_dir, name))
+            fp_dir = "target/debug/.fingerprint"
+            if os.path.isdir(fp_dir):
+                for crate, keep_h in sorted(keep_hashes.items()):
+                    fp_prefix = f"vci-{crate.replace('_', '-')}-"
+                    if not os.path.isdir(os.path.join(fp_dir, f"{fp_prefix}{keep_h}")):
+                        continue
+                    for entry in sorted(os.listdir(fp_dir)):
+                        if not entry.startswith(fp_prefix):
+                            continue
+                        suffix = entry[len(fp_prefix):]
+                        if re.fullmatch(r"[0-9a-f]{16}", suffix) and suffix != keep_h:
+                            sub = os.path.join(fp_dir, entry)
+                            if os.path.isdir(sub):
+                                rm_tree(sub)
 
 if removed:
     print(f"ci-ws-cache: pruned {removed} stale ws entry(s) ({bytes_freed / (1024 * 1024):.1f} MiB)")
-if mode in ("unit-linux", "vci-git", "otel"):
+if mode in ("unit-linux", "vci-git", "otel", "all"):
     def sum_glob(pat):
         total = 0
         for p in glob.glob(pat):
@@ -1511,6 +1486,18 @@ if mode in ("unit-linux", "vci-git", "otel"):
             f"build_git={build_git / 1048576:.1f} MiB, "
             f"build_other={build_other / 1048576:.1f} MiB, "
             f"deps={sum_glob('target/release/deps/libvci_*') / 1048576:.1f} MiB"
+        )
+    elif mode == "all":
+        build_total = sum_glob("target/debug/build/vci-*")
+        build_adapter = sum_glob("target/debug/build/vci-adapter")
+        build_git = sum_glob("target/debug/build/vci-git")
+        build_other = max(0, build_total - build_adapter - build_git)
+        print(
+            "ci-ws-cache: store-cli raw sizes: "
+            f"build_adapter={build_adapter / 1048576:.1f} MiB, "
+            f"build_git={build_git / 1048576:.1f} MiB, "
+            f"build_other={build_other / 1048576:.1f} MiB, "
+            f"deps={sum_glob('target/debug/deps/libvci_*') / 1048576:.1f} MiB"
         )
     else:
         print(
