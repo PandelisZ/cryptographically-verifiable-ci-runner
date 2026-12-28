@@ -25,7 +25,7 @@ use super::{
     is_clean_portable_ws_root, now_unix_timespec, probe_enclosing_cargo_toml_absent_shared,
     record_wave_stamps_batch, record_wave_verified_dir_fp, register_wave_workspace_root,
     stat_is_stable_for_cache, stat_stamp_path_shared, validate_child_stamp_with_parent_fp,
-    wave_has_any_stamp_under_root, wave_has_overlapping_roots,
+    wave_has_any_stamp_under_root, wave_has_overlapping_roots, write_checked_cache_wave_fast,
 };
 #[cfg(unix)]
 use super::{FAST_SMALL_FILE_READ_BUF, read_opened_regular_fd_fast};
@@ -33,8 +33,7 @@ use super::{FAST_SMALL_FILE_READ_BUF, read_opened_regular_fd_fast};
 use super::{fstat_fd_with_mode, read_file_at_no_symlink_with_stat, resolve_wave_stamp_parent_fd};
 use crate::ChildEnv;
 use crate::cache_util::{
-    PROBE_CACHE_ENVELOPE_VERSION, StatFingerprint, probe_cache_disabled,
-    stat_fingerprint_from_meta, write_checked_cache_returning_path,
+    PROBE_CACHE_ENVELOPE_VERSION, StatFingerprint, probe_cache_disabled, stat_fingerprint_from_meta,
 };
 use crate::golang::normalise;
 use crate::pytest::env_var_pub;
@@ -1509,7 +1508,12 @@ pub(super) fn preload_direct_workspace_cache_primary_only(
                 && cache_allowed
                 && let Some(scan) = scan_ws_root_dir_no_symlink(root.as_std_path(), true)
             {
-                seed_ctx_from_cold_root_scan(&scan, true, true, ctx);
+                let root_stable = now_unix_timespec().is_some_and(|rec| {
+                    scan.dir_fp
+                        .as_ref()
+                        .is_none_or(|fp| stat_is_stable_for_cache(fp, rec))
+                });
+                seed_ctx_from_cold_root_scan(&scan, root_stable, true, ctx);
                 ctx.store_cold_root_scan(scan);
             }
             std::sync::Mutex::new(preloaded)
@@ -1627,12 +1631,23 @@ fn try_load_direct_workspace_with_source(
 
         let will_cache =
             !probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) && !plan_recheck_enabled(env);
+        let parse_start = will_cache.then(now_unix_timespec).flatten();
 
         #[cfg(target_os = "linux")]
         let cold_root_scan = if cached_meta.is_none() {
             ctx.take_cold_root_scan().or_else(|| {
                 let scan = scan_ws_root_dir_no_symlink(root.as_std_path(), will_cache)?;
-                seed_ctx_from_cold_root_scan(&scan, will_cache, !plan_recheck_enabled(env), ctx);
+                let scan_stable = match (scan.dir_fp.as_ref(), parse_start) {
+                    (Some(root_fp), Some(rec)) => stat_is_stable_for_cache(root_fp, rec),
+                    (_, None) => false,
+                    (None, Some(_)) => true,
+                };
+                seed_ctx_from_cold_root_scan(
+                    &scan,
+                    will_cache && scan_stable,
+                    !plan_recheck_enabled(env),
+                    ctx,
+                );
                 Some(scan)
             })
         } else {
@@ -1642,12 +1657,25 @@ fn try_load_direct_workspace_with_source(
         };
 
         #[cfg(target_os = "linux")]
+        let cold_root_stable =
+            cold_root_scan
+                .as_ref()
+                .is_none_or(|scan| match (scan.dir_fp.as_ref(), parse_start) {
+                    (Some(root_fp), Some(rec)) => stat_is_stable_for_cache(root_fp, rec),
+                    (_, None) => false,
+                    (None, Some(_)) => true,
+                });
+
+        #[cfg(target_os = "linux")]
         if let Some(ref scan) = cold_root_scan
             && scan.cargo_lock == Some(EntryKind::Regular)
         {
             use std::os::unix::io::AsRawFd as _;
-            let _ =
-                adapter.load_lock_bytes_from_root_fd(scan.dir_file.as_raw_fd(), will_cache, true);
+            let _ = adapter.load_lock_bytes_from_root_fd(
+                scan.dir_file.as_raw_fd(),
+                will_cache && cold_root_stable,
+                true,
+            );
         }
 
         if !adapter.has_lock_file() {
@@ -1672,14 +1700,9 @@ fn try_load_direct_workspace_with_source(
             ));
         }
 
-        let parse_start = will_cache.then(now_unix_timespec).flatten();
         let mut tracker = DirectStampTracker::new_with_recorded_at(root, parse_start);
         #[cfg(target_os = "linux")]
-        if let Some(ref scan) = cold_root_scan
-            && let Some(ref root_fp) = scan.dir_fp
-            && let Some(rec) = parse_start
-            && !stat_is_stable_for_cache(root_fp, rec)
-        {
+        if !cold_root_stable {
             tracker.disable_cache();
         }
 
@@ -1851,7 +1874,7 @@ fn try_load_direct_workspace_with_source(
                 && let Some(dir) =
                     ctx.cache_dir_for_root_write(cache_root, CARGO_DIRECT_WORKSPACE_CACHE_BUCKET)
             {
-                wrote = write_checked_cache_returning_path(&[dir], &key, &entry).is_some();
+                wrote = write_checked_cache_wave_fast(&dir, &key, &entry).is_some();
             }
             if !wrote
                 && let Some(git_root) = ctx.git_common_cache_root()
@@ -1859,7 +1882,7 @@ fn try_load_direct_workspace_with_source(
                 && let Some(dir) =
                     ctx.cache_dir_for_root_write(git_root, CARGO_DIRECT_WORKSPACE_CACHE_BUCKET)
             {
-                let _ = write_checked_cache_returning_path(&[dir], &key, &entry);
+                let _ = write_checked_cache_wave_fast(&dir, &key, &entry);
             }
         }
 
