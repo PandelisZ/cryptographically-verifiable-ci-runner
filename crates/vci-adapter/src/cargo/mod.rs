@@ -81,10 +81,12 @@ use crate::cache_util::{
     looks_like_shim_path, stat_fingerprint_from_meta, write_checked_cache_returning_path,
 };
 use crate::golang::normalise;
+#[cfg(test)]
+use crate::pytest::read_checked_cache;
 use crate::pytest::{
     NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching,
-    native_binary_identity_at, probe_cache_dirs, probe_cache_disabled, read_checked_cache,
-    stat_fingerprint, write_checked_cache,
+    native_binary_identity_at, probe_cache_dirs, probe_cache_disabled, stat_fingerprint,
+    write_checked_cache,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -6080,6 +6082,8 @@ struct LazyRootToolchainToml {
     text: String,
     recorded_at: (i64, u32),
     now: (i64, u32),
+    #[cfg(target_os = "linux")]
+    parent_fd_ctx: Option<WaveParentFdCtx>,
 }
 
 #[derive(Debug, Default)]
@@ -6970,10 +6974,12 @@ fn toolchain_dir_single_flight()
 
 /// Stat-validated process-wide reader for an optional `rust-toolchain{.toml}`
 /// file: zero extra syscalls on cold misses (reuses `fstat` from the open fd
-/// for present non-symlink files, never caches absence), and single-`statx`
-/// reuse for subsequent probes of present non-racy files.
-fn read_optional_toolchain_file_cached_with_stat(
+/// for present non-symlink files when `need_stat` is true, or elides `fstat`
+/// via bounded `< 32 KiB` `pread64` when `!need_stat`, never caches absence),
+/// and single-`statx` reuse for subsequent probes of present non-racy files.
+fn read_optional_toolchain_file_cached(
     path: &Path,
+    need_stat: bool,
     portable: &mut bool,
 ) -> Option<(Option<Vec<u8>>, Option<StatFingerprint>)> {
     let now = now_unix_timespec();
@@ -6988,7 +6994,7 @@ fn read_optional_toolchain_file_cached_with_stat(
         {
             let cur_stat = stat_fingerprint_from_meta(&lmeta);
             if cur_stat == entry.stat && dir_stat_is_non_racy(&cur_stat, now_ts) {
-                return Some((Some(entry.bytes), Some(cur_stat)));
+                return Some((Some(entry.bytes), need_stat.then_some(cur_stat)));
             }
         }
         toolchain_file_cache()
@@ -6997,7 +7003,7 @@ fn read_optional_toolchain_file_cached_with_stat(
             .remove(path);
     }
 
-    let (bytes_opt, file_stat) = read_optional_for_cache_with_stat(path, portable)?;
+    let (bytes_opt, file_stat) = read_optional_for_cache_inner(path, portable, need_stat)?;
     if let (Some(bytes), Some(stat), Some(now_ts)) = (&bytes_opt, file_stat.as_ref(), now)
         && dir_stat_is_non_racy(stat, now_ts)
     {
@@ -7028,12 +7034,19 @@ fn read_toolchain_dir_files_shared(dir: &Utf8Path) -> Option<SharedToolchainDirF
         }
         let computed = (|| {
             let mut entry_portable = true;
-            let (toml_bytes, toml_stat) = read_optional_toolchain_file_cached_with_stat(
+            let (toml_bytes, toml_stat) = read_optional_toolchain_file_cached(
                 dir.join("rust-toolchain.toml").as_std_path(),
+                true,
                 &mut entry_portable,
             )?;
-            let (plain_bytes, _) = read_optional_toolchain_file_cached_with_stat(
+            // `plain_stat` is never persisted in `RootDirSnapshot`, so inside
+            // an active wave (where `SharedToolchainDirFiles` is wave-cached)
+            // elide `fstat` via bounded `< 32 KiB` `pread64`.
+            let plain_need_stat =
+                !cargo_probe_wave().has_active_scope_fast() && !cargo_wave_recheck_active();
+            let (plain_bytes, _) = read_optional_toolchain_file_cached(
                 dir.join("rust-toolchain").as_std_path(),
+                plain_need_stat,
                 &mut entry_portable,
             )?;
             Some(SharedToolchainDirFiles {
@@ -8120,6 +8133,14 @@ impl CargoProbeWave {
         self.stamp_read().verified_dir_fps.contains_key(dir)
     }
 
+    #[cfg(all(target_os = "linux", test))]
+    fn has_parent_dir_fd(&self, dir: &Path) -> bool {
+        self.stamp_read()
+            .parent_dir_fds
+            .iter()
+            .any(|(d, _)| d.as_path() == dir)
+    }
+
     fn get_dot_cargo(&self, dir: &Utf8Path) -> Option<DotCargoDirProbe> {
         if cargo_wave_recheck_active() {
             return None;
@@ -9020,8 +9041,69 @@ pub(super) fn record_wave_stamps_batch(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+pub(super) struct WaveParentFdCtx {
+    dir_file: Arc<std::fs::File>,
+    ws_prefix: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl WaveParentFdCtx {
+    pub(super) fn from_resolved(dir_file: Arc<std::fs::File>, rel_root: &[u8]) -> Self {
+        let mut ws_prefix = Vec::with_capacity(rel_root.len() + 1);
+        ws_prefix.extend_from_slice(rel_root);
+        if !ws_prefix.ends_with(b"/") {
+            ws_prefix.push(b'/');
+        }
+        Self {
+            dir_file,
+            ws_prefix,
+        }
+    }
+
+    pub(super) fn probe_rel(&self, rel: &str) -> WaveStampLstat {
+        use std::os::unix::io::AsRawFd as _;
+
+        let raw_fd = self.dir_file.as_raw_fd();
+        if rel.is_empty() {
+            let trimmed = self.ws_prefix.strip_suffix(b"/").unwrap_or(&self.ws_prefix);
+            return WaveStampLstat::probe_live_at_bytes(raw_fd, trimmed);
+        }
+        let total = self.ws_prefix.len() + rel.len();
+        if total < 512 && !self.ws_prefix.contains(&0) && !rel.as_bytes().contains(&0) {
+            let mut stack = [0u8; 512];
+            stack[..self.ws_prefix.len()].copy_from_slice(&self.ws_prefix);
+            stack[self.ws_prefix.len()..total].copy_from_slice(rel.as_bytes());
+            stack[total] = 0;
+            // SAFETY: no interior NUL and terminated at `stack[total]`.
+            let c = unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&stack[..=total]) };
+            return WaveStampLstat::probe_live_at_cstr(raw_fd, c);
+        }
+        let mut heap = Vec::with_capacity(total);
+        heap.extend_from_slice(&self.ws_prefix);
+        heap.extend_from_slice(rel.as_bytes());
+        WaveStampLstat::probe_live_at_bytes(raw_fd, &heap)
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd as _;
+        self.dir_file.as_raw_fd()
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn resolve_wave_stamp_parent_fd(path: &Path) -> Option<(Arc<std::fs::File>, &[u8])> {
     cargo_probe_wave().resolve_or_open_stamp_parent_fd(path)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn resolve_wave_stamp_parent_fd_ctx(root: &Path) -> Option<WaveParentFdCtx> {
+    if cargo_wave_recheck_active() {
+        return None;
+    }
+    let (fd, rel_root) = resolve_wave_stamp_parent_fd(root)?;
+    Some(WaveParentFdCtx::from_resolved(fd, rel_root))
 }
 
 fn cargo_home_canon_single_flight() -> &'static ValueSingleFlight<PathBuf, Option<PathBuf>> {
@@ -9068,7 +9150,7 @@ fn stamp_lstat_single_flight() -> &'static ValueSingleFlight<PathBuf, WaveStampL
     SF.get_or_init(ValueSingleFlight::new)
 }
 
-fn stat_stamp_path_shared_with<F>(path: &Path, probe: F) -> WaveStampLstat
+pub(super) fn stat_stamp_path_shared_with<F>(path: &Path, probe: F) -> WaveStampLstat
 where
     F: FnOnce(&Path) -> WaveStampLstat,
 {
@@ -9502,7 +9584,7 @@ pub(super) fn record_wave_verified_dir_fp(dir: &Path, fp: &StatFingerprint) {
     cargo_probe_wave().record_verified_dir_fp(dir, fp);
 }
 
-fn validate_child_stamp_with_parent_fp_with<F>(
+pub(super) fn validate_child_stamp_with_parent_fp_with<F>(
     path: &Path,
     kind: WaveChildStampKind,
     expected_parent: Option<(&Path, &StatFingerprint)>,
@@ -9527,21 +9609,6 @@ where
         probe(path)
     };
     kind.matches(&lstat)
-}
-
-pub(super) fn validate_child_stamp_with_parent_fp(
-    path: &Path,
-    kind: WaveChildStampKind,
-    expected_parent: Option<(&Path, &StatFingerprint)>,
-    use_shared_wave: bool,
-) -> bool {
-    validate_child_stamp_with_parent_fp_with(
-        path,
-        kind,
-        expected_parent,
-        use_shared_wave,
-        WaveStampLstat::probe_live,
-    )
 }
 
 struct CargoWaveGuard {
@@ -9988,6 +10055,7 @@ impl AncestorProbeCache {
         text: String,
         recorded_at: (i64, u32),
         now: (i64, u32),
+        #[cfg(target_os = "linux")] parent_fd_ctx: Option<WaveParentFdCtx>,
     ) {
         let mut scan = lock(&self.toolchain_scan);
         if !scan.error && scan.entries.is_empty() {
@@ -9996,6 +10064,8 @@ impl AncestorProbeCache {
                 text,
                 recorded_at,
                 now,
+                #[cfg(target_os = "linux")]
+                parent_fd_ctx,
             });
         }
     }
@@ -10189,9 +10259,24 @@ impl AncestorProbeCache {
             && let Some(lazy) = scan.lazy_root_toml.take()
         {
             let toml_path = self.project_dir.join("rust-toolchain.toml");
-            if stat_is_stable_for_cache(&lazy.stat, lazy.recorded_at)
-                && let WaveStampLstat::RegularFile(cur) =
+            let lstat = {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(ref pctx) = lazy.parent_fd_ctx {
+                        stat_stamp_path_shared_with(toml_path.as_std_path(), |_| {
+                            pctx.probe_rel("rust-toolchain.toml")
+                        })
+                    } else {
+                        stat_stamp_path_shared(toml_path.as_std_path())
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
                     stat_stamp_path_shared(toml_path.as_std_path())
+                }
+            };
+            if stat_is_stable_for_cache(&lazy.stat, lazy.recorded_at)
+                && let WaveStampLstat::RegularFile(cur) = lstat
                 && cur == lazy.stat
                 && stat_is_stable_for_cache(&cur, lazy.now)
             {
@@ -10579,9 +10664,16 @@ impl SharedEnvCtx {
         text: String,
         recorded_at: (i64, u32),
         now: (i64, u32),
+        #[cfg(target_os = "linux")] parent_fd_ctx: Option<WaveParentFdCtx>,
     ) {
-        self.ancestors
-            .seed_root_toolchain_toml_lazy(stat, text, recorded_at, now);
+        self.ancestors.seed_root_toolchain_toml_lazy(
+            stat,
+            text,
+            recorded_at,
+            now,
+            #[cfg(target_os = "linux")]
+            parent_fd_ctx,
+        );
     }
 
     pub(super) fn root_toolchain_is_loaded(&self) -> bool {
@@ -11861,7 +11953,7 @@ pub(super) fn read_opened_regular_fd_fast(
 }
 
 #[cfg(unix)]
-fn read_opened_regular_fd_fast_with_prestat(
+pub(super) fn read_opened_regular_fd_fast_with_prestat(
     file: &mut std::fs::File,
     need_stat: bool,
     pre_stat: Option<StatFingerprint>,
@@ -11885,6 +11977,12 @@ fn read_opened_regular_fd_fast_with_prestat(
     } else {
         None
     };
+
+    // Short-circuit empty regular files when `stat` is already known so we
+    // avoid a redundant `pread64` syscall returning `0`.
+    if stat_opt.as_ref().is_some_and(|s| s.size == 0) {
+        return Ok((Vec::new(), need_stat.then_some(stat_opt).flatten()));
+    }
 
     let mut stack_buf = std::mem::MaybeUninit::<[u8; FAST_SMALL_FILE_READ_BUF]>::uninit();
     let ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
@@ -12038,11 +12136,15 @@ fn read_file_fast(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// Read a file like [`read_file_fast`] while also returning a
-/// [`StatFingerprint`] when `path` is a non-symlink regular file (zero extra
-/// syscalls via `O_NOFOLLOW | O_NONBLOCK` + `fstat`, falling back to
-/// [`read_file_fast`] with `None` stat on symlinks).
-fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
+/// Read a file like [`read_file_fast`] while optionally returning a
+/// [`StatFingerprint`] when `need_stat` is true and `path` is a non-symlink
+/// regular file. When `!need_stat`, bounded `< 32 KiB` regular-file `pread64`
+/// reads elide `fstat` completely while falling back to `fstat` on `0` /
+/// `32 KiB` boundaries and symlinks (`ELOOP`).
+fn read_file_fast_opt_stat(
+    path: &Path,
+    need_stat: bool,
+) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -12052,6 +12154,17 @@ fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<Sta
             .open(path)
         {
             Ok(mut file) => {
+                if !need_stat {
+                    match read_opened_regular_fd_fast(&mut file, false, false) {
+                        Ok((bytes, _)) => return Ok((bytes, None)),
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                            let mut out = Vec::new();
+                            file.read_to_end(&mut out)?;
+                            return Ok((out, None));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 if let Some((stat, is_file, _)) = fstat_file_with_kind(&file)
                     && is_file
                 {
@@ -12072,23 +12185,129 @@ fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<Sta
     }
     #[cfg(not(unix))]
     {
-        let stat = std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|m| m.file_type().is_file())
-            .map(|m| stat_fingerprint_from_meta(&m));
+        let stat = need_stat
+            .then(|| {
+                std::fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|m| m.file_type().is_file())
+                    .map(|m| stat_fingerprint_from_meta(&m))
+            })
+            .flatten();
         Ok((std::fs::read(path)?, stat))
     }
 }
 
-fn read_optional_for_cache(path: &Path, portable: &mut bool) -> Option<Option<Vec<u8>>> {
-    read_optional_for_cache_inner(path, portable, false).map(|(bytes, _)| bytes)
+fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
+    read_file_fast_opt_stat(path, true)
 }
 
-fn read_optional_for_cache_with_stat(
-    path: &Path,
-    portable: &mut bool,
-) -> Option<(Option<Vec<u8>>, Option<StatFingerprint>)> {
-    read_optional_for_cache_inner(path, portable, true)
+#[derive(Deserialize)]
+struct CheckedCargoCacheEnvelope {
+    version: u32,
+    sha256: String,
+    payload: String,
+}
+
+/// Fast single-`pread64` checked-cache reader for Cargo probe/workspace cache
+/// buckets. Uses an uninitialized 32 KiB stack buffer with zero `fstat`
+/// syscalls when `0 < n < 32 KiB`, falling back to `fstat` + `S_IFREG` check
+/// and `lseek`/`read_to_end` on `n == 0` or `n == 32 KiB` while preserving
+/// exact envelope version and SHA-256 verification.
+pub(super) fn read_checked_cargo_cache_entry_fast<T: for<'de> Deserialize<'de>>(
+    dir: &Utf8Path,
+    key: &str,
+) -> Option<T> {
+    let path = dir.join(format!("{key}.json"));
+    #[cfg(unix)]
+    let (stack_buf, stack_len, heap_buf) = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path.as_std_path())
+            .ok()?;
+        let fd = file.as_raw_fd();
+        let mut buf = std::mem::MaybeUninit::<[u8; FAST_SMALL_FILE_READ_BUF]>::uninit();
+        let ptr = buf.as_mut_ptr().cast::<libc::c_void>();
+        let n = loop {
+            // SAFETY: `fd` is open and `ptr` points to a writable 32 KiB buffer.
+            let r = unsafe { libc::pread(fd, ptr, FAST_SMALL_FILE_READ_BUF, 0) };
+            if r >= 0 {
+                break r as usize;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        };
+        if n > 0 && n < FAST_SMALL_FILE_READ_BUF {
+            (buf, n, None)
+        } else if n == 0 {
+            return None;
+        } else {
+            let (stat, is_file, _) = fstat_file_with_kind(&file)?;
+            if !is_file {
+                return None;
+            }
+            if stat.size == FAST_SMALL_FILE_READ_BUF as u64 {
+                (buf, n, None)
+            } else {
+                // SAFETY: `fd` is a verified `S_IFREG` descriptor; advance past `n`.
+                if unsafe { libc::lseek(fd, n as libc::off_t, libc::SEEK_SET) } < 0 {
+                    return None;
+                }
+                // SAFETY: kernel initialized `n == FAST_SMALL_FILE_READ_BUF` bytes.
+                let prefix = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+                let cap = usize::try_from(stat.size)
+                    .ok()
+                    .unwrap_or(FAST_SMALL_FILE_READ_BUF * 2)
+                    .max(FAST_SMALL_FILE_READ_BUF * 2);
+                let mut out = Vec::with_capacity(cap);
+                out.extend_from_slice(prefix);
+                file.read_to_end(&mut out).ok()?;
+                (buf, 0, Some(out))
+            }
+        }
+    };
+    #[cfg(unix)]
+    let bytes: &[u8] = match heap_buf.as_deref() {
+        Some(v) => v,
+        // SAFETY: kernel initialized `stack_len` bytes in `stack_buf`.
+        None => unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), stack_len) },
+    };
+    #[cfg(not(unix))]
+    let bytes_owned = std::fs::read(path.as_std_path()).ok()?;
+    #[cfg(not(unix))]
+    let bytes: &[u8] = &bytes_owned;
+
+    let env = serde_json::from_slice::<CheckedCargoCacheEnvelope>(bytes).ok()?;
+    if env.version != PROBE_CACHE_ENVELOPE_VERSION {
+        return None;
+    }
+    let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
+    if actual != env.sha256 {
+        return None;
+    }
+    serde_json::from_str::<T>(&env.payload).ok()
+}
+
+fn read_checked_cargo_cache_fast<T: for<'de> Deserialize<'de>>(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+) -> Option<T> {
+    for dir in dirs {
+        if let Some(entry) = read_checked_cargo_cache_entry_fast::<T>(dir, key) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+fn read_optional_for_cache(path: &Path, portable: &mut bool) -> Option<Option<Vec<u8>>> {
+    read_optional_for_cache_inner(path, portable, false).map(|(bytes, _)| bytes)
 }
 
 fn read_optional_for_cache_inner(
@@ -13450,10 +13669,8 @@ impl CargoAdapter {
         ctx: &SharedEnvCtx,
     ) -> Option<Probe> {
         let load_from_dir = |bucket_dir: &Utf8PathBuf| -> Option<Probe> {
-            let entry = read_checked_cache::<CargoProbeCacheEntry>(
-                std::slice::from_ref(bucket_dir),
-                &key.key,
-            )?;
+            let entry =
+                read_checked_cargo_cache_entry_fast::<CargoProbeCacheEntry>(bucket_dir, &key.key)?;
             if ctx.sysroot_stat(Utf8Path::new(&entry.sysroot))? != entry.sysroot_stat {
                 return None;
             }
@@ -13798,7 +14015,7 @@ impl CargoAdapter {
             return None;
         }
         let (key, sysroot_stat) = self.direct_tc_cache_key(env, direct, ctx)?;
-        let entry = read_checked_cache::<CargoDirectTcCacheEntry>(&dirs, &key)?;
+        let entry = read_checked_cargo_cache_fast::<CargoDirectTcCacheEntry>(&dirs, &key)?;
         let rustc_id = direct.rustc_id()?;
         let cargo_id = direct.cargo_id()?;
         if entry.sysroot != direct.sysroot.as_str()
@@ -14123,7 +14340,8 @@ impl CargoAdapter {
         let key = self.proxy_env_cache_key_with_ctx(env, sysroot, ctx);
         if let Some(ref k) = key {
             let dirs = ctx.cache_dirs_existing(env, CARGO_PROXY_ENV_CACHE_BUCKET, k.portable);
-            if let Some(entry) = read_checked_cache::<CargoProxyEnvCacheEntry>(&dirs, &k.key)
+            if let Some(entry) =
+                read_checked_cargo_cache_fast::<CargoProxyEnvCacheEntry>(&dirs, &k.key)
                 && entry.sysroot == sysroot.as_str()
                 && ctx.sysroot_stat(Utf8Path::new(&entry.sysroot)).as_ref()
                     == Some(&entry.sysroot_stat)
@@ -14267,7 +14485,7 @@ impl CargoAdapter {
         }
         let ctx = self.shared_ctx(env);
         let dirs = ctx.cache_dirs_existing(env, CARGO_WORKSPACE_CACHE_BUCKET, key.portable);
-        let entry = read_checked_cache::<CargoWorkspaceCacheEntry>(&dirs, &key.key)?;
+        let entry = read_checked_cargo_cache_fast::<CargoWorkspaceCacheEntry>(&dirs, &key.key)?;
         let meta = if key.portable {
             if entry.fixed_root.is_some() || !is_clean_portable_ws_root(&self.project_dir) {
                 return None;
@@ -20025,5 +20243,309 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let res = resolve_vci_cache_dir_canon_shared(&missing);
         assert_eq!(res.exists, Some(false));
         assert_eq!(res.canon.as_deref(), Some(missing.as_std_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pread64_fast_read_boundaries_prestat_and_non_regular_rejection() {
+        use std::os::unix::fs::{OpenOptionsExt as _, symlink};
+        #[cfg(target_os = "linux")]
+        use std::os::unix::io::AsRawFd as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+
+        // 1) Exact 32 KiB pread64 boundary sizes across stat-free, stat-needed,
+        //    pre-stat, and `read_file_fast_opt_stat`.
+        let boundary_sizes = [
+            0usize,
+            1,
+            FAST_SMALL_FILE_READ_BUF - 1,
+            FAST_SMALL_FILE_READ_BUF,
+            FAST_SMALL_FILE_READ_BUF + 1,
+            FAST_SMALL_FILE_READ_BUF * 2 + 17,
+        ];
+        for (idx, size) in boundary_sizes.iter().copied().enumerate() {
+            let p = root.join(format!("boundary_{idx}_{size}.dat"));
+            let expected: Vec<u8> = (0..size).map(|i| b'a' + (i % 26) as u8).collect();
+            std::fs::write(p.as_std_path(), &expected).unwrap();
+            let expected_fp = stat_fingerprint(p.as_std_path()).unwrap();
+
+            for need_stat in [false, true] {
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(p.as_std_path())
+                    .unwrap();
+                let (got, st) = read_opened_regular_fd_fast(&mut f, need_stat, false).unwrap();
+                assert_eq!(got, expected, "size={size} need_stat={need_stat}");
+                if need_stat {
+                    assert_eq!(st.as_ref(), Some(&expected_fp));
+                } else {
+                    assert!(st.is_none());
+                }
+
+                // Pre-stat path must elide fstat and short-circuit 0-byte and exact 32 KiB files.
+                let mut f2 = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(p.as_std_path())
+                    .unwrap();
+                let (got_pre, st_pre) = read_opened_regular_fd_fast_with_prestat(
+                    &mut f2,
+                    need_stat,
+                    Some(expected_fp.clone()),
+                )
+                .unwrap();
+                assert_eq!(got_pre, expected, "prestat size={size}");
+                if need_stat {
+                    assert_eq!(st_pre.as_ref(), Some(&expected_fp));
+                } else {
+                    assert!(st_pre.is_none());
+                }
+
+                let (opt_bytes, opt_stat) =
+                    read_file_fast_opt_stat(p.as_std_path(), need_stat).unwrap();
+                assert_eq!(opt_bytes, expected);
+                if need_stat {
+                    assert_eq!(opt_stat.as_ref(), Some(&expected_fp));
+                } else {
+                    assert!(opt_stat.is_none());
+                }
+            }
+        }
+
+        // 2) Fail-closed symlink, directory, FIFO, and /dev/null rejection.
+        let target = root.join("target.toml");
+        std::fs::write(target.as_std_path(), b"[package]\nname = \"x\"\n").unwrap();
+        let link = root.join("link.toml");
+        symlink(target.as_std_path(), link.as_std_path()).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let dir_f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(root.as_std_path())
+                .unwrap();
+            let err =
+                read_file_at_no_symlink_with_stat(dir_f.as_raw_fd(), c"link.toml", false, false)
+                    .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        }
+
+        let sub_dir = root.join("sub_dir");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let mut sub_dir_f = std::fs::File::open(sub_dir.as_std_path()).unwrap();
+        assert_eq!(
+            read_opened_regular_fd_fast(&mut sub_dir_f, false, false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        let fifo_path = root.join("pipe.fifo");
+        let fifo_c = std::ffi::CString::new(fifo_path.as_str()).unwrap();
+        // SAFETY: valid NUL-terminated path in tempdir.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let mut fifo_reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo_path.as_std_path())
+            .unwrap();
+        let mut fifo_writer = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo_path.as_std_path())
+            .unwrap();
+        std::io::Write::write_all(&mut fifo_writer, b"buffered").unwrap();
+        assert_eq!(
+            read_opened_regular_fd_fast(&mut fifo_reader, false, false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput,
+            "FIFO with buffered bytes must still fail closed via ESPIPE"
+        );
+        drop(fifo_writer);
+
+        if let Ok(mut dev_null) = std::fs::File::open("/dev/null") {
+            assert_eq!(
+                read_opened_regular_fd_fast(&mut dev_null, false, false)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput,
+                "/dev/null must fail closed on 0-byte fallback fstat"
+            );
+        }
+
+        // 3) `read_checked_cargo_cache_entry_fast` handles small, exact 32 KiB,
+        //    > 32 KiB, empty, corrupt, and directory entries cleanly.
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct FastCacheVal {
+            body: String,
+        }
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        for (k, len) in [
+            ("small", 16usize),
+            ("exact32k", FAST_SMALL_FILE_READ_BUF),
+            ("large", FAST_SMALL_FILE_READ_BUF + 4096),
+        ] {
+            let val = FastCacheVal {
+                body: "x".repeat(len),
+            };
+            write_checked_cache(std::slice::from_ref(&cache_dir), k, &val);
+            assert_eq!(
+                read_checked_cargo_cache_entry_fast::<FastCacheVal>(&cache_dir, k),
+                Some(val),
+                "cache key {k} must round-trip"
+            );
+        }
+        // Construct an envelope whose total JSON byte size is literally 32768 bytes.
+        let base_val = FastCacheVal {
+            body: String::new(),
+        };
+        write_checked_cache(
+            std::slice::from_ref(&cache_dir),
+            "probe_overhead",
+            &base_val,
+        );
+        let overhead = std::fs::metadata(cache_dir.join("probe_overhead.json"))
+            .unwrap()
+            .len() as usize;
+        let exact_json_val = FastCacheVal {
+            body: "y".repeat(FAST_SMALL_FILE_READ_BUF - overhead),
+        };
+        write_checked_cache(
+            std::slice::from_ref(&cache_dir),
+            "exact_envelope_32k",
+            &exact_json_val,
+        );
+        assert_eq!(
+            std::fs::metadata(cache_dir.join("exact_envelope_32k.json"))
+                .unwrap()
+                .len() as usize,
+            FAST_SMALL_FILE_READ_BUF
+        );
+        assert_eq!(
+            read_checked_cargo_cache_entry_fast::<FastCacheVal>(&cache_dir, "exact_envelope_32k"),
+            Some(exact_json_val)
+        );
+        std::fs::write(cache_dir.join("empty.json"), b"").unwrap();
+        assert_eq!(
+            read_checked_cargo_cache_entry_fast::<FastCacheVal>(&cache_dir, "empty"),
+            None
+        );
+        std::fs::create_dir(cache_dir.join("dir_key.json")).unwrap();
+        assert_eq!(
+            read_checked_cargo_cache_entry_fast::<FastCacheVal>(&cache_dir, "dir_key"),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wave_parent_fd_ctx_batching_eviction_and_plan_recheck_bypass() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws1 = root.join("ws1");
+        let ws2 = root.join("ws2");
+        std::fs::create_dir_all(ws1.join("a")).unwrap();
+        std::fs::create_dir_all(ws2.join("b")).unwrap();
+        std::fs::write(ws1.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(ws2.join("Cargo.toml"), "[workspace]\n").unwrap();
+        symlink(ws1.join("Cargo.toml"), ws1.join("sym.toml")).unwrap();
+
+        let env_normal: ChildEnv = Some(Vec::new());
+        let env_recheck: ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
+        let ws1_toml = ws1.join("Cargo.toml");
+        let ws2_toml = ws2.join("Cargo.toml");
+
+        {
+            let _g1 = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env_normal);
+            let _g2 = CargoWaveGuard::enter(&ws2, OsStr::new("cargo"), &env_normal);
+            register_wave_workspace_root(&ws1, &ws1);
+            register_wave_workspace_root(&ws2, &ws2);
+
+            let ctx1 = resolve_wave_stamp_parent_fd_ctx(ws1.as_std_path()).unwrap();
+            let ctx2 = resolve_wave_stamp_parent_fd_ctx(ws2.as_std_path()).unwrap();
+            assert_eq!(
+                ctx1.raw_fd(),
+                ctx2.raw_fd(),
+                "sibling workspaces must batch onto one shared wave parent dir_fd"
+            );
+
+            assert!(matches!(ctx1.probe_rel(""), WaveStampLstat::Dir(_)));
+            assert!(matches!(
+                ctx1.probe_rel("Cargo.toml"),
+                WaveStampLstat::RegularFile(_)
+            ));
+            assert_eq!(ctx1.probe_rel("missing.toml"), WaveStampLstat::NotFound);
+            assert_eq!(
+                ctx1.probe_rel("sym.toml"),
+                WaveStampLstat::Other,
+                "AT_SYMLINK_NOFOLLOW must classify symlinks as Other"
+            );
+
+            // Wave-cached live stats deduplicate repeated probes via `stat_stamp_path_shared_with`.
+            let probe_calls = AtomicUsize::new(0);
+            let first = stat_stamp_path_shared_with(ws1_toml.as_std_path(), |_| {
+                probe_calls.fetch_add(1, Ordering::Relaxed);
+                ctx1.probe_rel("Cargo.toml")
+            });
+            let second = stat_stamp_path_shared_with(ws1_toml.as_std_path(), |_| {
+                probe_calls.fetch_add(1, Ordering::Relaxed);
+                ctx1.probe_rel("Cargo.toml")
+            });
+            assert_eq!(first, second);
+            assert_eq!(probe_calls.load(Ordering::Relaxed), 1);
+            assert!(cargo_probe_wave().contains_stamp_lstat(ws1_toml.as_std_path()));
+
+            // Also populate `ws2` stamp in the same wave.
+            let _ = stat_stamp_path_shared_with(ws2_toml.as_std_path(), |_| {
+                ctx2.probe_rel("Cargo.toml")
+            });
+            assert!(cargo_probe_wave().contains_stamp_lstat(ws2_toml.as_std_path()));
+
+            // Nested `VCI_PLAN_RECHECK=1` must bypass both `resolve_wave_stamp_parent_fd_ctx`
+            // and `stat_stamp_path_shared_with` caching and observe live mutations.
+            {
+                let _recheck = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env_recheck);
+                assert!(
+                    resolve_wave_stamp_parent_fd_ctx(ws1.as_std_path()).is_none(),
+                    "VCI_PLAN_RECHECK=1 must disable batched wave parent_fd reuse"
+                );
+                let recheck_calls = AtomicUsize::new(0);
+                let _ = stat_stamp_path_shared_with(ws1_toml.as_std_path(), |p| {
+                    recheck_calls.fetch_add(1, Ordering::Relaxed);
+                    WaveStampLstat::probe_live(p)
+                });
+                let _ = stat_stamp_path_shared_with(ws1_toml.as_std_path(), |p| {
+                    recheck_calls.fetch_add(1, Ordering::Relaxed);
+                    WaveStampLstat::probe_live(p)
+                });
+                assert_eq!(
+                    recheck_calls.load(Ordering::Relaxed),
+                    2,
+                    "VCI_PLAN_RECHECK=1 must probe live on every call"
+                );
+            }
+        }
+
+        // Dropping all `CargoWaveGuard`s must evict cached live stats and parent dir_fds.
+        assert!(
+            !cargo_probe_wave().contains_stamp_lstat(ws1_toml.as_std_path()),
+            "ws1 live stamp must be evicted on CargoWaveGuard::drop"
+        );
+        assert!(
+            !cargo_probe_wave().contains_stamp_lstat(ws2_toml.as_std_path()),
+            "ws2 live stamp must be evicted on CargoWaveGuard::drop"
+        );
+        assert!(
+            !cargo_probe_wave().has_parent_dir_fd(root.as_std_path()),
+            "shared parent dir_fd must be evicted on CargoWaveGuard::drop"
+        );
     }
 }
