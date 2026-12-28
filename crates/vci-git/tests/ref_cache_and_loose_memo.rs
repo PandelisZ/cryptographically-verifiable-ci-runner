@@ -1674,3 +1674,191 @@ fn direct_local_fetch_pack_benign_isolation_vs_overriding_config_fail_closed() {
     assert_db_clean(&seed);
     git(&bare, &["fsck", "--full", "--no-dangling"]);
 }
+
+#[test]
+fn available_parallelism_cached_is_stable_positive_and_matches_concurrent_callers() {
+    let expected = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let main_val = vci_git::available_parallelism_cached();
+    assert!(main_val >= 1);
+    assert_eq!(main_val, expected);
+
+    let handles: Vec<_> = (0..8)
+        .map(|_| std::thread::spawn(vci_git::available_parallelism_cached))
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap(), main_val);
+    }
+}
+
+#[test]
+fn batch_push_dense_loose_remote_and_fetch_roundtrip_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+    let bare = base.join("bare.git");
+    let wt1 = base.join("wt1");
+    let wt2 = base.join("wt2");
+
+    git(&base, &["init", "--bare", "-q", bare.as_str()]);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpackfilter.tree.allow", "true"]);
+
+    // Seed > 40 loose fanout buckets in bare.git/objects (well above sparse limit 16).
+    for i in 0..80 {
+        let mut child = Command::new("git")
+            .current_dir(bare.as_std_path())
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!("dense-remote-seed-{i}\n").as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+    }
+
+    git(&base, &["init", "-q", "-b", "main", wt1.as_str()]);
+    git(&wt1, &["config", "user.name", "Test"]);
+    git(&wt1, &["config", "user.email", "test@example.com"]);
+    git(&wt1, &["remote", "add", "origin", bare.as_str()]);
+    std::fs::write(wt1.join("a.txt"), "v1\n").unwrap();
+    git(&wt1, &["add", "a.txt"]);
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(&wt1, &["push", "-q", "-u", "origin", "main"]);
+
+    git(&base, &["clone", "-q", bare.as_str(), wt2.as_str()]);
+    git(&wt2, &["config", "user.name", "Test2"]);
+    git(&wt2, &["config", "user.email", "test2@example.com"]);
+
+    // Seed initial remote commit from wt2 so wt1's batch push exercises diverged merge
+    // against a dense loose remote (`>= 32` new blobs).
+    let r2 = open_repo(&wt2);
+    let s2 = AttestStore::new(&r2);
+    let hint = KeyHint {
+        issued: 1_700_000_100,
+        tree: None,
+    };
+    s2.put_hinted(
+        "dense/unit-remote-seed",
+        SIGNER,
+        &hex64(9000),
+        Some(&hint),
+        br#"{"origin":"wt2-seed"}"#,
+    )
+    .unwrap();
+    assert_eq!(s2.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    // Push a batch of 48 attestations from wt1 (including one identical payload already
+    // present as a loose object on bare.git).
+    let r1 = open_repo(&wt1);
+    let s1 = AttestStore::new(&r1);
+    for i in 0..48 {
+        let body = if i == 0 {
+            "dense-remote-seed-0\n".to_owned()
+        } else {
+            format!(r#"{{"batch_idx":{i},"pad":"{}"}}"#, "p".repeat(128))
+        };
+        s1.put_hinted(
+            &format!("dense/unit-{i:03}"),
+            SIGNER,
+            &hex64(9100 + i),
+            Some(&hint),
+            body.as_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(s1.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    // Fresh clone + fetch must recover all 49 attestations with exact content parity.
+    let wt3 = base.join("wt3");
+    git(&base, &["clone", "-q", bare.as_str(), wt3.as_str()]);
+    let r3 = open_repo(&wt3);
+    let s3 = AttestStore::new(&r3);
+    assert!(s3.fetch(Some("origin")).unwrap().found);
+    let all = s3.list(None).unwrap();
+    assert_eq!(all.len(), 49);
+
+    assert_db_clean(&wt1);
+    assert_db_clean(&wt2);
+    assert_db_clean(&wt3);
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+}
+
+#[test]
+fn scoped_ref_and_stamp_invalidation_across_external_mutations_and_separate_repos() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+    let bare = base.join("bare.git");
+    let repo_a = base.join("repo-a");
+    let repo_b = base.join("repo-b");
+
+    git(&base, &["init", "--bare", "-q", bare.as_str()]);
+    git(&base, &["init", "-q", "-b", "main", repo_a.as_str()]);
+    git(&repo_a, &["config", "user.name", "Test"]);
+    git(&repo_a, &["config", "user.email", "test@example.com"]);
+    git(&repo_a, &["remote", "add", "origin", bare.as_str()]);
+    std::fs::write(repo_a.join("f.txt"), "c1\n").unwrap();
+    git(&repo_a, &["add", "f.txt"]);
+    git(&repo_a, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&repo_a, &["rev-parse", "HEAD"]);
+    git(&repo_a, &["push", "-q", "-u", "origin", "main"]);
+
+    git(&base, &["clone", "-q", bare.as_str(), repo_b.as_str()]);
+    git(&repo_b, &["config", "user.name", "Test"]);
+    git(&repo_b, &["config", "user.email", "test@example.com"]);
+
+    let ra = open_repo(&repo_a);
+    let rb = open_repo(&repo_b);
+
+    // Warm read paths on both repos (missing refs + HEAD + repo_id + head_tree).
+    assert!(ra.resolve("refs/heads/late-a").is_err());
+    assert!(rb.resolve("refs/heads/late-a").is_err());
+    assert_eq!(ra.head_commit().unwrap(), c1);
+    assert_eq!(rb.head_commit().unwrap(), c1);
+    assert_eq!(ra.repo_id().unwrap(), rb.repo_id().unwrap());
+    let t1 = ra.head_tree().unwrap();
+    assert_eq!(rb.head_tree().unwrap(), t1);
+
+    // Mutate repo_a externally: new commit, new ref, branch switch.
+    std::fs::write(repo_a.join("f.txt"), "c2\n").unwrap();
+    git(&repo_a, &["commit", "-q", "-am", "c2"]);
+    let c2 = git(&repo_a, &["rev-parse", "HEAD"]);
+    let t2 = git(&repo_a, &["rev-parse", "HEAD^{tree}"]);
+    git(&repo_a, &["update-ref", "refs/heads/late-a", &c2]);
+    git(&repo_a, &["symbolic-ref", "HEAD", "refs/heads/late-a"]);
+
+    assert_eq!(ra.head_commit().unwrap(), c2);
+    assert_eq!(ra.tree_of("HEAD").unwrap(), t2);
+    assert_eq!(
+        ra.current_branch().unwrap().as_deref(),
+        Some("refs/heads/late-a")
+    );
+    assert_eq!(ra.resolve("refs/heads/late-a").unwrap(), c2);
+    assert_eq!(
+        ra.resolve_ref("refs/heads/late-a").unwrap().as_deref(),
+        Some(c2.as_str())
+    );
+    // Separate repo_b MUST NOT observe repo_a's ref or HEAD mutations.
+    assert_eq!(rb.head_commit().unwrap(), c1);
+    assert_eq!(
+        rb.current_branch().unwrap().as_deref(),
+        Some("refs/heads/main")
+    );
+    assert!(rb.resolve("refs/heads/late-a").is_err());
+    assert_eq!(rb.resolve_ref("refs/heads/late-a").unwrap(), None);
+
+    // Packing refs and deleting in repo_a must remain coherent immediately.
+    git(&repo_a, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(&repo_a, &["pack-refs", "--all"]);
+    assert_eq!(ra.resolve("refs/heads/late-a").unwrap(), c2);
+    git(&repo_a, &["update-ref", "-d", "refs/heads/late-a"]);
+    assert!(ra.resolve("refs/heads/late-a").is_err());
+    assert_eq!(ra.resolve_ref("refs/heads/late-a").unwrap(), None);
+}
