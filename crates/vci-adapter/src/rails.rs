@@ -72,8 +72,8 @@ use crate::rails_probe::{
     is_readonly_external_sys_prefix, is_stat_racy, lookup_inproc_probe_script_stat,
     lookup_ruby_exec_warm_witness, probe_script_meta_is_in_flight,
     rails_readonly_plan_snapshot_mode, rails_xdg_cache_dirs, rails_xdg_cache_roots_for_git_repo,
-    read_checked_cache_with_path_and_stat, read_probe_script_meta_cached,
-    read_probe_script_meta_cached_with_roots_for_ruby, read_regular_file_bytes_follow_no_stat,
+    read_probe_script_meta_cached, read_probe_script_meta_cached_with_roots_for_ruby,
+    read_rails_checked_cache_no_stat, read_regular_file_bytes_follow_no_stat,
     read_regular_file_bytes_follow_or_missing_no_stat, read_regular_file_with_stat_nonsymlink_pub,
     read_regular_file_with_stat_or_missing_nonsymlink, read_shared_optional_file_cached,
     register_warm_parent_root_if_plan_wave, resolve_ruby_native_executable,
@@ -2602,8 +2602,7 @@ impl RailsAdapter {
         warm_key: &str,
         now: i64,
     ) -> Option<Probe> {
-        let (entry, _, _): (RailsLightWarmEnvelope, _, _) =
-            read_checked_cache_with_path_and_stat(dirs, warm_key)?;
+        let entry: RailsLightWarmEnvelope = read_rails_checked_cache_no_stat(dirs, warm_key)?;
         let (probe, dir_stat, project_entries) =
             verify_rails_light_warm_envelope(&entry, &self.project_dir, now)?;
         self.seed_project_dir_entries(dir_stat, project_entries);
@@ -7695,8 +7694,7 @@ fn read_rails_light_cache_with_entry(
     gemfile: &Utf8Path,
     rails_app: bool,
 ) -> Option<(Probe, RailsLightCacheEntry)> {
-    let (entry, _, _): (RailsLightCacheEntry, _, _) =
-        read_checked_cache_with_path_and_stat(dirs, key)?;
+    let entry: RailsLightCacheEntry = read_rails_checked_cache_no_stat(dirs, key)?;
     let digest_dirs = inode_sha256_cache_dirs(dirs);
     let probe = verify_rails_light_cache_entry(
         &entry,
@@ -8940,8 +8938,7 @@ fn read_minitest_walk_xdg_cache_with_seed(
     project_dir: &Utf8Path,
     now: i64,
 ) -> Option<(CachedMinitestWalk, Option<SeededProjectDirEntries>)> {
-    let (entry, _, _): (MinitestWalkXdgEntry, _, _) =
-        read_checked_cache_with_path_and_stat(dirs, key)?;
+    let entry: MinitestWalkXdgEntry = read_rails_checked_cache_no_stat(dirs, key)?;
     if entry.schema != RAILS_WALK_CACHE_SCHEMA_VERSION
         || entry.project_dir != project_dir.as_str()
         || entry.dir_stats.is_empty()
@@ -8996,8 +8993,7 @@ fn read_rspec_walk_xdg_cache_with_seed(
     project_entries: Option<&BTreeSet<OsString>>,
     now: i64,
 ) -> Option<(CachedRspecWalk, Option<SeededProjectDirEntries>)> {
-    let (entry, _, _): (RspecWalkXdgEntry, _, _) =
-        read_checked_cache_with_path_and_stat(dirs, key)?;
+    let entry: RspecWalkXdgEntry = read_rails_checked_cache_no_stat(dirs, key)?;
     if entry.schema != RAILS_WALK_CACHE_SCHEMA_VERSION
         || entry.project_dir != project_dir.as_str()
         || entry.dir_stats.is_empty()
