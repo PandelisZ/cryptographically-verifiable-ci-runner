@@ -57,6 +57,7 @@ pub(crate) type PyprojectTableLoader<'a> =
 pub(crate) struct ListTrace {
     pub(crate) cacheable: bool,
     pub(crate) scanned_dirs: BTreeSet<Utf8PathBuf>,
+    pub(crate) dir_stats: HashMap<Utf8PathBuf, std::fs::Metadata>,
     pub(crate) read_files: BTreeSet<Utf8PathBuf>,
     pub(crate) absent_paths: BTreeSet<Utf8PathBuf>,
 }
@@ -66,6 +67,7 @@ impl ListTrace {
         Self {
             cacheable: true,
             scanned_dirs: BTreeSet::new(),
+            dir_stats: HashMap::new(),
             read_files: BTreeSet::new(),
             absent_paths: BTreeSet::new(),
         }
@@ -227,6 +229,7 @@ fn canonical_lmeta_under(
     project_dir: &Utf8Path,
     path: &Utf8Path,
     known_leaf_lmeta: Option<std::fs::Metadata>,
+    mut dir_stats: Option<&mut HashMap<Utf8PathBuf, std::fs::Metadata>>,
 ) -> (bool, Option<std::fs::Metadata>) {
     let Ok(rel) = path.strip_prefix(project_dir) else {
         return (false, None);
@@ -234,11 +237,18 @@ fn canonical_lmeta_under(
     let mut comps = rel.components().peekable();
     if comps.peek().is_none() {
         let leaf = known_leaf_lmeta.or_else(|| std::fs::symlink_metadata(path.as_std_path()).ok());
+        if let Some(ref m) = leaf
+            && m.file_type().is_dir()
+            && let Some(ref mut stats) = dir_stats
+        {
+            stats.insert(path.to_owned(), m.clone());
+        }
         return (true, leaf);
     }
     let mut known_leaf_lmeta = known_leaf_lmeta;
     let mut cur = project_dir.to_owned();
     let mut last_meta = None;
+    let mut seen_dirs: Vec<(Utf8PathBuf, std::fs::Metadata)> = Vec::new();
     while let Some(comp) = comps.next() {
         let camino::Utf8Component::Normal(name) = comp else {
             return (false, None);
@@ -262,8 +272,16 @@ fn canonical_lmeta_under(
         if meta.file_type().is_symlink() {
             return (false, None);
         }
+        if dir_stats.is_some() && meta.file_type().is_dir() {
+            seen_dirs.push((cur.clone(), meta.clone()));
+        }
         if is_last {
             last_meta = Some(meta);
+        }
+    }
+    if let Some(stats) = dir_stats {
+        for (dir, m) in seen_dirs {
+            stats.insert(dir, m);
         }
     }
     (true, last_meta)
@@ -272,7 +290,7 @@ fn canonical_lmeta_under(
 /// Returns `true` when `path` is inside canonical `project_dir` and every
 /// component from `project_dir` down to `path` is a non-symlink.
 fn is_canonical_under(project_dir: &Utf8Path, path: &Utf8Path) -> bool {
-    canonical_lmeta_under(project_dir, path, None).0
+    canonical_lmeta_under(project_dir, path, None, None).0
 }
 
 /// pytest's default `python_files`.
@@ -658,7 +676,8 @@ pub(crate) fn list_with_loaders_traced(
         trace: &mut trace,
     };
     for (a, lmeta) in args {
-        let (a_is_canonical, canon_meta) = canonical_lmeta_under(project_dir, &a, lmeta);
+        let (a_is_canonical, canon_meta) =
+            canonical_lmeta_under(project_dir, &a, lmeta, Some(&mut w.trace.dir_stats));
         if a_is_canonical {
             // Record every intermediate parent directory from `project_dir`
             // down to `a` so replacing an intermediate dir with a symlink
