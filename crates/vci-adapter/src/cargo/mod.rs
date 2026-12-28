@@ -3068,6 +3068,25 @@ impl CargoAdapter {
             .clone()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn load_lock_bytes_from_root_fd(
+        &self,
+        root_fd: std::os::unix::io::RawFd,
+        need_stat: bool,
+        known_regular: bool,
+    ) -> bool {
+        if self.lock_bytes.get().is_some() {
+            return self.lock_bytes.get().is_some_and(Result::is_ok);
+        }
+        if let Ok((bytes, stat)) =
+            read_file_at_no_symlink_with_stat(root_fd, c"Cargo.lock", need_stat, known_regular)
+        {
+            let _ = self.lock_bytes.set(Ok((Arc::new(bytes), stat)));
+            return true;
+        }
+        false
+    }
+
     pub(super) fn seed_lock_bytes(&self, bytes: Vec<u8>, stat: StatFingerprint) {
         let _ = self.lock_bytes.set(Ok((Arc::new(bytes), Some(stat))));
     }
@@ -4932,16 +4951,7 @@ fn is_native_binary_magic(head: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn fstat_fd_with_mode(
-    fd: std::os::unix::io::RawFd,
-) -> Option<(StatFingerprint, libc::mode_t)> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `fd` is a valid open file descriptor and `st` is writable.
-    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: `fstat` succeeded so `st` is initialized.
-    let st = unsafe { st.assume_init() };
+pub(super) fn stat_fingerprint_from_libc_stat(st: &libc::stat) -> (StatFingerprint, libc::mode_t) {
     #[allow(clippy::unnecessary_cast)]
     let fp = StatFingerprint {
         dev: st.st_dev as u64,
@@ -4953,7 +4963,21 @@ pub(super) fn fstat_fd_with_mode(
         ctime_nsec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
         mode: st.st_mode as u32,
     };
-    Some((fp, st.st_mode & libc::S_IFMT))
+    (fp, st.st_mode & libc::S_IFMT)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn fstat_fd_with_mode(
+    fd: std::os::unix::io::RawFd,
+) -> Option<(StatFingerprint, libc::mode_t)> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a valid open file descriptor and `st` is writable.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstat` succeeded so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    Some(stat_fingerprint_from_libc_stat(&st))
 }
 
 /// Stat an already-open [`std::fs::File`] via `libc::fstat(fd)` on Linux
@@ -7262,21 +7286,137 @@ pub(super) enum WaveStampLstat {
     Other,
 }
 
-impl WaveStampLstat {
-    pub(super) fn probe_live(path: &Path) -> Self {
-        match std::fs::symlink_metadata(path) {
-            Ok(lmeta) => {
-                let ft = lmeta.file_type();
-                if ft.is_file() {
-                    Self::RegularFile(stat_fingerprint_from_meta(&lmeta))
-                } else if ft.is_dir() {
-                    Self::Dir(stat_fingerprint_from_meta(&lmeta))
-                } else {
-                    Self::Other
-                }
+#[cfg(target_os = "linux")]
+fn open_dir_opath_nofollow(dir: &Path) -> Option<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::FromRawFd as _;
+
+    let raw = dir.as_os_str().as_bytes();
+    if raw.is_empty() || raw.contains(&0) {
+        return None;
+    }
+    let open_cstr = |c: &std::ffi::CStr| -> Option<std::fs::File> {
+        let fd = loop {
+            // SAFETY: `c` is NUL-terminated.
+            let r = unsafe {
+                libc::openat(
+                    libc::AT_FDCWD,
+                    c.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if r >= 0 {
+                break r;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::NotFound,
-            Err(_) => Self::Other,
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        };
+        // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
+        Some(unsafe { std::fs::File::from_raw_fd(fd) })
+    };
+    if raw.len() < 512 {
+        let mut buf = [0u8; 512];
+        buf[..raw.len()].copy_from_slice(raw);
+        buf[raw.len()] = 0;
+        // SAFETY: `buf[..=raw.len()]` has no interior NUL and ends with NUL.
+        let c = unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&buf[..=raw.len()]) };
+        return open_cstr(c);
+    }
+    let c = std::ffi::CString::new(raw).ok()?;
+    open_cstr(&c)
+}
+
+impl WaveStampLstat {
+    #[cfg(target_os = "linux")]
+    fn from_libc_stat(st: &libc::stat) -> Self {
+        let (fp, ftype) = stat_fingerprint_from_libc_stat(st);
+        match ftype {
+            libc::S_IFREG => Self::RegularFile(fp),
+            libc::S_IFDIR => Self::Dir(fp),
+            _ => Self::Other,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn probe_live_at_cstr(
+        dir_fd: std::os::unix::io::RawFd,
+        rel: &std::ffi::CStr,
+    ) -> Self {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir_fd` is a valid open directory fd (or `AT_FDCWD`),
+        // `rel` is NUL-terminated, and `st` is writable.
+        if unsafe {
+            libc::fstatat(
+                dir_fd,
+                rel.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            return if err.kind() == std::io::ErrorKind::NotFound {
+                Self::NotFound
+            } else {
+                Self::Other
+            };
+        }
+        // SAFETY: `fstatat` succeeded so `st` is initialized.
+        let st = unsafe { st.assume_init() };
+        Self::from_libc_stat(&st)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn probe_live_at_bytes(dir_fd: std::os::unix::io::RawFd, rel_bytes: &[u8]) -> Self {
+        if rel_bytes.is_empty() || rel_bytes.contains(&0) {
+            return Self::Other;
+        }
+        if rel_bytes.len() < 512 {
+            let mut buf = [0u8; 512];
+            buf[..rel_bytes.len()].copy_from_slice(rel_bytes);
+            buf[rel_bytes.len()] = 0;
+            // SAFETY: `buf[..=rel_bytes.len()]` has no interior NUL and ends with NUL.
+            let c =
+                unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&buf[..=rel_bytes.len()]) };
+            return Self::probe_live_at_cstr(dir_fd, c);
+        }
+        let Ok(c) = std::ffi::CString::new(rel_bytes) else {
+            return Self::Other;
+        };
+        Self::probe_live_at_cstr(dir_fd, &c)
+    }
+
+    pub(super) fn probe_live(path: &Path) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::io::AsRawFd as _;
+
+            if let Some((dir_file, rel_bytes)) =
+                cargo_probe_wave().resolve_or_open_stamp_parent_fd(path)
+            {
+                return Self::probe_live_at_bytes(dir_file.as_raw_fd(), rel_bytes);
+            }
+            Self::probe_live_at_bytes(libc::AT_FDCWD, path.as_os_str().as_bytes())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match std::fs::symlink_metadata(path) {
+                Ok(lmeta) => {
+                    let ft = lmeta.file_type();
+                    if ft.is_file() {
+                        Self::RegularFile(stat_fingerprint_from_meta(&lmeta))
+                    } else if ft.is_dir() {
+                        Self::Dir(stat_fingerprint_from_meta(&lmeta))
+                    } else {
+                        Self::Other
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::NotFound,
+                Err(_) => Self::Other,
+            }
         }
     }
 }
@@ -7325,6 +7465,12 @@ struct WaveStampState {
     /// probes fold without extra `statx` syscalls (strictly bypassed under
     /// `VCI_PLAN_RECHECK=1`).
     verified_dir_fps: BTreeMap<PathBuf, StatFingerprint>,
+    /// Wave-shared open parent directory descriptors (`O_PATH | O_DIRECTORY |
+    /// O_NOFOLLOW | O_CLOEXEC`) keyed by strict parent directory of active
+    /// wave scopes so sibling workspaces share one ancestor fd and issue short
+    /// relative `newfstatat(dir_fd, rel, AT_SYMLINK_NOFOLLOW)` probes.
+    #[cfg(target_os = "linux")]
+    parent_dir_fds: Vec<(PathBuf, Option<Arc<std::fs::File>>)>,
 }
 
 impl WaveStampState {
@@ -7332,6 +7478,8 @@ impl WaveStampState {
         if self.scopes.is_empty() {
             self.stamp_lstats.clear();
             self.verified_dir_fps.clear();
+            #[cfg(target_os = "linux")]
+            self.parent_dir_fds.clear();
             return;
         }
         let scopes = &self.scopes;
@@ -7339,6 +7487,9 @@ impl WaveStampState {
             .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
         self.verified_dir_fps
             .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
+        #[cfg(target_os = "linux")]
+        self.parent_dir_fds
+            .retain(|(dir, _)| scopes.iter().any(|s| s.owns_stamp_path(dir)));
     }
 }
 
@@ -7544,7 +7695,6 @@ impl CargoProbeWave {
         !cargo_wave_recheck_active() && self.has_active_scope.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
     fn has_overlapping_roots(&self) -> bool {
         !cargo_wave_recheck_active() && self.has_overlapping_roots.load(Ordering::Acquire)
     }
@@ -7758,6 +7908,133 @@ impl CargoProbeWave {
             return false;
         }
         st.verified_dir_fps.get(dir) == Some(expected)
+    }
+
+    fn has_any_stamp_under_root(&self, root: &Path) -> bool {
+        if cargo_wave_recheck_active() || !self.has_active_scope_fast() {
+            return false;
+        }
+        let st = self.stamp_read();
+        st.stamp_lstats
+            .range(root.to_path_buf()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(root) && k.as_path() != root)
+    }
+
+    fn record_stamps_batch(
+        &self,
+        lstats: &[(PathBuf, WaveStampLstat)],
+        verified_dirs: &[(PathBuf, StatFingerprint)],
+    ) {
+        if cargo_wave_recheck_active() || (lstats.is_empty() && verified_dirs.is_empty()) {
+            return;
+        }
+        let mut st = self.stamp_write();
+        if st.scopes.is_empty() {
+            return;
+        }
+        for (path, val) in lstats {
+            if !st.scopes.iter().any(|s| s.owns_stamp_path(path)) {
+                continue;
+            }
+            if st.stamp_lstats.len() >= MAX_WAVE_STAMP_LSTATS && !st.stamp_lstats.contains_key(path)
+            {
+                st.stamp_lstats.clear();
+            }
+            st.stamp_lstats.insert(path.clone(), val.clone());
+        }
+        for (dir, fp) in verified_dirs {
+            if !st.scopes.iter().any(|s| s.owns_stamp_path(dir)) {
+                continue;
+            }
+            if st.verified_dir_fps.len() >= MAX_WAVE_STAMP_LSTATS
+                && !st.verified_dir_fps.contains_key(dir)
+            {
+                st.verified_dir_fps.clear();
+            }
+            st.verified_dir_fps.insert(dir.clone(), fp.clone());
+            if st.stamp_lstats.get(dir) != Some(&WaveStampLstat::Dir(fp.clone())) {
+                if st.stamp_lstats.len() >= MAX_WAVE_STAMP_LSTATS
+                    && !st.stamp_lstats.contains_key(dir)
+                {
+                    st.stamp_lstats.clear();
+                }
+                st.stamp_lstats
+                    .insert(dir.clone(), WaveStampLstat::Dir(fp.clone()));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_or_open_stamp_parent_fd<'a>(
+        &self,
+        path: &'a Path,
+    ) -> Option<(Arc<std::fs::File>, &'a [u8])> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        if !self.has_active_scope_fast() {
+            return None;
+        }
+        let candidate_parent: Option<PathBuf> = {
+            let st = self.stamp_read();
+            if st.scopes.is_empty() {
+                return None;
+            }
+            // Pick the deepest strict parent of any active scope that is a strict
+            // ancestor of `path` (and not `/`). Computing this before consulting
+            // `parent_dir_fds` guarantees deterministic parent selection even when
+            // unrelated scopes share a shallower ancestor (e.g. `/tmp`) and keeps
+            // the opened fd strictly above every workspace root so replacing a
+            // workspace root itself with a symlink is still caught by `fstatat`.
+            let mut best_parent: Option<&Path> = None;
+            for s in &st.scopes {
+                for root in std::iter::once(s.project_dir.as_path())
+                    .chain(s.workspace_roots.iter().map(PathBuf::as_path))
+                {
+                    if let Some(par) = root.parent()
+                        && par.as_os_str().as_bytes().len() > 1
+                        && path.starts_with(par)
+                        && path != par
+                        && best_parent.is_none_or(|cur| {
+                            par.as_os_str().as_bytes().len() > cur.as_os_str().as_bytes().len()
+                        })
+                    {
+                        best_parent = Some(par);
+                    }
+                }
+            }
+            let parent = best_parent?;
+            if let Some((_, fd_opt)) = st
+                .parent_dir_fds
+                .iter()
+                .find(|(d, _)| d.as_path() == parent)
+            {
+                let fd = fd_opt.as_ref().map(Arc::clone)?;
+                let rel = path.strip_prefix(parent).ok()?.as_os_str().as_bytes();
+                return (!rel.is_empty()).then_some((fd, rel));
+            }
+            Some(parent.to_path_buf())
+        };
+
+        let parent = candidate_parent?;
+        let mut st = self.stamp_write();
+        if !st.scopes.iter().any(|s| s.owns_stamp_path(&parent)) {
+            return None;
+        }
+        if let Some((_, existing)) = st.parent_dir_fds.iter().find(|(d, _)| d == &parent) {
+            let fd = existing.as_ref().map(Arc::clone)?;
+            let rel = path.strip_prefix(&parent).ok()?.as_os_str().as_bytes();
+            return (!rel.is_empty()).then_some((fd, rel));
+        }
+        // Single-flight the `O_PATH` open under the write lock so parallel
+        // sibling workspaces in a wave open their shared ancestor exactly once.
+        let opened = open_dir_opath_nofollow(&parent).map(Arc::new);
+        if st.parent_dir_fds.len() < 256 {
+            st.parent_dir_fds.push((parent.clone(), opened.clone()));
+        }
+        let fd = opened?;
+        let rel = path.strip_prefix(&parent).ok()?.as_os_str().as_bytes();
+        (!rel.is_empty()).then_some((fd, rel))
     }
 
     #[cfg(test)]
@@ -8541,13 +8818,28 @@ pub(super) fn probe_enclosing_cargo_toml_absent_shared(dir: &Utf8Path) -> bool {
         if let Some(hit) = cargo_probe_wave().get_enclosing_cargo_toml_absent(dir) {
             return hit;
         }
-        let absent = matches!(
-            std::fs::symlink_metadata(dir.join("Cargo.toml").as_std_path()),
-            Err(e) if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        let manifest = dir.join("Cargo.toml");
+        let absent = if cargo_wave_active() {
+            match stat_stamp_path_shared(manifest.as_std_path()) {
+                WaveStampLstat::NotFound => true,
+                WaveStampLstat::RegularFile(_) | WaveStampLstat::Dir(_) => false,
+                WaveStampLstat::Other => matches!(
+                    std::fs::symlink_metadata(manifest.as_std_path()),
+                    Err(e) if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+                ),
+            }
+        } else {
+            matches!(
+                std::fs::symlink_metadata(manifest.as_std_path()),
+                Err(e) if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
             )
-        );
+        };
         cargo_probe_wave().insert_enclosing_cargo_toml_absent(dir, absent);
         absent
     })
@@ -8557,9 +8849,24 @@ pub(super) fn cargo_wave_active() -> bool {
     cargo_probe_wave().has_active_scope_fast()
 }
 
-#[cfg(test)]
 pub(super) fn wave_has_overlapping_roots() -> bool {
     cargo_probe_wave().has_overlapping_roots()
+}
+
+pub(super) fn wave_has_any_stamp_under_root(root: &Path) -> bool {
+    cargo_probe_wave().has_any_stamp_under_root(root)
+}
+
+pub(super) fn record_wave_stamps_batch(
+    lstats: &[(PathBuf, WaveStampLstat)],
+    verified_dirs: &[(PathBuf, StatFingerprint)],
+) {
+    cargo_probe_wave().record_stamps_batch(lstats, verified_dirs);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn resolve_wave_stamp_parent_fd(path: &Path) -> Option<(Arc<std::fs::File>, &[u8])> {
+    cargo_probe_wave().resolve_or_open_stamp_parent_fd(path)
 }
 
 fn cargo_home_canon_single_flight() -> &'static ValueSingleFlight<PathBuf, Option<PathBuf>> {
@@ -9374,23 +9681,31 @@ impl AncestorProbeCache {
         }
     }
 
-    fn seed_root_dot_cargo_absent(&self) {
+    fn seed_root_dot_cargo_absent(&self, publish_to_wave: bool) {
         self.root_dot_cargo_absent.store(true, Ordering::Release);
-        cargo_probe_wave().insert_dot_cargo(&self.project_dir, DotCargoDirProbe::Absent);
+        if publish_to_wave {
+            cargo_probe_wave().insert_dot_cargo(&self.project_dir, DotCargoDirProbe::Absent);
+        }
     }
 
-    fn seed_root_dot_git_absent(&self) {
+    fn seed_root_dot_git_absent(&self, publish_to_wave: bool) {
         self.root_dot_git_hint.store(1, Ordering::Release);
-        cargo_probe_wave().insert_dot_git(&self.project_dir, DotGitEntryProbe::Absent);
+        if publish_to_wave {
+            cargo_probe_wave().insert_dot_git(&self.project_dir, DotGitEntryProbe::Absent);
+        }
     }
 
-    fn seed_root_dot_git_plain_dir(&self) {
+    fn seed_root_dot_git_plain_dir(&self, publish_to_wave: bool) {
         self.root_dot_git_hint.store(2, Ordering::Release);
-        cargo_probe_wave().insert_dot_git(&self.project_dir, DotGitEntryProbe::PlainDir);
+        if publish_to_wave {
+            cargo_probe_wave().insert_dot_git(&self.project_dir, DotGitEntryProbe::PlainDir);
+        }
     }
 
-    fn seed_root_toolchain_files(&self, files: SharedToolchainDirFiles) {
-        cargo_probe_wave().insert_toolchain_dir_files(&self.project_dir, &Some(files.clone()));
+    fn seed_root_toolchain_files(&self, files: SharedToolchainDirFiles, publish_to_wave: bool) {
+        if publish_to_wave {
+            cargo_probe_wave().insert_toolchain_dir_files(&self.project_dir, &Some(files.clone()));
+        }
         let mut scan = lock(&self.toolchain_scan);
         if !scan.error && scan.entries.is_empty() {
             scan.lazy_root_toml = None;
@@ -9832,6 +10147,8 @@ struct SharedEnvCtx {
     root_target_absent: AtomicBool,
     resolved_target_dir: OnceLock<Option<(Utf8PathBuf, bool)>>,
     direct_ws_cache_preload: OnceLock<Mutex<Option<workspace::PreloadedDirectWorkspaceCache>>>,
+    #[cfg(target_os = "linux")]
+    cold_root_scan: OnceLock<Mutex<Option<workspace::RootDirScan>>>,
 }
 
 impl SharedEnvCtx {
@@ -9884,19 +10201,31 @@ impl SharedEnvCtx {
             root_target_absent: AtomicBool::new(false),
             resolved_target_dir: OnceLock::new(),
             direct_ws_cache_preload: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            cold_root_scan: OnceLock::new(),
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn store_cold_root_scan(&self, scan: workspace::RootDirScan) {
+        let _ = self.cold_root_scan.set(Mutex::new(Some(scan)));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_cold_root_scan(&self) -> Option<workspace::RootDirScan> {
+        self.cold_root_scan.get().and_then(|m| lock(m).take())
+    }
+
     pub(super) fn seed_root_dot_cargo_absent(&self) {
-        self.ancestors.seed_root_dot_cargo_absent();
+        self.ancestors.seed_root_dot_cargo_absent(true);
     }
 
     pub(super) fn seed_root_dot_git_absent(&self) {
-        self.ancestors.seed_root_dot_git_absent();
+        self.ancestors.seed_root_dot_git_absent(true);
     }
 
     pub(super) fn seed_root_dot_git_plain_dir(&self) {
-        self.ancestors.seed_root_dot_git_plain_dir();
+        self.ancestors.seed_root_dot_git_plain_dir(true);
     }
 
     pub(super) fn seed_root_target_absent(&self) {
@@ -9904,7 +10233,32 @@ impl SharedEnvCtx {
     }
 
     pub(super) fn seed_root_toolchain_files(&self, files: SharedToolchainDirFiles) {
-        self.ancestors.seed_root_toolchain_files(files);
+        self.ancestors.seed_root_toolchain_files(files, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn seed_root_dot_cargo_absent_with_wave(&self, publish_to_wave: bool) {
+        self.ancestors.seed_root_dot_cargo_absent(publish_to_wave);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn seed_root_dot_git_absent_with_wave(&self, publish_to_wave: bool) {
+        self.ancestors.seed_root_dot_git_absent(publish_to_wave);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn seed_root_dot_git_plain_dir_with_wave(&self, publish_to_wave: bool) {
+        self.ancestors.seed_root_dot_git_plain_dir(publish_to_wave);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn seed_root_toolchain_files_with_wave(
+        &self,
+        files: SharedToolchainDirFiles,
+        publish_to_wave: bool,
+    ) {
+        self.ancestors
+            .seed_root_toolchain_files(files, publish_to_wave);
     }
 
     pub(super) fn seed_root_toolchain_toml_lazy(
@@ -11128,34 +11482,165 @@ fn hash_toml_value(hasher: &mut impl HashSink, val: &toml::Value) {
     hasher.write_bytes(b"\0");
 }
 
-/// Read a regular file using a single 8 KiB stack `read` syscall when the file
-/// is smaller than 8 KiB (eliminating `std::fs::read`'s trailing `read() -> 0`
-/// EOF syscall on small manifests, lockfiles, and config files).
+/// Stack buffer size (32 KiB) for single-`read` small-file fast paths
+/// (manifests, lockfiles, toolchain files, and workspace cache envelopes).
+#[cfg(unix)]
+pub(super) const FAST_SMALL_FILE_READ_BUF: usize = 32_768;
+
+/// Read a non-symlink regular file from an already-open descriptor `fd` using a
+/// single 32 KiB uninitialized stack `read` for small files.
+///
+/// When `!need_stat && known_regular` (caller already proved `DT_REG` via parent
+/// `getdents64` and opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), `fstat`
+/// is elided for files `< 32 KiB`; directories fail `read()` with `EISDIR`,
+/// non-blocking FIFOs fail with `EAGAIN`, and reads filling all 32 KiB fall
+/// back to `fstat` + regular-file verification before looping to EOF.
+#[cfg(unix)]
+pub(super) fn read_opened_regular_fd_fast(
+    file: &mut std::fs::File,
+    need_stat: bool,
+    known_regular: bool,
+) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let fd = file.as_raw_fd();
+    let mut stat_opt = if need_stat || !known_regular {
+        let Some((stat, is_file, _)) = fstat_file_with_kind(file) else {
+            return Err(std::io::Error::other("fstat failed"));
+        };
+        if !is_file {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Some(stat)
+    } else {
+        None
+    };
+
+    let mut stack_buf = std::mem::MaybeUninit::<[u8; FAST_SMALL_FILE_READ_BUF]>::uninit();
+    let ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
+    let n = loop {
+        // SAFETY: `fd` is a valid open descriptor and `ptr` points to a
+        // writable 32 KiB buffer.
+        let r = unsafe { libc::read(fd, ptr, FAST_SMALL_FILE_READ_BUF) };
+        if r >= 0 {
+            break r as usize;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    };
+    // SAFETY: kernel initialized `n <= FAST_SMALL_FILE_READ_BUF` bytes.
+    let prefix = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
+    if n < FAST_SMALL_FILE_READ_BUF {
+        return Ok((prefix.to_vec(), need_stat.then_some(stat_opt).flatten()));
+    }
+
+    if stat_opt.is_none() {
+        let Some((stat, is_file, _)) = fstat_file_with_kind(file) else {
+            return Err(std::io::Error::other("fstat failed"));
+        };
+        if !is_file {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        stat_opt = Some(stat);
+    }
+    let cap = stat_opt
+        .as_ref()
+        .and_then(|s| usize::try_from(s.size).ok())
+        .unwrap_or(FAST_SMALL_FILE_READ_BUF * 2)
+        .max(FAST_SMALL_FILE_READ_BUF * 2);
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(prefix);
+    file.read_to_end(&mut out)?;
+    Ok((out, need_stat.then_some(stat_opt).flatten()))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_file_at_no_symlink_with_stat(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+    need_stat: bool,
+    known_regular: bool,
+) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
+    use std::os::unix::io::FromRawFd as _;
+
+    let fd = loop {
+        // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
+        let r = unsafe {
+            libc::openat(
+                dir_fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if r >= 0 {
+            break r;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    };
+    // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    read_opened_regular_fd_fast(&mut file, need_stat, known_regular)
+}
+
+/// Read a regular file using a single 32 KiB stack `read` syscall when the file
+/// is smaller than 32 KiB (eliminating `fstat` and `std::fs::read`'s trailing
+/// `read() -> 0` EOF syscall on small manifests, lockfiles, and config files).
 fn read_file_fast(path: &Path) -> std::io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
-        let mut file = std::fs::File::open(path)?;
-        if let Some((stat, is_file, _)) = fstat_file_with_kind(&file)
-            && is_file
-        {
-            let mut stack_buf = [0u8; 8192];
-            let n = loop {
-                match file.read(&mut stack_buf) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
-            };
-            if n < stack_buf.len() {
-                return Ok(stack_buf[..n].to_vec());
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        let fd = file.as_raw_fd();
+        let mut stack_buf = std::mem::MaybeUninit::<[u8; FAST_SMALL_FILE_READ_BUF]>::uninit();
+        let ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
+        let n = loop {
+            // SAFETY: `fd` is a valid open descriptor and `ptr` points to a
+            // writable 32 KiB buffer.
+            let r = unsafe { libc::read(fd, ptr, FAST_SMALL_FILE_READ_BUF) };
+            if r >= 0 {
+                break r as usize;
             }
-            let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
-            let mut out = Vec::with_capacity(cap);
-            out.extend_from_slice(&stack_buf[..n]);
-            file.read_to_end(&mut out)?;
-            return Ok(out);
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                // Non-regular stream/FIFO: reopen without `O_NONBLOCK` and fall
+                // back to standard blocking read.
+                return std::fs::read(path);
+            }
+            return Err(err);
+        };
+        // SAFETY: kernel initialized `n <= FAST_SMALL_FILE_READ_BUF` bytes.
+        let prefix = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
+        if n < FAST_SMALL_FILE_READ_BUF {
+            return Ok(prefix.to_vec());
         }
-        let mut out = Vec::new();
+        let cap = fstat_file_with_kind(&file)
+            .filter(|(_, is_file, _)| *is_file)
+            .and_then(|(s, _, _)| usize::try_from(s.size).ok())
+            .unwrap_or(FAST_SMALL_FILE_READ_BUF * 2)
+            .max(FAST_SMALL_FILE_READ_BUF * 2);
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(prefix);
         file.read_to_end(&mut out)?;
         Ok(out)
     }
@@ -11182,22 +11667,8 @@ fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<Sta
                 if let Some((stat, is_file, _)) = fstat_file_with_kind(&file)
                     && is_file
                 {
-                    let mut stack_buf = [0u8; 8192];
-                    let n = loop {
-                        match file.read(&mut stack_buf) {
-                            Ok(n) => break n,
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(e),
-                        }
-                    };
-                    if n < stack_buf.len() {
-                        return Ok((stack_buf[..n].to_vec(), Some(stat)));
-                    }
-                    let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
-                    let mut out = Vec::with_capacity(cap);
-                    out.extend_from_slice(&stack_buf[..n]);
-                    file.read_to_end(&mut out)?;
-                    return Ok((out, Some(stat)));
+                    let (bytes, _) = read_opened_regular_fd_fast(&mut file, false, true)?;
+                    return Ok((bytes, Some(stat)));
                 }
                 let mut out = Vec::new();
                 file.read_to_end(&mut out)?;
@@ -11218,12 +11689,20 @@ fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<Sta
 }
 
 fn read_optional_for_cache(path: &Path, portable: &mut bool) -> Option<Option<Vec<u8>>> {
-    read_optional_for_cache_with_stat(path, portable).map(|(bytes, _)| bytes)
+    read_optional_for_cache_inner(path, portable, false).map(|(bytes, _)| bytes)
 }
 
 fn read_optional_for_cache_with_stat(
     path: &Path,
     portable: &mut bool,
+) -> Option<(Option<Vec<u8>>, Option<StatFingerprint>)> {
+    read_optional_for_cache_inner(path, portable, true)
+}
+
+fn read_optional_for_cache_inner(
+    path: &Path,
+    portable: &mut bool,
+    need_stat: bool,
 ) -> Option<(Option<Vec<u8>>, Option<StatFingerprint>)> {
     #[cfg(unix)]
     {
@@ -11234,31 +11713,14 @@ fn read_optional_for_cache_with_stat(
             .open(path)
         {
             Ok(mut file) => {
-                let (stat, is_file, _) = fstat_file_with_kind(&file)?;
-                if !is_file {
-                    return None;
-                }
-                let mut stack_buf = [0u8; 8192];
-                let n = loop {
-                    match file.read(&mut stack_buf) {
-                        Ok(n) => break n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return None,
-                    }
-                };
-                if n < stack_buf.len() {
-                    return Some((Some(stack_buf[..n].to_vec()), Some(stat)));
-                }
-                let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
-                let mut bytes = Vec::with_capacity(cap);
-                bytes.extend_from_slice(&stack_buf[..n]);
-                file.read_to_end(&mut bytes).ok()?;
-                Some((Some(bytes), Some(stat)))
+                let (bytes, stat) =
+                    read_opened_regular_fd_fast(&mut file, need_stat, false).ok()?;
+                Some((Some(bytes), stat))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((None, None)),
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
                 *portable = false;
-                let bytes = std::fs::read(path).ok()?;
+                let bytes = read_file_fast(path).ok()?;
                 Some((Some(bytes), None))
             }
             Err(_) => None,
@@ -11266,6 +11728,7 @@ fn read_optional_for_cache_with_stat(
     }
     #[cfg(not(unix))]
     {
+        let _ = need_stat;
         match std::fs::symlink_metadata(path) {
             Ok(meta) => {
                 let is_symlink = meta.file_type().is_symlink();
