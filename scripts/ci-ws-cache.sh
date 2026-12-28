@@ -777,7 +777,12 @@ key = f"{restore_key}{src_hash}"
 print(f"key={key}")
 print(f"restore_key={restore_key}")
 if fallback_prefix:
-    print(f"fallback_restore_key={fallback_prefix}-{runner_os}-{env_hash}-{lock_hash}-")
+    if mode in ("unit-linux", "vci-git") and "-ws-bin-" in fallback_prefix:
+        print(
+            f"fallback_restore_key={fallback_prefix}-{runner_os}-{runner_arch}-{env_hash}-{libc_hash}-{lock_hash}-"
+        )
+    else:
+        print(f"fallback_restore_key={fallback_prefix}-{runner_os}-{env_hash}-{lock_hash}-")
 PY
 }
 
@@ -1076,7 +1081,7 @@ prune_ws() {
   esac
 
   python3 - "$mode" <<'PY'
-import glob, os, shutil, sys
+import glob, os, re, shutil, sys
 
 mode = sys.argv[1]
 removed = 0
@@ -1154,12 +1159,14 @@ def prune_session_dir(session_dir):
                         rm_file(full)
 
 if mode == "vci-git":
-    # store-stock-git compiles both libvci_git (reused by all four
-    # store-stock-git* jobs) and the vci-git --lib unit-test crate; keep at
-    # most those two newest crate dirs so every store-stock-git* shard gets
-    # warm incremental reuse without unbounded directory growth.
-    inc_prefixes = ("vci_git",)
-    max_crate_dirs = 2
+    # store-stock-git-ws-bin-v8 drops target/debug/incremental (326 MiB raw
+    # across libvci_git + vci-git --lib test crate; vci-git builds faster with
+    # CARGO_INCREMENTAL=0 at opt-level=0, debug=0, codegen-units=64 while
+    # cutting the cache shared by all four store-stock-git* jobs by >55%).
+    inc_prefixes = ()
+    max_crate_dirs = 0
+    if os.path.isdir("target/debug/incremental"):
+        rm_tree("target/debug/incremental")
 elif mode == "unit-linux":
     inc_prefixes = ("vci_adapter",)
     max_crate_dirs = 1
@@ -1222,17 +1229,75 @@ if mode == "vci-git":
         if not os.path.isdir(crate_dir):
             continue
         lib_hashes = []
+        other_entries = []
         for entry in sorted(os.listdir(crate_dir)):
             sub = os.path.join(crate_dir, entry)
             out_dir = os.path.join(sub, "out")
             if os.path.isdir(out_dir) and glob.glob(os.path.join(out_dir, "libvci_*.rlib")):
                 lib_hashes.append(sub)
-        if len(lib_hashes) > 1:
+            else:
+                other_entries.append(sub)
+        if lib_hashes:
             ranked = sorted(lib_hashes, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
             for stale in ranked[1:]:
                 rm_tree(stale)
+            # Fail-closed: only remove non-library test-target <hash> dirs
+            # (left behind after staging target/debug/.vci-ci-git-main) once a
+            # live libvci_*.rlib build dir is confirmed present for this crate.
+            for other in other_entries:
+                if os.path.isdir(other):
+                    rm_tree(other)
+                else:
+                    rm_file(other)
+
+    # Also prune stale multi-generation libvci_{core,store,git} artifacts and
+    # stray test-harness .d files in target/debug/deps + target/debug/.fingerprint
+    # (legacy layout / mixed fallback safety), keeping only the newest hash per
+    # workspace library crate.
+    deps_dir = "target/debug/deps"
+    if os.path.isdir(deps_dir):
+        crate_mtimes = {}
+        for name in os.listdir(deps_dir):
+            m = re.fullmatch(r"libvci_(core|store|git)-([0-9a-f]{16})\.rlib", name)
+            if not m:
+                continue
+            p = os.path.join(deps_dir, name)
+            if not os.path.isfile(p):
+                continue
+            try:
+                mt = os.lstat(p).st_mtime_ns
+            except OSError:
+                continue
+            crate, h = m.group(1), m.group(2)
+            prev = crate_mtimes.get(crate)
+            if prev is None or mt > prev[0]:
+                crate_mtimes[crate] = (mt, h)
+        keep_hashes = {c: h for c, (_, h) in crate_mtimes.items()}
+        for name in sorted(os.listdir(deps_dir)):
+            p = os.path.join(deps_dir, name)
+            if not os.path.isfile(p):
+                continue
+            m = re.match(r"^libvci_(core|store|git)-([0-9a-f]{16})(?:\..+)?$", name)
+            if m and m.group(1) in keep_hashes and m.group(2) != keep_hashes[m.group(1)]:
+                rm_file(p)
+                continue
+            if re.fullmatch(r"vci_git-[0-9a-f]{16}\.d", name):
+                rm_file(p)
+        fp_dir = "target/debug/.fingerprint"
+        if keep_hashes and os.path.isdir(fp_dir):
+            for crate, keep_h in sorted(keep_hashes.items()):
+                fp_prefix = f"vci-{crate}-"
+                if not os.path.isdir(os.path.join(fp_dir, f"{fp_prefix}{keep_h}")):
+                    continue
+                for entry in sorted(os.listdir(fp_dir)):
+                    if not entry.startswith(fp_prefix):
+                        continue
+                    suffix = entry[len(fp_prefix):]
+                    if re.fullmatch(r"[0-9a-f]{16}", suffix) and suffix != keep_h:
+                        sub = os.path.join(fp_dir, entry)
+                        if os.path.isdir(sub):
+                            rm_tree(sub)
 elif mode == "unit-linux":
-    import re
     core_dir = "target/debug/build/vci-core"
     if os.path.isdir(core_dir):
         lib_hashes = []
@@ -1329,7 +1394,7 @@ else:
 
 if removed:
     print(f"ci-ws-cache: pruned {removed} stale ws entry(s) ({bytes_freed / (1024 * 1024):.1f} MiB)")
-if mode == "unit-linux":
+if mode in ("unit-linux", "vci-git"):
     def sum_glob(pat):
         total = 0
         for p in glob.glob(pat):
@@ -1341,13 +1406,23 @@ if mode == "unit-linux":
                 except OSError:
                     pass
         return total
-    print(
-        "ci-ws-cache: unit-linux raw sizes: "
-        f"adapter_bin={sum_glob('target/debug/.vci-ci-unit-adapter') / 1048576:.1f} MiB, "
-        f"core_bin={sum_glob('target/debug/.vci-ci-unit-core') / 1048576:.1f} MiB, "
-        f"core_deps={sum_glob('target/debug/deps/libvci_core*') / 1048576:.1f} MiB, "
-        f"inc_adapter={sum_glob('target/debug/incremental/vci_adapter-*') / 1048576:.1f} MiB"
-    )
+    if mode == "unit-linux":
+        print(
+            "ci-ws-cache: unit-linux raw sizes: "
+            f"adapter_bin={sum_glob('target/debug/.vci-ci-unit-adapter') / 1048576:.1f} MiB, "
+            f"core_bin={sum_glob('target/debug/.vci-ci-unit-core') / 1048576:.1f} MiB, "
+            f"core_deps={sum_glob('target/debug/deps/libvci_core*') / 1048576:.1f} MiB, "
+            f"inc_adapter={sum_glob('target/debug/incremental/vci_adapter-*') / 1048576:.1f} MiB"
+        )
+    else:
+        print(
+            "ci-ws-cache: vci-git raw sizes: "
+            f"main_bins={sum_glob('target/debug/.vci-ci-git-main') / 1048576:.1f} MiB, "
+            f"build_core={sum_glob('target/debug/build/vci-core') / 1048576:.1f} MiB, "
+            f"build_store={sum_glob('target/debug/build/vci-store') / 1048576:.1f} MiB, "
+            f"build_git={sum_glob('target/debug/build/vci-git') / 1048576:.1f} MiB, "
+            f"deps={sum_glob('target/debug/deps/libvci_*') / 1048576:.1f} MiB"
+        )
 PY
 }
 
