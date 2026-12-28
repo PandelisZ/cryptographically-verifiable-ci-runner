@@ -813,6 +813,8 @@ struct SpeculativeBundleWork {
     remaining_spec_names: Vec<String>,
     tz_result: Option<(String, Vec<String>)>,
     tz_stats: BTreeMap<String, StatFingerprint>,
+    tz_sha256s: BTreeMap<String, String>,
+    tz_blake3s: BTreeMap<String, String>,
     tz_non_symlink_paths: HashSet<String>,
 }
 
@@ -1152,6 +1154,12 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         for (k, v) in sb.tz_stats {
             ruby_out.precomputed_stats.entry(k).or_insert(v);
         }
+        for (k, v) in sb.tz_sha256s {
+            ruby_out.precomputed_sha256s.entry(k).or_insert(v);
+        }
+        for (k, v) in sb.tz_blake3s {
+            ruby_out.precomputed_blake3s.entry(k).or_insert(v);
+        }
         let tz_opt = sb.tz_result;
         let mut verified = finish_verify_specs_on_disk(
             &selected,
@@ -1201,6 +1209,8 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
                 &selected,
                 &verified.gem_dirs_by_name,
                 &mut ruby_out.precomputed_stats,
+                &mut ruby_out.precomputed_sha256s,
+                &mut ruby_out.precomputed_blake3s,
                 &mut verified.non_symlink_paths,
             )?
         }
@@ -3469,173 +3479,334 @@ pub(crate) enum DirEntryKind {
     Other,
 }
 
-#[cfg(target_os = "linux")]
-fn read_dir_kinds(dir: &Path) -> Option<BTreeMap<OsString, DirEntryKind>> {
-    read_dir_kinds_with_flags(dir, 0)
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirentKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+    Unknown,
 }
 
-#[cfg(target_os = "linux")]
-fn read_dir_kinds_nofollow(dir: &Path) -> Option<BTreeMap<OsString, DirEntryKind>> {
-    read_dir_kinds_with_flags(dir, libc::O_NOFOLLOW)
+#[cfg(unix)]
+pub(crate) enum OpenedDir {
+    Ok {
+        stat: StatFingerprint,
+        entries: Vec<(OsString, DirentKind)>,
+    },
+    Symlink,
+    NotFound,
+    NotADirectory,
+    Err(std::io::Error),
 }
 
-#[cfg(target_os = "linux")]
-fn read_dir_kinds_with_flags(
-    dir: &Path,
-    extra_flags: libc::c_int,
-) -> Option<BTreeMap<OsString, DirEntryKind>> {
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn fstat_fingerprint_and_uid(fd: libc::c_int) -> std::io::Result<(StatFingerprint, u32)> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let st = unsafe { st.assume_init() };
+    Ok((
+        StatFingerprint {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            size: st.st_size as u64,
+            mtime_sec: st.st_mtime as i64,
+            mtime_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+            ctime_sec: st.st_ctime as i64,
+            ctime_nsec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
+            mode: st.st_mode as u32,
+        },
+        st.st_uid as u32,
+    ))
+}
+
+/// Single-open TOCTOU-free lossless directory reader using
+/// `open(O_RDONLY | O_DIRECTORY | O_CLOEXEC | [O_NOFOLLOW])` + `fstat(fd)` +
+/// 16 KiB aligned stack `SYS_getdents64` on Linux (portable `fdopendir`/`readdir`
+/// on non-Linux Unix). Shared by both `rails.rs` (`list_minitest`, `list_rspec`,
+/// `project_entries`) and `rails_probe.rs` (`read_dir_kinds*`, `RailsExternalCacheRoots`,
+/// `CanonCache::rpath_dir_contains`, `verify_paths_exist_batched`).
+#[cfg(unix)]
+pub(crate) fn open_dir_and_read(path: &Path, nofollow: bool) -> OpenedDir {
     use std::ffi::CString;
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
 
-    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | extra_flags,
-        )
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return OpenedDir::Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        ));
     };
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
     if fd < 0 {
-        return None;
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return OpenedDir::NotFound;
+        }
+        if nofollow && err.raw_os_error() == Some(libc::ELOOP) {
+            return OpenedDir::Symlink;
+        }
+        if err.raw_os_error() == Some(libc::ENOTDIR) {
+            // POSIX permits `open(symlink, O_DIRECTORY | O_NOFOLLOW)` to fail
+            // with `ENOTDIR` instead of `ELOOP`; disambiguate only on error.
+            if nofollow && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return OpenedDir::Symlink;
+            }
+            return OpenedDir::NotADirectory;
+        }
+        return OpenedDir::Err(err);
     }
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let (stat, uid) = match fstat_fingerprint_and_uid(file.as_raw_fd()) {
+        Ok(s) => s,
+        Err(e) => return OpenedDir::Err(e),
+    };
 
-    // Direct `SYS_getdents64` into a 16 KiB aligned stack buffer avoids glibc
-    // `opendir`'s `fstat` syscall + 32 KiB heap allocation with 0 `fcntl`, and
-    // halves multi-pass `getdents64` calls on gem/stdlib directories.
-    // Kernel ABI layout on all Linux architectures:
-    //   0..8   d_ino    (u64)
-    //   8..16  d_off    (i64)
-    //   16..18 d_reclen (u16, native endian)
-    //   18     d_type   (u8)
-    //   19..   d_name   (NUL-terminated byte string)
-    const DIRENT64_HEADER_LEN: usize = 19;
-    let mut buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
-    let buf_len = std::mem::size_of_val(&buf);
-    let raw_fd = file.as_raw_fd();
-    let mut map = BTreeMap::new();
-    loop {
-        let n = unsafe {
-            libc::syscall(
-                libc::SYS_getdents64,
-                raw_fd as libc::c_uint,
-                buf.as_mut_ptr(),
-                buf_len as libc::size_t,
-            )
-        };
-        if n == 0 {
-            break;
+    #[cfg(target_os = "linux")]
+    {
+        // 16 KiB uninitialized stack buffer, 8-byte aligned for `linux_dirent64`.
+        // Halves multi-pass `getdents64` calls on gem/app directories while
+        // avoiding `memset` and glibc's `fcntl` + 32 KiB heap allocation.
+        // Kernel ABI layout on all Linux architectures:
+        //   0..8   d_ino    (u64)
+        //   8..16  d_off    (i64)
+        //   16..18 d_reclen (u16, native endian)
+        //   18     d_type   (u8)
+        //   19..   d_name   (NUL-terminated byte string)
+        const DIRENT64_HEADER_LEN: usize = 19;
+        let mut buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+        let buf_len = std::mem::size_of_val(&buf);
+        let raw_fd = file.as_raw_fd();
+        let mut entries = Vec::new();
+        loop {
+            let n = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    raw_fd as libc::c_uint,
+                    buf.as_mut_ptr(),
+                    buf_len as libc::size_t,
+                )
+            };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return OpenedDir::Err(err);
+            }
+            let Ok(nread) = usize::try_from(n) else {
+                return OpenedDir::Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid getdents64 length",
+                ));
+            };
+            if nread > buf_len {
+                return OpenedDir::Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "getdents64 exceeded buffer length",
+                ));
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), nread) };
+            let mut offset = 0usize;
+            while offset + DIRENT64_HEADER_LEN <= nread {
+                let reclen =
+                    usize::from(u16::from_ne_bytes([bytes[offset + 16], bytes[offset + 17]]));
+                if reclen < DIRENT64_HEADER_LEN || offset + reclen > nread {
+                    return OpenedDir::Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "malformed linux_dirent64 record",
+                    ));
+                }
+                let d_type = bytes[offset + 18];
+                let name_field = &bytes[offset + DIRENT64_HEADER_LEN..offset + reclen];
+                let name_len = name_field
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_field.len());
+                let name_bytes = &name_field[..name_len];
+                if name_bytes != b"." && name_bytes != b".." {
+                    let kind = match d_type {
+                        libc::DT_DIR => DirentKind::Dir,
+                        libc::DT_REG => DirentKind::File,
+                        libc::DT_LNK => DirentKind::Symlink,
+                        libc::DT_UNKNOWN => DirentKind::Unknown,
+                        _ => DirentKind::Other,
+                    };
+                    entries.push((OsStr::from_bytes(name_bytes).to_os_string(), kind));
+                }
+                offset += reclen;
+            }
         }
-        if n < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+        if nofollow {
+            seed_readonly_external_dir_owner(path, &stat, uid);
+            seed_warm_lstat_if_plan_wave(path, WarmLstatResult::Dir(stat.clone()));
+        }
+        OpenedDir::Ok { stat, entries }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::io::IntoRawFd as _;
+
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        libc::closedir(self.0);
+                    }
+                }
+            }
+        }
+
+        let raw_fd = file.into_raw_fd();
+        let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
+        if dir_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(raw_fd);
+            }
+            return OpenedDir::Err(err);
+        }
+        let _guard = DirGuard(dir_ptr);
+        let mut entries = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dir_ptr) };
+            if ent.is_null() {
+                break;
+            }
+            let name_bytes = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
+            if name_bytes == b"." || name_bytes == b".." {
                 continue;
             }
-            return None;
+            let kind = match unsafe { (*ent).d_type } {
+                libc::DT_DIR => DirentKind::Dir,
+                libc::DT_REG => DirentKind::File,
+                libc::DT_LNK => DirentKind::Symlink,
+                libc::DT_UNKNOWN => DirentKind::Unknown,
+                _ => DirentKind::Other,
+            };
+            entries.push((OsStr::from_bytes(name_bytes).to_os_string(), kind));
         }
-        let nread = usize::try_from(n).ok()?;
-        if nread > buf_len {
-            return None;
+        if nofollow {
+            seed_readonly_external_dir_owner(path, &stat, uid);
+            seed_warm_lstat_if_plan_wave(path, WarmLstatResult::Dir(stat.clone()));
         }
-        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), nread) };
-        let mut offset = 0usize;
-        while offset + DIRENT64_HEADER_LEN <= nread {
-            let reclen = usize::from(u16::from_ne_bytes([bytes[offset + 16], bytes[offset + 17]]));
-            if reclen < DIRENT64_HEADER_LEN || offset + reclen > nread {
-                return None;
-            }
-            let d_type = bytes[offset + 18];
-            let name_field = &bytes[offset + DIRENT64_HEADER_LEN..offset + reclen];
-            let name_len = name_field
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(name_field.len());
-            let name_bytes = &name_field[..name_len];
-            if name_bytes != b"." && name_bytes != b".." {
-                // Only `DT_REG` and `DT_DIR` guarantee a non-symlink entry.
-                // `DT_LNK`, `DT_UNKNOWN`, and special files map to `Other`
-                // so callers fall back to `statx` fail-closed.
-                let kind = match d_type {
-                    libc::DT_REG => DirEntryKind::RegularFile,
-                    libc::DT_DIR => DirEntryKind::Directory,
-                    _ => DirEntryKind::Other,
-                };
-                map.insert(OsString::from_vec(name_bytes.to_vec()), kind);
-            }
-            offset += reclen;
-        }
+        OpenedDir::Ok { stat, entries }
     }
-    Some(map)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn read_dir_kinds(dir: &Path) -> Option<BTreeMap<OsString, DirEntryKind>> {
-    let rd = std::fs::read_dir(dir).ok()?;
+#[cfg(unix)]
+fn dirent_entries_to_kinds(entries: &[(OsString, DirentKind)]) -> DirKindsMap {
     let mut map = BTreeMap::new();
-    for entry in rd {
-        let Ok(entry) = entry else {
-            return None;
+    for (name, dk) in entries {
+        let ek = match dk {
+            DirentKind::File => DirEntryKind::RegularFile,
+            DirentKind::Dir => DirEntryKind::Directory,
+            DirentKind::Symlink | DirentKind::Unknown | DirentKind::Other => DirEntryKind::Other,
         };
-        let kind = match entry.file_type() {
-            Ok(ft) if ft.is_file() => DirEntryKind::RegularFile,
-            Ok(ft) if ft.is_dir() => DirEntryKind::Directory,
-            _ => DirEntryKind::Other,
-        };
-        map.insert(entry.file_name(), kind);
+        map.insert(name.clone(), ek);
     }
-    Some(map)
+    map
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn read_dir_kinds_nofollow(dir: &Path) -> Option<BTreeMap<OsString, DirEntryKind>> {
-    if std::fs::symlink_metadata(dir)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return None;
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_dir_kinds(dir: &Path) -> Option<BTreeMap<OsString, DirEntryKind>> {
+    match open_dir_and_read(dir, false) {
+        OpenedDir::Ok { entries, .. } => Some(dirent_entries_to_kinds(&entries)),
+        _ => None,
     }
-    read_dir_kinds(dir)
 }
 
-/// Wave-scoped singleflight cache around [`read_dir_kinds`] /
-/// [`read_dir_kinds_nofollow`] so concurrent `rails` + `rspec` cold waves
-/// sharing read-only `vendor/bundle`, `GEM_HOME`, or Ruby stdlib/RPATH dirs
-/// perform one 16 KiB `getdents64` scan per `(dir, nofollow)` without `HashMap`
-/// `getrandom` seeding. Strictly bypassed when `bypass == true`
-/// (`VCI_PLAN_RECHECK=1`).
+/// Unified lossless wave-scoped singleflight cache around [`open_dir_and_read`]
+/// so concurrent and sequential `rails` + `rspec` waves sharing read-only
+/// project, walk, cache, `vendor/bundle`, `GEM_HOME`, or Ruby stdlib/RPATH dirs
+/// perform at most one `openat + fstat + 16 KiB getdents64 + close` per
+/// directory, storing `(StatFingerprint, Vec<(OsString, DirentKind)>)` in a
+/// `BTreeMap` (zero `HashMap` `getrandom` seeding).
+///
+/// Strictly bypassed when `bypass == true` (`VCI_PLAN_RECHECK=1`), and never
+/// retains racy-mtime, symlink, or error outcomes.
 #[cfg(unix)]
 pub(crate) type DirKindsMap = BTreeMap<OsString, DirEntryKind>;
 
 #[cfg(unix)]
-type DirKindsResult = Option<Arc<DirKindsMap>>;
-
-#[cfg(unix)]
-type DirKindsWaveSlot = Arc<WaveSlot<DirKindsResult>>;
-
-#[cfg(unix)]
-struct RailsDirReadWave {
-    bypass: bool,
-    retain: bool,
-    slots: Mutex<BTreeMap<(PathBuf, bool), DirKindsWaveSlot>>,
-    #[cfg(test)]
-    live_reads: AtomicUsize,
+#[derive(Clone)]
+enum CachedOpenedDir {
+    Ok {
+        stat: StatFingerprint,
+        entries: Arc<Vec<(OsString, DirentKind)>>,
+        kinds: Arc<OnceLock<Arc<DirKindsMap>>>,
+    },
+    NotFound,
+    Symlink,
+    NotADirectory,
+    RetryLive,
 }
 
 #[cfg(unix)]
-impl RailsDirReadWave {
+impl CachedOpenedDir {
+    fn ok(stat: StatFingerprint, entries: Vec<(OsString, DirentKind)>) -> Self {
+        Self::Ok {
+            stat,
+            entries: Arc::new(entries),
+            kinds: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn kinds_arc(&self) -> Option<Arc<DirKindsMap>> {
+        match self {
+            Self::Ok { entries, kinds, .. } => Some(Arc::clone(
+                kinds.get_or_init(|| Arc::new(dirent_entries_to_kinds(entries))),
+            )),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(unix)]
+type OpenDirSlot = Arc<WaveSlot<CachedOpenedDir>>;
+
+#[cfg(unix)]
+pub(crate) struct RailsOpenDirWave {
+    bypass: bool,
+    retain: bool,
+    slots: Mutex<BTreeMap<(PathBuf, bool), OpenDirSlot>>,
+    #[cfg(test)]
+    live_opens: AtomicUsize,
+}
+
+#[cfg(unix)]
+impl RailsOpenDirWave {
     const MAX_ENTRIES: usize = 512;
 
-    fn new(bypass: bool, retain: bool) -> Self {
+    pub(crate) fn new(bypass: bool, retain: bool) -> Self {
         Self {
             bypass,
             retain,
             slots: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
-            live_reads: AtomicUsize::new(0),
+            live_opens: AtomicUsize::new(0),
         }
     }
 
     #[cfg(test)]
-    fn for_env(env: &ChildEnv, retain: bool) -> Self {
+    pub(crate) fn for_env(env: &ChildEnv, retain: bool) -> Self {
         let is_on = |v: Option<OsString>| v.is_some_and(|x| !x.is_empty() && x != OsStr::new("0"));
         let bypass = is_on(env_var_pub(env, "VCI_PLAN_RECHECK"))
             || is_on(std::env::var_os("VCI_PLAN_RECHECK"));
@@ -3643,70 +3814,56 @@ impl RailsDirReadWave {
     }
 
     #[cfg(test)]
-    fn live_reads(&self) -> usize {
-        self.live_reads.load(Ordering::Relaxed)
+    pub(crate) fn live_opens(&self) -> usize {
+        self.live_opens.load(Ordering::Relaxed)
     }
 
-    fn run_live(&self, dir: &Path, nofollow: bool) -> DirKindsResult {
+    fn run_live(&self, path: &Path, nofollow: bool) -> OpenedDir {
         #[cfg(test)]
-        self.live_reads.fetch_add(1, Ordering::Relaxed);
+        self.live_opens.fetch_add(1, Ordering::Relaxed);
+        open_dir_and_read(path, nofollow)
+    }
+
+    /// Execute a live open for `nofollow == false` by trying `O_NOFOLLOW` first:
+    /// on any real (non-symlink) directory this succeeds in a single `openat`,
+    /// proves the directory is not a symlink, seeds `RailsWarmStatWave` and
+    /// `OWNER_CACHE`, and satisfies subsequent `nofollow == true` callers with
+    /// zero extra syscalls. Only on `OpenedDir::Symlink` does it fall back to
+    /// `open_dir_and_read(path, false)` (without seeding `WarmLstatResult::Dir`).
+    fn run_live_smart(&self, path: &Path, nofollow: bool) -> (OpenedDir, bool) {
         if nofollow {
-            read_dir_kinds_nofollow(dir).map(Arc::new)
-        } else {
-            read_dir_kinds(dir).map(Arc::new)
+            let res = self.run_live(path, true);
+            return (res, true);
+        }
+        match self.run_live(path, true) {
+            OpenedDir::Symlink => (self.run_live(path, false), false),
+            other => (other, true),
         }
     }
 
-    /// Seed an already-scanned directory listing (e.g., from `RailsOpenDirWave`)
-    /// into this wave when `retain && !bypass` so overlapping `read_dir_kinds`
-    /// lookups reuse the listing with 0 syscalls.
-    fn seed(&self, dir: &Path, nofollow: bool, kinds: Arc<DirKindsMap>) {
-        if self.bypass || !self.retain {
-            return;
-        }
-        let key = (dir.to_path_buf(), nofollow);
-        let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if g.contains_key(&key) {
-            return;
-        }
-        if g.len() >= Self::MAX_ENTRIES {
-            g.clear();
-        }
-        let s = WaveSlot::new();
-        s.complete(Some(kinds));
-        g.insert(key, s);
-    }
-
-    /// Look up an already-completed directory listing without triggering I/O.
-    /// A completed `nofollow = true` scan (proven non-symlink directory) also
-    /// satisfies `nofollow = false`.
-    fn lookup_ready(&self, dir: &Path, nofollow: bool) -> DirKindsResult {
-        if self.bypass || !self.retain {
-            return None;
-        }
-        let slot = {
-            let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            g.get(&(dir.to_path_buf(), nofollow)).cloned().or_else(|| {
-                if !nofollow {
-                    g.get(&(dir.to_path_buf(), true)).cloned()
-                } else {
-                    None
-                }
-            })
-        };
-        slot.and_then(|s| s.get_if_ready().flatten())
-    }
-
-    fn read(&self, dir: &Path, nofollow: bool) -> DirKindsResult {
+    fn open_cached(
+        &self,
+        path: &Path,
+        nofollow: bool,
+    ) -> (Option<OpenedDir>, Option<CachedOpenedDir>) {
         if self.bypass {
-            return self.run_live(dir, nofollow);
+            return (Some(self.run_live(path, nofollow)), None);
         }
-        // A completed `nofollow = true` scan already proved `dir` is not a
-        // symlink, so its listing is identical to `nofollow = false`.
-        if !nofollow && let Some(hit) = self.lookup_ready(dir, true) {
-            return Some(hit);
+        // A completed `nofollow = true` scan already proved `path` is a
+        // non-symlink directory, so its stat and entries satisfy `nofollow = false`
+        // with zero additional syscalls.
+        if !nofollow && self.retain {
+            let nf_slot = {
+                let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                g.get(&(path.to_path_buf(), true)).cloned()
+            };
+            if let Some(s) = nf_slot
+                && let Some(hit @ CachedOpenedDir::Ok { .. }) = s.get_if_ready()
+            {
+                return (None, Some(hit));
+            }
         }
-        let key = (dir.to_path_buf(), nofollow);
+        let key = (path.to_path_buf(), nofollow);
         let (slot, is_owner) = {
             let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = g.get(&key) {
@@ -3722,9 +3879,9 @@ impl RailsDirReadWave {
         };
         if is_owner {
             struct Guard<'a> {
-                map: &'a Mutex<BTreeMap<(PathBuf, bool), DirKindsWaveSlot>>,
+                map: &'a Mutex<BTreeMap<(PathBuf, bool), OpenDirSlot>>,
                 key: (PathBuf, bool),
-                slot: DirKindsWaveSlot,
+                slot: OpenDirSlot,
                 retain: bool,
                 done: bool,
             }
@@ -3737,7 +3894,7 @@ impl RailsDirReadWave {
                         }
                     }
                     if !self.done {
-                        self.slot.complete_if_empty(None);
+                        self.slot.complete_if_empty(CachedOpenedDir::RetryLive);
                     }
                 }
             }
@@ -3748,49 +3905,144 @@ impl RailsDirReadWave {
                 retain: self.retain,
                 done: false,
             };
-            let res = self.run_live(dir, nofollow);
-            if res.is_none() {
+            let (res, proved_non_symlink) = self.run_live_smart(path, nofollow);
+            let now = current_unix_secs();
+            let (cached, retain_ok) = match res {
+                OpenedDir::Ok { stat, entries } => {
+                    let ok = stat.ino != 0 && !is_stat_racy(&stat, now);
+                    (CachedOpenedDir::ok(stat, entries), ok)
+                }
+                OpenedDir::NotFound => (CachedOpenedDir::NotFound, true),
+                OpenedDir::Symlink => (CachedOpenedDir::Symlink, false),
+                OpenedDir::NotADirectory => (CachedOpenedDir::NotADirectory, false),
+                OpenedDir::Err(e) => {
+                    guard.retain = false;
+                    slot.complete(CachedOpenedDir::RetryLive);
+                    guard.done = true;
+                    return (Some(OpenedDir::Err(e)), None);
+                }
+            };
+            if !retain_ok {
                 guard.retain = false;
             }
-            slot.complete(res.clone());
+            // If a `nofollow = false` scan proved `path` is a non-symlink dir
+            // and is non-racy + retained, also populate `(path, true)` so later
+            // `nofollow = true` callers (and `is_proven_non_symlink_dir_in_wave`)
+            // reuse the exact same lossless `Arc` with zero extra syscalls.
+            if !nofollow
+                && proved_non_symlink
+                && retain_ok
+                && self.retain
+                && matches!(cached, CachedOpenedDir::Ok { .. })
+            {
+                let nf_key = (path.to_path_buf(), true);
+                let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.contains_key(&nf_key) {
+                    if g.len() >= Self::MAX_ENTRIES {
+                        g.clear();
+                    }
+                    let nf_slot = WaveSlot::new();
+                    nf_slot.complete(cached.clone());
+                    g.insert(nf_key, nf_slot);
+                }
+            }
+            slot.complete(cached.clone());
             guard.done = true;
-            res
+            (None, Some(cached))
         } else {
-            slot.wait(None)
+            let hit = slot.wait(CachedOpenedDir::RetryLive);
+            if matches!(hit, CachedOpenedDir::RetryLive) {
+                (Some(self.run_live(path, nofollow)), None)
+            } else {
+                (None, Some(hit))
+            }
         }
+    }
+
+    pub(crate) fn open(&self, path: &Path, nofollow: bool) -> OpenedDir {
+        match self.open_cached(path, nofollow) {
+            (Some(live), _) => live,
+            (None, Some(CachedOpenedDir::Ok { stat, entries, .. })) => OpenedDir::Ok {
+                stat,
+                entries: (*entries).clone(),
+            },
+            (None, Some(CachedOpenedDir::NotFound)) => OpenedDir::NotFound,
+            (None, Some(CachedOpenedDir::Symlink)) => OpenedDir::Symlink,
+            (None, Some(CachedOpenedDir::NotADirectory)) => OpenedDir::NotADirectory,
+            (None, Some(CachedOpenedDir::RetryLive) | None) => self.run_live(path, nofollow),
+        }
+    }
+
+    pub(crate) fn read_kinds(&self, path: &Path, nofollow: bool) -> Option<Arc<DirKindsMap>> {
+        match self.open_cached(path, nofollow) {
+            (Some(OpenedDir::Ok { entries, .. }), _) => {
+                Some(Arc::new(dirent_entries_to_kinds(&entries)))
+            }
+            (Some(_), _) => None,
+            (None, Some(hit)) => hit.kinds_arc(),
+            (None, None) => None,
+        }
+    }
+
+    /// Zero-syscall check: returns `true` only when `path`'s direct parent was
+    /// already scanned with `nofollow = true` (non-symlink, non-racy) in this
+    /// wave and reported `path.file_name()` as `DirentKind::Dir` (`DT_DIR`,
+    /// guaranteed non-symlink directory by the kernel).
+    pub(crate) fn is_proven_non_symlink_child_dir(&self, path: &Path) -> bool {
+        if self.bypass || !self.retain {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        let slot = {
+            let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&(parent.to_path_buf(), true)).cloned()
+        };
+        let Some(CachedOpenedDir::Ok { entries, .. }) = slot.and_then(|s| s.get_if_ready()) else {
+            return false;
+        };
+        entries
+            .iter()
+            .any(|(n, k)| n.as_os_str() == name && *k == DirentKind::Dir)
     }
 }
 
 #[cfg(unix)]
-fn rails_dir_read_snapshot_wave() -> Option<&'static RailsDirReadWave> {
+fn rails_open_dir_snapshot_wave() -> Option<&'static RailsOpenDirWave> {
     if !rails_readonly_plan_snapshot_mode() {
         return None;
     }
-    static SNAPSHOT_WAVE: OnceLock<RailsDirReadWave> = OnceLock::new();
-    Some(SNAPSHOT_WAVE.get_or_init(|| RailsDirReadWave::new(false, true)))
+    static SNAPSHOT_WAVE: OnceLock<RailsOpenDirWave> = OnceLock::new();
+    Some(SNAPSHOT_WAVE.get_or_init(|| RailsOpenDirWave::new(false, true)))
 }
 
 #[cfg(unix)]
-pub(crate) fn seed_dir_kinds_snapshot(dir: &Path, nofollow: bool, kinds: Arc<DirKindsMap>) {
-    if let Some(wave) = rails_dir_read_snapshot_wave() {
-        wave.seed(dir, nofollow, kinds);
+fn rails_open_dir_inflight_wave() -> &'static RailsOpenDirWave {
+    static INFLIGHT_WAVE: OnceLock<RailsOpenDirWave> = OnceLock::new();
+    INFLIGHT_WAVE.get_or_init(|| RailsOpenDirWave::new(false, false))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_dir_and_read_shared(path: &Path, nofollow: bool) -> OpenedDir {
+    if let Some(wave) = rails_open_dir_snapshot_wave() {
+        return wave.open(path, nofollow);
     }
+    rails_open_dir_inflight_wave().open(path, nofollow)
 }
 
 #[cfg(unix)]
-pub(crate) fn lookup_dir_kinds_snapshot(dir: &Path, nofollow: bool) -> Option<Arc<DirKindsMap>> {
-    rails_dir_read_snapshot_wave().and_then(|wave| wave.lookup_ready(dir, nofollow))
+pub(crate) fn is_proven_non_symlink_dir_in_wave(path: &Path) -> bool {
+    rails_open_dir_snapshot_wave().is_some_and(|w| w.is_proven_non_symlink_child_dir(path))
 }
 
-/// Active-flight-only singleflight wrapper around [`read_dir_kinds`] so
-/// concurrent `rails` + `rspec` probes sharing a `BUNDLE_PATH`, `GEM_HOME`, or
-/// Ruby stdlib/RPATH dir coalesce overlapping scans into one 16 KiB
-/// `getdents64` pass.
-///
-/// Outside read-only `vci plan` snapshot mode, the in-flight slot is removed
-/// unconditionally on completion (including on panic via `Drop`), so zero state
-/// is retained across sequential calls and any filesystem mutation between
-/// calls always observes fresh entries.
+/// Active-flight-only / plan-snapshot singleflight wrapper around the unified
+/// lossless [`RailsOpenDirWave`] so concurrent `rails` + `rspec` probes sharing
+/// a `BUNDLE_PATH`, `GEM_HOME`, or Ruby stdlib/RPATH dir coalesce overlapping
+/// scans into one 16 KiB `getdents64` pass.
 #[cfg(unix)]
 fn read_dir_kinds_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
     read_dir_kinds_inflight_mode(dir, false)
@@ -3803,13 +4055,10 @@ fn read_dir_kinds_nofollow_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
 
 #[cfg(unix)]
 fn read_dir_kinds_inflight_mode(dir: &Path, nofollow: bool) -> Option<Arc<DirKindsMap>> {
-    if let Some(wave) = rails_dir_read_snapshot_wave() {
-        return wave.read(dir, nofollow);
+    if let Some(wave) = rails_open_dir_snapshot_wave() {
+        return wave.read_kinds(dir, nofollow);
     }
-    static INFLIGHT_WAVE: OnceLock<RailsDirReadWave> = OnceLock::new();
-    INFLIGHT_WAVE
-        .get_or_init(|| RailsDirReadWave::new(false, false))
-        .read(dir, nofollow)
+    rails_open_dir_inflight_wave().read_kinds(dir, nofollow)
 }
 
 /// Verify that a batch of paths exist with the expected kind (`expect_dir`),
@@ -4446,6 +4695,8 @@ fn compute_tz_source(
     selected: &BTreeMap<String, LockSpec>,
     gem_dirs: &BTreeMap<String, PathBuf>,
     precomputed_stats: &mut BTreeMap<String, StatFingerprint>,
+    precomputed_sha256s: &mut BTreeMap<String, String>,
+    precomputed_blake3s: &mut BTreeMap<String, String>,
     non_symlink_paths: &mut HashSet<String>,
 ) -> Option<(String, Vec<String>)> {
     if !selected.contains_key("tzinfo") {
@@ -4454,15 +4705,16 @@ fn compute_tz_source(
     if selected.contains_key("tzinfo-data") {
         let dir = gem_dirs.get("tzinfo-data")?;
         let data_rb = dir.join("lib").join("tzinfo").join("data.rb");
-        let (st, is_non_symlink) = stat_fingerprint_with_nonsymlink(&data_rb)?;
-        if !stat_is_regular_file(&st, &data_rb) {
-            return None;
-        }
+        let (st, bytes, is_non_symlink) = read_regular_file_with_stat_nonsymlink_pub(&data_rb)?;
         let data_rb_s = data_rb.to_string_lossy().into_owned();
         if is_non_symlink {
             non_symlink_paths.insert(data_rb_s.clone());
         }
-        precomputed_stats.entry(data_rb_s).or_insert(st);
+        let sha = hex::encode(Sha256::digest(&bytes));
+        let b3 = vci_core::blake3_hex(&bytes);
+        precomputed_stats.entry(data_rb_s.clone()).or_insert(st);
+        precomputed_sha256s.entry(data_rb_s.clone()).or_insert(sha);
+        precomputed_blake3s.entry(data_rb_s).or_insert(b3);
         return Some(("tzinfo-data".to_owned(), Vec::new()));
     }
     let iso = Path::new("/usr/share/misc/iso3166.tab").is_file()
@@ -5390,6 +5642,75 @@ pub(crate) fn cached_available_parallelism() -> usize {
     })
 }
 
+/// Returns `true` only for immutable, non-world-writable system/toolchain
+/// library directories owned by a different user than the current non-root
+/// process (or system root-owned directories), where package upgrades replace
+/// files atomically and mutate the parent directory's `mtime`/`ctime`.
+pub(crate) fn is_readonly_external_sys_prefix(dir: &Path) -> bool {
+    let Some(s) = dir.to_str() else {
+        return false;
+    };
+    s == "/usr/lib"
+        || s.starts_with("/usr/lib/")
+        || s == "/usr/lib64"
+        || s.starts_with("/usr/lib64/")
+        || s == "/lib"
+        || s.starts_with("/lib/")
+        || s == "/lib64"
+        || s.starts_with("/lib64/")
+        || s == "/usr/local/lib"
+        || s.starts_with("/usr/local/lib/")
+        || s.starts_with("/opt/hostedtoolcache/")
+        || s.starts_with("/System/Library/")
+}
+
+#[cfg(unix)]
+pub(crate) fn cached_euid() -> u32 {
+    static EUID: OnceLock<u32> = OnceLock::new();
+    *EUID.get_or_init(|| unsafe { libc::geteuid() })
+}
+
+#[cfg(unix)]
+fn readonly_external_dir_owner_cache() -> &'static Mutex<BTreeMap<(PathBuf, u64, u64), bool>> {
+    type OwnerCacheMap = Mutex<BTreeMap<(PathBuf, u64, u64), bool>>;
+    static OWNER_CACHE: OnceLock<OwnerCacheMap> = OnceLock::new();
+    OWNER_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(unix)]
+pub(crate) fn seed_readonly_external_dir_owner(dir: &Path, st: &StatFingerprint, uid: u32) -> bool {
+    if !is_readonly_external_sys_prefix(dir) {
+        return false;
+    }
+    let allowed = if st.ino == 0 || (st.mode & 0o002) != 0 {
+        false
+    } else {
+        let euid = cached_euid();
+        euid == 0 || uid != euid
+    };
+    let key = (dir.to_path_buf(), st.dev, st.ino);
+    let mut g = readonly_external_dir_owner_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 128 && !g.contains_key(&key) {
+        g.clear();
+    }
+    g.insert(key, allowed);
+    allowed
+}
+
+#[cfg(unix)]
+pub(crate) fn lookup_readonly_external_dir_owner(dir: &Path, st: &StatFingerprint) -> Option<bool> {
+    if !is_readonly_external_sys_prefix(dir) {
+        return None;
+    }
+    readonly_external_dir_owner_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(dir.to_path_buf(), st.dev, st.ino))
+        .copied()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WarmLstatResult {
     RegularFile(StatFingerprint),
@@ -5407,7 +5728,13 @@ pub(crate) fn warm_lstat_live(path: &Path) -> WarmLstatResult {
             } else if ft.is_file() {
                 WarmLstatResult::RegularFile(stat_fingerprint_from_meta(&meta))
             } else if ft.is_dir() {
-                WarmLstatResult::Dir(stat_fingerprint_from_meta(&meta))
+                let st = stat_fingerprint_from_meta(&meta);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    seed_readonly_external_dir_owner(path, &st, meta.uid());
+                }
+                WarmLstatResult::Dir(st)
             } else {
                 WarmLstatResult::Other
             }
@@ -5623,6 +5950,19 @@ impl RailsWarmStatWave {
             .unwrap_or_else(|e| e.into_inner())
             .get(dir)
             .cloned()
+    }
+
+    /// Zero-syscall lookup of an already-completed `lstat` result in this wave
+    /// (strictly `None` when bypassed or not yet populated).
+    pub(crate) fn lookup_cached_lstat(&self, path: &Path) -> Option<WarmLstatResult> {
+        if self.bypass {
+            return None;
+        }
+        let slot = {
+            let g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(path).cloned()
+        };
+        slot.and_then(|s| s.get_if_ready())
     }
 
     /// Returns `true` iff `path`'s direct parent equals `expected_parent.0`
@@ -8111,37 +8451,39 @@ enum CacheDirEntryKind {
     SymlinkOrUnknown,
 }
 
-fn read_dir_entry_kinds(dir: &Path) -> Option<BTreeMap<OsString, CacheDirEntryKind>> {
-    #[cfg(target_os = "linux")]
-    {
-        let raw = read_dir_kinds_inflight(dir)?;
-        let mut entries = BTreeMap::new();
-        for (name, &kind) in raw.iter() {
-            let mapped = match kind {
-                DirEntryKind::Directory => CacheDirEntryKind::Dir,
-                DirEntryKind::RegularFile => CacheDirEntryKind::NonDir,
-                DirEntryKind::Other => CacheDirEntryKind::SymlinkOrUnknown,
-            };
-            entries.insert(name.clone(), mapped);
-        }
-        Some(entries)
+#[cfg(unix)]
+fn dirent_entries_to_cache_kinds(
+    entries: &[(OsString, DirentKind)],
+) -> BTreeMap<OsString, CacheDirEntryKind> {
+    let mut map = BTreeMap::new();
+    for (name, kind) in entries {
+        let mapped = match kind {
+            DirentKind::Dir => CacheDirEntryKind::Dir,
+            DirentKind::File => CacheDirEntryKind::NonDir,
+            DirentKind::Symlink | DirentKind::Unknown | DirentKind::Other => {
+                CacheDirEntryKind::SymlinkOrUnknown
+            }
+        };
+        map.insert(name.clone(), mapped);
     }
-    #[cfg(not(target_os = "linux"))]
+    map
+}
+
+fn read_dir_entry_kinds(dir: &Path) -> Option<BTreeMap<OsString, CacheDirEntryKind>> {
+    #[cfg(unix)]
+    {
+        match open_dir_and_read_shared(dir, false) {
+            OpenedDir::Ok { entries, .. } => Some(dirent_entries_to_cache_kinds(&entries)),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
     {
         let rd = std::fs::read_dir(dir).ok()?;
         let mut entries = BTreeMap::new();
         for ent in rd {
             let ent = ent.ok()?;
-            #[cfg(unix)]
-            let kind = match ent.file_type() {
-                Ok(ft) if ft.is_symlink() => CacheDirEntryKind::SymlinkOrUnknown,
-                Ok(ft) if ft.is_dir() => CacheDirEntryKind::Dir,
-                Ok(_) => CacheDirEntryKind::NonDir,
-                Err(_) => CacheDirEntryKind::SymlinkOrUnknown,
-            };
-            #[cfg(not(unix))]
-            let kind = CacheDirEntryKind::SymlinkOrUnknown;
-            entries.insert(ent.file_name(), kind);
+            entries.insert(ent.file_name(), CacheDirEntryKind::SymlinkOrUnknown);
         }
         Some(entries)
     }
@@ -8214,6 +8556,51 @@ impl RailsExternalCacheRoots {
         static GIT_COMMON_VCI_CACHE: OnceLock<Mutex<BTreeMap<Utf8PathBuf, CachedGitVci>>> =
             OnceLock::new();
         let now_sec = current_unix_secs();
+        let cache = GIT_COMMON_VCI_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let has_cached = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(vci_dir);
+
+        #[cfg(unix)]
+        if !has_cached {
+            match open_dir_and_read_shared(vci_dir.as_std_path(), true) {
+                OpenedDir::Ok { stat, entries } => {
+                    let non_racy = stat.ino != 0 && !is_stat_racy(&stat, now_sec);
+                    let entries_map = dirent_entries_to_cache_kinds(&entries);
+                    if non_racy {
+                        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if map.len() >= 16 && !map.contains_key(vci_dir) {
+                            map.clear();
+                        }
+                        map.insert(vci_dir.to_owned(), (stat.clone(), entries_map.clone()));
+                    }
+                    return GitCommonDirState {
+                        exists: true,
+                        entries: Some(entries_map),
+                        checked: Some((vci_dir.to_owned(), Some(stat))),
+                    };
+                }
+                OpenedDir::NotFound => {
+                    return GitCommonDirState {
+                        exists: false,
+                        entries: None,
+                        checked: Some((vci_dir.to_owned(), None)),
+                    };
+                }
+                OpenedDir::Symlink => {
+                    return GitCommonDirState {
+                        exists: true,
+                        entries: None,
+                        checked: Some((vci_dir.to_owned(), None)),
+                    };
+                }
+                OpenedDir::NotADirectory | OpenedDir::Err(_) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = has_cached;
+
         let (exists, is_real_dir, st) = match std::fs::symlink_metadata(vci_dir.as_std_path()) {
             Ok(m) if !m.file_type().is_symlink() => (
                 m.file_type().is_dir(),
@@ -8227,8 +8614,7 @@ impl RailsExternalCacheRoots {
             && let Some(ref cur_st) = st
             && cur_st.ino != 0
             && !is_stat_racy(cur_st, now_sec)
-            && let Some(hit) = GIT_COMMON_VCI_CACHE
-                .get_or_init(|| Mutex::new(BTreeMap::new()))
+            && let Some(hit) = cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(vci_dir)
@@ -8250,10 +8636,7 @@ impl RailsExternalCacheRoots {
                 && cur_st.ino != 0
                 && !is_stat_racy(cur_st, now_sec)
             {
-                let mut map = GIT_COMMON_VCI_CACHE
-                    .get_or_init(|| Mutex::new(BTreeMap::new()))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if map.len() >= 16 && !map.contains_key(vci_dir) {
                     map.clear();
                 }
@@ -8320,6 +8703,9 @@ impl RailsExternalCacheRoots {
         let now_sec = current_unix_secs();
         let check_vci_dir = |root: Utf8PathBuf| -> Option<CheckedVciDir> {
             let vci_dir = root.join("vci");
+            if working_tree_roots.iter().any(|r| vci_dir.starts_with(r)) {
+                return None;
+            }
             let (exists, is_real_dir, st, check_containment_on) =
                 match std::fs::symlink_metadata(vci_dir.as_std_path()) {
                     Ok(m) if !m.file_type().is_symlink() => (
@@ -8335,8 +8721,7 @@ impl RailsExternalCacheRoots {
                 check_containment_on,
                 &working_tree_roots,
                 &known_canonical_roots,
-            ) || working_tree_roots.iter().any(|r| vci_dir.starts_with(r))
-            {
+            ) {
                 return None;
             }
             let entries = if is_real_dir && st.as_ref().is_some_and(|s| !is_stat_racy(s, now_sec)) {
@@ -9708,6 +10093,8 @@ struct LocatedSqliteGem {
     spec_path: PathBuf,
     spec_stat: StatFingerprint,
     spec_non_symlink: bool,
+    spec_sha256: String,
+    spec_blake3: String,
     rb_path: PathBuf,
     rb_stat: StatFingerprint,
     rb_non_symlink: bool,
@@ -9730,13 +10117,13 @@ fn locate_sqlite_gem_with_stats(
     {
         for (root_idx, r) in roots.iter().enumerate() {
             let spec_path = r.join("specifications").join(format!("{fn_name}.gemspec"));
-            let Some((spec_stat, spec_non_symlink)) = stat_fingerprint_with_nonsymlink(&spec_path)
+            let Some((spec_stat, spec_bytes, spec_non_symlink)) =
+                read_regular_file_with_stat_nonsymlink(&spec_path)
             else {
                 continue;
             };
-            if !stat_is_regular_file(&spec_stat, &spec_path) {
-                continue;
-            }
+            let spec_sha256 = hex::encode(Sha256::digest(&spec_bytes));
+            let spec_blake3 = vci_core::blake3_hex(&spec_bytes);
             let rb_path = r.join("gems").join(fn_name).join("lib").join("sqlite3.rb");
             let Some((rb_stat, rb_bytes, rb_non_symlink)) =
                 read_regular_file_with_stat_nonsymlink(&rb_path)
@@ -9753,6 +10140,8 @@ fn locate_sqlite_gem_with_stats(
                 spec_path,
                 spec_stat,
                 spec_non_symlink,
+                spec_sha256,
+                spec_blake3,
                 rb_path,
                 rb_stat,
                 rb_non_symlink,
@@ -15261,10 +15650,10 @@ mod native_ruby_elf {
                 Some(fp)
             } else {
                 if is_dir {
-                    seed_warm_lstat_if_plan_wave(
-                        &canon,
-                        WarmLstatResult::Dir(stat_fingerprint_from_meta_unix(&meta)),
-                    );
+                    use std::os::unix::fs::MetadataExt as _;
+                    let fp = stat_fingerprint_from_meta_unix(&meta);
+                    seed_readonly_external_dir_owner(&canon, &fp, meta.uid());
+                    seed_warm_lstat_if_plan_wave(&canon, WarmLstatResult::Dir(fp));
                 }
                 None
             };
@@ -15345,12 +15734,10 @@ mod native_ruby_elf {
                                 Some(fp)
                             } else {
                                 if ft.is_dir() {
-                                    seed_warm_lstat_if_plan_wave(
-                                        &probe,
-                                        WarmLstatResult::Dir(stat_fingerprint_from_meta_unix(
-                                            &lmeta,
-                                        )),
-                                    );
+                                    use std::os::unix::fs::MetadataExt as _;
+                                    let fp = stat_fingerprint_from_meta_unix(&lmeta);
+                                    seed_readonly_external_dir_owner(&probe, &fp, lmeta.uid());
+                                    seed_warm_lstat_if_plan_wave(&probe, WarmLstatResult::Dir(fp));
                                 }
                                 None
                             };
@@ -15435,12 +15822,10 @@ mod native_ruby_elf {
                                 Some(fp)
                             } else {
                                 if ft.is_dir() {
-                                    seed_warm_lstat_if_plan_wave(
-                                        &probe,
-                                        WarmLstatResult::Dir(stat_fingerprint_from_meta_unix(
-                                            &lmeta,
-                                        )),
-                                    );
+                                    use std::os::unix::fs::MetadataExt as _;
+                                    let fp = stat_fingerprint_from_meta_unix(&lmeta);
+                                    seed_readonly_external_dir_owner(&probe, &fp, lmeta.uid());
+                                    seed_warm_lstat_if_plan_wave(&probe, WarmLstatResult::Dir(fp));
                                 }
                                 None
                             };
@@ -19881,6 +20266,8 @@ mod native_ruby_elf {
         let preverified =
             preverify_vendor_root_specs(&selected, &vendor_root, precomputed_stats, dir_memo)?;
         let mut tz_stats = BTreeMap::new();
+        let mut tz_sha256s = BTreeMap::new();
+        let mut tz_blake3s = BTreeMap::new();
         let mut tz_non_symlink_paths = HashSet::new();
         let tz_result = if !rails_app || !selected.contains_key("tzinfo") {
             Some((String::new(), Vec::new()))
@@ -19891,6 +20278,8 @@ mod native_ruby_elf {
                 &selected,
                 &preverified.gem_dirs_by_name,
                 &mut tz_stats,
+                &mut tz_sha256s,
+                &mut tz_blake3s,
                 &mut tz_non_symlink_paths,
             )
         } else {
@@ -19910,6 +20299,8 @@ mod native_ruby_elf {
             remaining_spec_names: preverified.remaining_spec_names,
             tz_result,
             tz_stats,
+            tz_sha256s,
+            tz_blake3s,
             tz_non_symlink_paths,
         })
     }
@@ -20956,8 +21347,14 @@ mod native_ruby_elf {
                 non_symlink_paths.insert(spec_path_s.clone());
             }
             precomputed_stats
-                .entry(spec_path_s)
+                .entry(spec_path_s.clone())
                 .or_insert(located.spec_stat);
+            precomputed_blake3s
+                .entry(spec_path_s.clone())
+                .or_insert(located.spec_blake3);
+            precomputed_sha256s
+                .entry(spec_path_s)
+                .or_insert(located.spec_sha256);
             let rb_path_s = located.rb_path.to_string_lossy().into_owned();
             if located.rb_non_symlink {
                 non_symlink_paths.insert(rb_path_s.clone());
@@ -26204,7 +26601,12 @@ end
         };
 
         let tmp = tempfile::tempdir().unwrap();
-        let (bytes_a, ver_off, const_off, dyn_off) = build_synth_sqlite_so(b"3.99.1", "libc.so.6");
+        let (mut bytes_a, ver_off, const_off, dyn_off) =
+            build_synth_sqlite_so(b"3.99.1", "libc.so.6");
+        // Distinct trailing byte avoids same-4ms-tick tmpfs inode-reuse
+        // collisions in `sqlite_elf_cache_map` against sibling tests passing
+        // synthetic future `now_sec`.
+        bytes_a.push(0);
         let p_a = tmp.path().join("sqlite3_a.so");
         let p_b = tmp.path().join("sqlite3_b.so");
         let p_ver_tamper = tmp.path().join("sqlite3_ver_tamper.so");
@@ -31255,7 +31657,10 @@ end
         symlink(&sub, dir.join("sym_entry")).unwrap();
         expected.insert(OsString::from("sym_entry"));
 
-        let wave = Arc::new(RailsDirReadWave::new(false, true));
+        // Wait >1s so `dir` is non-racy and eligible for retained wave sharing.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let wave = Arc::new(RailsOpenDirWave::new(false, true));
         let barrier = Arc::new(std::sync::Barrier::new(8));
         let mut handles = Vec::with_capacity(8);
         for _ in 0..8 {
@@ -31264,7 +31669,7 @@ end
             let p = dir.clone();
             handles.push(std::thread::spawn(move || {
                 b.wait();
-                w.read(&p, true).expect("16 KiB multi-pass dir read")
+                w.read_kinds(&p, true).expect("16 KiB multi-pass dir read")
             }));
         }
         let first = handles.remove(0).join().unwrap();
@@ -31275,7 +31680,7 @@ end
                 "retained wave must share exact Arc across concurrent threads"
             );
         }
-        assert_eq!(wave.live_reads(), 1, "8 threads must issue 1 live read");
+        assert_eq!(wave.live_opens(), 1, "8 threads must issue 1 live open");
         let got_names: BTreeSet<OsString> = first.keys().cloned().collect();
         assert_eq!(got_names, expected);
         assert_eq!(
@@ -31288,22 +31693,52 @@ end
         );
 
         // nofollow=true rejects symlinked directory fail-closed; nofollow=false follows it.
-        assert!(wave.read(&link_dir, true).is_none());
-        assert_eq!(wave.read(&link_dir, false).unwrap().len(), expected.len());
+        assert!(wave.read_kinds(&link_dir, true).is_none());
+        assert_eq!(
+            wave.read_kinds(&link_dir, false).unwrap().len(),
+            expected.len()
+        );
+
+        // Non-racy dir: a `nofollow=false` read_kinds call uses the smart
+        // `O_NOFOLLOW` fast path and satisfies both `open(..., true)` and
+        // `is_proven_non_symlink_child_dir` with zero additional opens.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let unified_wave = RailsOpenDirWave::new(false, true);
+        let kinds = unified_wave
+            .read_kinds(&dir, false)
+            .expect("unified follow read");
+        assert_eq!(kinds.len(), expected.len());
+        assert_eq!(unified_wave.live_opens(), 1);
+        let OpenedDir::Ok { entries, .. } = unified_wave.open(&dir, true) else {
+            panic!("expected OpenedDir::Ok from unified wave");
+        };
+        assert_eq!(
+            unified_wave.live_opens(),
+            1,
+            "smart O_NOFOLLOW follow scan must satisfy subsequent nofollow=true open with 0 opens"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(n, k)| n == OsStr::new("sym_entry") && *k == DirentKind::Symlink),
+            "unified wave must preserve lossless DirentKind::Symlink"
+        );
+        assert!(unified_wave.is_proven_non_symlink_child_dir(&sub));
+        assert!(!unified_wave.is_proven_non_symlink_child_dir(&dir.join("sym_entry")));
 
         // VCI_PLAN_RECHECK=1 strictly bypasses wave sharing and observes mutations.
         let recheck_env: ChildEnv = Some(vec![(
             OsString::from("VCI_PLAN_RECHECK"),
             OsString::from("1"),
         )]);
-        let recheck_wave = RailsDirReadWave::for_env(&recheck_env, true);
+        let recheck_wave = RailsOpenDirWave::for_env(&recheck_env, true);
         assert_eq!(
-            recheck_wave.read(&dir, false).unwrap().len(),
+            recheck_wave.read_kinds(&dir, false).unwrap().len(),
             expected.len()
         );
         std::fs::write(dir.join("new_gem.gemspec"), b"").unwrap();
-        let after = recheck_wave.read(&dir, false).unwrap();
-        assert_eq!(recheck_wave.live_reads(), 2);
+        let after = recheck_wave.read_kinds(&dir, false).unwrap();
+        assert_eq!(recheck_wave.live_opens(), 2);
         assert_eq!(
             after.get(OsStr::new("new_gem.gemspec")),
             Some(&DirEntryKind::RegularFile)
