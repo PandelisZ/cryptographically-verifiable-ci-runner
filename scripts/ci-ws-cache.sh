@@ -17,6 +17,8 @@
 #   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh otel-start
 #   scripts/ci-ws-cache.sh otel-wait
+#   scripts/ci-ws-cache.sh pack-otel-ws [dst-dir]
+#   scripts/ci-ws-cache.sh unpack-otel-ws [src-dir]
 #   scripts/ci-ws-cache.sh pack-bins <src-dir> <dst-dir>
 #   scripts/ci-ws-cache.sh unpack-bins <src-dir> <dst-dir>
 set -euo pipefail
@@ -1192,10 +1194,10 @@ elif mode == "unit-linux":
     if os.path.isdir("target/debug/incremental"):
         rm_tree("target/debug/incremental")
 elif mode == "otel":
-    # otel-ws-bin-v15 drops target/release/incremental (479.8 MiB raw across
+    # otel-ws-v16 drops target/release/incremental (479.8 MiB raw across
     # vci_adapter + vci_git; real adapter/git PR diffs rebuild faster with
-    # CARGO_INCREMENTAL=0 at opt-level=0, codegen-units=64 while cutting the
-    # cache from ~247 MiB to ~95 MiB).
+    # CARGO_INCREMENTAL=0 at opt-level=0, codegen-units=64 while zstd --long=29
+    # packing keeps the library overlay around ~25 MiB).
     if os.path.isdir("target/release/incremental"):
         rm_tree("target/release/incremental")
 else:
@@ -2029,6 +2031,9 @@ otel_start() {
     rustup_pid=$!
   fi
   rm -rf target/release/incremental
+  if [ -f target/release/.vci-ci-otel-ws-pack/manifest.tsv ]; then
+    unpack_otel_ws target/release/.vci-ci-otel-ws-pack || true
+  fi
   otel_restore_mtimes
   if [ -n "$rustup_pid" ]; then
     wait "$rustup_pid"
@@ -2097,6 +2102,7 @@ otel_wait() {
   test ! -L target/release/vci
   test -x target/release/vci
   rm -rf \
+    target/release/.vci-ci-otel-ws-pack \
     target/release/build/vci-cli \
     target/release/.fingerprint/vci-cli-* \
     target/release/deps/vci-* \
@@ -2106,6 +2112,169 @@ otel_wait() {
     prune_ws --otel
     scripts/ci-otel-build.sh save-manifest
   fi
+}
+
+pack_otel_ws() {
+  local dst_dir=${1:-target/release/.vci-ci-otel-ws-pack}
+  python3 - "$dst_dir" <<'PY'
+import ctypes, glob, hashlib, os, shutil, subprocess, sys, time
+
+dst_dir = sys.argv[1]
+paths = []
+for p in sorted(glob.glob("target/release/build/vci-*")):
+    if os.path.basename(p) != "vci-cli":
+        paths.append(p)
+for p in sorted(glob.glob("target/release/deps/libvci_*")):
+    paths.append(p)
+for p in sorted(glob.glob("target/release/.fingerprint/vci-*")):
+    if not os.path.basename(p).startswith("vci-cli-"):
+        paths.append(p)
+if os.path.isfile("target/release/.vci-ci-src-manifest.tsv"):
+    paths.append("target/release/.vci-ci-src-manifest.tsv")
+
+if not paths:
+    sys.exit("ci-ws-cache: pack-otel-ws found no workspace artifacts to pack")
+
+zstd = ctypes.CDLL("libzstd.so.1")
+zstd.ZSTD_createCCtx.restype = ctypes.c_void_p
+zstd.ZSTD_freeCCtx.argtypes = [ctypes.c_void_p]
+zstd.ZSTD_CCtx_setParameter.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+zstd.ZSTD_CCtx_setParameter.restype = ctypes.c_size_t
+zstd.ZSTD_compress2.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+zstd.ZSTD_compress2.restype = ctypes.c_size_t
+zstd.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
+zstd.ZSTD_compressBound.restype = ctypes.c_size_t
+zstd.ZSTD_isError.argtypes = [ctypes.c_size_t]
+zstd.ZSTD_isError.restype = ctypes.c_uint
+zstd.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+zstd.ZSTD_getErrorName.restype = ctypes.c_char_p
+
+def check_zstd(rc, what):
+    if zstd.ZSTD_isError(rc):
+        err = zstd.ZSTD_getErrorName(rc)
+        raise RuntimeError(f"zstd {what} failed: {err.decode('utf-8', 'replace') if err else rc}")
+    return rc
+
+t0 = time.monotonic()
+tar_bytes = subprocess.check_output(["tar", "-cf", "-", *paths])
+raw_len = len(tar_bytes)
+digest16 = hashlib.sha256(tar_bytes).hexdigest()[:16]
+wlog = 29
+out_cap = zstd.ZSTD_compressBound(raw_len)
+out_buf = ctypes.create_string_buffer(out_cap)
+in_buf = ctypes.create_string_buffer(tar_bytes, raw_len)
+cctx = zstd.ZSTD_createCCtx()
+if not cctx:
+    raise RuntimeError("ZSTD_createCCtx returned NULL")
+try:
+    # 512 MiB LDM window deduplicates libvci_*.rmeta against embedded lib.rmeta
+    # inside libvci_*.rlib and shared CGU monomorphizations across workspace crates.
+    for pid, val in ((100, 6), (400, min(4, os.cpu_count() or 4)), (101, wlog), (160, 1)):
+        check_zstd(zstd.ZSTD_CCtx_setParameter(cctx, pid, val), f"set param {pid}")
+    csz = check_zstd(
+        zstd.ZSTD_compress2(cctx, out_buf, out_cap, ctypes.addressof(in_buf), raw_len),
+        "compress otel-ws",
+    )
+finally:
+    zstd.ZSTD_freeCCtx(cctx)
+
+shutil.rmtree(dst_dir, ignore_errors=True)
+os.makedirs(dst_dir, exist_ok=True)
+arc_name = "ws.tar.zst"
+with open(os.path.join(dst_dir, arc_name), "wb") as f:
+    f.write(memoryview(out_buf)[:csz])
+manifest_path = os.path.join(dst_dir, "manifest.tsv")
+with open(manifest_path, "w", encoding="utf-8") as f:
+    f.write(f"V1\t{wlog}\t{raw_len}\t{digest16}\t{arc_name}\n")
+
+dt = time.monotonic() - t0
+print(
+    f"ci-ws-cache: packed otel ws ({len(paths)} root(s)): "
+    f"{raw_len / 1048576:.1f} MiB -> {csz / 1048576:.1f} MiB "
+    f"({100.0 * csz / raw_len:.1f}%, wlog={wlog}) in {dt:.2f}s"
+)
+PY
+}
+
+unpack_otel_ws() {
+  local src_dir=${1:-target/release/.vci-ci-otel-ws-pack}
+  python3 - "$src_dir" <<'PY'
+import ctypes, hashlib, os, shutil, subprocess, sys, time
+
+src_dir = sys.argv[1]
+manifest_path = os.path.join(src_dir, "manifest.tsv")
+if not os.path.isfile(manifest_path):
+    sys.exit(0)
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        line = f.readline().rstrip("\n")
+    parts = line.split("\t")
+    if len(parts) != 5 or parts[0] != "V1":
+        raise RuntimeError(f"invalid otel-ws manifest header: {line!r}")
+    wlog = int(parts[1])
+    raw_len = int(parts[2])
+    expected_sha16 = parts[3]
+    arc_name = parts[4]
+
+    with open(os.path.join(src_dir, arc_name), "rb") as f:
+        comp = f.read()
+
+    zstd = ctypes.CDLL("libzstd.so.1")
+    zstd.ZSTD_createDCtx.restype = ctypes.c_void_p
+    zstd.ZSTD_freeDCtx.argtypes = [ctypes.c_void_p]
+    zstd.ZSTD_DCtx_setParameter.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    zstd.ZSTD_DCtx_setParameter.restype = ctypes.c_size_t
+    zstd.ZSTD_decompressDCtx.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+    zstd.ZSTD_decompressDCtx.restype = ctypes.c_size_t
+    zstd.ZSTD_isError.argtypes = [ctypes.c_size_t]
+    zstd.ZSTD_isError.restype = ctypes.c_uint
+    zstd.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+    zstd.ZSTD_getErrorName.restype = ctypes.c_char_p
+
+    def check_zstd(rc, what):
+        if zstd.ZSTD_isError(rc):
+            err = zstd.ZSTD_getErrorName(rc)
+            raise RuntimeError(f"zstd {what} failed: {err.decode('utf-8', 'replace') if err else rc}")
+        return rc
+
+    t0 = time.monotonic()
+    comp_buf = ctypes.create_string_buffer(comp, len(comp))
+    out_buf = ctypes.create_string_buffer(raw_len)
+    dctx = zstd.ZSTD_createDCtx()
+    if not dctx:
+        raise RuntimeError("ZSTD_createDCtx returned NULL")
+    try:
+        check_zstd(zstd.ZSTD_DCtx_setParameter(dctx, 100, wlog), "set windowLogMax")
+        dsz = check_zstd(
+            zstd.ZSTD_decompressDCtx(dctx, out_buf, raw_len, ctypes.addressof(comp_buf), len(comp)),
+            "decompress otel-ws",
+        )
+    finally:
+        zstd.ZSTD_freeDCtx(dctx)
+
+    if dsz != raw_len:
+        raise RuntimeError(f"size mismatch: got {dsz}, expected {raw_len}")
+    raw_view = memoryview(out_buf)[:dsz]
+    actual_sha16 = hashlib.sha256(raw_view).hexdigest()[:16]
+    if actual_sha16 != expected_sha16:
+        raise RuntimeError(f"sha256 mismatch: got {actual_sha16}, expected {expected_sha16}")
+
+    proc = subprocess.Popen(["tar", "-xf", "-"], stdin=subprocess.PIPE)
+    proc.communicate(raw_view)
+    if proc.returncode != 0:
+        raise RuntimeError(f"tar extract exited {proc.returncode}")
+
+    dt = time.monotonic() - t0
+    print(
+        f"ci-ws-cache: unpacked otel ws ({len(comp) / 1048576:.1f} MiB -> "
+        f"{raw_len / 1048576:.1f} MiB raw) in {dt:.2f}s"
+    )
+except Exception as exc:
+    print(f"ci-ws-cache: unpack-otel-ws failed closed ({exc}); falling back to clean ws build", file=sys.stderr)
+finally:
+    shutil.rmtree(src_dir, ignore_errors=True)
+PY
 }
 
 pack_bins() {
@@ -2422,6 +2591,14 @@ case "$cmd" in
     shift
     otel_wait "$@"
     ;;
+  pack-otel-ws)
+    shift
+    pack_otel_ws "$@"
+    ;;
+  unpack-otel-ws)
+    shift
+    unpack_otel_ws "$@"
+    ;;
   pack-bins)
     shift
     pack_bins "$@"
@@ -2431,7 +2608,7 @@ case "$cmd" in
     unpack_bins "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|go-env [--overlay-hash <hash>] [--export-gocache]|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux|--vci-git|--otel]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]|otel-start|otel-wait|pack-bins <src-dir> <dst-dir>|unpack-bins <src-dir> <dst-dir>" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|go-env [--overlay-hash <hash>] [--export-gocache]|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux|--vci-git|--otel]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]|otel-start|otel-wait|pack-otel-ws [dst-dir]|unpack-otel-ws [src-dir]|pack-bins <src-dir> <dst-dir>|unpack-bins <src-dir> <dst-dir>" >&2
     exit 2
     ;;
 esac

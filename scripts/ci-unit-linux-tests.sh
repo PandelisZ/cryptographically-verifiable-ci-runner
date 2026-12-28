@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Run the prebuilt vci-adapter and vci-core unit test binaries across seven
+# Run the prebuilt vci-adapter and vci-core unit test binaries across eight
 # strictly disjoint filter sets:
 #   - vci-core (1 bucket)
-#   - vci-adapter (6 pairwise-disjoint buckets whose union is 100% of all tests):
+#   - vci-adapter (7 pairwise-disjoint buckets whose union is 100% of all tests):
 #       1. nodetest::
 #       2. golang::tests::go_deps_ (skip nodetest::)
 #       3. golang:: (skip nodetest::, golang::tests::go_deps_)
 #       4. cargo::receipt:: (skip nodetest::, golang::)
-#       5. cargo:: (skip nodetest::, golang::, cargo::receipt::)
-#       6. all remaining adapter tests (skip nodetest::, golang::, cargo::)
-# Splitting golang::, cargo::receipt::, and the remaining cargo:: subprocess
-# tests starts every heavy Go/Cargo test at t=0 without dropping or duplicating
-# any test.
+#       5. cargo::workspace:: (skip nodetest::, golang::, cargo::receipt::)
+#       6. cargo:: (skip nodetest::, golang::, cargo::receipt::, cargo::workspace::)
+#       7. all remaining adapter tests (skip nodetest::, golang::, cargo::)
+# Splitting cargo::workspace:: (whose racy-mtime sleep tests otherwise sit at
+# the alphabetical tail of cargo:: behind CPU-heavy cargo::lane::/cargo::tests::
+# builds) starts every heavy Go/Cargo/sleep test at t=0 without dropping or
+# duplicating any test.
 set -euo pipefail
 
 adapter_bin="target/debug/.vci-ci-unit-adapter"
@@ -23,6 +25,7 @@ out_nodetest=$(mktemp)
 out_golang_deps=$(mktemp)
 out_golang_rest=$(mktemp)
 out_cargo_receipt=$(mktemp)
+out_cargo_workspace=$(mktemp)
 out_cargo_rest=$(mktemp)
 out_adapter_rest=$(mktemp)
 out_core=$(mktemp)
@@ -32,7 +35,7 @@ cleanup() {
   if [ -n "$p_boost" ]; then
     kill "$p_boost" 2>/dev/null || true
   fi
-  rm -f "$out_nodetest" "$out_golang_deps" "$out_golang_rest" "$out_cargo_receipt" "$out_cargo_rest" "$out_adapter_rest" "$out_core"
+  rm -f "$out_nodetest" "$out_golang_deps" "$out_golang_rest" "$out_cargo_receipt" "$out_cargo_workspace" "$out_cargo_rest" "$out_adapter_rest" "$out_core"
   if [ -n "$tmp_gomodcache" ] && [ -d "$tmp_gomodcache" ]; then
     chmod -R u+w "$tmp_gomodcache" 2>/dev/null || true
     rm -rf "$tmp_gomodcache"
@@ -93,23 +96,26 @@ else
   ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
 fi
 
-# Prioritize the longest buckets (golang::tests::go_deps_, cargo::receipt::,
-# vci-core, and cargo::) on 4 vCPU, give vci-core 5 threads at nice +1 so it
-# never trails behind golang_deps, and cap nested cargo build jobs inside the
-# cargo:: test buckets so subprocess rustc waves do not thrash 4 vCPU.
+# Prioritize the longest CPU-bound buckets (golang::tests::go_deps_,
+# cargo::receipt::, and vci-core) at nice 0 on 4 vCPU, place the medium buckets
+# (nodetest::, golang::, cargo::) at nice 2, and put the fast sleep-heavy
+# buckets (cargo::workspace:: and adapter_rest) at nice 3 with enough worker
+# threads to overlap their racy-mtime sleeps at ~0% CPU without starving Tier 0.
 nice -n 2 "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
 "$adapter_bin" golang::tests::go_deps_ --skip nodetest:: --test-threads=5 >"$out_golang_deps" 2>&1 &
 p_golang_deps=$!
-nice -n 3 "$adapter_bin" golang:: --skip nodetest:: --skip golang::tests::go_deps_ --test-threads=2 >"$out_golang_rest" 2>&1 &
+nice -n 2 "$adapter_bin" golang:: --skip nodetest:: --skip golang::tests::go_deps_ --test-threads=3 >"$out_golang_rest" 2>&1 &
 p_golang_rest=$!
 CARGO_BUILD_JOBS=2 "$adapter_bin" cargo::receipt:: --skip nodetest:: --skip golang:: --test-threads=4 >"$out_cargo_receipt" 2>&1 &
 p_cargo_receipt=$!
-CARGO_BUILD_JOBS=2 nice -n 1 "$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=3 >"$out_cargo_rest" 2>&1 &
+CARGO_BUILD_JOBS=2 nice -n 3 "$adapter_bin" cargo::workspace:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=4 >"$out_cargo_workspace" 2>&1 &
+p_cargo_workspace=$!
+CARGO_BUILD_JOBS=2 nice -n 2 "$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --skip cargo::workspace:: --test-threads=3 >"$out_cargo_rest" 2>&1 &
 p_cargo_rest=$!
-nice -n 3 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=4 >"$out_adapter_rest" 2>&1 &
+nice -n 3 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=8 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
-nice -n 1 "$core_bin" --test-threads=5 >"$out_core" 2>&1 &
+"$core_bin" --test-threads=6 >"$out_core" 2>&1 &
 p_core=$!
 
 if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
@@ -131,17 +137,16 @@ if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
         ionice -c 2 -n 0 -p "${pids[@]}" >/dev/null 2>&1 || true
       fi
     }
-    sleep 1.0
-    for _ in $(seq 1 12); do
+    sleep 0.25
+    for _ in $(seq 1 20); do
       if ! pgrep -x zstd >/dev/null 2>&1 && ! pgrep -x zstdmt >/dev/null 2>&1 && ! pgrep -x tar >/dev/null 2>&1; then
         break
       fi
-      sleep 0.25
+      sleep 0.15
     done
-    boost_tree -5 "$p_golang_deps" "$p_cargo_receipt"
-    boost_tree -4 "$p_core" "$p_cargo_rest"
-    boost_tree -3 "$p_nodetest"
-    boost_tree -2 "$p_golang_rest" "$p_adapter_rest"
+    boost_tree -5 "$p_golang_deps" "$p_cargo_receipt" "$p_core"
+    boost_tree -3 "$p_nodetest" "$p_golang_rest" "$p_cargo_rest"
+    boost_tree -2 "$p_cargo_workspace" "$p_adapter_rest"
   ) &
   p_boost=$!
 fi
@@ -157,6 +162,8 @@ wait "$p_golang_rest" || fail=1
 cat "$out_golang_rest"
 wait "$p_cargo_receipt" || fail=1
 cat "$out_cargo_receipt"
+wait "$p_cargo_workspace" || fail=1
+cat "$out_cargo_workspace"
 wait "$p_cargo_rest" || fail=1
 cat "$out_cargo_rest"
 wait "$p_adapter_rest" || fail=1
