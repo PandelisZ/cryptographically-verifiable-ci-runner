@@ -50,13 +50,21 @@ use crate::vitest::{apply_env, describe};
 /// CPUs).
 pub const JOBS_ENV: &str = "VCI_CARGO_JOBS";
 
-/// How many units the execution pool runs at once.
-pub(crate) fn pool_size() -> usize {
-    std::env::var(JOBS_ENV)
-        .ok()
+fn cached_available_parallelism() -> usize {
+    static PARALLELISM: OnceLock<usize> = OnceLock::new();
+    *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+fn pool_size_from_override(override_val: Option<&str>) -> usize {
+    override_val
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .unwrap_or_else(cached_available_parallelism)
+}
+
+/// How many units the execution pool runs at once.
+pub(crate) fn pool_size() -> usize {
+    pool_size_from_override(std::env::var(JOBS_ENV).ok().as_deref())
 }
 
 /// The package fields cargo exports to a test process (`cargo metadata`
@@ -1274,5 +1282,20 @@ mod tests {
         });
         assert!(is_rustup_proxy);
         assert_eq!(shown_proxy, sysroot_cargo.as_str());
+    }
+
+    #[test]
+    fn available_parallelism_memo_matches_std_and_honors_jobs_override() {
+        let expected = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(cached_available_parallelism(), expected);
+        assert_eq!(cached_available_parallelism(), expected);
+        assert!(cached_available_parallelism() >= 1);
+
+        // Dynamic VCI_CARGO_JOBS override parsing still takes precedence over memoized fallback.
+        assert_eq!(pool_size_from_override(Some("4")), 4);
+        assert_eq!(pool_size_from_override(Some(" 12 ")), 12);
+        assert_eq!(pool_size_from_override(Some("0")), expected);
+        assert_eq!(pool_size_from_override(Some("not-a-number")), expected);
+        assert_eq!(pool_size_from_override(None), expected);
     }
 }

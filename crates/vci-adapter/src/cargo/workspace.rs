@@ -22,8 +22,8 @@ use super::{
     CARGO_DIRECT_WORKSPACE_CACHE_BUCKET, CARGO_PROBE_CACHE_ENV, CargoAdapter, Dependency, Metadata,
     Package, SharedEnvCtx, SharedToolchainDirFiles, Target, WaveStampLstat, Workspace, canonical,
     child_vars, config, is_clean_portable_ws_root, now_unix_timespec,
-    probe_enclosing_cargo_toml_absent_shared, stat_is_stable_for_cache, stat_stamp_path_shared,
-    wave_has_overlapping_roots,
+    probe_enclosing_cargo_toml_absent_shared, register_wave_workspace_root,
+    stat_is_stable_for_cache, stat_stamp_path_shared, wave_has_overlapping_roots,
 };
 use crate::ChildEnv;
 use crate::cache_util::{
@@ -327,6 +327,11 @@ impl DirectStampTracker {
             .iter()
             .filter_map(|(k, v)| matches!(v, DirectStampKind::DirStrict(_)).then_some(k.as_str()))
             .collect();
+        let absent_paths: BTreeSet<&str> = self
+            .stamps
+            .iter()
+            .filter_map(|(k, v)| matches!(v, DirectStampKind::Absent).then_some(k.as_str()))
+            .collect();
         let mut out = Vec::with_capacity(self.stamps.len());
         for (rel, kind) in &self.stamps {
             if !rel.is_empty()
@@ -343,6 +348,26 @@ impl DirectStampTracker {
                 };
                 if strict_dirs.contains(parent) {
                     continue;
+                }
+                // An Absent descendant of an already-Absent ancestor cannot appear
+                // without first creating that ancestor (which is either kept in
+                // `out` or folded into its own `DirStrict` parent).
+                if matches!(kind, DirectStampKind::Absent) {
+                    let mut anc = parent;
+                    let mut folded_by_absent_ancestor = false;
+                    while !anc.is_empty() {
+                        if absent_paths.contains(anc) {
+                            folded_by_absent_ancestor = true;
+                            break;
+                        }
+                        anc = match anc.rsplit_once('/') {
+                            Some((p, _)) => p,
+                            None => "",
+                        };
+                    }
+                    if folded_by_absent_ancestor {
+                        continue;
+                    }
                 }
             }
             match kind {
@@ -434,6 +459,7 @@ fn validate_and_seed_root_snapshot(
     if !stat_is_stable_for_cache(&snap.root_stat, recorded_at) {
         return None;
     }
+    register_wave_workspace_root(&adapter.project_dir, root);
     let use_shared = wave_has_overlapping_roots();
     let stat_path = |p: &Path| {
         if use_shared {
@@ -801,6 +827,7 @@ fn read_direct_workspace_cache(
     if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) || plan_recheck_enabled(env) {
         return None;
     }
+    register_wave_workspace_root(&adapter.project_dir, root);
     preload_direct_workspace_cache_primary_only(adapter, env, ctx);
     if let Some(cell) = ctx.direct_ws_cache_preload.get()
         && let Some(preloaded) = cell.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -2311,6 +2338,30 @@ fn discover_bin_targets(
     Some(())
 }
 
+/// Record the shallowest absent ancestor under `pkg_dir` (exclusive) for a
+/// missing auto-target candidate path, allowing `DirectStampTracker::finalize`
+/// to fold it into an enclosing `DirStrict` parent whenever an intermediate
+/// directory itself does not exist.
+fn record_absent_target_candidate(
+    pkg_dir: &Utf8Path,
+    candidate: &Utf8Path,
+    tracker: &mut DirectStampTracker,
+) {
+    let mut cur = candidate;
+    while let Some(parent) = cur.parent() {
+        if parent == pkg_dir || !parent.starts_with(pkg_dir) {
+            break;
+        }
+        match std::fs::symlink_metadata(parent.as_std_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    tracker.record_absent(cur);
+}
+
 fn infer_bin_path(
     pkg_dir: &Utf8Path,
     pkg_name: &str,
@@ -2341,7 +2392,7 @@ fn infer_bin_path(
         }
         tracker.record_regular_file(&hit);
         for a in absent {
-            tracker.record_absent(&a);
+            record_absent_target_candidate(pkg_dir, &a, tracker);
         }
         Some(hit)
     } else {
@@ -2458,7 +2509,7 @@ fn infer_dir_target_path(
         }
         tracker.record_regular_file(&hit);
         for a in absent {
-            tracker.record_absent(&a);
+            record_absent_target_candidate(pkg_dir, &a, tracker);
         }
         Some(hit)
     } else {
@@ -2492,8 +2543,18 @@ fn scan_auto_target_dir(
             }
             Err(_) => return None,
         };
-        let dir_meta = dir_file.metadata().ok()?;
-        if !dir_meta.file_type().is_dir() {
+        let fd = dir_file.as_raw_fd();
+        let dir_st = {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `fd` is a valid open directory fd owned by `dir_file`
+            // opened with `O_DIRECTORY | O_NOFOLLOW`, and `st` is writable.
+            if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: `fstat` succeeded so `st` is initialized.
+            unsafe { st.assume_init() }
+        };
+        if (dir_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
             return None;
         }
         if !dir_verified
@@ -2502,9 +2563,21 @@ fn scan_auto_target_dir(
         {
             return None;
         }
-        tracker.record_dir_strict(&dir, stat_fingerprint_from_meta(&dir_meta));
+        #[allow(clippy::unnecessary_cast)]
+        tracker.record_dir_strict(
+            &dir,
+            StatFingerprint {
+                dev: dir_st.st_dev as u64,
+                ino: dir_st.st_ino as u64,
+                size: u64::try_from(dir_st.st_size).unwrap_or(0),
+                mtime_sec: dir_st.st_mtime as i64,
+                mtime_nsec: u32::try_from(dir_st.st_mtime_nsec).unwrap_or(0),
+                ctime_sec: dir_st.st_ctime as i64,
+                ctime_nsec: u32::try_from(dir_st.st_ctime_nsec).unwrap_or(0),
+                mode: dir_st.st_mode as u32,
+            },
+        );
 
-        let fd = dir_file.as_raw_fd();
         let mut names: BTreeSet<String> = BTreeSet::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -2542,16 +2615,27 @@ fn scan_auto_target_dir(
                     libc::DT_REG => EntryKind::Regular,
                     libc::DT_DIR => EntryKind::Dir,
                     libc::DT_UNKNOWN => {
-                        let meta = std::fs::symlink_metadata(dir.join(fname).as_std_path()).ok()?;
-                        let ft = meta.file_type();
-                        if ft.is_symlink() {
+                        let c_name = std::ffi::CString::new(name_bytes).ok()?;
+                        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                        // SAFETY: `fd` is open, `c_name` is NUL-terminated, `st` is writable.
+                        if unsafe {
+                            libc::fstatat(
+                                fd,
+                                c_name.as_ptr(),
+                                st.as_mut_ptr(),
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        } != 0
+                        {
                             return None;
-                        } else if ft.is_file() {
-                            EntryKind::Regular
-                        } else if ft.is_dir() {
-                            EntryKind::Dir
-                        } else {
-                            EntryKind::OtherOrSymlink
+                        }
+                        // SAFETY: `fstatat` succeeded so `st` is initialized.
+                        let mode = unsafe { st.assume_init() }.st_mode & libc::S_IFMT;
+                        match mode {
+                            libc::S_IFLNK => return None,
+                            libc::S_IFREG => EntryKind::Regular,
+                            libc::S_IFDIR => EntryKind::Dir,
+                            _ => EntryKind::OtherOrSymlink,
                         }
                     }
                     _ => EntryKind::OtherOrSymlink,
@@ -4033,5 +4117,130 @@ required-features = ["with_core"]
         preload_direct_workspace_cache_primary_only(&adapter_r, &recheck_env, &ctx_r);
         assert!(!adapter_r.lock_bytes_is_loaded());
         assert!(!ctx_r.root_toolchain_is_loaded());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_stamp_absence_folding_elides_missing_auto_target_files_and_invalidates_on_appearance()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        let cargo_home = root.join("cargo-home");
+        let rustup_home = root.join("rustup-home");
+        let ws = root.join("ws");
+        for d in [
+            &xdg,
+            &home,
+            &cargo_home,
+            &rustup_home,
+            &ws.join("a/src"),
+            &ws.join("a/tests"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 3\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            r#"[package]
+name = "a"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "a"
+
+[[test]]
+name = "integ"
+"#,
+        )
+        .unwrap();
+        std::fs::write(ws.join("a/src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("a/tests/integ.rs"), "#[test] fn t() {}\n").unwrap();
+        wait_past_racy_window();
+
+        // 1. Unit-check DirectStampTracker::finalize nested-absent folding.
+        let mut tracker = DirectStampTracker::new(&ws);
+        let src_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("a/src").as_std_path()).unwrap(),
+        );
+        tracker.record_dir_strict(&ws.join("a/src"), src_fp);
+        tracker.record_absent(&ws.join("a/src/bin"));
+        tracker.record_absent(&ws.join("a/src/bin/a.rs"));
+        tracker.record_absent(&ws.join("a/src/bin/a/main.rs"));
+        let finalized = tracker.finalize(now_unix_timespec().unwrap()).unwrap();
+        assert!(
+            !finalized
+                .iter()
+                .any(|(rel, _)| rel.starts_with("a/src/bin")),
+            "absent descendants under absent a/src/bin (inside DirStrict a/src) must fold away: {finalized:?}"
+        );
+
+        // 2. End-to-end: cold load persists folded stamps (no Absent probes for
+        //    a/src/bin/* or a/tests/integ/*), and warm load hits.
+        let env = isolated_cache_env(
+            &xdg,
+            &home,
+            &[
+                ("CARGO_HOME", cargo_home.as_str()),
+                ("RUSTUP_HOME", rustup_home.as_str()),
+            ],
+        );
+        let (ws1, hit1) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit1);
+        assert!(target_names(&ws1, "a").contains(&(vec!["bin".into()], "a".into())));
+        assert!(target_names(&ws1, "a").contains(&(vec!["test".into()], "integ".into())));
+
+        let cache_dir = xdg.join("vci").join(CARGO_DIRECT_WORKSPACE_CACHE_BUCKET);
+        let entry =
+            read_checked_direct_workspace_entry(&cache_dir, &direct_workspace_cache_key(&ws))
+                .expect("direct workspace cache entry must be written");
+        assert!(
+            !entry
+                .stamps
+                .iter()
+                .any(|(_, kind)| matches!(kind, DirectStampKind::Absent)),
+            "missing auto-target paths under DirStrict parents must fold away cleanly: {:?}",
+            entry.stamps
+        );
+        assert!(load_and_flush(&ws, &env).unwrap().1, "warm run must hit");
+
+        // 3. Appearance of `a/tests/integ/main.rs` (creating `a/tests/integ/` inside
+        //    `DirStrict(a/tests)`) invalidates the warm cache fail-closed (ambiguous target).
+        std::fs::create_dir_all(ws.join("a/tests/integ")).unwrap();
+        std::fs::write(ws.join("a/tests/integ/main.rs"), "#[test] fn dup() {}\n").unwrap();
+        wait_past_racy_window();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "appearing a/tests/integ/main.rs must invalidate warm cache and bail to cargo metadata"
+        );
+
+        // Removing the duplicate dir restores clean direct discovery + warm hit.
+        std::fs::remove_dir_all(ws.join("a/tests/integ")).unwrap();
+        wait_past_racy_window();
+        assert!(!load_and_flush(&ws, &env).unwrap().1);
+        assert!(load_and_flush(&ws, &env).unwrap().1);
+
+        // 4. Appearance of `a/src/bin/extra/main.rs` (creating `a/src/bin/` inside
+        //    `DirStrict(a/src)`) immediately invalidates and discovers the new bin target.
+        std::fs::create_dir_all(ws.join("a/src/bin/extra")).unwrap();
+        std::fs::write(ws.join("a/src/bin/extra/main.rs"), "fn main() {}\n").unwrap();
+        wait_past_racy_window();
+        let (ws2, hit2) = load_and_flush(&ws, &env).unwrap();
+        assert!(
+            !hit2,
+            "appearing a/src/bin/extra/main.rs must invalidate warm cache"
+        );
+        assert!(target_names(&ws2, "a").contains(&(vec!["bin".into()], "extra".into())));
     }
 }

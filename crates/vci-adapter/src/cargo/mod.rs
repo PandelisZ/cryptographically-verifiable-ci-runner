@@ -4556,11 +4556,9 @@ pub(super) fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) ->
     if st.mtime_nsec == 0 && st.ctime_nsec == 0 {
         return now.0.saturating_sub(latest.0) >= 2;
     }
-    let diff_sec = now.0.saturating_sub(latest.0);
-    if diff_sec >= 1 {
-        return true;
-    }
-    now.1.saturating_sub(latest.1) >= 20_000_000
+    let diff_ns = (i128::from(now.0) * 1_000_000_000 + i128::from(now.1))
+        .saturating_sub(i128::from(latest.0) * 1_000_000_000 + i128::from(latest.1));
+    diff_ns >= 20_000_000
 }
 
 fn lstat_fingerprint(path: &Path) -> Option<StatFingerprint> {
@@ -6666,6 +6664,7 @@ struct WaveDirectVersionsEntry {
 struct WaveScope {
     id: u64,
     project_dir: Utf8PathBuf,
+    workspace_roots: Vec<Utf8PathBuf>,
     cargo_home: Option<PathBuf>,
     rustup_home: Option<PathBuf>,
     bin_key: WaveBinKey,
@@ -6675,6 +6674,32 @@ struct WaveScope {
 impl WaveScope {
     fn matches_cache_root(&self, root: &Utf8Path) -> bool {
         self.cache_roots.iter().any(|r| r == root)
+    }
+
+    fn owns_stamp_path(&self, path: &Path) -> bool {
+        let pd = self.project_dir.as_std_path();
+        if path.starts_with(pd) || pd.starts_with(path) {
+            return true;
+        }
+        self.workspace_roots.iter().any(|ws| {
+            let w = ws.as_std_path();
+            path.starts_with(w) || w.starts_with(path)
+        })
+    }
+
+    fn overlaps_roots(&self, other: &WaveScope) -> bool {
+        let self_roots = std::iter::once(self.project_dir.as_path())
+            .chain(self.workspace_roots.iter().map(Utf8PathBuf::as_path));
+        for a in self_roots {
+            let other_roots = std::iter::once(other.project_dir.as_path())
+                .chain(other.workspace_roots.iter().map(Utf8PathBuf::as_path));
+            for b in other_roots {
+                if a.starts_with(b) || b.starts_with(a) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -6799,12 +6824,8 @@ impl CargoProbeWaveState {
                 .parent()
                 .is_some_and(|root| scopes.iter().any(|s| s.matches_cache_root(root)))
         });
-        self.stamp_lstats.retain(|path, _| {
-            scopes.iter().any(|s| {
-                let pd = s.project_dir.as_std_path();
-                path.starts_with(pd) || pd.starts_with(path)
-            })
-        });
+        self.stamp_lstats
+            .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
     }
 }
 
@@ -6831,9 +6852,7 @@ impl CargoProbeWave {
         let mut overlaps = false;
         for (i, a) in scopes.iter().enumerate() {
             for b in &scopes[i + 1..] {
-                if a.project_dir.starts_with(&b.project_dir)
-                    || b.project_dir.starts_with(&a.project_dir)
-                {
+                if a.overlaps_roots(b) {
                     overlaps = true;
                     break;
                 }
@@ -6890,6 +6909,7 @@ impl CargoProbeWave {
         st.active_scopes.push(WaveScope {
             id,
             project_dir: project_dir.to_owned(),
+            workspace_roots: Vec::new(),
             cargo_home: ch,
             rustup_home: rh,
             bin_key,
@@ -6926,15 +6946,39 @@ impl CargoProbeWave {
         }
     }
 
+    fn register_workspace_root(&self, project_dir: &Utf8Path, ws_root: &Utf8Path) {
+        if cargo_wave_recheck_active() || ws_root == project_dir {
+            return;
+        }
+        let mut st = self.write();
+        let mut changed = false;
+        for scope in &mut st.active_scopes {
+            if scope.project_dir == project_dir
+                && !scope.workspace_roots.iter().any(|w| w == ws_root)
+            {
+                scope.workspace_roots.push(ws_root.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_overlapping_roots(&st.active_scopes);
+        }
+    }
+
+    fn owns_stamp_path(&self, path: &Path) -> bool {
+        if cargo_wave_recheck_active() {
+            return false;
+        }
+        let st = self.read();
+        st.active_scopes.iter().any(|s| s.owns_stamp_path(path))
+    }
+
     fn get_stamp_lstat(&self, path: &Path) -> Option<WaveStampLstat> {
         if cargo_wave_recheck_active() {
             return None;
         }
         let st = self.read();
-        if !st.active_scopes.iter().any(|s| {
-            let pd = s.project_dir.as_std_path();
-            path.starts_with(pd) || pd.starts_with(path)
-        }) {
+        if !st.active_scopes.iter().any(|s| s.owns_stamp_path(path)) {
             return None;
         }
         st.stamp_lstats.get(path).cloned()
@@ -6945,10 +6989,7 @@ impl CargoProbeWave {
             return;
         }
         let mut st = self.write();
-        if !st.active_scopes.iter().any(|s| {
-            let pd = s.project_dir.as_std_path();
-            path.starts_with(pd) || pd.starts_with(path)
-        }) {
+        if !st.active_scopes.iter().any(|s| s.owns_stamp_path(path)) {
             return;
         }
         if st.stamp_lstats.len() >= MAX_WAVE_STAMP_LSTATS && !st.stamp_lstats.contains_key(path) {
@@ -7463,13 +7504,40 @@ pub(super) fn wave_has_overlapping_roots() -> bool {
     cargo_probe_wave().has_overlapping_roots()
 }
 
-pub(super) fn stat_stamp_path_shared(path: &Path) -> WaveStampLstat {
+pub(super) fn register_wave_workspace_root(project_dir: &Utf8Path, ws_root: &Utf8Path) {
+    cargo_probe_wave().register_workspace_root(project_dir, ws_root);
+}
+
+fn stamp_lstat_single_flight() -> &'static ValueSingleFlight<PathBuf, WaveStampLstat> {
+    static SF: OnceLock<ValueSingleFlight<PathBuf, WaveStampLstat>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn stat_stamp_path_shared_with<F>(path: &Path, probe: F) -> WaveStampLstat
+where
+    F: FnOnce(&Path) -> WaveStampLstat,
+{
+    if cargo_wave_recheck_active() {
+        return probe(path);
+    }
     if let Some(hit) = cargo_probe_wave().get_stamp_lstat(path) {
         return hit;
     }
-    let val = WaveStampLstat::probe_live(path);
-    cargo_probe_wave().insert_stamp_lstat(path, &val);
-    val
+    if !cargo_probe_wave().owns_stamp_path(path) {
+        return probe(path);
+    }
+    stamp_lstat_single_flight().run_or_wait(path.to_path_buf(), || {
+        if let Some(hit) = cargo_probe_wave().get_stamp_lstat(path) {
+            return hit;
+        }
+        let val = probe(path);
+        cargo_probe_wave().insert_stamp_lstat(path, &val);
+        val
+    })
+}
+
+pub(super) fn stat_stamp_path_shared(path: &Path) -> WaveStampLstat {
+    stat_stamp_path_shared_with(path, WaveStampLstat::probe_live)
 }
 
 struct CargoWaveGuard {
@@ -16424,5 +16492,108 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
         drop(guard_b);
         assert!(!cargo_probe_wave().contains_stamp_lstat(manifest_b.as_std_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_wave_stamp_lstat_singleflight_coalesces_concurrent_probes_and_bypasses_recheck() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let member_a = root.join("crates/a");
+        let member_b = root.join("crates/b");
+        std::fs::create_dir_all(&member_a).unwrap();
+        std::fs::create_dir_all(&member_b).unwrap();
+        let ws_manifest = root.join("Cargo.toml");
+        std::fs::write(
+            &ws_manifest,
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+        )
+        .unwrap();
+
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            root.join("xdg").as_str().into(),
+        )]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        {
+            let _ga = CargoWaveGuard::enter(&member_a, OsStr::new("cargo"), &env);
+            let _gb = CargoWaveGuard::enter(&member_b, OsStr::new("cargo"), &env);
+
+            // Disjoint member project_dirs become overlapping once both register
+            // their shared workspace root.
+            register_wave_workspace_root(&member_a, &root);
+            register_wave_workspace_root(&member_b, &root);
+            assert!(
+                wave_has_overlapping_roots(),
+                "sibling workspace members sharing root must enable wave stat sharing"
+            );
+
+            // 8 concurrent threads racing on the exact same uncached path coalesce
+            // onto a single live probe via ValueSingleFlight.
+            let probes = Arc::new(AtomicUsize::new(0));
+            let start = Arc::new(Barrier::new(8));
+            let results: Vec<WaveStampLstat> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for _ in 0..8 {
+                    let start = Arc::clone(&start);
+                    let probes = Arc::clone(&probes);
+                    let p = ws_manifest.as_std_path().to_path_buf();
+                    handles.push(s.spawn(move || {
+                        start.wait();
+                        stat_stamp_path_shared_with(&p, |path| {
+                            probes.fetch_add(1, Ordering::SeqCst);
+                            std::thread::yield_now();
+                            WaveStampLstat::probe_live(path)
+                        })
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                1,
+                "8 concurrent WaveStampLstat probes must coalesce to 1 live stat"
+            );
+            assert!(results.iter().all(|r| r == &results[0]));
+            let WaveStampLstat::RegularFile(ref fp) = results[0] else {
+                panic!("expected RegularFile stamp, got {:?}", results[0]);
+            };
+            // Racy-mtime stability guard fails closed when `now` is within the racy window
+            // of the wave-coalesced `StatFingerprint` (and passes once past it).
+            let racy_now = (fp.mtime_sec, fp.mtime_nsec);
+            assert!(
+                !stat_is_stable_for_cache(fp, racy_now),
+                "racy file stamp must fail closed even when wave-coalesced"
+            );
+            let stable_now = (fp.mtime_sec + 2, fp.mtime_nsec);
+            assert!(
+                stat_is_stable_for_cache(fp, stable_now),
+                "file stamp past the racy window must validate"
+            );
+
+            // VCI_PLAN_RECHECK=1 bypasses both wave cache and singleflight.
+            let _gr = CargoWaveGuard::enter(&member_a, OsStr::new("cargo"), &recheck_env);
+            let recheck_probes = AtomicUsize::new(0);
+            let live = stat_stamp_path_shared_with(ws_manifest.as_std_path(), |path| {
+                recheck_probes.fetch_add(1, Ordering::SeqCst);
+                WaveStampLstat::probe_live(path)
+            });
+            assert!(matches!(live, WaveStampLstat::RegularFile(_)));
+            assert_eq!(
+                recheck_probes.load(Ordering::SeqCst),
+                1,
+                "VCI_PLAN_RECHECK=1 must bypass WaveStampLstat wave cache"
+            );
+        }
+
+        // Dropping all guards evicts ws_manifest from the wave immediately.
+        assert!(!cargo_probe_wave().contains_stamp_lstat(ws_manifest.as_std_path()));
     }
 }

@@ -42,6 +42,7 @@ pub(crate) mod hooks;
 pub(crate) mod scan;
 pub(crate) mod scan_cache;
 pub(crate) mod testlog;
+pub(crate) mod wave;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -251,6 +252,7 @@ pub(crate) struct GoEnv {
 
 type ModulesFlightSlot = Arc<OnceLock<Result<InstalledExternals, String>>>;
 type DirEntriesArc = Arc<[(String, DirEntryKind)]>;
+type AncestorDirStamps = Vec<(String, Option<StatFingerprint>)>;
 
 #[derive(Debug, Clone)]
 struct DirectModulesCache {
@@ -289,8 +291,10 @@ pub struct GoAdapter {
     direct_modules_flight: Mutex<()>,
     direct_plan_cache_flight: Mutex<()>,
     direct_plan_mem: Mutex<Option<(String, Option<scan_cache::ValidatedDirectPlan>)>>,
+    direct_plan_persisted: Mutex<Option<(String, bool, bool)>>,
     root_entries: OnceLock<Option<(StatFingerprint, DirEntriesArc)>>,
     ancestor_go_work: OnceLock<bool>,
+    ancestor_dir_stamps: OnceLock<Option<AncestorDirStamps>>,
     ancestor_go_work_sum: OnceLock<bool>,
     vendor_present: OnceLock<bool>,
     direct_go_mod: OnceLock<Option<(StatFingerprint, Arc<Vec<u8>>)>>,
@@ -388,8 +392,10 @@ impl GoAdapter {
             direct_modules_flight: Mutex::new(()),
             direct_plan_cache_flight: Mutex::new(()),
             direct_plan_mem: Mutex::new(None),
+            direct_plan_persisted: Mutex::new(None),
             root_entries: OnceLock::new(),
             ancestor_go_work: OnceLock::new(),
+            ancestor_dir_stamps: OnceLock::new(),
             ancestor_go_work_sum: OnceLock::new(),
             vendor_present: OnceLock::new(),
             direct_go_mod: OnceLock::new(),
@@ -583,6 +589,7 @@ impl GoAdapter {
         preloaded_go_mod: Option<&[u8]>,
         prechecked_ancestor_go_work: Option<bool>,
     ) -> Result<GoEnv, AdapterError> {
+        let _wave = wave::GoWaveGuard::enter(&self.project_dir, &self.go, env);
         if let Some(direct) =
             self.try_direct_probe_no_spawn(env, preloaded_go_mod, prechecked_ancestor_go_work)
         {
@@ -611,7 +618,8 @@ impl GoAdapter {
             .root_entries
             .get()
             .and_then(|o| o.as_ref().map(|(st, _)| st.clone()));
-        let (direct, stamps) = direct_env::try_direct_go_env_with_stamps(
+        let prechecked_ancestors = self.ancestor_dir_stamps.get().and_then(Clone::clone);
+        let (direct, stamps) = direct_env::try_direct_go_env_with_stamps_and_ancestors(
             &self.go,
             &self.project_dir,
             self.project_dir_is_canonical,
@@ -619,6 +627,7 @@ impl GoAdapter {
             preloaded_go_mod,
             prechecked_ancestor_go_work,
             root_dir_stat,
+            prechecked_ancestors,
         )
         .ok()?;
         let goroot = direct.goroot;
@@ -1701,6 +1710,32 @@ pub(crate) enum DirEntryKind {
     Other,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn fstat_fd_linux(fd: std::os::fd::RawFd) -> Option<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is an open file descriptor and `st` is writable.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstat` succeeded so `st` is initialized.
+    Some(unsafe { st.assume_init() })
+}
+
+#[allow(clippy::unnecessary_cast)]
+#[cfg(target_os = "linux")]
+pub(crate) fn stat_fingerprint_from_libc_stat(st: &libc::stat) -> StatFingerprint {
+    StatFingerprint {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        size: u64::try_from(st.st_size).unwrap_or(0),
+        mtime_sec: st.st_mtime as i64,
+        mtime_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+        ctime_sec: st.st_ctime as i64,
+        ctime_nsec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
+        mode: st.st_mode as u32,
+    }
+}
+
 pub(crate) fn read_regular_non_symlink_with_stat(
     path: &Path,
 ) -> Result<(StatFingerprint, Vec<u8>), RegularReadErr> {
@@ -1731,12 +1766,12 @@ pub(crate) fn read_regular_non_symlink_with_stat(
         }
         // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let meta = file.metadata().map_err(|_| RegularReadErr::Io)?;
-        if !meta.is_file() {
+        let st = fstat_fd_linux(fd).ok_or(RegularReadErr::Io)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(RegularReadErr::NotRegular);
         }
-        let stat = stat_fingerprint_from_meta(&meta);
-        let file_len = meta.len();
+        let stat = stat_fingerprint_from_libc_stat(&st);
+        let file_len = stat.size;
 
         const SMALL_STACK_CAP: usize = 8 * 1024;
         if file_len > 0 && (file_len as usize) < SMALL_STACK_CAP {
@@ -1828,11 +1863,11 @@ pub(crate) fn read_dir_entries_fast_with_stat(
         }
         // SAFETY: `fd` is a freshly opened owned directory descriptor; `File` closes on drop.
         let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let meta = dir_file.metadata().map_err(|_| "read_dir failed")?;
-        if !meta.is_dir() {
+        let st = fstat_fd_linux(fd).ok_or("read_dir failed")?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
             return Err("read_dir failed");
         }
-        let dir_stat = stat_fingerprint_from_meta(&meta);
+        let dir_stat = stat_fingerprint_from_libc_stat(&st);
 
         let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
@@ -1892,19 +1927,31 @@ pub(crate) fn read_dir_entries_fast_with_stat(
                     libc::DT_DIR => DirEntryKind::Dir,
                     libc::DT_LNK => DirEntryKind::Symlink,
                     libc::DT_UNKNOWN => {
-                        let Ok(m) = std::fs::symlink_metadata(dir.join(name)) else {
+                        let Ok(c_name) = CString::new(raw_name) else {
                             drop(dir_file);
                             return Err("file_type error");
                         };
-                        let ft = m.file_type();
-                        if ft.is_symlink() {
-                            DirEntryKind::Symlink
-                        } else if ft.is_dir() {
-                            DirEntryKind::Dir
-                        } else if ft.is_file() {
-                            DirEntryKind::File
-                        } else {
-                            DirEntryKind::Other
+                        let mut entry_st = MaybeUninit::<libc::stat>::uninit();
+                        // SAFETY: `fd` is an open `O_NOFOLLOW | O_DIRECTORY` dirfd,
+                        // `c_name` is NUL-terminated, and `entry_st` is writable.
+                        if unsafe {
+                            libc::fstatat(
+                                fd,
+                                c_name.as_ptr(),
+                                entry_st.as_mut_ptr(),
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        } != 0
+                        {
+                            drop(dir_file);
+                            return Err("file_type error");
+                        }
+                        // SAFETY: `fstatat` returned 0 so `entry_st` is initialized.
+                        match unsafe { entry_st.assume_init() }.st_mode & libc::S_IFMT {
+                            libc::S_IFLNK => DirEntryKind::Symlink,
+                            libc::S_IFDIR => DirEntryKind::Dir,
+                            libc::S_IFREG => DirEntryKind::File,
+                            _ => DirEntryKind::Other,
                         }
                     }
                     _ => DirEntryKind::Other,
@@ -4804,20 +4851,43 @@ const DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES: usize = 16;
 impl GoAdapter {
     fn has_ancestor_go_work(&self) -> bool {
         *self.ancestor_go_work.get_or_init(|| {
-            let mut ancestors = self.project_dir.ancestors();
-            if let Some(entries) = self.root_entries() {
-                if entries.iter().any(|(name, _)| name == "go.work") {
-                    return true;
+            let root_info = self.root_entries_with_stat();
+            let (root_fp, root_has_go_work) = match root_info {
+                Some((st, entries)) => (
+                    Some(st),
+                    Some(entries.iter().any(|(name, _)| name == "go.work")),
+                ),
+                None => (None, None),
+            };
+            match scan_cache::capture_ancestor_dir_stamps_without_go_work(
+                &self.project_dir,
+                root_fp,
+                root_has_go_work,
+                scan_cache::now_unix_timespec(),
+            ) {
+                scan_cache::AncestorCheckOutcome::Clean(dirs) => {
+                    let _ = self.ancestor_dir_stamps.set(Some(dirs));
+                    false
                 }
-                let _ = ancestors.next();
-            }
-            for ancestor in ancestors {
-                match std::fs::symlink_metadata(ancestor.join("go.work")) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    _ => return true,
+                scan_cache::AncestorCheckOutcome::GoWorkPresent => {
+                    let _ = self.ancestor_dir_stamps.set(None);
+                    true
+                }
+                scan_cache::AncestorCheckOutcome::InvalidAncestor => {
+                    let _ = self.ancestor_dir_stamps.set(None);
+                    let mut ancestors = self.project_dir.ancestors();
+                    if root_has_go_work == Some(false) {
+                        let _ = ancestors.next();
+                    }
+                    for ancestor in ancestors {
+                        match std::fs::symlink_metadata(ancestor.join("go.work")) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            _ => return true,
+                        }
+                    }
+                    false
                 }
             }
-            false
         })
     }
 
@@ -4965,6 +5035,8 @@ impl GoAdapter {
             .direct_plan_cache_flight
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let has_new_ext = externals_section.is_some();
+        let has_new_scan = scan_section.is_some();
         let (merged_ext, merged_scan, merged_dirs) = {
             let guard = self
                 .direct_plan_mem
@@ -4983,32 +5055,56 @@ impl GoAdapter {
                 (externals_section, scan_section, test_dirs_abs)
             }
         };
-        let entry = scan_cache::GoDirectPlanCacheEntry {
-            schema: 1,
-            project_dir: self.project_dir.as_str().to_owned(),
-            env_section: env_section.clone(),
-            externals_section: merged_ext.clone(),
-            scan_section: merged_scan.clone(),
+        let merged_has_ext = merged_ext.is_some();
+        let merged_has_scan = merged_scan.is_some();
+        let already_persisted = {
+            let p = self
+                .direct_plan_persisted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            matches!(
+                p.as_ref(),
+                Some((pk, p_ext, p_scan))
+                    if pk == &key
+                        && (!has_new_ext || *p_ext)
+                        && (!has_new_scan || *p_scan)
+                        && (*p_ext || !merged_has_ext)
+                        && (*p_scan || !merged_has_scan)
+            )
         };
-        let dirs = match scan_cache::fast_xdg_cache_dir(
-            env,
-            scan_cache::GO_DIRECT_PLAN_CACHE_BUCKET,
-            &self.project_dir,
-            &self.raw_project_dir,
-        ) {
-            Some(d)
-                if !is_inside_clone(
-                    d.as_std_path(),
-                    &self.project_dir,
-                    &self.raw_project_dir,
-                    self.repo_root(),
-                ) =>
-            {
-                vec![d]
-            }
-            _ => self.cache_dirs_for(env, scan_cache::GO_DIRECT_PLAN_CACHE_BUCKET, true),
-        };
-        scan_cache::write_direct_plan_cache(&dirs, &key, &entry);
+        if !already_persisted {
+            let entry = scan_cache::GoDirectPlanCacheEntry {
+                schema: 1,
+                project_dir: self.project_dir.as_str().to_owned(),
+                env_section: env_section.clone(),
+                externals_section: merged_ext.clone(),
+                scan_section: merged_scan.clone(),
+            };
+            let dirs = match scan_cache::fast_xdg_cache_dir(
+                env,
+                scan_cache::GO_DIRECT_PLAN_CACHE_BUCKET,
+                &self.project_dir,
+                &self.raw_project_dir,
+            ) {
+                Some(d)
+                    if !is_inside_clone(
+                        d.as_std_path(),
+                        &self.project_dir,
+                        &self.raw_project_dir,
+                        self.repo_root(),
+                    ) =>
+                {
+                    vec![d]
+                }
+                _ => self.cache_dirs_for(env, scan_cache::GO_DIRECT_PLAN_CACHE_BUCKET, true),
+            };
+            scan_cache::write_direct_plan_cache(&dirs, &key, &entry);
+            let mut p = self
+                .direct_plan_persisted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *p = Some((key.clone(), merged_has_ext, merged_has_scan));
+        }
         let mut guard = self
             .direct_plan_mem
             .lock()
@@ -5302,6 +5398,7 @@ impl Adapter for GoAdapter {
     /// condition. Any error (a broken package, no module) is an error, so
     /// `vci plan` runs everything.
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        let _wave = wave::GoWaveGuard::enter(&self.project_dir, &self.go, env);
         // Fast warm path: stat-validated `go-direct-plan-v1` XDG cache hit
         // eliminates all `.go`/`go.mod`/`go.sum`/`.mod`/`GOROOT` reads,
         // `getdents64` directory scans, ancestor `go.work` ENOENT probes, and
@@ -5601,6 +5698,7 @@ impl Adapter for GoAdapter {
     }
 
     fn tool_versions_with_env(&self, env: &ChildEnv) -> Result<ToolVersions, AdapterError> {
+        let _wave = wave::GoWaveGuard::enter(&self.project_dir, &self.go, env);
         Ok(self.probe(env)?.versions)
     }
 
@@ -5622,6 +5720,7 @@ impl Adapter for GoAdapter {
         &self,
         env: &ChildEnv,
     ) -> Result<Option<InstalledExternals>, AdapterError> {
+        let _wave = wave::GoWaveGuard::enter(&self.project_dir, &self.go, env);
         if let Some(direct) = self.try_direct_externals_no_spawn(env) {
             return Ok(Some(direct));
         }
@@ -6505,8 +6604,10 @@ replace ( example.com/inline => ./inline )
             direct_modules_flight: Mutex::new(()),
             direct_plan_cache_flight: Mutex::new(()),
             direct_plan_mem: Mutex::new(None),
+            direct_plan_persisted: Mutex::new(None),
             root_entries: OnceLock::new(),
             ancestor_go_work: OnceLock::new(),
+            ancestor_dir_stamps: OnceLock::new(),
             ancestor_go_work_sum: OnceLock::new(),
             vendor_present: OnceLock::new(),
             direct_go_mod: OnceLock::new(),
@@ -6531,8 +6632,10 @@ replace ( example.com/inline => ./inline )
             direct_modules_flight: Mutex::new(()),
             direct_plan_cache_flight: Mutex::new(()),
             direct_plan_mem: Mutex::new(None),
+            direct_plan_persisted: Mutex::new(None),
             root_entries: OnceLock::new(),
             ancestor_go_work: OnceLock::new(),
+            ancestor_dir_stamps: OnceLock::new(),
             ancestor_go_work_sum: OnceLock::new(),
             vendor_present: OnceLock::new(),
             direct_go_mod: OnceLock::new(),
@@ -9924,5 +10027,89 @@ replace ( example.com/inline => ./inline )
             .finish_tagged(&a_sum, GO_PROBE_CACHE_TAG);
         assert_eq!(a_sum.ancestor_go_work_sum.get(), Some(&true));
         assert_ne!(key_no_sum, key_with_sum);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fstat_dir_and_file_readers_match_metadata_and_reject_symlinks_and_racy_stamps() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let reg = sub.join("hello.go");
+        std::fs::write(&reg, "package sub\n").unwrap();
+
+        // 1. fstat-captured file/dir stamps must fail the racy-mtime guard fail-closed
+        //    whenever `now` is within the racy window of mtime/ctime.
+        let (fresh_file_fp, fresh_bytes) =
+            read_regular_non_symlink_with_stat(reg.as_std_path()).unwrap();
+        assert_eq!(fresh_bytes, b"package sub\n");
+        let (fresh_dir_fp, fresh_entries) = read_dir_entries_fast_with_stat(&sub).unwrap();
+        assert!(
+            fresh_entries
+                .iter()
+                .any(|(name, kind)| name == "hello.go" && *kind == DirEntryKind::File)
+        );
+        assert!(
+            !scan_cache::stat_is_stable_for_cache(
+                &fresh_file_fp,
+                (fresh_file_fp.mtime_sec, fresh_file_fp.mtime_nsec),
+            ),
+            "racy file fstat stamp must fail closed"
+        );
+        assert!(
+            !scan_cache::stat_is_stable_for_cache(
+                &fresh_dir_fp,
+                (fresh_dir_fp.mtime_sec, fresh_dir_fp.mtime_nsec),
+            ),
+            "racy dir fstat stamp must fail closed"
+        );
+
+        // 2. Exact StatFingerprint parity with std::fs::symlink_metadata.
+        let meta_file = std::fs::symlink_metadata(reg.as_std_path()).unwrap();
+        let meta_dir = std::fs::symlink_metadata(sub.as_std_path()).unwrap();
+        assert_eq!(fresh_file_fp, stat_fingerprint_from_meta(&meta_file));
+        assert_eq!(fresh_dir_fp, stat_fingerprint_from_meta(&meta_dir));
+
+        // 3. Symlinks and wrong file types fail closed atomically via O_NOFOLLOW | O_DIRECTORY + fstat.
+        let link_file = root.join("link.go");
+        let link_dir = root.join("link_sub");
+        symlink(reg.as_std_path(), link_file.as_std_path()).unwrap();
+        symlink(sub.as_std_path(), link_dir.as_std_path()).unwrap();
+
+        assert_eq!(
+            read_regular_non_symlink_with_stat(link_file.as_std_path()).unwrap_err(),
+            RegularReadErr::NotRegular,
+            "symlinked regular file must fail closed"
+        );
+        assert_eq!(
+            read_regular_non_symlink_with_stat(sub.as_std_path()).unwrap_err(),
+            RegularReadErr::NotRegular,
+            "directory opened via regular reader must fail closed"
+        );
+        assert_eq!(
+            read_regular_non_symlink_with_stat(root.join("missing.go").as_std_path()).unwrap_err(),
+            RegularReadErr::NotFound
+        );
+        assert!(
+            read_dir_entries_fast_with_stat(&link_dir).is_err(),
+            "symlinked directory must fail closed via O_NOFOLLOW | O_DIRECTORY"
+        );
+        assert!(
+            read_dir_entries_fast_with_stat(&reg).is_err(),
+            "regular file opened via dir reader must fail closed"
+        );
+
+        // Symlink inside directory is reported as DirEntryKind::Symlink.
+        let inner_link = sub.join("alias.go");
+        symlink(reg.as_std_path(), inner_link.as_std_path()).unwrap();
+        let (_, entries_with_link) = read_dir_entries_fast_with_stat(&sub).unwrap();
+        assert!(
+            entries_with_link
+                .iter()
+                .any(|(name, kind)| name == "alias.go" && *kind == DirEntryKind::Symlink)
+        );
     }
 }

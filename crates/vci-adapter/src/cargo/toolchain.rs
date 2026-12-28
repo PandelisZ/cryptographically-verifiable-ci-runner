@@ -541,11 +541,9 @@ mod linux_x86_64 {
         if st.mtime_nsec == 0 && st.ctime_nsec == 0 {
             return now.0.saturating_sub(latest.0) >= 2;
         }
-        let diff_sec = now.0.saturating_sub(latest.0);
-        if diff_sec >= 1 {
-            return true;
-        }
-        now.1.saturating_sub(latest.1) >= 20_000_000
+        let diff_ns = (i128::from(now.0) * 1_000_000_000 + i128::from(now.1))
+            .saturating_sub(i128::from(latest.0) * 1_000_000_000 + i128::from(latest.1));
+        diff_ns >= 20_000_000
     }
 
     fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Option<()> {
