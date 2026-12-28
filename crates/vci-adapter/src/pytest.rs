@@ -1799,7 +1799,7 @@ const SMALL_FILE_PREAD_STACK_CAP: usize = 32 * 1024;
 
 #[cfg(target_os = "linux")]
 #[inline]
-fn with_stack_cstr<T>(bytes: &[u8], f: impl FnOnce(&std::ffi::CStr) -> T) -> Option<T> {
+pub(crate) fn with_stack_cstr<T>(bytes: &[u8], f: impl FnOnce(&std::ffi::CStr) -> T) -> Option<T> {
     if bytes.is_empty() || bytes.contains(&0) {
         return None;
     }
@@ -2197,32 +2197,17 @@ fn read_all_from_fd_pread64_linux(
 }
 
 /// Read all bytes from `path` (following symlinks like `std::fs::read`) using
-/// stat-free 32 KiB stack `pread64` on Linux, falling back to `std::fs::read`
-/// on non-Linux or non-regular files.
+/// parent-fd `openat` + stat-free 32 KiB stack `pread64` on Linux, falling back
+/// to `std::fs::read` on non-Linux or non-regular files.
 pub(crate) fn read_regular_file_bytes_fast(path: &Path) -> std::io::Result<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::{AsRawFd as _, FromRawFd as _};
-        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::fd::AsRawFd as _;
 
-        let opened = with_stack_cstr(path.as_os_str().as_bytes(), |cstr| {
-            // SAFETY: `cstr` is a valid NUL-terminated path; `O_NONBLOCK` avoids
-            // blocking on FIFOs before `pread64` rejects non-seekable fds.
-            let fd = unsafe {
-                libc::openat(
-                    libc::AT_FDCWD,
-                    cstr.as_ptr(),
-                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                // SAFETY: `fd` is a freshly opened owned descriptor.
-                Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-            }
-        })
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))??;
+        let opened = open_via_wave_parent_fd_linux(
+            path,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )?;
         match read_open_regular_fd_bytes_no_stat_linux(opened.as_raw_fd(), None)? {
             Some(bytes) => Ok(bytes),
             None => Err(std::io::Error::other("not a regular file")),
@@ -2246,36 +2231,12 @@ fn read_non_symlink_regular_bytes_linux(
     path: &Path,
     max_bytes: Option<u64>,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::fd::AsRawFd as _;
 
-    let opened = match with_stack_cstr(path.as_os_str().as_bytes(), |cstr| {
-        // SAFETY: `cstr` is a valid NUL-terminated path; `O_NOFOLLOW` fails
-        // closed with `ELOOP` on symlinks and `O_NONBLOCK` prevents blocking
-        // on FIFOs before `pread64` rejects non-seekable descriptors.
-        let fd = unsafe {
-            libc::openat(
-                libc::AT_FDCWD,
-                cstr.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            // SAFETY: `fd` is a freshly opened owned descriptor.
-            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-        }
-    }) {
-        Some(Ok(f)) => f,
-        Some(Err(e)) => return Err(e),
-        None => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid path",
-            ));
-        }
-    };
+    let opened = open_via_wave_parent_fd_linux(
+        path,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    )?;
     read_open_regular_fd_bytes_no_stat_linux(opened.as_raw_fd(), max_bytes)
 }
 
@@ -2400,14 +2361,16 @@ fn openat_non_symlink_regular_and_stat_with_hardlink_and_presence(
 
     if let Some(pres) = presence
         && let Ok(rel_str) = rel.to_str()
-        && ConfigDirPresence::slot(rel_str).is_some()
     {
-        match pres.get(rel_str) {
-            None => return Ok(None),
-            Some(ConfigEntryPresence::Dir | ConfigEntryPresence::SymlinkOrOther) => {
-                return Err(());
+        let leaf = rel_str.rsplit('/').next().unwrap_or(rel_str);
+        if ConfigDirPresence::slot(leaf).is_some() {
+            match pres.get(leaf) {
+                None => return Ok(None),
+                Some(ConfigEntryPresence::Dir | ConfigEntryPresence::SymlinkOrOther) => {
+                    return Err(());
+                }
+                Some(ConfigEntryPresence::RegularFile) => {}
             }
-            Some(ConfigEntryPresence::RegularFile) => {}
         }
     }
 
@@ -2580,11 +2543,7 @@ fn for_each_dir_entry_no_symlink_inner<F>(
 where
     F: FnMut(&[u8], FastDirEntryType) -> Result<(), FastReadDirError>,
 {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| FastReadDirError::Io)?;
-    let file = open_dir_no_symlink_at(libc::AT_FDCWD, &c_path)?;
+    let file = open_dir_no_symlink_via_wave_parent_fd_linux(dir)?;
     for_each_dir_entry_from_fd(&file, max_entries, need_stat, on_entry)
 }
 
@@ -3729,6 +3688,23 @@ struct WaveDistDirEntries {
     has_record: bool,
 }
 
+#[cfg(target_os = "linux")]
+impl WaveDistDirEntries {
+    fn presence(&self) -> ConfigDirPresence {
+        let mut p = ConfigDirPresence::default();
+        if self.has_metadata {
+            p.set("METADATA", ConfigEntryPresence::RegularFile);
+        }
+        if self.has_pkg_info {
+            p.set("PKG-INFO", ConfigEntryPresence::RegularFile);
+        }
+        if self.has_direct_url {
+            p.set("direct_url.json", ConfigEntryPresence::RegularFile);
+        }
+        p
+    }
+}
+
 #[cfg(unix)]
 #[derive(Clone)]
 struct WaveFileEntry {
@@ -4544,12 +4520,13 @@ impl PytestProbeWave {
         if trusted {
             return Some(cached_state);
         }
-        let live_ok = match cached_stat {
-            None => matches!(
+        let live_ok = match (&cached_stat, &cached_state) {
+            (None, VciRootScanState::Absent) => matches!(
                 std::fs::symlink_metadata(vci_dir.as_std_path()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound
             ),
-            Some(exp) => stat_non_symlink(vci_dir.as_std_path()).as_ref() == Some(&exp),
+            (None, _) => false,
+            (Some(exp), _) => stat_non_symlink(vci_dir.as_std_path()).as_ref() == Some(exp),
         };
         if live_ok {
             return Some(cached_state);
@@ -4946,7 +4923,7 @@ impl PytestProbeWave {
         inode_key: (u64, u64),
         live_dir_stat: &StatFingerprint,
     ) -> Option<WaveDistDirEntries> {
-        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+        if !self.is_active() || self.any_recheck.load(Ordering::Relaxed) {
             return None;
         }
         let fs = self.read_shared_fs();
@@ -4954,13 +4931,14 @@ impl PytestProbeWave {
         if entry.dir_stat != *live_dir_stat {
             return None;
         }
-        self.can_trust_sibling(*origin, owner.as_deref())
-            .then(|| entry.clone())
+        let trusted = self.can_trust_sibling(*origin, owner.as_deref())
+            || current_unix_time().is_some_and(|now| stat_is_stable_for_cache(live_dir_stat, now));
+        trusted.then(|| entry.clone())
     }
 
     #[cfg(target_os = "linux")]
     fn insert_shared_dist_dir_entries(&self, entry: WaveDistDirEntries) {
-        if !self.has_concurrent_siblings()
+        if !self.is_active()
             || self.any_recheck.load(Ordering::Relaxed)
             || entry.dir_stat.dev == 0
             || entry.dir_stat.ino == 0
@@ -5409,6 +5387,69 @@ fn stash_thread_local_parent_fd_linux(parent: PathBuf, dir_fd: Arc<std::fs::File
 }
 
 #[cfg(target_os = "linux")]
+fn openat_bytes_linux(
+    dir_fd: std::os::fd::RawFd,
+    rel: &[u8],
+    flags: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd as _;
+
+    with_stack_cstr(rel, |cstr| {
+        // SAFETY: `dir_fd` is an open directory fd (or `AT_FDCWD`) and `cstr`
+        // is a valid NUL-terminated path string.
+        let fd = unsafe { libc::openat(dir_fd, cstr.as_ptr(), flags) };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            // SAFETY: `fd` is a freshly opened owned descriptor closed on drop.
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        }
+    })
+    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_via_wave_parent_fd_linux(
+    path: &Path,
+    flags: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let wave = pytest_probe_wave();
+    if !wave.any_recheck.load(Ordering::Relaxed)
+        && let Some(res) = try_thread_local_parent_fd_linux(path, |dir_fd, rel| {
+            openat_bytes_linux(dir_fd, rel, flags)
+        })
+    {
+        return res;
+    }
+    if let Some((parent, dir_fd, rel_off)) = wave.resolve_parent_fd_for_path(path) {
+        let raw_fd = dir_fd.as_raw_fd();
+        let bytes = path.as_os_str().as_bytes();
+        let res = openat_bytes_linux(raw_fd, &bytes[rel_off..], flags);
+        stash_thread_local_parent_fd_linux(parent, dir_fd);
+        return res;
+    }
+    openat_bytes_linux(libc::AT_FDCWD, path.as_os_str().as_bytes(), flags)
+}
+
+#[cfg(target_os = "linux")]
+fn open_dir_no_symlink_via_wave_parent_fd_linux(
+    dir: &Path,
+) -> Result<std::fs::File, FastReadDirError> {
+    open_via_wave_parent_fd_linux(
+        dir,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+    .map_err(|err| match err.raw_os_error() {
+        Some(libc::ENOENT) => FastReadDirError::NotFound,
+        Some(libc::ELOOP | libc::ENOTDIR) => FastReadDirError::NotDirOrSymlink,
+        _ => FastReadDirError::Io,
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn lstat_via_wave_parent_fd_linux(path: &Path) -> std::io::Result<libc::stat> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
@@ -5550,7 +5591,7 @@ struct CapturedListTrace {
 #[derive(Debug, Clone)]
 struct LoadedWarmStatEntry {
     stat_file: Utf8PathBuf,
-    file_stat: StatFingerprint,
+    file_stat: Option<StatFingerprint>,
     entry: Arc<PytestStatCacheEntry>,
 }
 
@@ -6101,10 +6142,13 @@ impl PytestAdapter {
                     let stat_file = hit.stat_file.clone();
                     let expected_stat = hit.file_stat.clone();
                     drop(guard);
-                    if stat_non_symlink(stat_file.as_std_path()).as_ref() == Some(&expected_stat) {
+                    if let Some(expected_stat) = expected_stat
+                        && stat_non_symlink(stat_file.as_std_path()).as_ref()
+                            == Some(&expected_stat)
+                    {
                         return Some(cached_clone);
                     }
-                    // File changed or deleted on disk: re-acquire and refresh.
+                    // File changed, deleted, or loaded without stat in a sibling wave: refresh.
                     let mut guard2 = self
                         .warm_stat_entry_memo
                         .lock()
@@ -6171,8 +6215,10 @@ impl PytestAdapter {
                 return None;
             }
             let stat_file = stat_dir.join(format!("{stat_key}.json"));
-            let loaded = read_pytest_checked_cache_file_with_stat::<PytestStatCacheEntry>(
-                &stat_file,
+            let need_stat =
+                !(wave.has_concurrent_siblings() && !wave.any_recheck.load(Ordering::Relaxed));
+            let loaded = read_pytest_checked_cache_file_with_optional_stat::<PytestStatCacheEntry>(
+                &stat_file, need_stat,
             )
             .map(|(entry, file_stat)| LoadedWarmStatEntry {
                 stat_file,
@@ -8792,7 +8838,7 @@ impl PytestAdapter {
                     h.update(b"\0");
                     continue;
                 }
-                match read_file_and_non_symlink_stat(p.as_std_path()) {
+                match read_file_and_optional_non_symlink_stat(p.as_std_path(), stats_ok) {
                     Ok((bytes, st_opt)) => {
                         // A project/ancestor config setting `python-install-dir`
                         // could use a clone-relative path; fail closed.
@@ -8834,7 +8880,7 @@ impl PytestAdapter {
         let mut hash_and_stat_opt = |label: &str, path: &Path| -> Option<()> {
             h.update(label.as_bytes());
             h.update(b"\0");
-            match read_file_and_non_symlink_stat(path) {
+            match read_file_and_optional_non_symlink_stat(path, stats_ok) {
                 Ok((bytes, st_opt)) => {
                     h.update(b"F");
                     h.update((bytes.len() as u64).to_le_bytes());
@@ -10158,7 +10204,65 @@ fn has_cached_pyc_with_lite(
     pycache: &Utf8Path,
     cache_tag: &str,
 ) -> bool {
-    has_cached_pyc_with_lite_stat(src, lite, pycache, cache_tag).is_some()
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        let src_mtime = lite.mtime_sec as u32;
+        let src_size = lite.size as u32;
+        let Some(src_u) = Utf8Path::from_path(src) else {
+            return false;
+        };
+        let (Some(parent), Some(fname)) = (src_u.parent(), src_u.file_name()) else {
+            return false;
+        };
+        let Some(stem) = fname.strip_suffix(".py") else {
+            return false;
+        };
+        let Some(cached_dir) = pycache_subpath(pycache, parent) else {
+            return false;
+        };
+        let cached_pyc = cached_dir.join(format!("{stem}.{cache_tag}.pyc"));
+        let Ok(f) = open_via_wave_parent_fd_linux(
+            cached_pyc.as_std_path(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        ) else {
+            return false;
+        };
+        // A single 17-byte `pread64` validates both `size > 16` and the 16-byte
+        // PEP 552 header while failing closed (`EISDIR`/`ESPIPE`) on directories
+        // and non-seekable special files without an extra `fstat`.
+        let mut hdr = [0u8; 17];
+        let mut off = 0usize;
+        while off < hdr.len() {
+            // SAFETY: `f` is open for reading and `&mut hdr[off..]` is valid.
+            let n = unsafe {
+                libc::pread64(
+                    f.as_raw_fd(),
+                    hdr[off..].as_mut_ptr().cast(),
+                    hdr.len() - off,
+                    off as libc::off64_t,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            if n == 0 {
+                return false;
+            }
+            off += n as usize;
+        }
+        let header: [u8; 16] = hdr[..16].try_into().unwrap_or([0u8; 16]);
+        is_valid_timestamp_pyc_header(&header, src_mtime, src_size)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        has_cached_pyc_with_lite_stat(src, lite, pycache, cache_tag).is_some()
+    }
 }
 
 #[cfg(unix)]
@@ -14194,10 +14298,11 @@ impl PytestAdapter {
             None => {
                 let inline_metadata_for_digest =
                     !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE");
-                let Some(scanned) = read_exact_venv_site_packages_detailed_with_options(
+                let Some(scanned) = read_exact_venv_site_packages_detailed_inner(
                     &venv.canon_venv,
                     py_ver,
                     inline_metadata_for_digest,
+                    false,
                 ) else {
                     fallback!("site_packages_recheck");
                 };
@@ -14676,7 +14781,8 @@ fn compute_probe_cache_keys_with_git(
      -> Option<Option<Vec<u8>>> {
         h.update(label.as_bytes());
         h.update(b"\0");
-        match read_file_and_non_symlink_stat(path) {
+        let need_stat = *stats_ok || (record_direct_opt && *direct_venv_opt_ok);
+        match read_file_and_optional_non_symlink_stat(path, need_stat) {
             Ok((bytes, st_opt)) => {
                 h.update(b"F");
                 h.update((bytes.len() as u64).to_le_bytes());
@@ -14825,7 +14931,7 @@ fn compute_probe_cache_keys_with_git(
                     input_stats.push((p.to_string(), None));
                 }
             } else {
-                match read_file_and_non_symlink_stat(p.as_std_path()) {
+                match read_file_and_optional_non_symlink_stat(p.as_std_path(), stats_ok) {
                     Ok((bytes, st_opt)) => {
                         if bytes
                             .windows("python-install-dir".len())
@@ -14871,7 +14977,7 @@ fn compute_probe_cache_keys_with_git(
         uv_config_clean = false;
         direct_venv_config_clean = false;
         let p = Path::new(&cfg);
-        let (bytes, st_opt) = read_file_and_non_symlink_stat(p).ok()?;
+        let (bytes, st_opt) = read_file_and_optional_non_symlink_stat(p, stats_ok).ok()?;
         h.update(b"UV_CONFIG_FILE\0F");
         h.update((bytes.len() as u64).to_le_bytes());
         h.update(&bytes);
@@ -15204,7 +15310,14 @@ fn pure_rust_probe_env_vars_clean(env: &ChildEnv) -> bool {
 }
 
 fn is_real_non_symlink_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+    #[cfg(target_os = "linux")]
+    {
+        lstat_via_wave_parent_fd_linux(path).is_ok_and(|st| libc_stat_is_dir(&st))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+    }
 }
 
 fn direct_venv_run_disabled(env: &ChildEnv) -> bool {
@@ -15230,24 +15343,11 @@ fn pytest_console_script_valid(path: &Path) -> bool {
     }
     #[cfg(target_os = "linux")]
     let text = {
-        use std::os::fd::{AsRawFd as _, FromRawFd as _};
-        use std::os::unix::ffi::OsStrExt as _;
-        let Some(Ok(f)) = with_stack_cstr(path.as_os_str().as_bytes(), |cstr| {
-            // SAFETY: `cstr` is NUL-terminated; `O_NONBLOCK` avoids blocking on FIFOs.
-            let fd = unsafe {
-                libc::openat(
-                    libc::AT_FDCWD,
-                    cstr.as_ptr(),
-                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                // SAFETY: `fd` is a freshly opened owned descriptor.
-                Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-            }
-        }) else {
+        use std::os::fd::AsRawFd as _;
+        let Ok(f) = open_via_wave_parent_fd_linux(
+            path,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        ) else {
             return false;
         };
         let Ok(Some(bytes)) = read_open_regular_fd_bytes_no_stat_linux(f.as_raw_fd(), Some(4096))
@@ -17471,6 +17571,7 @@ fn read_dist_info_metadata_prefix_and_stat_at(
         return Some(hit);
     }
 
+    let dist_presence = cached_dir_entries.map(WaveDistDirEntries::presence);
     let read_live = |rel_buf: &mut Vec<u8>| -> Option<(
         PathBuf,
         String,
@@ -17488,7 +17589,11 @@ fn read_dist_info_metadata_prefix_and_stat_at(
             rel_buf.extend_from_slice(leaf.as_bytes());
             rel_buf.push(0);
             let rel_cstr = std::ffi::CStr::from_bytes_with_nul(rel_buf).ok()?;
-            match openat_non_symlink_regular_and_stat_with_hardlink(sp_fd, rel_cstr) {
+            match openat_non_symlink_regular_and_stat_with_hardlink_and_presence(
+                sp_fd,
+                rel_cstr,
+                dist_presence.as_ref(),
+            ) {
                 Ok(Some((file, st, is_hardlinked))) => {
                     let p = dist_dir.join(leaf);
                     let (pkg_name, pkg_ver, source, st) =
@@ -17558,6 +17663,20 @@ fn read_exact_venv_site_packages_detailed_with_options(
     py_ver: (u32, u32, u32),
     inline_metadata_for_digest: bool,
 ) -> Option<ScannedSitePackages> {
+    read_exact_venv_site_packages_detailed_inner(
+        canon_venv,
+        py_ver,
+        inline_metadata_for_digest,
+        true,
+    )
+}
+
+fn read_exact_venv_site_packages_detailed_inner(
+    canon_venv: &Utf8Path,
+    py_ver: (u32, u32, u32),
+    inline_metadata_for_digest: bool,
+    need_lib_dir_stat: bool,
+) -> Option<ScannedSitePackages> {
     let metadata_inline_limit = if inline_metadata_for_digest {
         DIST_INFO_METADATA_INLINE_MAX_BYTES
     } else {
@@ -17574,43 +17693,49 @@ fn read_exact_venv_site_packages_detailed_with_options(
 
     #[cfg(target_os = "linux")]
     let (lib_dir_stat, site_packages, sp_file, site_packages_stat, raw_entries) = {
-        use std::ffi::CString;
         use std::os::fd::AsRawFd as _;
         use std::os::unix::ffi::OsStrExt as _;
 
         let lib_dir = canon_venv.join("lib");
         let expected_py = format!("python{}.{}", py_ver.0, py_ver.1);
-        let lib_cstr = CString::new(lib_dir.as_str().as_bytes()).ok()?;
-        let lib_file = open_dir_no_symlink_at(libc::AT_FDCWD, &lib_cstr).ok()?;
+        let lib_file = open_dir_no_symlink_via_wave_parent_fd_linux(lib_dir.as_std_path()).ok()?;
         let mut saw_expected_dir = false;
         let mut saw_expected_unknown = false;
-        let lib_stat = for_each_dir_entry_from_fd(&lib_file, None, true, |raw_name, etype| {
-            let Ok(n) = std::str::from_utf8(raw_name) else {
-                return Err(FastReadDirError::Io);
-            };
-            if n.starts_with("python") && n != expected_py {
-                return Err(FastReadDirError::Io);
-            }
-            if n == expected_py {
-                match etype {
-                    FastDirEntryType::Dir => saw_expected_dir = true,
-                    FastDirEntryType::Unknown => saw_expected_unknown = true,
-                    _ => return Err(FastReadDirError::NotDirOrSymlink),
+        let lib_stat =
+            for_each_dir_entry_from_fd(&lib_file, None, need_lib_dir_stat, |raw_name, etype| {
+                let Ok(n) = std::str::from_utf8(raw_name) else {
+                    return Err(FastReadDirError::Io);
+                };
+                if n.starts_with("python") && n != expected_py {
+                    return Err(FastReadDirError::Io);
                 }
-            }
-            Ok(())
-        })
-        .ok()??;
+                if n == expected_py {
+                    match etype {
+                        FastDirEntryType::Dir => saw_expected_dir = true,
+                        FastDirEntryType::Unknown => saw_expected_unknown = true,
+                        _ => return Err(FastReadDirError::NotDirOrSymlink),
+                    }
+                }
+                Ok(())
+            })
+            .ok()?;
+        if need_lib_dir_stat && lib_stat.is_none() {
+            return None;
+        }
         if !(saw_expected_dir && !saw_expected_unknown) {
-            let py_cstr = CString::new(expected_py.as_bytes()).ok()?;
-            let py_st = fstatat_no_follow_linux(lib_file.as_raw_fd(), &py_cstr).ok()?;
+            let py_st = with_stack_cstr(expected_py.as_bytes(), |py_cstr| {
+                fstatat_no_follow_linux(lib_file.as_raw_fd(), py_cstr)
+            })?
+            .ok()?;
             if !libc_stat_is_dir(&py_st) {
                 return None;
             }
         }
         let sp_rel = format!("{expected_py}/site-packages");
-        let sp_rel_cstr = CString::new(sp_rel.as_bytes()).ok()?;
-        let sp_file = open_dir_no_symlink_at(lib_file.as_raw_fd(), &sp_rel_cstr).ok()?;
+        let sp_file = with_stack_cstr(sp_rel.as_bytes(), |sp_rel_cstr| {
+            open_dir_no_symlink_at(lib_file.as_raw_fd(), sp_rel_cstr)
+        })?
+        .ok()?;
         drop(lib_file);
 
         let sp_fd = sp_file.as_raw_fd();
@@ -17634,7 +17759,7 @@ fn read_exact_venv_site_packages_detailed_with_options(
             Ok(())
         })
         .ok()??;
-        (Some(lib_stat), site_packages, sp_file, sp_stat, raw_entries)
+        (lib_stat, site_packages, sp_file, sp_stat, raw_entries)
     };
     #[cfg(not(target_os = "linux"))]
     let (lib_dir_stat, site_packages, site_packages_stat, raw_entries) = {
@@ -17782,18 +17907,18 @@ fn read_exact_venv_site_packages_detailed_with_options(
                     metadata_inline_limit,
                     cached_dir.as_ref(),
                 )?;
-                let du_res = if let Some(ref cdir) = cached_dir
-                    && !cdir.has_direct_url
-                {
-                    Ok(None)
-                } else {
-                    rel_buf.truncate(name.len());
-                    rel_buf.extend_from_slice(b"/direct_url.json\0");
-                    let du_cstr = std::ffi::CStr::from_bytes_with_nul(&rel_buf).ok()?;
-                    read_non_symlink_file_and_stat_at(sp_fd, du_cstr)
-                };
+                let dist_presence = cached_dir.as_ref().map(WaveDistDirEntries::presence);
+                rel_buf.truncate(name.len());
+                rel_buf.extend_from_slice(b"/direct_url.json\0");
+                let du_cstr = std::ffi::CStr::from_bytes_with_nul(&rel_buf).ok()?;
+                let du_res = read_non_symlink_file_and_stat_at_with_presence(
+                    sp_fd,
+                    du_cstr,
+                    dist_presence.as_ref(),
+                );
                 if cached_dir.is_none()
-                    && wave.has_concurrent_siblings()
+                    && wave.is_active()
+                    && !wave.any_recheck.load(Ordering::Relaxed)
                     && let Ok(ref du_opt) = du_res
                 {
                     let meta_leaf = meta_tuple.0.file_name().and_then(OsStr::to_str);
@@ -17980,7 +18105,7 @@ impl PytestVciRoot {
                     let res = for_each_dir_entry_no_symlink_inner(
                         self.vci_dir.as_std_path(),
                         Some(128),
-                        record_wave,
+                        false,
                         |raw_name, mut etype| {
                             let Ok(name) = std::str::from_utf8(raw_name) else {
                                 return Ok(());
@@ -18002,10 +18127,10 @@ impl PytestVciRoot {
                         },
                     );
                     match res {
-                        Ok(dir_stat) => {
+                        Ok(_dir_stat) => {
                             let state = VciRootScanState::Scanned(slots);
-                            if record_wave && let Some(st) = dir_stat {
-                                wave.insert_vci_cache_root(&self.vci_dir, Some(st), state.clone());
+                            if record_wave {
+                                wave.insert_vci_cache_root(&self.vci_dir, None, state.clone());
                             }
                             state
                         }
@@ -23761,9 +23886,12 @@ fn read_all_from_file(f: &mut std::fs::File, len_hint: u64) -> std::io::Result<V
     }
 }
 
-/// Read `path` and capture its non-symlink stat fingerprint in a single
-/// `open` and `fstat` pair on Unix. If `path` is a symlink (`ELOOP`), falls
-/// back to `std::fs::read` with `stat = None` so callers that still hash
+/// Read `path` and optionally capture its non-symlink stat fingerprint via
+/// parent-fd `openat(O_NOFOLLOW | O_NONBLOCK)` + 32 KiB stack `pread64` on
+/// Linux. When `need_stat` is `false`, `fstat` is elided and
+/// `read_open_regular_fd_bytes_no_stat_linux` fails closed (`EISDIR`/`ESPIPE`)
+/// on non-regular files. If `path` is a symlink (`ELOOP`), falls back to
+/// `read_regular_file_bytes_fast` with `stat = None` so callers that still hash
 /// symlinked inputs keep exact parity while failing closed on stat caching.
 ///
 /// Inside an active concurrent multi-project probe wave (and never under
@@ -23773,8 +23901,16 @@ fn read_all_from_file(f: &mut std::fs::File, len_hint: u64) -> std::io::Result<V
 fn read_file_and_non_symlink_stat(
     path: &Path,
 ) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
+    read_file_and_optional_non_symlink_stat(path, true)
+}
+
+fn read_file_and_optional_non_symlink_stat(
+    path: &Path,
+    need_stat: bool,
+) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
     #[cfg(unix)]
     {
+        #[cfg(not(target_os = "linux"))]
         use std::os::unix::fs::OpenOptionsExt as _;
 
         let wave = pytest_probe_wave();
@@ -23789,7 +23925,7 @@ fn read_file_and_non_symlink_stat(
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         }
         if let Some(hit) = wave.get_shared_file_by_path_trusted(path) {
-            return Ok((hit.bytes.to_vec(), Some(hit.stat)));
+            return Ok((hit.bytes.to_vec(), need_stat.then_some(hit.stat)));
         }
         if let Some(fname) = path.file_name()
             && wave.has_shared_file_hardlink_name(fname)
@@ -23799,41 +23935,73 @@ fn read_file_and_non_symlink_stat(
             && let Some(hit) =
                 wave.get_shared_file_by_inode_trusted((live_st.dev, live_st.ino), &live_st)
         {
-            return Ok((hit.bytes.to_vec(), Some(hit.stat)));
+            return Ok((hit.bytes.to_vec(), need_stat.then_some(hit.stat)));
         }
 
-        match std::fs::OpenOptions::new()
+        #[cfg(target_os = "linux")]
+        let open_res = open_via_wave_parent_fd_linux(
+            path,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let open_res = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
+            .open(path);
+
+        match open_res {
             Ok(mut f) => {
                 #[cfg(target_os = "linux")]
-                let (fp, is_hardlinked) = {
+                {
                     use std::os::fd::AsRawFd as _;
+                    if !need_stat {
+                        let Some(buf) =
+                            read_open_regular_fd_bytes_no_stat_linux(f.as_raw_fd(), None)?
+                        else {
+                            return Err(std::io::Error::other("not a regular file"));
+                        };
+                        return Ok((buf, None));
+                    }
                     let st = fstat_fd_linux(f.as_raw_fd())?;
                     if !libc_stat_is_reg(&st) {
                         return Err(std::io::Error::other("not a regular file"));
                     }
                     #[allow(clippy::unnecessary_cast)]
-                    let hl = (st.st_nlink as u64) > 1;
-                    (stat_fingerprint_from_libc_stat(&st), hl)
-                };
+                    let is_hardlinked = (st.st_nlink as u64) > 1;
+                    let fp = stat_fingerprint_from_libc_stat(&st);
+                    let buf = read_all_from_file(&mut f, fp.size)?;
+                    if wave.has_concurrent_siblings() {
+                        wave.insert_wave_non_symlink_stat(path, &fp);
+                        wave.insert_shared_file(
+                            path.to_path_buf(),
+                            fp.clone(),
+                            is_hardlinked,
+                            &buf,
+                        );
+                    }
+                    Ok((buf, Some(fp)))
+                }
                 #[cfg(not(target_os = "linux"))]
-                let (fp, is_hardlinked) = {
+                {
                     use std::os::unix::fs::MetadataExt as _;
                     let meta = f.metadata()?;
                     if !meta.file_type().is_file() {
                         return Err(std::io::Error::other("not a regular file"));
                     }
-                    (stat_fingerprint_from_meta(&meta), meta.nlink() > 1)
-                };
-                let buf = read_all_from_file(&mut f, fp.size)?;
-                if wave.has_concurrent_siblings() {
-                    wave.insert_wave_non_symlink_stat(path, &fp);
-                    wave.insert_shared_file(path.to_path_buf(), fp.clone(), is_hardlinked, &buf);
+                    let fp = stat_fingerprint_from_meta(&meta);
+                    let is_hardlinked = meta.nlink() > 1;
+                    let buf = read_all_from_file(&mut f, fp.size)?;
+                    if wave.has_concurrent_siblings() {
+                        wave.insert_wave_non_symlink_stat(path, &fp);
+                        wave.insert_shared_file(
+                            path.to_path_buf(),
+                            fp.clone(),
+                            is_hardlinked,
+                            &buf,
+                        );
+                    }
+                    Ok((buf, need_stat.then_some(fp)))
                 }
-                Ok((buf, Some(fp)))
             }
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
                 let bytes = read_regular_file_bytes_fast(path)?;
@@ -23845,21 +24013,22 @@ fn read_file_and_non_symlink_stat(
     #[cfg(not(unix))]
     {
         let bytes = std::fs::read(path)?;
-        let st = stat_non_symlink(path);
+        let st = need_stat.then(|| stat_non_symlink(path)).flatten();
         Ok((bytes, st))
     }
 }
 
-/// Read a strictly non-symlink regular file and its stat fingerprint in a
-/// single `open(O_NOFOLLOW)` + `fstat` pair on Unix. Returns `Ok(None)` when
-/// absent (`NotFound`), `Err(())` on symlinks, non-regular files, or I/O errors.
+/// Read a strictly non-symlink regular file and its stat fingerprint via
+/// parent-fd `openat(O_NOFOLLOW)` + `fstat` + 32 KiB stack `pread64` on Linux.
+/// Returns `Ok(None)` when absent (`NotFound`), `Err(())` on symlinks,
+/// non-regular files, or I/O errors.
 fn read_non_symlink_file_and_stat(path: &Path) -> Result<Option<(Vec<u8>, StatFingerprint)>, ()> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::fd::AsRawFd as _;
 
         let wave = pytest_probe_wave();
-        let presence = if !wave.any_recheck.load(Ordering::Relaxed)
+        if !wave.any_recheck.load(Ordering::Relaxed)
             && wave.has_concurrent_siblings()
             && let Some(fname) = path.file_name().and_then(OsStr::to_str)
             && ConfigDirPresence::slot(fname).is_some()
@@ -23871,25 +24040,27 @@ fn read_non_symlink_file_and_stat(path: &Path) -> Result<Option<(Vec<u8>, StatFi
                 Some(ConfigEntryPresence::Dir | ConfigEntryPresence::SymlinkOrOther) => {
                     return Err(());
                 }
-                Some(ConfigEntryPresence::RegularFile) => Some(cached_dir.presence),
+                Some(ConfigEntryPresence::RegularFile) => {}
             }
-        } else {
-            None
-        };
-        let res = with_stack_cstr(path.as_os_str().as_bytes(), |c_path| {
-            read_non_symlink_file_and_stat_at_with_presence(
-                libc::AT_FDCWD,
-                c_path,
-                presence.as_ref(),
-            )
-        })
-        .ok_or(())??;
-        if let Some((_, ref fp)) = res
-            && wave.has_concurrent_siblings()
-        {
-            wave.insert_wave_non_symlink_stat(path, fp);
         }
-        Ok(res)
+        let mut f = match open_via_wave_parent_fd_linux(
+            path,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let st = fstat_fd_linux(f.as_raw_fd()).map_err(|_| ())?;
+        if !libc_stat_is_reg(&st) {
+            return Err(());
+        }
+        let fp = stat_fingerprint_from_libc_stat(&st);
+        let buf = read_all_from_file(&mut f, fp.size).map_err(|_| ())?;
+        if wave.has_concurrent_siblings() {
+            wave.insert_wave_non_symlink_stat(path, &fp);
+        }
+        Ok(Some((buf, fp)))
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
@@ -24076,34 +24247,49 @@ struct PytestCheckedCacheEnvelope {
 }
 
 #[cfg(unix)]
-fn read_pytest_checked_cache_file_with_stat<T: for<'de> Deserialize<'de>>(
+fn read_pytest_checked_cache_file_with_optional_stat<T: for<'de> Deserialize<'de>>(
     path: &Utf8Path,
-) -> Option<(T, StatFingerprint)> {
+    need_stat: bool,
+) -> Option<(T, Option<StatFingerprint>)> {
+    #[cfg(not(target_os = "linux"))]
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path.as_std_path())
-        .ok()?;
     #[cfg(target_os = "linux")]
-    let fp = {
+    let (bytes, fp) = {
         use std::os::fd::AsRawFd as _;
-        let st = fstat_fd_linux(f.as_raw_fd()).ok()?;
-        if !libc_stat_is_reg(&st) {
-            return None;
+        let mut f = open_via_wave_parent_fd_linux(
+            path.as_std_path(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+        .ok()?;
+        if need_stat {
+            let st = fstat_fd_linux(f.as_raw_fd()).ok()?;
+            if !libc_stat_is_reg(&st) {
+                return None;
+            }
+            let fp = stat_fingerprint_from_libc_stat(&st);
+            let bytes = read_all_from_file(&mut f, fp.size).ok()?;
+            (bytes, Some(fp))
+        } else {
+            let bytes = read_open_regular_fd_bytes_no_stat_linux(f.as_raw_fd(), None).ok()??;
+            (bytes, None)
         }
-        stat_fingerprint_from_libc_stat(&st)
     };
     #[cfg(not(target_os = "linux"))]
-    let fp = {
+    let (bytes, fp) = {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path.as_std_path())
+            .ok()?;
         let meta = f.metadata().ok()?;
         if !meta.file_type().is_file() {
             return None;
         }
-        stat_fingerprint_from_meta(&meta)
+        let fp = stat_fingerprint_from_meta(&meta);
+        let bytes = read_all_from_file(&mut f, fp.size).ok()?;
+        (bytes, need_stat.then_some(fp))
     };
-    let bytes = read_all_from_file(&mut f, fp.size).ok()?;
     let env = serde_json::from_slice::<PytestCheckedCacheEnvelope>(&bytes).ok()?;
     if env.version != crate::cache_util::PROBE_CACHE_ENVELOPE_VERSION {
         return None;
@@ -37699,5 +37885,374 @@ dependencies = [
             h1.join().unwrap();
             h2.join().unwrap();
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_and_non_symlink_stat_pread64_boundaries_and_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let _rl = WAVE_RECHECK_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let env: ChildEnv = Some(Vec::new());
+        let _guard = PytestWaveGuard::enter(&root, &root, OsStr::new("uv"), &env);
+
+        for size in [
+            0usize,
+            1,
+            32 * 1024 - 1,
+            32 * 1024,
+            32 * 1024 + 1,
+            64 * 1024 + 17,
+        ] {
+            let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            let path = root.join(format!("blob_{size}.bin"));
+            std::fs::write(&path, &payload).unwrap();
+            let expected_fp = stat_non_symlink(path.as_std_path()).unwrap();
+
+            let (bytes_with_stat, fp_opt) =
+                read_file_and_non_symlink_stat(path.as_std_path()).unwrap();
+            assert_eq!(bytes_with_stat, payload, "need_stat=true size={size}");
+            assert_eq!(fp_opt, Some(expected_fp), "stat parity size={size}");
+
+            let (bytes_no_stat, no_fp) =
+                read_file_and_optional_non_symlink_stat(path.as_std_path(), false).unwrap();
+            assert_eq!(bytes_no_stat, payload, "need_stat=false size={size}");
+            assert_eq!(no_fp, None, "need_stat=false must elide stat size={size}");
+        }
+
+        // Symlink falls back to reading target bytes with `stat = None` (fail-closed on stat caching).
+        let target = root.join("target.txt");
+        std::fs::write(&target, b"symlink-target-payload").unwrap();
+        let link = root.join("link.txt");
+        symlink(&target, &link).unwrap();
+        for need_stat in [true, false] {
+            let (bytes, fp) =
+                read_file_and_optional_non_symlink_stat(link.as_std_path(), need_stat).unwrap();
+            assert_eq!(bytes, b"symlink-target-payload");
+            assert_eq!(fp, None);
+        }
+
+        // Directory is rejected for both `need_stat = true` and `need_stat = false`.
+        let sub = root.join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(read_file_and_optional_non_symlink_stat(sub.as_std_path(), true).is_err());
+        assert!(read_file_and_optional_non_symlink_stat(sub.as_std_path(), false).is_err());
+
+        // Missing file returns NotFound.
+        let missing = root.join("missing.txt");
+        let err =
+            read_file_and_optional_non_symlink_stat(missing.as_std_path(), false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dist_info_direct_url_presence_isolated_across_hardlinked_metadata_venvs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let venv_a = root.join("venv_a");
+        let venv_b = root.join("venv_b");
+        let dist_a = venv_a.join("lib/python3.14/site-packages/demo_pkg-1.0.0.dist-info");
+        let dist_b = venv_b.join("lib/python3.14/site-packages/demo_pkg-1.0.0.dist-info");
+        std::fs::create_dir_all(&dist_a).unwrap();
+        std::fs::create_dir_all(&dist_b).unwrap();
+
+        let meta_a = dist_a.join("METADATA");
+        let meta_b = dist_b.join("METADATA");
+        std::fs::write(
+            &meta_a,
+            b"Metadata-Version: 2.1\nName: demo-pkg\nVersion: 1.0.0\n",
+        )
+        .unwrap();
+        // Hardlink METADATA across both venvs (same dev/ino), mirroring uv's venv cache.
+        std::fs::hard_link(&meta_a, &meta_b).unwrap();
+
+        // Only venv_b has a real portable direct_url.json; venv_a has none.
+        let du_b = dist_b.join("direct_url.json");
+        std::fs::write(
+            &du_b,
+            br#"{"url":"https://example.invalid/demo_pkg-1.0.0-py3-none-any.whl","archive_info":{"hash":"sha256=deadbeef"}}"#,
+        )
+        .unwrap();
+
+        // Ensure dir/file mtimes are outside the 1-second racy window so wave caches engage.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let env: ChildEnv = Some(Vec::new());
+        let (scan_a, scan_b) = {
+            let _rl = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let ra = root.clone();
+                let va = venv_a.clone();
+                let ea = env.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&ra, &ra, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    let first_a =
+                        read_exact_venv_site_packages_detailed_with_options(&va, (3, 14, 4), true)
+                            .expect("venv_a scan must succeed");
+                    b1.wait();
+                    // Second scan in the same wave must hit per-inode WaveDistDirEntries and keep parity.
+                    let second_a =
+                        read_exact_venv_site_packages_detailed_with_options(&va, (3, 14, 4), true)
+                            .expect("venv_a rescan must succeed");
+                    assert_eq!(first_a.dir_fp.digest(), second_a.dir_fp.digest());
+                    b1.wait();
+                    first_a
+                });
+                let rb = root.clone();
+                let vb = venv_b.clone();
+                let eb = env.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&rb, &rb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    let sb =
+                        read_exact_venv_site_packages_detailed_with_options(&vb, (3, 14, 4), true)
+                            .expect("venv_b portable direct_url scan must succeed");
+                    b2.wait();
+                    sb
+                });
+                (h1.join().unwrap(), h2.join().unwrap())
+            })
+        };
+
+        assert_ne!(
+            scan_a.dir_fp.digest(),
+            scan_b.dir_fp.digest(),
+            "venv_b direct_url.json must change site-packages digest even with hardlinked METADATA"
+        );
+        assert_eq!(
+            scan_b.dir_fp.direct_url_bytes.len(),
+            1,
+            "venv_b must capture direct_url.json bytes even with hardlinked METADATA"
+        );
+        assert!(
+            scan_a.dir_fp.direct_url_bytes.is_empty(),
+            "venv_a must not capture a nonexistent direct_url.json"
+        );
+        assert!(
+            scan_b
+                .dir_fp
+                .stat_check
+                .as_ref()
+                .unwrap()
+                .child_stats
+                .iter()
+                .any(|(p, _)| p.ends_with("/direct_url.json")),
+            "venv_b must record direct_url.json in dir_fp.stat_check.child_stats"
+        );
+        assert!(
+            !scan_a
+                .dir_fp
+                .stat_check
+                .as_ref()
+                .unwrap()
+                .child_stats
+                .iter()
+                .any(|(p, _)| p.ends_with("/direct_url.json")),
+            "venv_a must not record a nonexistent direct_url.json"
+        );
+
+        // Editable direct_url.json in venv_b must fail closed (`None`) even with hardlinked METADATA.
+        std::fs::write(
+            &du_b,
+            br#"{"url":"file:///tmp/demo","dir_info":{"editable":true}}"#,
+        )
+        .unwrap();
+        {
+            let _rl = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let _g_edit = PytestWaveGuard::enter(&root, &root, OsStr::new("uv"), &env);
+            assert!(
+                read_exact_venv_site_packages_detailed_with_options(&venv_a, (3, 14, 4), true)
+                    .is_some()
+            );
+            assert!(
+                read_exact_venv_site_packages_detailed_with_options(&venv_b, (3, 14, 4), true)
+                    .is_none(),
+                "editable direct_url.json in venv_b must fail closed"
+            );
+
+            // Direct leaf-extraction check on nested relative path `<dist>/direct_url.json`.
+            {
+                use std::os::fd::AsRawFd as _;
+                let sp_dir = open_dir_no_symlink_via_wave_parent_fd_linux(
+                    venv_a.join("lib/python3.14/site-packages").as_std_path(),
+                )
+                .unwrap();
+                let absent_pres = WaveDistDirEntries {
+                    dir_stat: stat_non_symlink(dist_a.as_std_path()).unwrap(),
+                    has_metadata: true,
+                    has_pkg_info: false,
+                    has_direct_url: false,
+                    has_record: false,
+                }
+                .presence();
+                assert!(
+                    openat_non_symlink_regular_and_stat_with_hardlink_and_presence(
+                        sp_dir.as_raw_fd(),
+                        c"demo_pkg-1.0.0.dist-info/direct_url.json",
+                        Some(&absent_pres),
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+            }
+        }
+
+        // Under VCI_PLAN_RECHECK=1, WaveDistDirEntries lookup is strictly bypassed.
+        {
+            let _wl = WAVE_RECHECK_TEST_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let dist_a_stat = stat_non_symlink(dist_a.as_std_path()).unwrap();
+            let recheck_env: ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
+            let _g_recheck = PytestWaveGuard::enter(&root, &root, OsStr::new("uv"), &recheck_env);
+            assert!(
+                pytest_probe_wave()
+                    .get_shared_dist_dir_entries_trusted(
+                        (dist_a_stat.dev, dist_a_stat.ino),
+                        &dist_a_stat
+                    )
+                    .is_none(),
+                "VCI_PLAN_RECHECK=1 must bypass WaveDistDirEntries"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn for_each_dir_entry_from_fd_need_stat_false_and_stat_free_pyc_check() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let scan_dir = root.join("entries");
+        std::fs::create_dir(&scan_dir).unwrap();
+        std::fs::write(scan_dir.join("alpha.txt"), b"a").unwrap();
+        std::fs::create_dir(scan_dir.join("beta_dir")).unwrap();
+        symlink(scan_dir.join("alpha.txt"), scan_dir.join("gamma_link")).unwrap();
+
+        let dir_fd = open_dir_no_symlink_via_wave_parent_fd_linux(scan_dir.as_std_path()).unwrap();
+        let mut with_stat_entries = Vec::new();
+        let st_some = for_each_dir_entry_from_fd(&dir_fd, None, true, |name, et| {
+            with_stat_entries.push((name.to_vec(), et));
+            Ok(())
+        })
+        .unwrap();
+        assert!(st_some.is_some());
+
+        let dir_fd2 = open_dir_no_symlink_via_wave_parent_fd_linux(scan_dir.as_std_path()).unwrap();
+        let mut no_stat_entries = Vec::new();
+        let st_none = for_each_dir_entry_from_fd(&dir_fd2, None, false, |name, et| {
+            no_stat_entries.push((name.to_vec(), et));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(st_none, None);
+        with_stat_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        no_stat_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(with_stat_entries, no_stat_entries);
+
+        // max_entries bound still triggers TooManyEntries with need_stat = false.
+        let dir_fd3 = open_dir_no_symlink_via_wave_parent_fd_linux(scan_dir.as_std_path()).unwrap();
+        assert!(matches!(
+            for_each_dir_entry_from_fd(&dir_fd3, Some(2), false, |_, _| Ok(())),
+            Err(FastReadDirError::TooManyEntries)
+        ));
+
+        // read_exact_venv_site_packages_detailed_inner(..., need_lib_dir_stat = false)
+        // omits lib_dir_stat while preserving identical site_packages scan results.
+        let venv = root.join("venv");
+        let dist = venv.join("lib/python3.14/site-packages/pytest-9.0.0.dist-info");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            dist.join("METADATA"),
+            b"Metadata-Version: 2.1\nName: pytest\nVersion: 9.0.0\n",
+        )
+        .unwrap();
+        let full_scan =
+            read_exact_venv_site_packages_detailed_inner(&venv, (3, 14, 4), true, true).unwrap();
+        let elided_scan =
+            read_exact_venv_site_packages_detailed_inner(&venv, (3, 14, 4), true, false).unwrap();
+        assert!(full_scan.lib_dir_stat.is_some());
+        assert_eq!(elided_scan.lib_dir_stat, None);
+        assert_eq!(full_scan.site_packages, elided_scan.site_packages);
+        assert_eq!(full_scan.installed, elided_scan.installed);
+        assert_eq!(full_scan.dir_fp.digest(), elided_scan.dir_fp.digest());
+
+        // Stat-free 17-byte pread64 `has_cached_pyc_with_lite` matches `has_cached_pyc_with_lite_stat`
+        // and fails closed on truncated/symlinked/directory .pyc entries.
+        let pycache = root.join("pycache");
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("mod_a.py");
+        std::fs::write(&src, b"x = 1\n").unwrap();
+        let lite = FileStatLite {
+            size: 6,
+            mtime_sec: 1_700_000_123,
+        };
+        let cache_tag = "cpython-314";
+        let pyc_dir = pycache_subpath(&pycache, &src_dir).unwrap();
+        std::fs::create_dir_all(&pyc_dir).unwrap();
+        let pyc_path = pyc_dir.join(format!("mod_a.{cache_tag}.pyc"));
+        let mut valid_pyc = Vec::with_capacity(20);
+        valid_pyc.extend_from_slice(&[0x61, 0x0d, 0x0d, 0x0a]); // magic
+        valid_pyc.extend_from_slice(&0u32.to_le_bytes()); // timestamp bitfield
+        valid_pyc.extend_from_slice(&(lite.mtime_sec as u32).to_le_bytes());
+        valid_pyc.extend_from_slice(&(lite.size as u32).to_le_bytes());
+        valid_pyc.extend_from_slice(&[0xe3, 0x00, 0x00, 0x00]); // bytecode body (>16 bytes)
+        std::fs::write(&pyc_path, &valid_pyc).unwrap();
+        assert!(has_cached_pyc_with_lite(
+            src.as_std_path(),
+            lite,
+            &pycache,
+            cache_tag
+        ));
+        assert!(
+            has_cached_pyc_with_lite_stat(src.as_std_path(), lite, &pycache, cache_tag).is_some()
+        );
+
+        // Exactly 16 bytes (empty body, size <= 16) must be rejected.
+        std::fs::write(&pyc_path, &valid_pyc[..16]).unwrap();
+        assert!(!has_cached_pyc_with_lite(
+            src.as_std_path(),
+            lite,
+            &pycache,
+            cache_tag
+        ));
+
+        // Symlinked .pyc must fail closed (O_NOFOLLOW).
+        let real_pyc = root.join("real.pyc");
+        std::fs::write(&real_pyc, &valid_pyc).unwrap();
+        std::fs::remove_file(&pyc_path).unwrap();
+        symlink(&real_pyc, &pyc_path).unwrap();
+        assert!(!has_cached_pyc_with_lite(
+            src.as_std_path(),
+            lite,
+            &pycache,
+            cache_tag
+        ));
+
+        // Directory at .pyc path must fail closed (EISDIR).
+        std::fs::remove_file(&pyc_path).unwrap();
+        std::fs::create_dir(&pyc_path).unwrap();
+        assert!(!has_cached_pyc_with_lite(
+            src.as_std_path(),
+            lite,
+            &pycache,
+            cache_tag
+        ));
     }
 }

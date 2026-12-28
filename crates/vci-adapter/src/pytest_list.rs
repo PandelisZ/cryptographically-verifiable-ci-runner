@@ -98,26 +98,17 @@ struct ReadDirCache {
 impl ReadDirCache {
     #[cfg(target_os = "linux")]
     fn scan_entries_linux(dir: &Utf8Path) -> Vec<CachedDirEntry> {
-        use std::ffi::CString;
-        use std::os::fd::{AsRawFd as _, FromRawFd as _};
-        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::fd::AsRawFd as _;
 
-        let Ok(c_path) = CString::new(dir.as_std_path().as_os_str().as_bytes()) else {
-            return Vec::new();
-        };
         // Follow symlinks on `dir` itself (matching `Utf8Path::read_dir_utf8`)
-        // while avoiding glibc `opendir`'s extra `fstat` and 32 KiB allocation.
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
+        // via wave parent-fd `openat` while avoiding glibc `opendir`'s extra
+        // `fstat`, heap `CString`, and 32 KiB allocation.
+        let Ok(file) = crate::pytest::open_via_wave_parent_fd_linux(
+            dir.as_std_path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        ) else {
             return Vec::new();
-        }
-        // SAFETY: `fd` is a freshly opened owned descriptor closed on drop.
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        };
         let mut aligned_buf = [0u64; 2048];
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
         let buf_len = aligned_buf.len() * std::mem::size_of::<u64>();
