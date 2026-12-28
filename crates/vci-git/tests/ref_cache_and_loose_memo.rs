@@ -1862,3 +1862,350 @@ fn scoped_ref_and_stamp_invalidation_across_external_mutations_and_separate_repo
     assert!(ra.resolve("refs/heads/late-a").is_err());
     assert_eq!(ra.resolve_ref("refs/heads/late-a").unwrap(), None);
 }
+
+#[test]
+fn unpacked_diverged_singleton_vs_multi_probe_bucket_fanout_parity() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let bare = base.join("bare.git");
+    let wt1 = base.join("wt1");
+    let wt2 = base.join("wt2");
+
+    git(&base, &["init", "--bare", "-q", bare.as_str()]);
+    git(&base, &["init", "-q", "-b", "main", wt1.as_str()]);
+    git(&wt1, &["config", "user.name", "Test"]);
+    git(&wt1, &["config", "user.email", "test@example.com"]);
+    git(&wt1, &["remote", "add", "origin", bare.as_str()]);
+    write(&wt1, "README.md", "seed\n");
+    git(&wt1, &["add", "README.md"]);
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(&wt1, &["push", "-q", "-u", "origin", "main"]);
+
+    git(&base, &["clone", "-q", bare.as_str(), wt2.as_str()]);
+    git(&wt2, &["config", "user.name", "Test"]);
+    git(&wt2, &["config", "user.email", "test@example.com"]);
+
+    let hint = KeyHint {
+        issued: 1_750_000_000,
+        tree: None,
+    };
+
+    // Seed 80 attestations from wt1 and unpack bare.git so it has a dense loose
+    // object store (> LOOSE_BUCKET_SPARSE_FANOUT_LIMIT fanout dirs).
+    let r1 = open_repo(&wt1);
+    let s1 = AttestStore::new(&r1);
+    for i in 0..80 {
+        let body = format!(r#"{{"phase":"seed","i":{i},"pad":"{}"}}"#, "s".repeat(96));
+        s1.put_hinted(
+            &format!("fanout/seed-{i:03}"),
+            SIGNER,
+            &hex64(10_000 + i),
+            Some(&hint),
+            body.as_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(s1.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    unpack_all_packs(bare.as_std_path());
+
+    // Diverge bare.git via wt2 and unpack again so all remote objects are loose.
+    let r2 = open_repo(&wt2);
+    let s2 = AttestStore::new(&r2);
+    assert!(s2.fetch(Some("origin")).unwrap().found);
+    for i in 0..16 {
+        let body = format!(r#"{{"phase":"rem","i":{i},"pad":"{}"}}"#, "r".repeat(96));
+        s2.put_hinted(
+            &format!("fanout/rem-{i:03}"),
+            SIGNER,
+            &hex64(20_000 + i),
+            Some(&hint),
+            body.as_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(s2.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    unpack_all_packs(bare.as_std_path());
+
+    // Push 120 diverged local attestations from wt1 (mix of singleton buckets,
+    // multi-probe buckets, and duplicate payload already loose on bare.git).
+    for i in 0..120 {
+        let body = if i == 0 {
+            format!(r#"{{"phase":"rem","i":0,"pad":"{}"}}"#, "r".repeat(96))
+        } else {
+            format!(r#"{{"phase":"loc","i":{i},"pad":"{}"}}"#, "l".repeat(96))
+        };
+        s1.put_hinted(
+            &format!("fanout/loc-{i:03}"),
+            SIGNER,
+            &hex64(30_000 + i),
+            Some(&hint),
+            body.as_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(s1.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    // Fresh clone + fetch must recover all 80 + 16 + 120 = 216 attestations.
+    let wt3 = base.join("wt3");
+    git(&base, &["clone", "-q", bare.as_str(), wt3.as_str()]);
+    let r3 = open_repo(&wt3);
+    let s3 = AttestStore::new(&r3);
+    assert!(s3.fetch(Some("origin")).unwrap().found);
+    assert_eq!(s3.list(None).unwrap().len(), 216);
+
+    assert_db_clean(&wt1);
+    assert_db_clean(&wt2);
+    assert_db_clean(&wt3);
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+}
+
+#[test]
+fn scan_tracked_dir_slice_getdents64_parity_symlinks_hidden_nested_and_missing() {
+    let tmp = TempDir::new().unwrap();
+    let root = utf8(&tmp);
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Test"]);
+    git(&root, &["config", "user.email", "test@example.com"]);
+
+    write(&root, ".gitignore", "*.ignored\n.ignored-hidden\n");
+    write(&root, ".gitattributes", "# comment-only attributes\n\n");
+    write(&root, ".hidden-tracked", "h1\n");
+    write(&root, "a/b/c/deep.txt", "deep\n");
+    write(&root, "a/.hidden-nested", "hn\n");
+    write(&root, "target.txt", "target\n");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("target.txt", root.join("link-to-file")).unwrap();
+        std::os::unix::fs::symlink("a/b", root.join("link-to-dir")).unwrap();
+    }
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "initial"]);
+
+    let repo = open_repo(&root);
+    let assert_matches_git = |label: &str| {
+        let porcelain = git(&root, &["status", "--porcelain"]);
+        let expected_dirty = !porcelain.trim().is_empty();
+        assert_eq!(
+            repo.is_dirty().unwrap(),
+            expected_dirty,
+            "is_dirty mismatch vs `git status --porcelain` at step `{label}` (porcelain={porcelain:?})"
+        );
+    };
+
+    // 1) Clean repo with nested dirs, hidden files, symlinks to file & dir, comment-only .gitattributes.
+    assert_matches_git("clean-initial");
+    assert!(!repo.is_dirty().unwrap());
+
+    // 2) Ignored files (including ignored hidden file) stay clean.
+    write(&root, "temp.ignored", "ign\n");
+    write(&root, ".ignored-hidden", "ign\n");
+    assert_matches_git("ignored-only");
+    assert!(!repo.is_dirty().unwrap());
+
+    // 3) Untracked hidden file makes repo dirty; removing restores clean.
+    write(&root, ".untracked-hidden", "u\n");
+    assert_matches_git("untracked-hidden");
+    assert!(repo.is_dirty().unwrap());
+    std::fs::remove_file(root.join(".untracked-hidden")).unwrap();
+    assert_matches_git("untracked-hidden-removed");
+
+    // 4) Untracked nested directory makes repo dirty; removing restores clean.
+    write(&root, "a/b/new-untracked-dir/x.txt", "x\n");
+    assert_matches_git("untracked-nested-dir");
+    assert!(repo.is_dirty().unwrap());
+    std::fs::remove_dir_all(root.join("a/b/new-untracked-dir")).unwrap();
+    assert_matches_git("untracked-nested-dir-removed");
+
+    // 5) Untracked symlink to existing tracked directory (DT_LNK, NOT DT_DIR) -> dirty.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("a/b", root.join("untracked-dir-link")).unwrap();
+        assert_matches_git("untracked-dir-symlink");
+        assert!(repo.is_dirty().unwrap());
+        std::fs::remove_file(root.join("untracked-dir-link")).unwrap();
+        assert_matches_git("untracked-dir-symlink-removed");
+    }
+
+    // 6) Deleting a tracked nested directory makes repo dirty; restoring makes it clean.
+    std::fs::remove_dir_all(root.join("a/b/c")).unwrap();
+    assert_matches_git("deleted-tracked-dir");
+    assert!(repo.is_dirty().unwrap());
+    git(&root, &["checkout", "--", "a/b/c/deep.txt"]);
+    assert_matches_git("restored-tracked-dir");
+
+    // 7) Non-comment .gitattributes falls back cleanly and still matches git.
+    write(&root, "a/.gitattributes", "*.txt text\n");
+    assert_matches_git("non-comment-gitattributes");
+    assert!(repo.is_dirty().unwrap());
+    std::fs::remove_file(root.join("a/.gitattributes")).unwrap();
+    assert_matches_git("final-clean");
+    assert!(!repo.is_dirty().unwrap());
+}
+
+#[test]
+fn remote_first_ref_resolution_exact_git_precedence_and_shadowing() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let bare = base.join("bare.git");
+    let root = base.join("wt");
+
+    git(&base, &["init", "--bare", "-q", bare.as_str()]);
+    git(&base, &["init", "-q", "-b", "main", root.as_str()]);
+    git(&root, &["config", "user.name", "Test"]);
+    git(&root, &["config", "user.email", "test@example.com"]);
+    git(&root, &["remote", "add", "origin", bare.as_str()]);
+    git(&root, &["remote", "add", "upstream", bare.as_str()]);
+
+    write(&root, "f.txt", "c1\n");
+    git(&root, &["add", "f.txt"]);
+    git(&root, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["push", "-q", "-u", "origin", "main"]);
+
+    write(&root, "f.txt", "c2\n");
+    git(&root, &["commit", "-q", "-am", "c2"]);
+    let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+    write(&root, "f.txt", "c3\n");
+    git(&root, &["commit", "-q", "-am", "c3"]);
+    let c3 = git(&root, &["rev-parse", "HEAD"]);
+
+    write(&root, "f.txt", "c4\n");
+    git(&root, &["commit", "-q", "-am", "c4"]);
+    let c4 = git(&root, &["rev-parse", "HEAD"]);
+
+    git(&root, &["update-ref", "refs/remotes/origin/main", &c1]);
+    git(
+        &root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(&root, &["update-ref", "refs/remotes/upstream/main", &c1]);
+
+    // Settle `.git` mtime/ctime so `discover`'s single-pass scan seeds caches.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let repo = open_repo(&root);
+    let assert_ref_matches_git = |rev: &str, expected: &str| {
+        let via_git = git(&root, &["rev-parse", "--verify", rev]);
+        assert_eq!(via_git, expected, "git rev-parse sanity for {rev}");
+        assert_eq!(
+            repo.resolve(rev).unwrap(),
+            via_git,
+            "repo.resolve({rev}) must match git precedence"
+        );
+    };
+
+    // Baseline remote-first resolution (no shadowing local refs).
+    assert_ref_matches_git("origin/main", &c1);
+    assert_ref_matches_git("origin/HEAD", &c1);
+    assert_ref_matches_git("upstream/main", &c1);
+
+    // 1) Local branch `refs/heads/origin/main` shadows `refs/remotes/origin/main`.
+    git(&root, &["update-ref", "refs/heads/origin/main", &c2]);
+    assert_ref_matches_git("origin/main", &c2);
+
+    // 2) Tag `refs/tags/origin/main` shadows `refs/heads/origin/main`.
+    git(&root, &["update-ref", "refs/tags/origin/main", &c3]);
+    assert_ref_matches_git("origin/main", &c3);
+
+    // 3) Direct `refs/origin/main` shadows `refs/tags/origin/main`.
+    git(&root, &["update-ref", "refs/origin/main", &c4]);
+    assert_ref_matches_git("origin/main", &c4);
+
+    // 4) Local branch `refs/heads/origin/HEAD` shadows `refs/remotes/origin/HEAD` symref.
+    git(&root, &["update-ref", "refs/heads/origin/HEAD", &c2]);
+    assert_ref_matches_git("origin/HEAD", &c2);
+    git(&root, &["update-ref", "-d", "refs/heads/origin/HEAD"]);
+    assert_ref_matches_git("origin/HEAD", &c1);
+
+    // 5) Pack all refs and peel shadows in reverse order — exact precedence must hold
+    //    for both packed and mixed loose+packed refs.
+    git(&root, &["pack-refs", "--all"]);
+    assert_ref_matches_git("origin/main", &c4);
+
+    git(&root, &["update-ref", "-d", "refs/origin/main"]);
+    assert_ref_matches_git("origin/main", &c3);
+
+    git(&root, &["update-ref", "-d", "refs/tags/origin/main"]);
+    assert_ref_matches_git("origin/main", &c2);
+
+    // Re-create loose `refs/remotes/origin/main` while `refs/heads/origin/main` is packed:
+    // packed higher-precedence `refs/heads/origin/main` must still beat loose remote ref!
+    git(&root, &["update-ref", "refs/remotes/origin/main", &c1]);
+    assert_ref_matches_git("origin/main", &c2);
+
+    git(&root, &["update-ref", "-d", "refs/heads/origin/main"]);
+    assert_ref_matches_git("origin/main", &c1);
+}
+
+#[test]
+fn single_pass_discover_and_linked_worktree_head_config_memo_invalidation() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let main_wt = base.join("main-wt");
+    let linked_wt = base.join("linked-wt");
+
+    git(&base, &["init", "-q", "-b", "main", main_wt.as_str()]);
+    git(&main_wt, &["config", "user.name", "Test"]);
+    git(&main_wt, &["config", "user.email", "test@example.com"]);
+    write(&main_wt, "a.txt", "v1\n");
+    git(&main_wt, &["add", "a.txt"]);
+    git(&main_wt, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&main_wt, &["rev-parse", "HEAD"]);
+
+    git(
+        &main_wt,
+        &["worktree", "add", "-q", "-b", "side", linked_wt.as_str()],
+    );
+    write(&linked_wt, "a.txt", "v2\n");
+    git(&linked_wt, &["commit", "-q", "-am", "c2"]);
+    let c2 = git(&linked_wt, &["rev-parse", "HEAD"]);
+    assert_ne!(c1, c2);
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let r_main = open_repo(&main_wt);
+    let r_linked = open_repo(&linked_wt);
+
+    // Main and linked worktrees must never cross-contaminate HEAD memos.
+    assert_eq!(r_main.head_commit().unwrap(), c1);
+    assert_eq!(r_linked.head_commit().unwrap(), c2);
+    assert_eq!(
+        r_main.current_branch().unwrap().as_deref(),
+        Some("refs/heads/main")
+    );
+    assert_eq!(
+        r_linked.current_branch().unwrap().as_deref(),
+        Some("refs/heads/side")
+    );
+
+    // External HEAD switch on linked worktree invalidates immediately without
+    // affecting main worktree.
+    git(&linked_wt, &["checkout", "-q", "--detach", &c1]);
+    assert_eq!(r_linked.head_commit().unwrap(), c1);
+    assert_eq!(r_linked.current_branch().unwrap(), None);
+    assert_eq!(r_main.head_commit().unwrap(), c1);
+    assert_eq!(
+        r_main.current_branch().unwrap().as_deref(),
+        Some("refs/heads/main")
+    );
+
+    // External `.git/config` remote mutation + ref creation must be observed immediately.
+    git(
+        &main_wt,
+        &["remote", "add", "mirror", "https://example.invalid/r.git"],
+    );
+    git(&main_wt, &["update-ref", "refs/remotes/mirror/dev", &c2]);
+    assert_eq!(r_main.resolve("mirror/dev").unwrap(), c2);
+    assert_eq!(
+        AttestStore::new(&r_main)
+            .remote_url("mirror")
+            .unwrap()
+            .as_deref(),
+        Some("https://example.invalid/r.git")
+    );
+}
