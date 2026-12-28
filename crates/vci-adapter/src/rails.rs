@@ -73,19 +73,22 @@ use crate::rails_probe::{
     lookup_ruby_exec_warm_witness, probe_script_meta_is_in_flight,
     rails_readonly_plan_snapshot_mode, rails_xdg_cache_dirs, rails_xdg_cache_roots_for_git_repo,
     read_checked_cache_with_path_and_stat, read_probe_script_meta_cached,
-    read_probe_script_meta_cached_with_roots_for_ruby, read_regular_file_with_stat_nonsymlink_pub,
+    read_probe_script_meta_cached_with_roots_for_ruby, read_regular_file_bytes_follow_no_stat,
+    read_regular_file_bytes_follow_or_missing_no_stat, read_regular_file_with_stat_nonsymlink_pub,
     read_regular_file_with_stat_or_missing_nonsymlink, read_shared_optional_file_cached,
-    resolve_ruby_native_executable, resolve_ruby_native_executable_with_roots,
-    ruby_exec_warm_witness_batch_lstat_paths_folded, ruby_native_executable_is_in_flight,
-    seed_warm_lstat_if_plan_wave, stat_fingerprints_batch_inflight,
-    try_deposit_coalesced_probe_script_for_ruby, verify_paths_exist_batched,
-    verify_relocatable_tracked_files_parallel, verify_ruby_exec_warm_witness_with_lstats_folded,
-    verify_ruby_exec_warm_witness_with_wave, warm_lstat_shared, write_rails_checked_cache,
+    register_warm_parent_root_if_plan_wave, resolve_ruby_native_executable,
+    resolve_ruby_native_executable_with_roots, ruby_exec_warm_witness_batch_lstat_paths_folded,
+    ruby_native_executable_is_in_flight, seed_warm_lstat_if_plan_wave,
+    stat_fingerprints_batch_inflight, try_deposit_coalesced_probe_script_for_ruby,
+    verify_paths_exist_batched, verify_relocatable_tracked_files_parallel,
+    verify_ruby_exec_warm_witness_with_lstats_folded, verify_ruby_exec_warm_witness_with_wave,
+    warm_lstat_shared, write_rails_checked_cache,
 };
 #[cfg(unix)]
 use crate::rails_probe::{
     DirentKind, OpenDirStatMode, OpenedDir, is_proven_non_symlink_dir_in_wave,
-    open_dir_and_read_at_shared, read_regular_file_at_fd_with_stat_nonsymlink,
+    open_dir_and_read_at_shared, read_regular_file_at_fd_bytes_follow_or_missing_no_stat,
+    read_regular_file_at_fd_with_stat_nonsymlink,
     read_regular_file_at_fd_with_stat_or_missing_nonsymlink,
 };
 #[cfg(all(unix, test))]
@@ -5860,7 +5863,9 @@ fn lstat_readonly_external_dir_live(dir: &Path) -> Option<(StatFingerprint, bool
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
+        if let Some(root) = readonly_toolchain_fold_root(dir) {
+            register_warm_parent_root_if_plan_wave(&root);
+        }
         if rails_readonly_plan_snapshot_mode()
             && let Some(cached_st) =
                 RailsWarmStatWave::global_plan_wave().and_then(|wave| wave.get_verified_dir_fp(dir))
@@ -5868,14 +5873,21 @@ fn lstat_readonly_external_dir_live(dir: &Path) -> Option<(StatFingerprint, bool
         {
             return Some((cached_st, hit));
         }
+        let WarmLstatResult::Dir(st) = warm_lstat_shared(dir) else {
+            return None;
+        };
+        if let Some(allowed) = lookup_readonly_external_dir_owner(dir, &st) {
+            return Some((st, allowed));
+        }
+        use std::os::unix::fs::MetadataExt as _;
         let lmeta = std::fs::symlink_metadata(dir).ok()?;
         if !lmeta.file_type().is_dir() {
             return None;
         }
-        let st = crate::rails_probe::stat_fingerprint_from_meta(&lmeta);
-        seed_warm_lstat_if_plan_wave(dir, WarmLstatResult::Dir(st.clone()));
-        let allowed = seed_readonly_external_dir_owner(dir, &st, lmeta.uid());
-        Some((st, allowed))
+        let live_st = crate::rails_probe::stat_fingerprint_from_meta(&lmeta);
+        seed_warm_lstat_if_plan_wave(dir, WarmLstatResult::Dir(live_st.clone()));
+        let allowed = seed_readonly_external_dir_owner(dir, &live_st, lmeta.uid());
+        Some((live_st, allowed))
     }
     #[cfg(not(unix))]
     {
@@ -5903,12 +5915,12 @@ fn is_foldable_readonly_external_dir(dir: &Path, st: &StatFingerprint) -> bool {
     }
 }
 
-/// Returns the immutable hosted-toolcache root directory
-/// (`/opt/hostedtoolcache/<tool>/<version>/<arch>`) when `path` lies strictly
-/// beneath one, so dispersed read-only Ruby runtime files (`libruby.so`,
-/// `psych.so`, `encdb.so`, `transdb.so`, `bundler`, `bin/ruby`) fold under a
-/// single root-owned non-writable directory stamp when `VCI_PLAN_RECHECK` is
-/// unset.
+/// Returns an immutable system/hosted-toolcache Ruby toolchain or gem-tree
+/// root directory (`/opt/hostedtoolcache/<tool>/<version>/<arch>`,
+/// `/usr/lib/ruby`, `/usr/lib64/ruby`, or `/usr/local/lib/ruby`) when `path`
+/// lies strictly beneath one, so dispersed read-only Ruby stdlib, runtime
+/// DSO, and Bundler gem files fold under a single root-owned non-writable
+/// directory stamp when `VCI_PLAN_RECHECK` is unset.
 fn readonly_toolchain_fold_root(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let mut comps = path.components();
@@ -5921,27 +5933,57 @@ fn readonly_toolchain_fold_root(path: &Path) -> Option<PathBuf> {
     let Component::Normal(c2) = comps.next()? else {
         return None;
     };
-    if c1 != OsStr::new("opt") || c2 != OsStr::new("hostedtoolcache") {
-        return None;
+    if c1 == OsStr::new("opt") && c2 == OsStr::new("hostedtoolcache") {
+        let Component::Normal(tool) = comps.next()? else {
+            return None;
+        };
+        let Component::Normal(version) = comps.next()? else {
+            return None;
+        };
+        let Component::Normal(arch) = comps.next()? else {
+            return None;
+        };
+        // Must have at least one component strictly beneath `<arch>`.
+        comps.next()?;
+        let mut root = PathBuf::from("/");
+        root.push(c1);
+        root.push(c2);
+        root.push(tool);
+        root.push(version);
+        root.push(arch);
+        return Some(root);
     }
-    let Component::Normal(tool) = comps.next()? else {
-        return None;
-    };
-    let Component::Normal(version) = comps.next()? else {
-        return None;
-    };
-    let Component::Normal(arch) = comps.next()? else {
-        return None;
-    };
-    // Must have at least one component strictly beneath `<arch>`.
-    comps.next()?;
-    let mut root = PathBuf::from("/");
-    root.push(c1);
-    root.push(c2);
-    root.push(tool);
-    root.push(version);
-    root.push(arch);
-    Some(root)
+    if c1 == OsStr::new("usr") && (c2 == OsStr::new("lib") || c2 == OsStr::new("lib64")) {
+        let Component::Normal(c3) = comps.next()? else {
+            return None;
+        };
+        if c3 == OsStr::new("ruby") {
+            // Must have at least one component strictly beneath `/usr/lib{,64}/ruby`.
+            comps.next()?;
+            let mut root = PathBuf::from("/");
+            root.push(c1);
+            root.push(c2);
+            root.push(c3);
+            return Some(root);
+        }
+    } else if c1 == OsStr::new("usr") && c2 == OsStr::new("local") {
+        let Component::Normal(c3) = comps.next()? else {
+            return None;
+        };
+        let Component::Normal(c4) = comps.next()? else {
+            return None;
+        };
+        if (c3 == OsStr::new("lib") || c3 == OsStr::new("lib64")) && c4 == OsStr::new("ruby") {
+            comps.next()?;
+            let mut root = PathBuf::from("/");
+            root.push(c1);
+            root.push(c2);
+            root.push(c3);
+            root.push(c4);
+            return Some(root);
+        }
+    }
+    None
 }
 
 fn verify_readonly_dir_chain<F, L>(
@@ -6535,6 +6577,19 @@ fn verify_rails_light_warm_envelope_with_wave(
             &fallback_wave
         }
     };
+    if allow_dir_fold {
+        // Register the shared parent strictly above `project_dir` (e.g. `demo/`
+        // for sibling `rails-app` and `rspec-app`) and any folded toolchain root
+        // so all warm `lstat`s use relative `newfstatat` against wave-shared
+        // `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` fds while still
+        // catching any symlink replacement of `project_dir` itself.
+        if let Some(project_parent) = project_dir.as_std_path().parent() {
+            active_wave.register_parent_root(project_parent);
+        }
+        for fd in &entry.folded_external_dirs {
+            active_wave.register_parent_root(Path::new(&fd.d));
+        }
+    }
 
     // 1. Validate project-local files/dirs first so modified apps fail fast.
     //    Any `RegularFile` or `Dir` entry inside `folded_local_dirs` is always
@@ -7057,23 +7112,29 @@ fn build_rails_light_warm_envelope_at(
     }
     let mut verified_in_repo_ancestors: BTreeMap<PathBuf, Option<StatFingerprint>> =
         BTreeMap::new();
+    if let Some(project_parent) = ctx.project_dir.as_std_path().parent() {
+        register_warm_parent_root_if_plan_wave(project_parent);
+    }
     let verify_in_repo_ancestors_non_symlink =
         |dir: &Path,
+         need_top_stat: bool,
          verified: &mut BTreeMap<PathBuf, Option<StatFingerprint>>|
-         -> Option<StatFingerprint> {
+         -> Option<Option<StatFingerprint>> {
             if !dir.starts_with(ctx.project_dir.as_std_path()) {
                 return None;
             }
             if dir == ctx.project_dir.as_std_path() {
-                return Some(ctx.project_dir_stat.clone());
+                return Some(need_top_stat.then(|| ctx.project_dir_stat.clone()));
             }
-            if let Some(Some(st)) = verified.get(dir) {
-                return Some(st.clone());
+            if let Some(cached) = verified.get(dir)
+                && (!need_top_stat || cached.is_some())
+            {
+                return Some(if need_top_stat { cached.clone() } else { None });
             }
             let mut cur = dir;
             let mut top_stat: Option<StatFingerprint> = None;
             while cur != ctx.project_dir.as_std_path() {
-                let need_stat = cur == dir;
+                let need_stat = need_top_stat && cur == dir;
                 if let Some(cached) = verified.get(cur)
                     && (!need_stat || cached.is_some())
                 {
@@ -7099,7 +7160,12 @@ fn build_rails_light_warm_envelope_at(
                 verified.insert(cur.to_path_buf(), Some(st));
                 cur = cur.parent()?;
             }
-            top_stat.or_else(|| verified.get(dir).and_then(Option::clone))
+            if need_top_stat {
+                let st = top_stat.or_else(|| verified.get(dir).and_then(Option::clone))?;
+                Some(Some(st))
+            } else {
+                Some(None)
+            }
         };
     let mut watched_in_repo_parents: BTreeSet<PathBuf> = BTreeSet::new();
     let mut watched_ext_parents: BTreeSet<PathBuf> = BTreeSet::new();
@@ -7126,6 +7192,7 @@ fn build_rails_light_warm_envelope_at(
                     if let Some(parent) = p.parent()
                         && verify_in_repo_ancestors_non_symlink(
                             parent,
+                            false,
                             &mut verified_in_repo_ancestors,
                         )
                         .is_none()
@@ -7159,8 +7226,9 @@ fn build_rails_light_warm_envelope_at(
                     if watched_in_repo_parents.insert(parent.to_path_buf()) {
                         let pst = verify_in_repo_ancestors_non_symlink(
                             parent,
+                            true,
                             &mut verified_in_repo_ancestors,
-                        )?;
+                        )??;
                         let parent_str = parent.to_str()?;
                         if !check_stat(&pst) {
                             return None;
@@ -7216,8 +7284,12 @@ fn build_rails_light_warm_envelope_at(
             }
         } else {
             if let Some(parent) = p.parent()
-                && verify_in_repo_ancestors_non_symlink(parent, &mut verified_in_repo_ancestors)
-                    .is_none()
+                && verify_in_repo_ancestors_non_symlink(
+                    parent,
+                    false,
+                    &mut verified_in_repo_ancestors,
+                )
+                .is_none()
             {
                 return None;
             }
@@ -8998,6 +9070,12 @@ fn verify_walk_dir_stats(dir_stats: &[(Utf8PathBuf, StatFingerprint)], now: i64)
             &fallback_wave
         }
     };
+    if let Some((first_dir, _)) = dir_stats.first()
+        && let Some(project_dir) = first_dir.as_std_path().parent()
+        && let Some(project_parent) = project_dir.parent()
+    {
+        active_wave.register_parent_root(project_parent);
+    }
     let paths: Vec<PathBuf> = dir_stats
         .iter()
         .map(|(d, _)| d.as_std_path().to_path_buf())
@@ -9116,7 +9194,7 @@ fn list_minitest_with_snapshot(
     let test = project_dir.join("test");
     let mut out = Vec::new();
     let mut dir_stats: Vec<(Utf8PathBuf, StatFingerprint)> = Vec::new();
-    let mut cacheable = !recheck;
+    let mut cacheable = !recheck && (!cache_disabled || !rails_readonly_plan_snapshot_mode());
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -9390,39 +9468,81 @@ fn verify_cached_rspec_walk(
     now: i64,
 ) -> bool {
     let options = project_dir.join(".rspec");
-    match &hit.rspec_opt_stat {
-        Some(expected) => {
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(2 + hit.dir_stats.len());
+    let opt_idx = match &hit.rspec_opt_stat {
+        Some(_) => {
             if project_entries.is_some_and(|e| !e.contains(OsStr::new(".rspec"))) {
                 return false;
             }
-            let WarmLstatResult::RegularFile(st) = warm_lstat_shared(options.as_std_path()) else {
-                return false;
-            };
-            if &st != expected || is_stat_racy(&st, now) {
-                return false;
-            }
+            let idx = paths.len();
+            paths.push(options.as_std_path().to_path_buf());
+            Some((idx, true))
         }
         None => {
-            if project_entries.is_none_or(|e| e.contains(OsStr::new(".rspec")))
-                && !matches!(
-                    warm_lstat_shared(options.as_std_path()),
-                    WarmLstatResult::Absent
-                )
-            {
-                return false;
+            if project_entries.is_none_or(|e| e.contains(OsStr::new(".rspec"))) {
+                let idx = paths.len();
+                paths.push(options.as_std_path().to_path_buf());
+                Some((idx, false))
+            } else {
+                None
             }
         }
+    };
+    let helper_idx = hit.helper_stat.as_ref().map(|_| {
+        let idx = paths.len();
+        paths.push(project_dir.join("spec/spec_helper.rb").into_std_path_buf());
+        idx
+    });
+    let dir_start = paths.len();
+    for (d, _) in &hit.dir_stats {
+        paths.push(d.as_std_path().to_path_buf());
     }
-    if let Some(expected) = &hit.helper_stat {
-        let helper = project_dir.join("spec/spec_helper.rb");
-        let WarmLstatResult::RegularFile(st) = warm_lstat_shared(helper.as_std_path()) else {
-            return false;
-        };
-        if &st != expected || is_stat_racy(&st, now) {
+    let fallback_wave;
+    let active_wave: &RailsWarmStatWave = match RailsWarmStatWave::global_plan_wave() {
+        Some(w) => w,
+        None => {
+            fallback_wave = RailsWarmStatWave::new(false);
+            &fallback_wave
+        }
+    };
+    if let Some(project_parent) = project_dir.as_std_path().parent() {
+        active_wave.register_parent_root(project_parent);
+    }
+    let results = active_wave.lstat_batch(&paths);
+    if results.len() != paths.len() {
+        return false;
+    }
+    if let Some((idx, expect_present)) = opt_idx {
+        if expect_present {
+            let expected = hit.rspec_opt_stat.as_ref().unwrap();
+            let WarmLstatResult::RegularFile(st) = &results[idx] else {
+                return false;
+            };
+            if st != expected || is_stat_racy(st, now) {
+                return false;
+            }
+        } else if !matches!(results[idx], WarmLstatResult::Absent) {
             return false;
         }
     }
-    verify_walk_dir_stats(&hit.dir_stats, now)
+    if let Some(idx) = helper_idx {
+        let expected = hit.helper_stat.as_ref().unwrap();
+        let WarmLstatResult::RegularFile(st) = &results[idx] else {
+            return false;
+        };
+        if st != expected || is_stat_racy(st, now) {
+            return false;
+        }
+    }
+    for ((_, expected), res) in hit.dir_stats.iter().zip(&results[dir_start..]) {
+        let WarmLstatResult::Dir(st) = res else {
+            return false;
+        };
+        if st != expected || is_stat_racy(st, now) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The files RSpec runs by default, when that set is knowable without
@@ -9536,52 +9656,90 @@ fn default_rspec_files_with_snapshot(
             .or_insert(0) += 1;
     }
 
-    let mut cacheable = !recheck;
+    let mut cacheable = !recheck && (!cache_disabled || !rails_readonly_plan_snapshot_mode());
     let mut rspec_opt_stat: Option<StatFingerprint> = None;
     let mut requires_helper = false;
     if project_entries.is_none_or(|e| e.contains(OsStr::new(".rspec"))) {
         let options = project_dir.join(".rspec");
-        #[cfg(unix)]
-        let opt_read = match project_dir_fd {
-            Some(pfd) => {
-                use std::os::fd::AsRawFd;
-                read_regular_file_at_fd_with_stat_or_missing_nonsymlink(
-                    pfd.as_raw_fd(),
-                    OsStr::new(".rspec"),
-                    options.as_std_path(),
-                )
-            }
-            None => read_regular_file_with_stat_or_missing_nonsymlink(options.as_std_path()),
-        };
-        #[cfg(not(unix))]
-        let opt_read = read_regular_file_with_stat_or_missing_nonsymlink(options.as_std_path());
-        match opt_read {
-            Some(Some((st, bytes, is_non_symlink))) => {
-                if !is_non_symlink || st.ino == 0 || is_stat_racy(&st, now) {
-                    cacheable = false;
-                } else {
-                    rspec_opt_stat = Some(st);
+        if cacheable {
+            #[cfg(unix)]
+            let opt_read = match project_dir_fd {
+                Some(pfd) => {
+                    use std::os::fd::AsRawFd;
+                    read_regular_file_at_fd_with_stat_or_missing_nonsymlink(
+                        pfd.as_raw_fd(),
+                        OsStr::new(".rspec"),
+                        options.as_std_path(),
+                    )
                 }
-                let text = std::str::from_utf8(&bytes).ok()?;
-                for line in text.lines() {
-                    let line = line.trim();
-                    if line.is_empty() || line.starts_with('#') {
-                        continue;
+                None => read_regular_file_with_stat_or_missing_nonsymlink(options.as_std_path()),
+            };
+            #[cfg(not(unix))]
+            let opt_read = read_regular_file_with_stat_or_missing_nonsymlink(options.as_std_path());
+            match opt_read {
+                Some(Some((st, bytes, is_non_symlink))) => {
+                    if !is_non_symlink || st.ino == 0 || is_stat_racy(&st, now) {
+                        cacheable = false;
+                    } else {
+                        rspec_opt_stat = Some(st);
                     }
-                    if line == "--require spec_helper" || line == "-r spec_helper" {
-                        requires_helper = true;
-                        continue;
+                    let text = std::str::from_utf8(&bytes).ok()?;
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if line.is_empty() || line.starts_with('#') {
+                            continue;
+                        }
+                        if line == "--require spec_helper" || line == "-r spec_helper" {
+                            requires_helper = true;
+                            continue;
+                        }
+                        return None;
                     }
-                    return None;
+                }
+                Some(None) => {}
+                None => {
+                    // Preserve directory-as-absent parity with `read_to_string`'s `IsADirectory`.
+                    if std::fs::metadata(options.as_std_path()).is_ok_and(|m| m.is_dir()) {
+                        cacheable = false;
+                    } else {
+                        return None;
+                    }
                 }
             }
-            Some(None) => {}
-            None => {
-                // Preserve directory-as-absent parity with `read_to_string`'s `IsADirectory`.
-                if std::fs::metadata(options.as_std_path()).is_ok_and(|m| m.is_dir()) {
-                    cacheable = false;
-                } else {
-                    return None;
+        } else {
+            #[cfg(unix)]
+            let opt_read = match project_dir_fd {
+                Some(pfd) => {
+                    use std::os::fd::AsRawFd;
+                    read_regular_file_at_fd_bytes_follow_or_missing_no_stat(
+                        pfd.as_raw_fd(),
+                        OsStr::new(".rspec"),
+                    )
+                }
+                None => read_regular_file_bytes_follow_or_missing_no_stat(options.as_std_path()),
+            };
+            #[cfg(not(unix))]
+            let opt_read = read_regular_file_bytes_follow_or_missing_no_stat(options.as_std_path());
+            match opt_read {
+                Some(Some(bytes)) => {
+                    let text = std::str::from_utf8(&bytes).ok()?;
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if line.is_empty() || line.starts_with('#') {
+                            continue;
+                        }
+                        if line == "--require spec_helper" || line == "-r spec_helper" {
+                            requires_helper = true;
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+                Some(None) => {}
+                None => {
+                    if !std::fs::metadata(options.as_std_path()).is_ok_and(|m| m.is_dir()) {
+                        return None;
+                    }
                 }
             }
         }
@@ -9661,19 +9819,30 @@ fn default_rspec_files_with_snapshot(
                     return None;
                 }
                 let helper = spec.join("spec_helper.rb");
-                let (st, bytes, is_non_symlink) = match dir_fd.as_ref() {
-                    Some(sfd) => read_regular_file_at_fd_with_stat_nonsymlink(
-                        sfd.as_raw_fd(),
-                        OsStr::new("spec_helper.rb"),
-                        helper.as_std_path(),
-                    )?,
-                    None => read_regular_file_with_stat_nonsymlink_pub(helper.as_std_path())?,
-                };
-                if !is_non_symlink || st.ino == 0 || is_stat_racy(&st, now) {
-                    cacheable = false;
+                let bytes = if cacheable {
+                    let (st, bytes, is_non_symlink) = match dir_fd.as_ref() {
+                        Some(sfd) => read_regular_file_at_fd_with_stat_nonsymlink(
+                            sfd.as_raw_fd(),
+                            OsStr::new("spec_helper.rb"),
+                            helper.as_std_path(),
+                        )?,
+                        None => read_regular_file_with_stat_nonsymlink_pub(helper.as_std_path())?,
+                    };
+                    if !is_non_symlink || st.ino == 0 || is_stat_racy(&st, now) {
+                        cacheable = false;
+                    } else {
+                        helper_stat = Some(st);
+                    }
+                    bytes
                 } else {
-                    helper_stat = Some(st);
-                }
+                    match dir_fd.as_ref() {
+                        Some(sfd) => read_regular_file_at_fd_bytes_follow_or_missing_no_stat(
+                            sfd.as_raw_fd(),
+                            OsStr::new("spec_helper.rb"),
+                        )??,
+                        None => read_regular_file_bytes_follow_no_stat(helper.as_std_path())?,
+                    }
+                };
                 let text = std::str::from_utf8(&bytes).ok()?;
                 if !spec_helper_keeps_default_files(text) {
                     return None;
@@ -10150,6 +10319,9 @@ impl Adapter for RailsAdapter {
     }
 
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        if let Some(project_parent) = self.project_dir.as_std_path().parent() {
+            register_warm_parent_root_if_plan_wave(project_parent);
+        }
         if !plan_recheck_enabled(env)
             && !probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE")
             && let Some(fast_dir) = fast_rails_xdg_bucket_dir(
@@ -15500,5 +15672,84 @@ end
             .is_none(),
             "parent-fd openat(O_NOFOLLOW|O_DIRECTORY) must reject symlink subdirs fail-closed"
         );
+    }
+
+    #[test]
+    fn readonly_toolchain_fold_root_covers_hostedtoolcache_and_system_ruby_trees() {
+        assert_eq!(
+            readonly_toolchain_fold_root(Path::new(
+                "/opt/hostedtoolcache/Ruby/3.4.9/x64/lib/ruby/3.4.0/rbconfig.rb"
+            )),
+            Some(PathBuf::from("/opt/hostedtoolcache/Ruby/3.4.9/x64"))
+        );
+        assert_eq!(
+            readonly_toolchain_fold_root(Path::new(
+                "/usr/lib/ruby/gems/3.4.0/specifications/sqlite3.gemspec"
+            )),
+            Some(PathBuf::from("/usr/lib/ruby"))
+        );
+        assert_eq!(
+            readonly_toolchain_fold_root(Path::new("/usr/lib64/ruby/3.4.0/psych.so")),
+            Some(PathBuf::from("/usr/lib64/ruby"))
+        );
+        assert_eq!(
+            readonly_toolchain_fold_root(Path::new("/usr/local/lib/ruby/3.4.0/psych.so")),
+            Some(PathBuf::from("/usr/local/lib/ruby"))
+        );
+        // Exact root without child and user-writable paths must never fold.
+        assert_eq!(
+            readonly_toolchain_fold_root(Path::new("/usr/lib/ruby")),
+            None
+        );
+        assert_eq!(
+            readonly_toolchain_fold_root(Path::new("/tmp/ruby/3.4.0/psych.so")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rspec_walk_recheck_mode_uses_stat_free_reads_and_matches_normal_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().join("rspec-app")).unwrap();
+        let spec_dir = root.join("spec");
+        std::fs::create_dir_all(spec_dir.join("models")).unwrap();
+        std::fs::create_dir_all(spec_dir.join("support")).unwrap();
+        std::fs::write(root.join(".rspec"), "--require spec_helper\n").unwrap();
+        std::fs::write(spec_dir.join("spec_helper.rb"), "RSpec.configure {}\n").unwrap();
+        std::fs::write(
+            spec_dir.join("models/user_spec.rb"),
+            "RSpec.describe 'User' {}\n",
+        )
+        .unwrap();
+
+        let adapter = RailsAdapter::new(&root);
+        let env_normal: ChildEnv = Some(Vec::new());
+        let env_recheck: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        let (entries, fd) = adapter.project_dir_entries_with_fd();
+        let files_normal = default_rspec_files_with_snapshot(
+            &root,
+            &env_normal,
+            entries.as_deref(),
+            fd.as_deref(),
+            None,
+            None,
+            None,
+        )
+        .expect("normal rspec walk");
+        let files_recheck = default_rspec_files_with_snapshot(
+            &root,
+            &env_recheck,
+            entries.as_deref(),
+            fd.as_deref(),
+            None,
+            None,
+            None,
+        )
+        .expect("recheck rspec walk");
+        assert_eq!(files_normal, files_recheck);
     }
 }
