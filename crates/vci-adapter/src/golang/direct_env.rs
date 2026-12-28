@@ -24,8 +24,14 @@ use crate::ChildEnv;
 use crate::cache_util::{StatFingerprint, stat_fingerprint_from_meta};
 
 use super::scan_cache::{
-    DirectEnvStamps, ZDefaultCcStamp, capture_ancestor_dir_stamps, capture_path_dir_stamp,
-    now_unix_timespec,
+    AncestorCheckOutcome, DirectEnvStamps, ZDefaultCcStamp,
+    capture_ancestor_dir_stamps_without_go_work, capture_path_dir_raw_stamp, now_unix_timespec,
+    stat_is_stable_for_cache,
+};
+use super::wave::{
+    CachedGoToolchainBundle, CachedZDefaultCcRaw, GoToolchainWaveKey, WaveUserGoEnv,
+    probe_go_toolchain_bundle_shared, probe_user_go_env_shared, register_wave_gomodcache,
+    register_wave_goroot,
 };
 use super::{GO_ENV_VARS, golist, lex_gomod_line, user_go_env_path};
 
@@ -115,10 +121,9 @@ fn is_executable_regular_file(path: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn resolve_executable_in_path_with_stamps(
+fn resolve_executable_in_path_with_raw_stamps(
     program: &OsStr,
     path_env: Option<&OsStr>,
-    now: Option<(i64, u32)>,
 ) -> Result<(PathBuf, Vec<(String, Option<StatFingerprint>)>), &'static str> {
     let p = Path::new(program);
     let ps = program.to_string_lossy();
@@ -145,7 +150,7 @@ fn resolve_executable_in_path_with_stamps(
             return Ok((cand, earlier_dirs));
         }
         if let Some(dir_str) = dir.to_str() {
-            earlier_dirs.push((dir_str.to_owned(), capture_path_dir_stamp(&dir, now)));
+            earlier_dirs.push((dir_str.to_owned(), capture_path_dir_raw_stamp(&dir)));
         } else {
             return Err("non-utf8 PATH entry");
         }
@@ -158,10 +163,9 @@ type CcPathSearch = (
     Vec<(String, Option<StatFingerprint>)>,
 );
 
-fn find_cc_on_path_with_stamps(
+fn find_cc_on_path_with_raw_stamps(
     cc: &str,
     path_env: Option<&OsStr>,
-    now: Option<(i64, u32)>,
 ) -> Result<CcPathSearch, &'static str> {
     let Some(path_env) = path_env else {
         return Ok((None, Vec::new()));
@@ -196,7 +200,7 @@ fn find_cc_on_path_with_stamps(
             ));
         }
         let dir_str = dir.to_str().ok_or("non-utf8 PATH entry")?.to_owned();
-        checked_dirs.push((dir_str, capture_path_dir_stamp(&dir, now)));
+        checked_dirs.push((dir_str, capture_path_dir_raw_stamp(&dir)));
     }
     Ok((None, checked_dirs))
 }
@@ -271,7 +275,6 @@ fn try_open_exec_file_linux(
     use std::ffi::CString;
     use std::os::fd::FromRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::PermissionsExt as _;
 
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `c_path` is NUL-terminated; symlinks are intentionally followed
@@ -288,11 +291,11 @@ fn try_open_exec_file_linux(
     }
     // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+    let st = super::fstat_fd_linux(fd)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || (st.st_mode & 0o111) == 0 {
         return None;
     }
-    let stat = stat_fingerprint_from_meta(&meta);
+    let stat = super::stat_fingerprint_from_libc_stat(&st);
     Some((file, fd, stat))
 }
 
@@ -310,7 +313,6 @@ fn resolve_and_verify_go_binary_linux(
     path_env: Option<&OsStr>,
     host_goos: &str,
     host_goarch: &str,
-    now: Option<(i64, u32)>,
 ) -> Result<ResolvedGoBin, &'static str> {
     let p = Path::new(program);
     let ps = program.to_string_lossy();
@@ -337,7 +339,7 @@ fn resolve_and_verify_go_binary_linux(
                 break;
             }
             let dir_str = dir.to_str().ok_or("non-utf8 PATH entry")?.to_owned();
-            earlier_dirs.push((dir_str, capture_path_dir_stamp(&dir, now)));
+            earlier_dirs.push((dir_str, capture_path_dir_raw_stamp(&dir)));
         }
         found.ok_or("go binary not found on PATH")?
     };
@@ -752,92 +754,37 @@ pub(crate) fn try_direct_go_env(
     .map(|(direct, _)| direct)
 }
 
-/// Fail-closed pure-Rust `go env -json <GO_ENV_VARS>` resolver that also
-/// captures `DirectEnvStamps` from the already-opened fds/metadata so warm
-/// runs can validate purely by `statx`/`lstat` with zero ELF or GOROOT reads.
-pub(crate) fn try_direct_go_env_with_stamps(
-    go_bin: &OsStr,
-    project_dir: &Utf8Path,
-    project_dir_is_canonical: bool,
-    env: &ChildEnv,
-    preloaded_go_mod: Option<(StatFingerprint, &[u8])>,
-    prechecked_ancestor_go_work: Option<bool>,
-    root_dir_stat: Option<StatFingerprint>,
-) -> Result<(DirectGoEnv, DirectEnvStamps), &'static str> {
-    if !cfg!(unix) {
-        return Err("non-unix host");
-    }
-    let host_goos = host_go_os().ok_or("unsupported host OS")?;
-    let host_goarch = host_go_arch().ok_or("unsupported host ARCH")?;
+fn stabilize_path_dir_stamps(
+    raw: &[(String, Option<StatFingerprint>)],
+    now: Option<(i64, u32)>,
+) -> Vec<(String, Option<StatFingerprint>)> {
+    raw.iter()
+        .map(|(dir, fp)| {
+            let stable = fp
+                .as_ref()
+                .filter(|f| now.is_some_and(|n| stat_is_stable_for_cache(f, n)))
+                .cloned();
+            (dir.clone(), stable)
+        })
+        .collect()
+}
 
-    if !project_dir.is_absolute() || !project_dir_is_canonical {
-        return Err("non-canonical project_dir");
-    }
-
-    let scanned = scan_env_for_direct_probe(env)?;
-    let now = now_unix_timespec();
-
-    // Check default user go/env file unless GOENV=off.
-    let user_go_env_stamp = if !scanned.goenv_off {
-        let goenv_path = user_go_env_path(env).ok_or("cannot resolve default user go/env")?;
-        let goenv_str = goenv_path
-            .to_str()
-            .ok_or("non-utf8 user go/env path")?
-            .to_owned();
-        match std::fs::symlink_metadata(&goenv_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((goenv_str, None)),
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() && meta.len() == 0 => {
-                Some((goenv_str, Some(stat_fingerprint_from_meta(&meta))))
-            }
-            _ => return Err("default user go/env exists and is non-empty or irregular"),
-        }
-    } else {
-        None
-    };
-
-    // Check no ancestor go.work exists and capture ancestor directory stamps.
-    match prechecked_ancestor_go_work {
-        Some(true) => return Err("ancestor go.work present"),
-        Some(false) => {}
-        None => {
-            for ancestor in project_dir.ancestors() {
-                match std::fs::symlink_metadata(ancestor.join("go.work")) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    _ => return Err("ancestor go.work present"),
-                }
-            }
-        }
-    }
-    let ancestor_dirs = capture_ancestor_dir_stamps(project_dir, root_dir_stat, now)
-        .ok_or("non-regular ancestor directory")?;
-
-    // Read go.mod (regular non-symlink file in project_dir).
-    let gomod_path = project_dir.join("go.mod");
-    let owned_gomod;
-    let (go_mod_stat, gomod_bytes) = match preloaded_go_mod {
-        Some((st, b)) => (st, b),
-        None => {
-            let (st, bytes) = read_regular_non_symlink_with_stat(gomod_path.as_std_path())?;
-            owned_gomod = bytes;
-            (st, owned_gomod.as_slice())
-        }
-    };
-    let gomod_text = std::str::from_utf8(gomod_bytes).map_err(|_| "non-utf8 go.mod")?;
+fn resolve_go_toolchain_bundle_live(
+    key: &GoToolchainWaveKey,
+) -> Result<CachedGoToolchainBundle, &'static str> {
+    let go_bin = key.go_bin.as_os_str();
+    let path_env = key.path_env.as_deref();
+    let host_goos = key.host_goos;
+    let host_goarch = key.host_goarch;
 
     // Resolve <go_bin> -> canonical <goroot>/bin/go and verify native arch.
     #[cfg(target_os = "linux")]
-    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs) =
-        resolve_and_verify_go_binary_linux(
-            go_bin,
-            scanned.path.as_deref(),
-            host_goos,
-            host_goarch,
-            now,
-        )?;
+    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs_raw) =
+        resolve_and_verify_go_binary_linux(go_bin, path_env, host_goos, host_goarch)?;
     #[cfg(not(target_os = "linux"))]
-    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs) = {
-        let (resolved_bin, earlier_path_dirs) =
-            resolve_executable_in_path_with_stamps(go_bin, scanned.path.as_deref(), now)?;
+    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs_raw) = {
+        let (resolved_bin, earlier_path_dirs_raw) =
+            resolve_executable_in_path_with_raw_stamps(go_bin, path_env)?;
         if looks_like_go_shim(&resolved_bin) {
             return Err("go binary looks like a shim");
         }
@@ -855,7 +802,7 @@ pub(crate) fn try_direct_go_env_with_stamps(
             resolved_bin,
             canon_bin,
             stat_fingerprint_from_meta(&canon_meta),
-            earlier_path_dirs,
+            earlier_path_dirs_raw,
         )
     };
     if canon_bin.file_name() != Some(OsStr::new("go")) {
@@ -911,7 +858,7 @@ pub(crate) fn try_direct_go_env_with_stamps(
     }
     let tool_dir_stat = stat_fingerprint_from_meta(&tool_meta);
 
-    // Read <goroot>/VERSION and verify strictly against go.mod and zbootstrap.go.
+    // Read <goroot>/VERSION and verify strictly against zbootstrap.go.
     let (version_stat, version_bytes) =
         read_regular_non_symlink_with_stat(&goroot_std.join("VERSION"))?;
     let version_text = std::str::from_utf8(&version_bytes).map_err(|_| "non-utf8 VERSION")?;
@@ -920,11 +867,10 @@ pub(crate) fn try_direct_go_env_with_stamps(
         .next()
         .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !l.is_empty())
-        .ok_or("empty VERSION")?;
+        .ok_or("empty VERSION")?
+        .to_owned();
     let local_ver =
-        golist::parse_runner_go_version(goversion).ok_or("non-trivial GOVERSION in VERSION")?;
-
-    check_gomod_for_direct_env(gomod_text, local_ver)?;
+        golist::parse_runner_go_version(&goversion).ok_or("non-trivial GOVERSION in VERSION")?;
 
     // Read and cross-check <goroot>/src/internal/buildcfg/zbootstrap.go.
     let (zbootstrap_stat, zb_bytes) = read_regular_non_symlink_with_stat(
@@ -937,7 +883,7 @@ pub(crate) fn try_direct_go_env_with_stamps(
     let zb_text = std::str::from_utf8(&zb_bytes).map_err(|_| "non-utf8 zbootstrap.go")?;
     let zb = parse_zbootstrap_go(zb_text)?;
 
-    if zb.version.as_deref() != Some(goversion) {
+    if zb.version.as_deref() != Some(goversion.as_str()) {
         return Err("zbootstrap.go version mismatch with VERSION");
     }
     if zb.default_goos.as_deref() != Some("runtime.GOOS")
@@ -981,18 +927,18 @@ pub(crate) fn try_direct_go_env_with_stamps(
         match super::read_regular_non_symlink_with_stat(&go_env_path) {
             Err(super::RegularReadErr::NotFound) => (None, None),
             Ok((st, bytes)) => {
-                validate_goroot_go_env(&bytes, scanned.gotoolchain_set)?;
+                validate_goroot_go_env(&bytes, key.gotoolchain_set)?;
                 (Some(st), Some(hex::encode(Sha256::digest(&bytes))))
             }
             Err(_) => return Err("GOROOT/go.env is irregular or symlink"),
         };
 
-    // Derive CGO_ENABLED (cmd/go/internal/cfg/cfg.go: explicit "0"/"1" overrides default).
-    let mut zdefaultcc_stamp: Option<ZDefaultCcStamp> = None;
-    let cgo_enabled = if let Some(explicit) = scanned.cgo_enabled_override {
-        explicit
+    // Derive default CGO_ENABLED when not overridden in env.
+    let mut zdefaultcc_raw: Option<CachedZDefaultCcRaw> = None;
+    let cgo_enabled_default = if key.cgo_override_is_some {
+        None
     } else {
-        match zb.default_cgo_enabled.as_deref() {
+        let val = match zb.default_cgo_enabled.as_deref() {
             Some("1") => "1",
             Some("0") => "0",
             None | Some("") => {
@@ -1008,20 +954,176 @@ pub(crate) fn try_direct_go_env_with_stamps(
                 let zcc_text =
                     std::str::from_utf8(&zcc_bytes).map_err(|_| "non-utf8 zdefaultcc.go")?;
                 let cc = parse_zdefaultcc_default_cc(zcc_text, host_goos)?;
-                let (found_cc, checked_path_dirs) =
-                    find_cc_on_path_with_stamps(cc, scanned.path.as_deref(), now)?;
+                let (found_cc, checked_path_dirs_raw) =
+                    find_cc_on_path_with_raw_stamps(cc, path_env)?;
                 let has_cc = found_cc.is_some();
-                zdefaultcc_stamp = Some(ZDefaultCcStamp {
+                zdefaultcc_raw = Some(CachedZDefaultCcRaw {
                     zdefaultcc_stat: zcc_stat,
                     cc_name: cc.to_owned(),
                     found_cc,
-                    checked_path_dirs,
+                    checked_path_dirs_raw,
                 });
                 if has_cc { "1" } else { "0" }
             }
             Some(_) => return Err("zbootstrap.go unexpected DefaultCGO_ENABLED"),
+        };
+        Some(val)
+    };
+
+    Ok(CachedGoToolchainBundle {
+        resolved_bin,
+        canon_bin,
+        canon_bin_stat,
+        earlier_path_dirs_raw,
+        goroot_utf8,
+        tool_dir_stat,
+        version_stat,
+        goversion,
+        local_ver,
+        zbootstrap_stat,
+        gofips140,
+        arch_val,
+        go_env_stat,
+        goroot_go_env_sha256,
+        cgo_enabled_default,
+        zdefaultcc_raw,
+    })
+}
+
+/// Fail-closed pure-Rust `go env -json <GO_ENV_VARS>` resolver that also
+/// captures `DirectEnvStamps` from the already-opened fds/metadata so warm
+/// runs can validate purely by `statx`/`lstat` with zero ELF or GOROOT reads.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn try_direct_go_env_with_stamps(
+    go_bin: &OsStr,
+    project_dir: &Utf8Path,
+    project_dir_is_canonical: bool,
+    env: &ChildEnv,
+    preloaded_go_mod: Option<(StatFingerprint, &[u8])>,
+    prechecked_ancestor_go_work: Option<bool>,
+    root_dir_stat: Option<StatFingerprint>,
+) -> Result<(DirectGoEnv, DirectEnvStamps), &'static str> {
+    try_direct_go_env_with_stamps_and_ancestors(
+        go_bin,
+        project_dir,
+        project_dir_is_canonical,
+        env,
+        preloaded_go_mod,
+        prechecked_ancestor_go_work,
+        root_dir_stat,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_direct_go_env_with_stamps_and_ancestors(
+    go_bin: &OsStr,
+    project_dir: &Utf8Path,
+    project_dir_is_canonical: bool,
+    env: &ChildEnv,
+    preloaded_go_mod: Option<(StatFingerprint, &[u8])>,
+    prechecked_ancestor_go_work: Option<bool>,
+    root_dir_stat: Option<StatFingerprint>,
+    prechecked_ancestor_dirs: Option<Vec<(String, Option<StatFingerprint>)>>,
+) -> Result<(DirectGoEnv, DirectEnvStamps), &'static str> {
+    if !cfg!(unix) {
+        return Err("non-unix host");
+    }
+    let host_goos = host_go_os().ok_or("unsupported host OS")?;
+    let host_goarch = host_go_arch().ok_or("unsupported host ARCH")?;
+
+    if !project_dir.is_absolute() || !project_dir_is_canonical {
+        return Err("non-canonical project_dir");
+    }
+
+    let scanned = scan_env_for_direct_probe(env)?;
+    let now = now_unix_timespec();
+
+    // Check default user go/env file unless GOENV=off (wave-coalesced).
+    let user_go_env_stamp = if !scanned.goenv_off {
+        let goenv_path = user_go_env_path(env).ok_or("cannot resolve default user go/env")?;
+        let goenv_str = goenv_path
+            .to_str()
+            .ok_or("non-utf8 user go/env path")?
+            .to_owned();
+        match probe_user_go_env_shared(&goenv_path) {
+            WaveUserGoEnv::Absent => Some((goenv_str, None)),
+            WaveUserGoEnv::EmptyRegular(fp) => Some((goenv_str, Some(fp))),
+            WaveUserGoEnv::Invalid => {
+                return Err("default user go/env exists and is non-empty or irregular");
+            }
+        }
+    } else {
+        None
+    };
+
+    // Single-pass ancestor dir stamp capture + `go.work` ENOENT check
+    // (reuses pre-captured stamps from GoAdapter when available, and coalesces
+    // strict ancestors across sibling Go projects in the active wave).
+    let ancestor_dirs = if let Some(dirs) = prechecked_ancestor_dirs {
+        dirs
+    } else {
+        match prechecked_ancestor_go_work {
+            Some(true) => return Err("ancestor go.work present"),
+            root_hint => match capture_ancestor_dir_stamps_without_go_work(
+                project_dir,
+                root_dir_stat,
+                root_hint,
+                now,
+            ) {
+                AncestorCheckOutcome::Clean(dirs) => dirs,
+                AncestorCheckOutcome::GoWorkPresent => return Err("ancestor go.work present"),
+                AncestorCheckOutcome::InvalidAncestor => {
+                    return Err("non-regular ancestor directory");
+                }
+            },
         }
     };
+
+    // Read go.mod (regular non-symlink file in project_dir).
+    let gomod_path = project_dir.join("go.mod");
+    let owned_gomod;
+    let (go_mod_stat, gomod_bytes) = match preloaded_go_mod {
+        Some((st, b)) => (st, b),
+        None => {
+            let (st, bytes) = read_regular_non_symlink_with_stat(gomod_path.as_std_path())?;
+            owned_gomod = bytes;
+            (st, owned_gomod.as_slice())
+        }
+    };
+    let gomod_text = std::str::from_utf8(gomod_bytes).map_err(|_| "non-utf8 go.mod")?;
+
+    // Resolve Go binary + GOROOT metadata bundle (wave-coalesced across sibling
+    // Go projects; bypassed under VCI_PLAN_RECHECK=1 / VCI_GO_PROBE_CACHE=0).
+    let tc_key = GoToolchainWaveKey {
+        go_bin: go_bin.to_os_string(),
+        path_env: scanned.path.clone(),
+        gotoolchain_set: scanned.gotoolchain_set,
+        cgo_override_is_some: scanned.cgo_enabled_override.is_some(),
+        host_goos,
+        host_goarch,
+    };
+    let bundle = probe_go_toolchain_bundle_shared(tc_key.clone(), || {
+        resolve_go_toolchain_bundle_live(&tc_key)
+    })?;
+    register_wave_goroot(project_dir, bundle.goroot_utf8.as_std_path());
+
+    check_gomod_for_direct_env(gomod_text, bundle.local_ver)?;
+
+    let earlier_path_dirs = stabilize_path_dir_stamps(&bundle.earlier_path_dirs_raw, now);
+    let cgo_enabled = match scanned.cgo_enabled_override {
+        Some(explicit) => explicit,
+        None => bundle
+            .cgo_enabled_default
+            .ok_or("missing default CGO_ENABLED")?,
+    };
+    let zdefaultcc_stamp = bundle.zdefaultcc_raw.as_ref().map(|z| ZDefaultCcStamp {
+        zdefaultcc_stat: z.zdefaultcc_stat.clone(),
+        cc_name: z.cc_name.clone(),
+        found_cc: z.found_cc.clone(),
+        checked_path_dirs: stabilize_path_dir_stamps(&z.checked_path_dirs_raw, now),
+    });
 
     // Derive GOMODCACHE.
     let gomodcache = if let Some(gmc) = scanned.gomodcache {
@@ -1041,26 +1143,29 @@ pub(crate) fn try_direct_go_env_with_stamps(
         let home = scanned.home.as_deref().ok_or("HOME unset")?;
         let clean_home = clean_simple_abs_unix_path(home)?;
         let def_gopath = join_clean_unix_path(&clean_home, "go");
-        if def_gopath == goroot_utf8.as_str() {
+        if def_gopath == bundle.goroot_utf8.as_str() {
             return Err("default GOPATH equals GOROOT");
         }
         join_clean_unix_path(&def_gopath, "pkg/mod")
     };
+    register_wave_gomodcache(project_dir, Path::new(&gomodcache));
 
-    let resolved_bin_str = resolved_bin
+    let resolved_bin_str = bundle
+        .resolved_bin
         .to_str()
         .ok_or("non-utf8 resolved go binary")?
         .to_owned();
-    let canon_bin_str = canon_bin
+    let canon_bin_str = bundle
+        .canon_bin
         .to_str()
         .ok_or("non-utf8 canonical go binary")?
         .to_owned();
-    let goroot = goroot_utf8.into_string();
+    let goroot = bundle.goroot_utf8.into_string();
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     for &k in GO_ENV_VARS {
         vars.insert(k.to_owned(), String::new());
     }
-    vars.insert("GOVERSION".into(), goversion.to_owned());
+    vars.insert("GOVERSION".into(), bundle.goversion);
     vars.insert("GOOS".into(), host_goos.to_owned());
     vars.insert("GOARCH".into(), host_goarch.to_owned());
     vars.insert("GOHOSTOS".into(), host_goos.to_owned());
@@ -1069,21 +1174,21 @@ pub(crate) fn try_direct_go_env_with_stamps(
     vars.insert("GOMOD".into(), gomod_path.into_string());
     vars.insert("GOMODCACHE".into(), gomodcache);
     vars.insert("CGO_ENABLED".into(), cgo_enabled.to_owned());
-    vars.insert("GOFIPS140".into(), gofips140);
+    vars.insert("GOFIPS140".into(), bundle.gofips140);
     if let Some(arch_key) = super::arch_level_var(host_goarch) {
-        vars.insert(arch_key.to_owned(), arch_val);
+        vars.insert(arch_key.to_owned(), bundle.arch_val);
     }
 
     let stamps = DirectEnvStamps {
         resolved_bin: resolved_bin_str,
         canon_bin: canon_bin_str,
-        canon_bin_stat,
+        canon_bin_stat: bundle.canon_bin_stat,
         earlier_path_dirs,
         user_go_env: user_go_env_stamp,
-        tool_dir_stat,
-        version_stat,
-        zbootstrap_stat,
-        go_env_stat,
+        tool_dir_stat: bundle.tool_dir_stat,
+        version_stat: bundle.version_stat,
+        zbootstrap_stat: bundle.zbootstrap_stat,
+        go_env_stat: bundle.go_env_stat,
         zdefaultcc: zdefaultcc_stamp,
         ancestor_dirs,
         go_mod_stat,
@@ -1093,7 +1198,7 @@ pub(crate) fn try_direct_go_env_with_stamps(
         DirectGoEnv {
             vars,
             goroot,
-            goroot_go_env_sha256,
+            goroot_go_env_sha256: bundle.goroot_go_env_sha256,
         },
         stamps,
     ))

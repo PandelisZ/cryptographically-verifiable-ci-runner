@@ -524,17 +524,137 @@ fn verify_absent_non_symlink(path: &Path) -> bool {
     )
 }
 
-fn is_exec_mode(meta: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+fn verify_regular_non_symlink_shared(
+    path: &Path,
+    expected: &StatFingerprint,
+    now: (i64, u32),
+) -> bool {
+    match super::wave::wave_lstat_shared(path) {
+        super::wave::GoWaveLstat::RegularFile { fp, .. } => {
+            fp == *expected && stat_is_stable_for_cache(&fp, now)
+        }
+        _ => false,
     }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        false
+}
+
+fn stability_is_valid(stab: super::wave::WarmStampStability, now: (i64, u32)) -> bool {
+    stab.max_fine
+        .is_none_or(|(sec, nsec)| timestamp_is_stable(sec, nsec, now))
+        && stab
+            .max_coarse_sec
+            .is_none_or(|sec| timestamp_is_stable(sec, 0, now))
+}
+
+fn feed_fp(h: &mut Sha256, fp: &StatFingerprint) {
+    h.update(fp.dev.to_le_bytes());
+    h.update(fp.ino.to_le_bytes());
+    h.update(fp.size.to_le_bytes());
+    h.update(fp.mtime_sec.to_le_bytes());
+    h.update(fp.mtime_nsec.to_le_bytes());
+    h.update(fp.ctime_sec.to_le_bytes());
+    h.update(fp.ctime_nsec.to_le_bytes());
+}
+
+fn feed_opt_fp(h: &mut Sha256, fp: Option<&StatFingerprint>) {
+    match fp {
+        Some(f) => {
+            h.update([1]);
+            feed_fp(h, f);
+        }
+        None => h.update([0]),
     }
+}
+
+fn feed_str(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn shared_warm_env_key(
+    section: &DirectEnvSection,
+    go_bin_name: &str,
+    host_goos: &str,
+    host_goarch: &str,
+) -> [u8; 32] {
+    let stamps = &section.stamps;
+    let mut h = Sha256::new();
+    h.update(b"vci-go-warm-env-v1\0");
+    feed_str(&mut h, &section.goroot);
+    feed_str(&mut h, go_bin_name);
+    feed_str(&mut h, host_goos);
+    feed_str(&mut h, host_goarch);
+    feed_str(&mut h, &stamps.canon_bin);
+    feed_fp(&mut h, &stamps.canon_bin_stat);
+    feed_str(&mut h, &stamps.resolved_bin);
+    h.update((stamps.earlier_path_dirs.len() as u64).to_le_bytes());
+    for (dir, fp) in &stamps.earlier_path_dirs {
+        feed_str(&mut h, dir);
+        feed_opt_fp(&mut h, fp.as_ref());
+    }
+    match &stamps.user_go_env {
+        Some((p, fp)) => {
+            h.update([1]);
+            feed_str(&mut h, p);
+            feed_opt_fp(&mut h, fp.as_ref());
+        }
+        None => h.update([0]),
+    }
+    feed_fp(&mut h, &stamps.tool_dir_stat);
+    feed_fp(&mut h, &stamps.version_stat);
+    feed_fp(&mut h, &stamps.zbootstrap_stat);
+    feed_opt_fp(&mut h, stamps.go_env_stat.as_ref());
+    match &stamps.zdefaultcc {
+        Some(zcc) => {
+            h.update([1]);
+            feed_fp(&mut h, &zcc.zdefaultcc_stat);
+            feed_str(&mut h, &zcc.cc_name);
+            h.update((zcc.checked_path_dirs.len() as u64).to_le_bytes());
+            for (dir, fp) in &zcc.checked_path_dirs {
+                feed_str(&mut h, dir);
+                feed_opt_fp(&mut h, fp.as_ref());
+            }
+            match &zcc.found_cc {
+                Some((cc_path, cc_fp)) => {
+                    h.update([1]);
+                    feed_str(&mut h, cc_path);
+                    feed_fp(&mut h, cc_fp);
+                }
+                None => h.update([0]),
+            }
+        }
+        None => h.update([0]),
+    }
+    h.finalize().into()
+}
+
+fn shared_warm_ancestors_key(ancestors: &[(String, Option<StatFingerprint>)]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"vci-go-warm-anc-v1\0");
+    h.update((ancestors.len() as u64).to_le_bytes());
+    for (anc, fp) in ancestors {
+        feed_str(&mut h, anc);
+        feed_opt_fp(&mut h, fp.as_ref());
+    }
+    h.finalize().into()
+}
+
+fn verify_regular_non_symlink_live(
+    path: &Path,
+    expected: &StatFingerprint,
+    stab: &mut super::wave::WarmStampStability,
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let cur = stat_fingerprint_from_meta(&meta);
+    if cur != *expected {
+        return false;
+    }
+    stab.observe(&cur);
+    true
 }
 
 /// Validate a directory where a specific entry (`child_name`) must be absent.
@@ -543,17 +663,14 @@ fn is_exec_mode(meta: &std::fs::Metadata) -> bool {
 /// mtime changed (or had no cached stamp) and we confirmed `child_name` is
 /// absent (`ENOENT`), and `Err(())` on any symlink, missing dir, or present
 /// `child_name`.
-fn verify_dir_without_child(
+fn verify_dir_without_child_live(
     dir: &Path,
     expected_dir_fp: Option<&StatFingerprint>,
     child_name: &str,
     now: (i64, u32),
+    stab: &mut super::wave::WarmStampStability,
 ) -> Result<bool, ()> {
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
-        // Directory missing (e.g. a non-existent PATH entry): fail closed for
-        // ancestors, or confirm child is absent. For safety we check child_name
-        // directly only when dir itself is missing with ENOENT? No: fail closed
-        // on symlink; if dir is ENOENT, child is also ENOENT.
         return Err(());
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -564,6 +681,7 @@ fn verify_dir_without_child(
         && cur == *exp
         && stat_is_stable_for_cache(&cur, now)
     {
+        stab.observe(&cur);
         return Ok(true);
     }
     if verify_absent_non_symlink(&dir.join(child_name)) {
@@ -573,40 +691,45 @@ fn verify_dir_without_child(
     }
 }
 
-/// Like [`verify_dir_without_child`], but tolerates a `PATH` directory that
-/// does not exist (`ENOENT`), matching `resolve_and_verify_go_binary` semantics.
-fn verify_path_dir_without_binary(
+/// Like [`verify_dir_without_child_live`], but tolerates a `PATH` directory
+/// that does not exist (`ENOENT`), matching `resolve_and_verify_go_binary`
+/// semantics.
+fn verify_path_dir_without_binary_live(
     dir: &Path,
     expected_dir_fp: Option<&StatFingerprint>,
     bin_name: &str,
     now: (i64, u32),
+    stab: &mut super::wave::WarmStampStability,
 ) -> bool {
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => expected_dir_fp.is_none(),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                // Symlinked PATH entries (e.g. /bin -> /usr/bin) are common on
-                // Linux; verify the target binary directly via symlink_metadata
-                // on `dir/bin_name` (fail closed if anything exists there).
-                return verify_absent_non_symlink(&dir.join(bin_name));
-            }
-            if !meta.is_dir() {
-                return false;
-            }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // Symlinked PATH entries (e.g. /bin -> /usr/bin) are common on
+            // Linux; verify the target binary directly via symlink_metadata
+            // on `dir/bin_name` (fail closed if anything exists there).
+            verify_absent_non_symlink(&dir.join(bin_name))
+        }
+        Ok(meta) if meta.is_dir() => {
             let cur = stat_fingerprint_from_meta(&meta);
             if let Some(exp) = expected_dir_fp
                 && cur == *exp
                 && stat_is_stable_for_cache(&cur, now)
             {
+                stab.observe(&cur);
                 return true;
             }
             verify_absent_non_symlink(&dir.join(bin_name))
         }
-        Err(_) => false,
+        _ => false,
     }
 }
 
-fn verify_zdefaultcc_stamp(goroot: &Path, stamp: &ZDefaultCcStamp, now: (i64, u32)) -> bool {
+fn verify_zdefaultcc_stamp_live(
+    goroot: &Path,
+    stamp: &ZDefaultCcStamp,
+    now: (i64, u32),
+    stab: &mut super::wave::WarmStampStability,
+) -> bool {
     let zcc_path = goroot
         .join("src")
         .join("cmd")
@@ -614,11 +737,17 @@ fn verify_zdefaultcc_stamp(goroot: &Path, stamp: &ZDefaultCcStamp, now: (i64, u3
         .join("internal")
         .join("cfg")
         .join("zdefaultcc.go");
-    if !verify_regular_non_symlink(&zcc_path, &stamp.zdefaultcc_stat, now) {
+    if !verify_regular_non_symlink_live(&zcc_path, &stamp.zdefaultcc_stat, stab) {
         return false;
     }
     for (dir, fp) in &stamp.checked_path_dirs {
-        if !verify_path_dir_without_binary(Path::new(dir), fp.as_ref(), &stamp.cc_name, now) {
+        if !verify_path_dir_without_binary_live(
+            Path::new(dir),
+            fp.as_ref(),
+            &stamp.cc_name,
+            now,
+            stab,
+        ) {
             return false;
         }
     }
@@ -626,15 +755,163 @@ fn verify_zdefaultcc_stamp(goroot: &Path, stamp: &ZDefaultCcStamp, now: (i64, u3
         let Ok(meta) = std::fs::metadata(cc_path) else {
             return false;
         };
-        if !is_exec_mode(&meta) {
+        if !meta.is_file() {
             return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if (meta.permissions().mode() & 0o111) == 0 {
+                return false;
+            }
         }
         let cur = stat_fingerprint_from_meta(&meta);
-        if cur != *cc_stat || !stat_is_stable_for_cache(&cur, now) {
+        if cur != *cc_stat {
             return false;
         }
+        stab.observe(&cur);
     }
     true
+}
+
+fn validate_shared_toolchain_env_stamps_live(
+    goroot: &Path,
+    section: &DirectEnvSection,
+    go_bin_name: &str,
+    host_goos: &str,
+    host_goarch: &str,
+    now: (i64, u32),
+) -> Option<super::wave::WarmStampStability> {
+    let stamps = &section.stamps;
+    let mut stab = super::wave::WarmStampStability::default();
+
+    // 1. Validate canonical Go binary (non-symlink regular executable) WITHOUT
+    //    opening or reading any bytes from the ELF/Mach-O image (`mincore == 0`).
+    let canon_meta = std::fs::symlink_metadata(&stamps.canon_bin).ok()?;
+    if canon_meta.file_type().is_symlink() || !canon_meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (canon_meta.permissions().mode() & 0o111) == 0 {
+            return None;
+        }
+    }
+    let cur_canon_fp = stat_fingerprint_from_meta(&canon_meta);
+    if cur_canon_fp != stamps.canon_bin_stat {
+        return None;
+    }
+    stab.observe(&cur_canon_fp);
+
+    if stamps.resolved_bin != stamps.canon_bin {
+        // Symlinked `go` binary (e.g. `/usr/bin/go -> /usr/lib/go-1.22/bin/go`):
+        // verify the symlink chain still resolves to the exact same inode.
+        let res_meta = std::fs::metadata(&stamps.resolved_bin).ok()?;
+        if !res_meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if (res_meta.permissions().mode() & 0o111) == 0 {
+                return None;
+            }
+        }
+        if stat_fingerprint_from_meta(&res_meta) != stamps.canon_bin_stat {
+            return None;
+        }
+    }
+
+    // 2. Ensure no earlier PATH directory gained a shadowing `go` binary.
+    for (dir, fp) in &stamps.earlier_path_dirs {
+        if !verify_path_dir_without_binary_live(
+            Path::new(dir),
+            fp.as_ref(),
+            go_bin_name,
+            now,
+            &mut stab,
+        ) {
+            return None;
+        }
+    }
+
+    // 3. Validate default user go/env file (still ENOENT or empty regular file).
+    if let Some((goenv_path, opt_fp)) = &stamps.user_go_env {
+        let p = Path::new(goenv_path);
+        match opt_fp {
+            None => {
+                if !verify_absent_non_symlink(p) {
+                    return None;
+                }
+            }
+            Some(fp) => {
+                if fp.size != 0 || !verify_regular_non_symlink_live(p, fp, &mut stab) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // 4. Guard against `/usr/local/go` newly appearing as a symlink to GOROOT.
+    if section.goroot != "/usr/local/go"
+        && std::fs::symlink_metadata("/usr/local/go")
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+    {
+        return None;
+    }
+
+    // 5. Validate GOROOT/pkg/tool/<os>_<arch>, VERSION, zbootstrap.go, go.env,
+    //    and optional zdefaultcc.go + CC on PATH.
+    let tool_dir = goroot
+        .join("pkg")
+        .join("tool")
+        .join(format!("{host_goos}_{host_goarch}"));
+    let tool_meta = std::fs::metadata(&tool_dir).ok()?;
+    if !tool_meta.is_dir() {
+        return None;
+    }
+    let cur_tool_fp = stat_fingerprint_from_meta(&tool_meta);
+    if cur_tool_fp != stamps.tool_dir_stat {
+        return None;
+    }
+    stab.observe(&cur_tool_fp);
+
+    if !verify_regular_non_symlink_live(&goroot.join("VERSION"), &stamps.version_stat, &mut stab) {
+        return None;
+    }
+    if !verify_regular_non_symlink_live(
+        &goroot
+            .join("src")
+            .join("internal")
+            .join("buildcfg")
+            .join("zbootstrap.go"),
+        &stamps.zbootstrap_stat,
+        &mut stab,
+    ) {
+        return None;
+    }
+    let go_env_path = goroot.join("go.env");
+    match &stamps.go_env_stat {
+        None => {
+            if !verify_absent_non_symlink(&go_env_path) {
+                return None;
+            }
+        }
+        Some(fp) => {
+            if !verify_regular_non_symlink_live(&go_env_path, fp, &mut stab) {
+                return None;
+            }
+        }
+    }
+    if let Some(zcc) = &stamps.zdefaultcc
+        && !verify_zdefaultcc_stamp_live(goroot, zcc, now, &mut stab)
+    {
+        return None;
+    }
+
+    Some(stab)
 }
 
 /// Validate `env_section` purely with `statx`/`lstat` (zero ELF reads, zero
@@ -651,109 +928,35 @@ fn validate_env_section(
     if !goroot.is_absolute() {
         return None;
     }
-
-    // 1. Validate canonical Go binary (non-symlink regular executable) WITHOUT
-    //    opening or reading any bytes from the ELF/Mach-O image (`mincore == 0`).
-    let canon_bin = Path::new(&stamps.canon_bin);
-    let canon_meta = std::fs::symlink_metadata(canon_bin).ok()?;
-    if canon_meta.file_type().is_symlink() || !is_exec_mode(&canon_meta) {
-        return None;
-    }
-    let cur_canon_fp = stat_fingerprint_from_meta(&canon_meta);
-    if cur_canon_fp != stamps.canon_bin_stat || !stat_is_stable_for_cache(&cur_canon_fp, now) {
-        return None;
-    }
-    if stamps.resolved_bin != stamps.canon_bin {
-        // Symlinked `go` binary (e.g. `/usr/bin/go -> /usr/lib/go-1.22/bin/go`):
-        // verify the symlink chain still resolves to the exact same inode.
-        let res_meta = std::fs::metadata(&stamps.resolved_bin).ok()?;
-        if !is_exec_mode(&res_meta) {
-            return None;
-        }
-        if stat_fingerprint_from_meta(&res_meta) != stamps.canon_bin_stat {
-            return None;
-        }
-    }
-
-    // 2. Ensure no earlier PATH directory gained a shadowing `go` binary.
-    for (dir, fp) in &stamps.earlier_path_dirs {
-        if !verify_path_dir_without_binary(Path::new(dir), fp.as_ref(), go_bin_name, now) {
-            return None;
-        }
-    }
-
-    // 3. Validate default user go/env file (still ENOENT or empty regular file).
-    if let Some((goenv_path, opt_fp)) = &stamps.user_go_env {
-        let p = Path::new(goenv_path);
-        match opt_fp {
-            None => {
-                if !verify_absent_non_symlink(p) {
-                    return None;
-                }
-            }
-            Some(fp) => {
-                if fp.size != 0 || !verify_regular_non_symlink(p, fp, now) {
-                    return None;
-                }
-            }
-        }
-    }
-
-    // 4. Guard against `/usr/local/go` newly appearing as a symlink to GOROOT.
-    if section.goroot != "/usr/local/go"
-        && let Ok(m) = std::fs::symlink_metadata("/usr/local/go")
-        && m.file_type().is_symlink()
-    {
-        return None;
-    }
-
-    // 5. Validate GOROOT/pkg/tool/<os>_<arch>, VERSION, zbootstrap.go, go.env,
-    //    and optional zdefaultcc.go + CC on PATH.
     let host_goos = section.vars.get("GOOS")?.as_str();
     let host_goarch = section.vars.get("GOARCH")?.as_str();
-    let tool_dir = goroot
-        .join("pkg")
-        .join("tool")
-        .join(format!("{host_goos}_{host_goarch}"));
-    let tool_meta = std::fs::metadata(&tool_dir).ok()?;
-    if !tool_meta.is_dir() {
-        return None;
-    }
-    let cur_tool_fp = stat_fingerprint_from_meta(&tool_meta);
-    if cur_tool_fp != stamps.tool_dir_stat || !stat_is_stable_for_cache(&cur_tool_fp, now) {
-        return None;
-    }
 
-    if !verify_regular_non_symlink(&goroot.join("VERSION"), &stamps.version_stat, now) {
-        return None;
-    }
-    if !verify_regular_non_symlink(
-        &goroot
-            .join("src")
-            .join("internal")
-            .join("buildcfg")
-            .join("zbootstrap.go"),
-        &stamps.zbootstrap_stat,
-        now,
-    ) {
-        return None;
-    }
-    let go_env_path = goroot.join("go.env");
-    match &stamps.go_env_stat {
-        None => {
-            if !verify_absent_non_symlink(&go_env_path) {
-                return None;
-            }
-        }
-        Some(fp) => {
-            if !verify_regular_non_symlink(&go_env_path, fp, now) {
-                return None;
-            }
-        }
-    }
-    if let Some(zcc) = &stamps.zdefaultcc
-        && !verify_zdefaultcc_stamp(goroot, zcc, now)
-    {
+    // Steps 1–5 are project-independent; coalesce across concurrent Go projects
+    // in the same wave into a single coarse singleflight (1 wakeup, zero
+    // per-path futex churn).
+    let env_key = shared_warm_env_key(section, go_bin_name, host_goos, host_goarch);
+    let env_owner = super::wave::WarmEnvOwner {
+        goroot: goroot.to_path_buf(),
+        resolved_bin: PathBuf::from(&stamps.resolved_bin),
+        user_go_env: stamps.user_go_env.as_ref().map(|(p, _)| PathBuf::from(p)),
+        earlier_path_dirs: stamps
+            .earlier_path_dirs
+            .iter()
+            .map(|(d, _)| PathBuf::from(d))
+            .collect(),
+    };
+    let stab =
+        super::wave::validate_shared_warm_env_stamps(project_dir, env_owner, env_key, || {
+            validate_shared_toolchain_env_stamps_live(
+                goroot,
+                section,
+                go_bin_name,
+                host_goos,
+                host_goarch,
+                now,
+            )
+        })?;
+    if !stability_is_valid(stab, now) {
         return None;
     }
 
@@ -763,20 +966,47 @@ fn validate_env_section(
     if stamps.ancestor_dirs.len() != expected_ancestors.len() {
         return None;
     }
-    let mut root_dir_unchanged = false;
-    for (idx, ((anc_str, fp), expected)) in stamps
-        .ancestor_dirs
-        .iter()
-        .zip(expected_ancestors.iter())
-        .enumerate()
-    {
+    for ((anc_str, _), expected) in stamps.ancestor_dirs.iter().zip(expected_ancestors.iter()) {
         if anc_str != expected {
             return None;
         }
-        let unchanged =
-            verify_dir_without_child(Path::new(anc_str), fp.as_ref(), "go.work", now).ok()?;
-        if idx == 0 {
-            root_dir_unchanged = unchanged;
+    }
+    // `project_dir` itself (`idx == 0`) is project-private.
+    let mut root_stab = super::wave::WarmStampStability::default();
+    let root_dir_unchanged = verify_dir_without_child_live(
+        Path::new(&stamps.ancestor_dirs[0].0),
+        stamps.ancestor_dirs[0].1.as_ref(),
+        "go.work",
+        now,
+        &mut root_stab,
+    )
+    .ok()?;
+    if !stability_is_valid(root_stab, now) {
+        return None;
+    }
+    // Strict ancestors (`idx >= 1`) are shared across sibling Go projects in
+    // the same repo; coalesce as a single coarse wave batch.
+    if let Some(parent_dir) = project_dir.parent()
+        && stamps.ancestor_dirs.len() > 1
+    {
+        let strict_ancs = &stamps.ancestor_dirs[1..];
+        let anc_key = shared_warm_ancestors_key(strict_ancs);
+        let anc_stab = super::wave::validate_shared_warm_ancestors(parent_dir, anc_key, || {
+            let mut st = super::wave::WarmStampStability::default();
+            for (anc_str, fp) in strict_ancs {
+                verify_dir_without_child_live(
+                    Path::new(anc_str),
+                    fp.as_ref(),
+                    "go.work",
+                    now,
+                    &mut st,
+                )
+                .ok()?;
+            }
+            Some(st)
+        })?;
+        if !stability_is_valid(anc_stab, now) {
+            return None;
         }
     }
 
@@ -814,10 +1044,10 @@ fn validate_externals_section(
         }
     }
     for dep in &section.dep_stamps {
-        if !verify_regular_non_symlink(Path::new(&dep.info_path), &dep.info_stat, now) {
+        if !verify_regular_non_symlink_shared(Path::new(&dep.info_path), &dep.info_stat, now) {
             return false;
         }
-        if !verify_regular_non_symlink(Path::new(&dep.mod_path), &dep.mod_stat, now) {
+        if !verify_regular_non_symlink_shared(Path::new(&dep.mod_path), &dep.mod_stat, now) {
             return false;
         }
     }
@@ -913,6 +1143,12 @@ pub(crate) fn validate_direct_plan_entry(
         .first()
         .and_then(|(_, fp)| fp.as_ref());
 
+    if let Some(gmc) = entry.env_section.vars.get("GOMODCACHE")
+        && !gmc.is_empty()
+    {
+        super::wave::register_wave_gomodcache(project_dir, Path::new(gmc));
+    }
+
     let externals = entry
         .externals_section
         .filter(|ext| validate_externals_section(project_dir, ext, root_dir_unchanged, now));
@@ -1003,46 +1239,81 @@ pub(crate) fn scan_section_is_cacheable(section: &GoPkgScanSection, now: (i64, u
             .all(|(_, fp)| stat_is_stable_for_cache(fp, now))
 }
 
-/// Capture non-symlink ancestor directory stamps for `project_dir` and all its
-/// ancestors up to `/`, downgrading any transiently racy ancestor to `None`.
-pub(crate) fn capture_ancestor_dir_stamps(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AncestorCheckOutcome {
+    Clean(Vec<(String, Option<StatFingerprint>)>),
+    GoWorkPresent,
+    InvalidAncestor,
+}
+
+/// Walk `project_dir` and every strict ancestor up to `/` in a single pass,
+/// verifying each ancestor is a non-symlink directory, checking that no
+/// ancestor contains `go.work`, and capturing stable directory stamps
+/// (downgrading transiently racy ancestors to `None`).
+///
+/// When `root_dir_stat` is supplied alongside `root_has_go_work = Some(false)`
+/// (from an already-completed `O_NOFOLLOW | O_DIRECTORY` root scan), `project_dir`
+/// needs zero additional syscalls. Strict ancestors share wave-scoped
+/// singleflight probes across sibling Go projects.
+pub(crate) fn capture_ancestor_dir_stamps_without_go_work(
     project_dir: &Utf8Path,
     root_dir_stat: Option<StatFingerprint>,
+    root_has_go_work: Option<bool>,
     now: Option<(i64, u32)>,
-) -> Option<Vec<(String, Option<StatFingerprint>)>> {
+) -> AncestorCheckOutcome {
+    if root_has_go_work == Some(true) {
+        return AncestorCheckOutcome::GoWorkPresent;
+    }
     let mut out = Vec::new();
     for (idx, anc) in project_dir.ancestors().enumerate() {
         let fp = if idx == 0
             && let Some(ref rfp) = root_dir_stat
+            && root_has_go_work == Some(false)
         {
-            Some(rfp.clone())
+            rfp.clone()
         } else {
-            let meta = std::fs::symlink_metadata(anc).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return None;
+            match super::wave::probe_ancestor_dir_and_go_work_shared(anc) {
+                super::wave::AncestorProbe::Dir {
+                    fp,
+                    has_go_work: false,
+                } => fp,
+                super::wave::AncestorProbe::Dir {
+                    has_go_work: true, ..
+                } => return AncestorCheckOutcome::GoWorkPresent,
+                super::wave::AncestorProbe::Invalid => {
+                    return AncestorCheckOutcome::InvalidAncestor;
+                }
             }
-            Some(stat_fingerprint_from_meta(&meta))
         };
-        let stable_fp = fp.filter(|f| now.is_some_and(|n| stat_is_stable_for_cache(f, n)));
+        let stable_fp = now
+            .is_some_and(|n| stat_is_stable_for_cache(&fp, n))
+            .then_some(fp);
         out.push((anc.as_str().to_owned(), stable_fp));
     }
-    Some(out)
+    AncestorCheckOutcome::Clean(out)
+}
+
+/// Capture a raw non-symlink directory fingerprint for an earlier `PATH` entry,
+/// returning `None` if the directory does not exist or is a symlink (e.g.
+/// `/bin -> /usr/bin`). Callers filter by `stat_is_stable_for_cache` against
+/// their own `now` timestamp.
+pub(crate) fn capture_path_dir_raw_stamp(dir: &Path) -> Option<StatFingerprint> {
+    match super::wave::wave_lstat_shared(dir) {
+        super::wave::GoWaveLstat::Dir(fp) => Some(fp),
+        _ => None,
+    }
 }
 
 /// Capture a non-symlink directory stamp for an earlier `PATH` entry, returning
 /// `None` if the directory does not exist, is a symlink (e.g. `/bin -> /usr/bin`),
 /// or has a racy timestamp.
+#[allow(dead_code)]
 pub(crate) fn capture_path_dir_stamp(
     dir: &Path,
     now: Option<(i64, u32)>,
 ) -> Option<StatFingerprint> {
-    let meta = std::fs::symlink_metadata(dir).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
-    }
-    let fp = stat_fingerprint_from_meta(&meta);
-    now.is_some_and(|n| stat_is_stable_for_cache(&fp, n))
-        .then_some(fp)
+    capture_path_dir_raw_stamp(dir)
+        .filter(|fp| now.is_some_and(|n| stat_is_stable_for_cache(fp, n)))
 }
 
 /// Read an entry from `fast_xdg_cache_dir` when available (avoiding
@@ -2157,6 +2428,141 @@ mod tests {
         assert!(
             a4.try_load_direct_plan_cached(&env).is_none(),
             "retargeted symlinked go binary must invalidate env_section"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folded_ancestor_go_work_check_invalidates_when_go_work_appears_in_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = utf8_dir(&tmp);
+        let parent = base.join("ws");
+        let proj = parent.join("sub/mod_a");
+        let xdg = base.join("xdg");
+        let home = base.join("home");
+        for d in [&proj, &xdg, &home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        create_sample_go_module(&proj);
+        wait_past_racy_window();
+
+        // 1. Direct unit check of folded capture_ancestor_dir_stamps_without_go_work.
+        let now = now_unix_timespec();
+        let clean = capture_ancestor_dir_stamps_without_go_work(&proj, None, None, now);
+        assert!(
+            matches!(clean, AncestorCheckOutcome::Clean(ref dirs) if dirs.len() >= 3),
+            "clean ancestor chain must return Clean(dirs), got {clean:?}"
+        );
+
+        // Prime warm go-direct-plan-v1 cache.
+        let env = isolated_env(&xdg, &home, &[]);
+        let a1 = GoAdapter::new(&proj);
+        assert_eq!(a1.list_test_files(&env).unwrap().len(), 3);
+        assert_eq!(a1.spawns.load(Ordering::SeqCst), 0);
+
+        let a2 = GoAdapter::new(&proj);
+        assert!(
+            a2.try_load_direct_plan_cached(&env)
+                .is_some_and(|p| p.scan.is_some()),
+            "warm cache must hit before ancestor go.work appears"
+        );
+
+        // 2. Creating `go.work` in grandparent directory invalidates both folded
+        //    ancestor check AND warm go-direct-plan-v1 cache.
+        std::fs::write(parent.join("go.work"), "go 1.22\n\nuse ./sub/mod_a\n").unwrap();
+        wait_past_racy_window();
+
+        assert_eq!(
+            capture_ancestor_dir_stamps_without_go_work(&proj, None, None, now_unix_timespec()),
+            AncestorCheckOutcome::GoWorkPresent,
+            "appearing ancestor go.work must return GoWorkPresent"
+        );
+        let a3 = GoAdapter::new(&proj);
+        assert!(
+            a3.try_load_direct_plan_cached(&env).is_none(),
+            "appearing ancestor go.work must invalidate warm go-direct-plan-v1 cache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_go_wave_shares_goroot_path_and_bypasses_on_plan_recheck() {
+        use std::sync::Barrier;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = utf8_dir(&tmp);
+        let xdg = base.join("xdg");
+        let home = base.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let projs: Vec<Utf8PathBuf> = (1..=3)
+            .map(|i| {
+                let p = base.join(format!("g{i}"));
+                std::fs::create_dir_all(&p).unwrap();
+                create_sample_go_module(&p);
+                p
+            })
+            .collect();
+        wait_past_racy_window();
+
+        let env = isolated_env(&xdg, &home, &[]);
+        let recheck_env = isolated_env(&xdg, &home, &[("VCI_PLAN_RECHECK", "1")]);
+
+        // 1. Cold concurrent 3-project Go wave: all 3 succeed with 0 spawns and identical tool versions.
+        let cold_start = Barrier::new(3);
+        let cold_results: Vec<(usize, ToolVersions)> = std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for p in &projs {
+                hs.push(s.spawn(|| {
+                    let a = GoAdapter::new(p);
+                    cold_start.wait();
+                    let files = a.list_test_files(&env).unwrap();
+                    let tv = a.tool_versions_with_env(&env).unwrap();
+                    assert_eq!(a.spawns.load(Ordering::SeqCst), 0);
+                    (files.len(), tv)
+                }));
+            }
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (n, tv) in &cold_results {
+            assert_eq!(*n, 3);
+            assert_eq!(tv.runner, cold_results[0].1.runner);
+            assert_eq!(tv.go_env, cold_results[0].1.go_env);
+        }
+
+        // 2. Warm concurrent 3-project Go wave: all 3 hit XDG cache with 0 spawns.
+        let warm_start = Barrier::new(3);
+        std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for p in &projs {
+                hs.push(s.spawn(|| {
+                    let a = GoAdapter::new(p);
+                    warm_start.wait();
+                    let files = a.list_test_files(&env).unwrap();
+                    let tv = a.tool_versions_with_env(&env).unwrap();
+                    assert_eq!(files.len(), 3);
+                    assert_eq!(tv.runner, cold_results[0].1.runner);
+                    assert_eq!(a.spawns.load(Ordering::SeqCst), 0);
+                }));
+            }
+            for h in hs {
+                h.join().unwrap();
+            }
+        });
+
+        // 3. Adding a new test package under g2 is observed immediately under VCI_PLAN_RECHECK=1.
+        std::fs::create_dir_all(projs[1].join("d")).unwrap();
+        std::fs::write(
+            projs[1].join("d/d_test.go"),
+            "package d\n\nimport \"testing\"\n\nfunc TestD(t *testing.T) {}\n",
+        )
+        .unwrap();
+        let a_recheck = GoAdapter::new(&projs[1]);
+        let files_recheck = a_recheck.list_test_files(&recheck_env).unwrap();
+        assert_eq!(
+            files_recheck.len(),
+            4,
+            "VCI_PLAN_RECHECK=1 must bypass GoProbeWave and XDG cache to observe newly added package"
         );
     }
 }

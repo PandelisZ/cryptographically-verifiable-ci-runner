@@ -1,0 +1,1210 @@
+//! Scope-refcounted concurrent probe wave cache and singleflight coalescing for
+//! Go direct-plan discovery and warm cache validation.
+//!
+//! All state is strictly scoped to active [`GoWaveGuard`] handles (evicted per
+//! scope on drop and completely cleared when the last guard leaves) and is
+//! unconditionally bypassed when `VCI_PLAN_RECHECK=1` or `VCI_GO_PROBE_CACHE=0`
+//! is active on the current thread.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+
+use camino::{Utf8Path, Utf8PathBuf};
+
+use super::scan_cache;
+use crate::ChildEnv;
+use crate::cache_util::{StatFingerprint, stat_fingerprint_from_meta};
+use crate::pytest::env_var_pub;
+
+thread_local! {
+    static GO_WAVE_RECHECK_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static GO_WAVE_LOCAL_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn go_wave_recheck_active() -> bool {
+    GO_WAVE_RECHECK_DEPTH.with(|c| c.get() > 0)
+}
+
+fn go_wave_local_active() -> bool {
+    GO_WAVE_LOCAL_DEPTH.with(|c| c.get() > 0)
+}
+
+/// Panic-safe in-flight singleflight coalescer. Concurrent callers for the same
+/// key wait on the leader's result instead of issuing duplicate filesystem I/O.
+struct ValueSingleFlight<K, V> {
+    slots: Mutex<BTreeMap<K, Arc<FlightSlot<V>>>>,
+}
+
+struct FlightSlotState<V> {
+    value: Option<V>,
+    waiters: usize,
+}
+
+struct FlightSlot<V> {
+    state: Mutex<FlightSlotState<V>>,
+    done: Condvar,
+}
+
+impl<K: Ord + Clone, V: Clone> ValueSingleFlight<K, V> {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn run_or_wait<F: FnOnce() -> V>(&self, key: K, compute: F) -> V {
+        let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = map.get(&key).cloned() {
+            drop(map);
+            let mut st = existing.state.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if let Some(val) = st.value.as_ref() {
+                    return val.clone();
+                }
+                st.waiters += 1;
+                st = existing.done.wait(st).unwrap_or_else(|p| p.into_inner());
+                st.waiters = st.waiters.saturating_sub(1);
+                if st.value.is_none() {
+                    // Leader panicked before publishing; fall through to retry.
+                    drop(st);
+                    return self.run_or_wait(key, compute);
+                }
+            }
+        }
+        let slot = Arc::new(FlightSlot {
+            state: Mutex::new(FlightSlotState {
+                value: None,
+                waiters: 0,
+            }),
+            done: Condvar::new(),
+        });
+        map.insert(key.clone(), Arc::clone(&slot));
+        drop(map);
+
+        struct SlotCleanup<'a, K: Ord + Clone, V: Clone> {
+            sf: &'a ValueSingleFlight<K, V>,
+            key: Option<K>,
+            slot: Arc<FlightSlot<V>>,
+            published: bool,
+        }
+        impl<K: Ord + Clone, V: Clone> Drop for SlotCleanup<'_, K, V> {
+            fn drop(&mut self) {
+                if let Some(k) = self.key.take() {
+                    let mut map = self.sf.slots.lock().unwrap_or_else(|p| p.into_inner());
+                    map.remove(&k);
+                    drop(map);
+                    if !self.published {
+                        // Wake any waiters on panic so they never deadlock.
+                        let st = self.slot.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if st.waiters > 0 {
+                            self.slot.done.notify_all();
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cleanup = SlotCleanup {
+            sf: self,
+            key: Some(key),
+            slot: Arc::clone(&slot),
+            published: false,
+        };
+        let val = compute();
+        let mut st = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.value = Some(val.clone());
+        let had_waiters = st.waiters > 0;
+        drop(st);
+        cleanup.published = true;
+        if had_waiters {
+            slot.done.notify_all();
+        }
+        val
+    }
+}
+
+const MAX_WAVE_STAT_ENTRIES: usize = 4096;
+const MAX_WAVE_ANCESTOR_ENTRIES: usize = 512;
+const MAX_WAVE_TOOLCHAIN_ENTRIES: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GoWaveLstat {
+    RegularFile { fp: StatFingerprint, exec: bool },
+    Dir(StatFingerprint),
+    Symlink,
+    NotFound,
+    Other,
+}
+
+impl GoWaveLstat {
+    pub(super) fn probe_live(path: &Path) -> Self {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    Self::Symlink
+                } else if ft.is_dir() {
+                    Self::Dir(stat_fingerprint_from_meta(&meta))
+                } else if ft.is_file() {
+                    #[cfg(unix)]
+                    let exec = {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        (meta.permissions().mode() & 0o111) != 0
+                    };
+                    #[cfg(not(unix))]
+                    let exec = false;
+                    Self::RegularFile {
+                        fp: stat_fingerprint_from_meta(&meta),
+                        exec,
+                    }
+                } else {
+                    Self::Other
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::NotFound,
+            Err(_) => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AncestorProbe {
+    Dir {
+        fp: StatFingerprint,
+        has_go_work: bool,
+    },
+    Invalid,
+}
+
+impl AncestorProbe {
+    pub(super) fn probe_live(anc: &Utf8Path) -> Self {
+        let Ok(meta) = std::fs::symlink_metadata(anc) else {
+            return Self::Invalid;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Self::Invalid;
+        }
+        let fp = stat_fingerprint_from_meta(&meta);
+        let has_go_work = !matches!(
+            std::fs::symlink_metadata(anc.join("go.work")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        Self::Dir { fp, has_go_work }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WaveUserGoEnv {
+    Absent,
+    EmptyRegular(StatFingerprint),
+    Invalid,
+}
+
+impl WaveUserGoEnv {
+    pub(super) fn probe_live(path: &Path) -> Self {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Absent,
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() && meta.len() == 0 => {
+                Self::EmptyRegular(stat_fingerprint_from_meta(&meta))
+            }
+            _ => Self::Invalid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct GoToolchainWaveKey {
+    pub go_bin: OsString,
+    pub path_env: Option<OsString>,
+    pub gotoolchain_set: bool,
+    pub cgo_override_is_some: bool,
+    pub host_goos: &'static str,
+    pub host_goarch: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedZDefaultCcRaw {
+    pub zdefaultcc_stat: StatFingerprint,
+    pub cc_name: String,
+    pub found_cc: Option<(String, StatFingerprint)>,
+    pub checked_path_dirs_raw: Vec<(String, Option<StatFingerprint>)>,
+}
+
+/// Project-independent Go toolchain resolution bundle shared across concurrent
+/// Go projects in the same wave (covers `bin/go`, `earlier_path_dirs`,
+/// `/usr/local/go`, `pkg/tool/<os>_<arch>`, `VERSION`, `zbootstrap.go`,
+/// `go.env`, and optional `zdefaultcc.go` + `CC` on `PATH`).
+#[derive(Debug, Clone)]
+pub(super) struct CachedGoToolchainBundle {
+    pub resolved_bin: PathBuf,
+    pub canon_bin: PathBuf,
+    pub canon_bin_stat: StatFingerprint,
+    pub earlier_path_dirs_raw: Vec<(String, Option<StatFingerprint>)>,
+    pub goroot_utf8: Utf8PathBuf,
+    pub tool_dir_stat: StatFingerprint,
+    pub version_stat: StatFingerprint,
+    pub goversion: String,
+    pub local_ver: (u32, u32, Option<u32>),
+    pub zbootstrap_stat: StatFingerprint,
+    pub gofips140: String,
+    pub arch_val: String,
+    pub go_env_stat: Option<StatFingerprint>,
+    pub goroot_go_env_sha256: Option<String>,
+    pub cgo_enabled_default: Option<&'static str>,
+    pub zdefaultcc_raw: Option<CachedZDefaultCcRaw>,
+}
+
+#[derive(Debug)]
+struct GoWaveScope {
+    id: u64,
+    project_dir: Utf8PathBuf,
+    go_bin: OsString,
+    path_env: Option<OsString>,
+    path_dirs: Vec<PathBuf>,
+    user_go_env: Option<PathBuf>,
+    goroot_hints: Vec<PathBuf>,
+    gomodcache_hints: Vec<PathBuf>,
+}
+
+impl GoWaveScope {
+    fn owns_path(&self, path: &Path) -> bool {
+        let pd = self.project_dir.as_std_path();
+        // Ancestor directory (including project_dir itself) or `anc/go.work`.
+        if pd.starts_with(path) {
+            return true;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some("go.work")
+            && let Some(parent) = path.parent()
+            && pd.starts_with(parent)
+        {
+            return true;
+        }
+        if self.user_go_env.as_deref() == Some(path) {
+            return true;
+        }
+        if path == Path::new("/usr/local/go") {
+            return true;
+        }
+        if self.goroot_hints.iter().any(|g| path.starts_with(g)) {
+            return true;
+        }
+        if self.gomodcache_hints.iter().any(|g| path.starts_with(g)) {
+            return true;
+        }
+        if path.as_os_str() == self.go_bin.as_os_str() {
+            return true;
+        }
+        if self
+            .path_dirs
+            .iter()
+            .any(|d| path == d.as_path() || path.parent() == Some(d.as_path()))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn owns_ancestor(&self, anc: &Utf8Path) -> bool {
+        self.project_dir.starts_with(anc)
+    }
+
+    fn owns_toolchain_key(&self, key: &GoToolchainWaveKey) -> bool {
+        self.go_bin == key.go_bin && self.path_env == key.path_env
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct WarmStampStability {
+    pub max_fine: Option<(i64, u32)>,
+    pub max_coarse_sec: Option<i64>,
+}
+
+impl WarmStampStability {
+    pub(super) fn observe(&mut self, fp: &StatFingerprint) {
+        for (sec, nsec) in [(fp.mtime_sec, fp.mtime_nsec), (fp.ctime_sec, fp.ctime_nsec)] {
+            if nsec == 0 {
+                self.max_coarse_sec = Some(match self.max_coarse_sec {
+                    Some(prev) => prev.max(sec),
+                    None => sec,
+                });
+            } else {
+                self.max_fine = Some(match self.max_fine {
+                    Some(prev) => prev.max((sec, nsec)),
+                    None => (sec, nsec),
+                });
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WarmEnvOwner {
+    pub goroot: PathBuf,
+    pub resolved_bin: PathBuf,
+    pub user_go_env: Option<PathBuf>,
+    pub earlier_path_dirs: Vec<PathBuf>,
+}
+
+impl GoWaveScope {
+    fn owns_warm_env(&self, owner: &WarmEnvOwner) -> bool {
+        if !self.goroot_hints.iter().any(|g| g == &owner.goroot) {
+            return false;
+        }
+        if !self.owns_path(&owner.resolved_bin) {
+            return false;
+        }
+        if owner.user_go_env.as_deref() != self.user_go_env.as_deref() {
+            return false;
+        }
+        owner.earlier_path_dirs.iter().all(|d| self.owns_path(d))
+    }
+}
+
+#[derive(Debug, Default)]
+struct GoProbeWaveState {
+    next_id: u64,
+    active_scopes: Vec<GoWaveScope>,
+    lstats: BTreeMap<PathBuf, GoWaveLstat>,
+    ancestors: BTreeMap<Utf8PathBuf, AncestorProbe>,
+    user_go_envs: BTreeMap<PathBuf, WaveUserGoEnv>,
+    toolchains: BTreeMap<GoToolchainWaveKey, CachedGoToolchainBundle>,
+    warm_env_stamps: BTreeMap<[u8; 32], (WarmEnvOwner, Option<WarmStampStability>)>,
+    warm_ancestors: BTreeMap<[u8; 32], (Utf8PathBuf, Option<WarmStampStability>)>,
+}
+
+impl GoProbeWaveState {
+    fn clear_all(&mut self) {
+        self.lstats.clear();
+        self.ancestors.clear();
+        self.user_go_envs.clear();
+        self.toolchains.clear();
+        self.warm_env_stamps.clear();
+        self.warm_ancestors.clear();
+    }
+
+    fn evict_unowned(&mut self) {
+        if self.active_scopes.is_empty() {
+            self.clear_all();
+            return;
+        }
+        let scopes = &self.active_scopes;
+        self.lstats
+            .retain(|p, _| scopes.iter().any(|s| s.owns_path(p)));
+        self.ancestors
+            .retain(|anc, _| scopes.iter().any(|s| s.owns_ancestor(anc)));
+        self.user_go_envs
+            .retain(|p, _| scopes.iter().any(|s| s.user_go_env.as_deref() == Some(p)));
+        self.toolchains
+            .retain(|k, _| scopes.iter().any(|s| s.owns_toolchain_key(k)));
+        self.warm_env_stamps
+            .retain(|_, (owner, _)| scopes.iter().any(|s| s.owns_warm_env(owner)));
+        self.warm_ancestors
+            .retain(|_, (parent, _)| scopes.iter().any(|s| s.owns_ancestor(parent)));
+    }
+}
+
+struct GoProbeWave {
+    active_count: AtomicUsize,
+    state: RwLock<GoProbeWaveState>,
+}
+
+impl GoProbeWave {
+    fn new() -> Self {
+        Self {
+            active_count: AtomicUsize::new(0),
+            state: RwLock::new(GoProbeWaveState::default()),
+        }
+    }
+
+    fn has_active_scope(&self) -> bool {
+        !go_wave_recheck_active() && self.active_count.load(Ordering::Acquire) > 0
+    }
+
+    fn has_concurrent_peers(&self) -> bool {
+        !go_wave_recheck_active()
+            && go_wave_local_active()
+            && self.active_count.load(Ordering::Acquire) > 1
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, GoProbeWaveState> {
+        self.state.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, GoProbeWaveState> {
+        self.state.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn enter(&self, project_dir: &Utf8Path, go_bin: &std::ffi::OsStr, env: &ChildEnv) -> u64 {
+        let path_env = env_var_pub(env, "PATH");
+        let path_dirs: Vec<PathBuf> = path_env
+            .as_deref()
+            .map(|p| {
+                std::env::split_paths(p)
+                    .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let user_go_env = super::user_go_env_path(env);
+        let mut st = self.write();
+        st.next_id = st.next_id.wrapping_add(1);
+        let id = st.next_id;
+        st.active_scopes.push(GoWaveScope {
+            id,
+            project_dir: project_dir.to_owned(),
+            go_bin: go_bin.to_os_string(),
+            path_env,
+            path_dirs,
+            user_go_env,
+            goroot_hints: Vec::new(),
+            gomodcache_hints: Vec::new(),
+        });
+        self.active_count.fetch_add(1, Ordering::AcqRel);
+        id
+    }
+
+    fn exit(&self, id: u64) {
+        let mut st = self.write();
+        if let Some(pos) = st.active_scopes.iter().position(|s| s.id == id) {
+            st.active_scopes.swap_remove(pos);
+            self.active_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        st.evict_unowned();
+    }
+
+    fn register_goroot(&self, project_dir: &Utf8Path, goroot: &Path) {
+        if !self.has_active_scope() {
+            return;
+        }
+        {
+            let st = self.read();
+            let already = st
+                .active_scopes
+                .iter()
+                .filter(|s| s.project_dir == project_dir)
+                .all(|s| s.goroot_hints.iter().any(|g| g.as_path() == goroot));
+            if already {
+                return;
+            }
+        }
+        let mut st = self.write();
+        for scope in &mut st.active_scopes {
+            if scope.project_dir == project_dir
+                && !scope.goroot_hints.iter().any(|g| g.as_path() == goroot)
+            {
+                scope.goroot_hints.push(goroot.to_path_buf());
+            }
+        }
+    }
+
+    fn register_gomodcache(&self, project_dir: &Utf8Path, gomodcache: &Path) {
+        if !self.has_active_scope() {
+            return;
+        }
+        {
+            let st = self.read();
+            let already = st
+                .active_scopes
+                .iter()
+                .filter(|s| s.project_dir == project_dir)
+                .all(|s| s.gomodcache_hints.iter().any(|g| g.as_path() == gomodcache));
+            if already {
+                return;
+            }
+        }
+        let mut st = self.write();
+        for scope in &mut st.active_scopes {
+            if scope.project_dir == project_dir
+                && !scope
+                    .gomodcache_hints
+                    .iter()
+                    .any(|g| g.as_path() == gomodcache)
+            {
+                scope.gomodcache_hints.push(gomodcache.to_path_buf());
+            }
+        }
+    }
+
+    fn owns_path(&self, path: &Path) -> bool {
+        if !self.has_active_scope() {
+            return false;
+        }
+        let st = self.read();
+        st.active_scopes.iter().any(|s| s.owns_path(path))
+    }
+
+    fn get_lstat(&self, path: &Path) -> Option<GoWaveLstat> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let st = self.read();
+        if !st.active_scopes.iter().any(|s| s.owns_path(path)) {
+            return None;
+        }
+        st.lstats.get(path).cloned()
+    }
+
+    fn insert_lstat(&self, path: &Path, val: &GoWaveLstat) {
+        if !self.has_active_scope() {
+            return;
+        }
+        let mut st = self.write();
+        if !st.active_scopes.iter().any(|s| s.owns_path(path)) {
+            return;
+        }
+        if st.lstats.len() >= MAX_WAVE_STAT_ENTRIES && !st.lstats.contains_key(path) {
+            st.lstats.clear();
+        }
+        st.lstats.insert(path.to_path_buf(), val.clone());
+    }
+
+    fn owns_ancestor(&self, anc: &Utf8Path) -> bool {
+        if !self.has_active_scope() {
+            return false;
+        }
+        let st = self.read();
+        st.active_scopes.iter().any(|s| s.owns_ancestor(anc))
+    }
+
+    fn get_ancestor(&self, anc: &Utf8Path) -> Option<AncestorProbe> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let st = self.read();
+        if !st.active_scopes.iter().any(|s| s.owns_ancestor(anc)) {
+            return None;
+        }
+        st.ancestors.get(anc).cloned()
+    }
+
+    fn insert_ancestor(&self, anc: &Utf8Path, val: &AncestorProbe) {
+        if !self.has_active_scope() {
+            return;
+        }
+        let mut st = self.write();
+        if !st.active_scopes.iter().any(|s| s.owns_ancestor(anc)) {
+            return;
+        }
+        if st.ancestors.len() >= MAX_WAVE_ANCESTOR_ENTRIES && !st.ancestors.contains_key(anc) {
+            st.ancestors.clear();
+        }
+        st.ancestors.insert(anc.to_owned(), val.clone());
+    }
+
+    fn owns_user_go_env(&self, path: &Path) -> bool {
+        if !self.has_active_scope() {
+            return false;
+        }
+        let st = self.read();
+        st.active_scopes
+            .iter()
+            .any(|s| s.user_go_env.as_deref() == Some(path))
+    }
+
+    fn get_user_go_env(&self, path: &Path) -> Option<WaveUserGoEnv> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let st = self.read();
+        if !st
+            .active_scopes
+            .iter()
+            .any(|s| s.user_go_env.as_deref() == Some(path))
+        {
+            return None;
+        }
+        st.user_go_envs.get(path).cloned()
+    }
+
+    fn insert_user_go_env(&self, path: &Path, val: &WaveUserGoEnv) {
+        if !self.has_active_scope() {
+            return;
+        }
+        let mut st = self.write();
+        if !st
+            .active_scopes
+            .iter()
+            .any(|s| s.user_go_env.as_deref() == Some(path))
+        {
+            return;
+        }
+        if st.user_go_envs.len() >= MAX_WAVE_ANCESTOR_ENTRIES && !st.user_go_envs.contains_key(path)
+        {
+            st.user_go_envs.clear();
+        }
+        st.user_go_envs.insert(path.to_path_buf(), val.clone());
+    }
+
+    fn owns_toolchain_key(&self, key: &GoToolchainWaveKey) -> bool {
+        if !self.has_active_scope() {
+            return false;
+        }
+        let st = self.read();
+        st.active_scopes.iter().any(|s| s.owns_toolchain_key(key))
+    }
+
+    fn get_toolchain(&self, key: &GoToolchainWaveKey) -> Option<CachedGoToolchainBundle> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let st = self.read();
+        if !st.active_scopes.iter().any(|s| s.owns_toolchain_key(key)) {
+            return None;
+        }
+        st.toolchains.get(key).cloned()
+    }
+
+    fn insert_toolchain(&self, key: &GoToolchainWaveKey, val: &CachedGoToolchainBundle) {
+        if !self.has_active_scope() {
+            return;
+        }
+        let mut st = self.write();
+        if !st.active_scopes.iter().any(|s| s.owns_toolchain_key(key)) {
+            return;
+        }
+        if st.toolchains.len() >= MAX_WAVE_TOOLCHAIN_ENTRIES && !st.toolchains.contains_key(key) {
+            st.toolchains.clear();
+        }
+        st.toolchains.insert(key.clone(), val.clone());
+    }
+
+    fn get_warm_env_stamps(
+        &self,
+        key: &[u8; 32],
+        owner: &WarmEnvOwner,
+    ) -> Option<Option<WarmStampStability>> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let st = self.read();
+        let (cached_owner, val) = st.warm_env_stamps.get(key)?;
+        if cached_owner != owner {
+            return None;
+        }
+        Some(*val)
+    }
+
+    fn insert_warm_env_stamps(
+        &self,
+        key: [u8; 32],
+        owner: WarmEnvOwner,
+        val: Option<WarmStampStability>,
+    ) {
+        if !self.has_active_scope() {
+            return;
+        }
+        let mut st = self.write();
+        if !st.active_scopes.iter().any(|s| s.owns_warm_env(&owner)) {
+            return;
+        }
+        if st.warm_env_stamps.len() >= MAX_WAVE_TOOLCHAIN_ENTRIES
+            && !st.warm_env_stamps.contains_key(&key)
+        {
+            st.warm_env_stamps.clear();
+        }
+        st.warm_env_stamps.insert(key, (owner, val));
+    }
+
+    fn get_warm_ancestors(
+        &self,
+        key: &[u8; 32],
+        parent: &Utf8Path,
+    ) -> Option<Option<WarmStampStability>> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let st = self.read();
+        let (cached_parent, val) = st.warm_ancestors.get(key)?;
+        if cached_parent.as_path() != parent {
+            return None;
+        }
+        Some(*val)
+    }
+
+    fn insert_warm_ancestors(
+        &self,
+        key: [u8; 32],
+        parent: &Utf8Path,
+        val: Option<WarmStampStability>,
+    ) {
+        if !self.has_active_scope() {
+            return;
+        }
+        let mut st = self.write();
+        if !st.active_scopes.iter().any(|s| s.owns_ancestor(parent)) {
+            return;
+        }
+        if st.warm_ancestors.len() >= MAX_WAVE_ANCESTOR_ENTRIES
+            && !st.warm_ancestors.contains_key(&key)
+        {
+            st.warm_ancestors.clear();
+        }
+        st.warm_ancestors.insert(key, (parent.to_owned(), val));
+    }
+
+    #[cfg(test)]
+    fn contains_lstat(&self, path: &Path) -> bool {
+        self.read().lstats.contains_key(path)
+    }
+
+    #[cfg(test)]
+    fn contains_toolchain(&self, key: &GoToolchainWaveKey) -> bool {
+        self.read().toolchains.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn contains_ancestor(&self, anc: &Utf8Path) -> bool {
+        self.read().ancestors.contains_key(anc)
+    }
+}
+
+fn go_probe_wave() -> &'static GoProbeWave {
+    static WAVE: OnceLock<GoProbeWave> = OnceLock::new();
+    WAVE.get_or_init(GoProbeWave::new)
+}
+
+fn lstat_single_flight() -> &'static ValueSingleFlight<PathBuf, GoWaveLstat> {
+    static SF: OnceLock<ValueSingleFlight<PathBuf, GoWaveLstat>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn ancestor_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, AncestorProbe> {
+    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, AncestorProbe>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn user_go_env_single_flight() -> &'static ValueSingleFlight<PathBuf, WaveUserGoEnv> {
+    static SF: OnceLock<ValueSingleFlight<PathBuf, WaveUserGoEnv>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn toolchain_single_flight()
+-> &'static ValueSingleFlight<GoToolchainWaveKey, Result<CachedGoToolchainBundle, &'static str>> {
+    static SF: OnceLock<
+        ValueSingleFlight<GoToolchainWaveKey, Result<CachedGoToolchainBundle, &'static str>>,
+    > = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn warm_env_stamps_single_flight()
+-> &'static ValueSingleFlight<[u8; 32], Option<WarmStampStability>> {
+    static SF: OnceLock<ValueSingleFlight<[u8; 32], Option<WarmStampStability>>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn warm_ancestors_single_flight() -> &'static ValueSingleFlight<[u8; 32], Option<WarmStampStability>>
+{
+    static SF: OnceLock<ValueSingleFlight<[u8; 32], Option<WarmStampStability>>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+/// Coalesce the project-independent warm `GOROOT`/`PATH`/`CC`/`go.env` stamp
+/// batch across concurrent Go projects in the same wave into a single
+/// singleflight (1 wakeup instead of per-path futex churn).
+///
+/// Returns `Some(stability)` if every stamp matched on disk, or `None` if any
+/// stamp failed; callers still verify `stability` against their own `now` for
+/// racy-mtime soundness.
+pub(super) fn validate_shared_warm_env_stamps<F>(
+    project_dir: &Utf8Path,
+    owner: WarmEnvOwner,
+    key: [u8; 32],
+    compute: F,
+) -> Option<WarmStampStability>
+where
+    F: FnOnce() -> Option<WarmStampStability>,
+{
+    let wave = go_probe_wave();
+    if !wave.has_concurrent_peers() {
+        return compute();
+    }
+    wave.register_goroot(project_dir, &owner.goroot);
+    if let Some(hit) = wave.get_warm_env_stamps(&key, &owner) {
+        return hit;
+    }
+    warm_env_stamps_single_flight().run_or_wait(key, || {
+        if let Some(hit) = wave.get_warm_env_stamps(&key, &owner) {
+            return hit;
+        }
+        let val = compute();
+        wave.insert_warm_env_stamps(key, owner, val);
+        val
+    })
+}
+
+/// Coalesce the strict-ancestor (`ancestor_dirs[1..]`) `go.work` absence check
+/// across sibling Go projects sharing the same parent chain into one coarse
+/// singleflight.
+pub(super) fn validate_shared_warm_ancestors<F>(
+    parent: &Utf8Path,
+    key: [u8; 32],
+    compute: F,
+) -> Option<WarmStampStability>
+where
+    F: FnOnce() -> Option<WarmStampStability>,
+{
+    let wave = go_probe_wave();
+    if !wave.has_concurrent_peers() {
+        return compute();
+    }
+    if let Some(hit) = wave.get_warm_ancestors(&key, parent) {
+        return hit;
+    }
+    warm_ancestors_single_flight().run_or_wait(key, || {
+        if let Some(hit) = wave.get_warm_ancestors(&key, parent) {
+            return hit;
+        }
+        let val = compute();
+        wave.insert_warm_ancestors(key, parent, val);
+        val
+    })
+}
+
+pub(super) struct GoWaveGuard {
+    id: Option<u64>,
+    recheck: bool,
+}
+
+impl GoWaveGuard {
+    pub(super) fn enter(project_dir: &Utf8Path, go_bin: &std::ffi::OsStr, env: &ChildEnv) -> Self {
+        if scan_cache::caches_disabled(env) {
+            GO_WAVE_RECHECK_DEPTH.with(|c| c.set(c.get() + 1));
+            return Self {
+                id: None,
+                recheck: true,
+            };
+        }
+        let id = go_probe_wave().enter(project_dir, go_bin, env);
+        GO_WAVE_LOCAL_DEPTH.with(|c| c.set(c.get() + 1));
+        Self {
+            id: Some(id),
+            recheck: false,
+        }
+    }
+}
+
+impl Drop for GoWaveGuard {
+    fn drop(&mut self) {
+        if self.recheck {
+            GO_WAVE_RECHECK_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+        if let Some(id) = self.id.take() {
+            GO_WAVE_LOCAL_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+            go_probe_wave().exit(id);
+        }
+    }
+}
+
+pub(super) fn register_wave_goroot(project_dir: &Utf8Path, goroot: &Path) {
+    go_probe_wave().register_goroot(project_dir, goroot);
+}
+
+pub(super) fn register_wave_gomodcache(project_dir: &Utf8Path, gomodcache: &Path) {
+    go_probe_wave().register_gomodcache(project_dir, gomodcache);
+}
+
+fn wave_lstat_shared_with<F>(path: &Path, probe: F) -> GoWaveLstat
+where
+    F: FnOnce(&Path) -> GoWaveLstat,
+{
+    let wave = go_probe_wave();
+    if !wave.has_active_scope() {
+        return probe(path);
+    }
+    if let Some(hit) = wave.get_lstat(path) {
+        return hit;
+    }
+    if !wave.owns_path(path) {
+        return probe(path);
+    }
+    lstat_single_flight().run_or_wait(path.to_path_buf(), || {
+        if let Some(hit) = wave.get_lstat(path) {
+            return hit;
+        }
+        let val = probe(path);
+        wave.insert_lstat(path, &val);
+        val
+    })
+}
+
+pub(super) fn wave_lstat_shared(path: &Path) -> GoWaveLstat {
+    wave_lstat_shared_with(path, GoWaveLstat::probe_live)
+}
+
+pub(super) fn probe_ancestor_dir_and_go_work_shared(anc: &Utf8Path) -> AncestorProbe {
+    let wave = go_probe_wave();
+    if !wave.has_active_scope() {
+        return AncestorProbe::probe_live(anc);
+    }
+    if let Some(hit) = wave.get_ancestor(anc) {
+        return hit;
+    }
+    if !wave.owns_ancestor(anc) {
+        return AncestorProbe::probe_live(anc);
+    }
+    ancestor_single_flight().run_or_wait(anc.to_owned(), || {
+        if let Some(hit) = wave.get_ancestor(anc) {
+            return hit;
+        }
+        let val = AncestorProbe::probe_live(anc);
+        wave.insert_ancestor(anc, &val);
+        val
+    })
+}
+
+pub(super) fn probe_user_go_env_shared(path: &Path) -> WaveUserGoEnv {
+    let wave = go_probe_wave();
+    if !wave.has_active_scope() {
+        return WaveUserGoEnv::probe_live(path);
+    }
+    if let Some(hit) = wave.get_user_go_env(path) {
+        return hit;
+    }
+    if !wave.owns_user_go_env(path) {
+        return WaveUserGoEnv::probe_live(path);
+    }
+    user_go_env_single_flight().run_or_wait(path.to_path_buf(), || {
+        if let Some(hit) = wave.get_user_go_env(path) {
+            return hit;
+        }
+        let val = WaveUserGoEnv::probe_live(path);
+        wave.insert_user_go_env(path, &val);
+        val
+    })
+}
+
+pub(super) fn probe_go_toolchain_bundle_shared<F>(
+    key: GoToolchainWaveKey,
+    compute: F,
+) -> Result<CachedGoToolchainBundle, &'static str>
+where
+    F: FnOnce() -> Result<CachedGoToolchainBundle, &'static str>,
+{
+    let wave = go_probe_wave();
+    if !wave.has_active_scope() {
+        return compute();
+    }
+    if let Some(hit) = wave.get_toolchain(&key) {
+        return Ok(hit);
+    }
+    if !wave.owns_toolchain_key(&key) {
+        return compute();
+    }
+    toolchain_single_flight().run_or_wait(key.clone(), || {
+        if let Some(hit) = wave.get_toolchain(&key) {
+            return Ok(hit);
+        }
+        let res = compute();
+        if let Ok(ref bundle) = res {
+            wave.insert_toolchain(&key, bundle);
+        }
+        res
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::sync::Barrier;
+
+    fn utf8_canon(p: &Path) -> Utf8PathBuf {
+        Utf8PathBuf::from_path_buf(p.canonicalize().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn go_wave_coalesces_concurrent_lstats_evicts_on_drop_and_bypasses_on_recheck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_canon(tmp.path());
+        let proj_a = root.join("proj_a");
+        let proj_b = root.join("proj_b");
+        let goroot = root.join("goroot");
+        let path_dir = root.join("bin");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(&goroot).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let version_file = goroot.join("VERSION");
+        std::fs::write(&version_file, "go1.26.2\n").unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("PATH".into(), path_dir.as_str().into()),
+            ("HOME".into(), root.join("home").as_str().into()),
+        ]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("PATH".into(), path_dir.as_str().into()),
+            ("HOME".into(), root.join("home").as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        // 1. Concurrent singleflight coalescing across sibling Go projects.
+        {
+            let _ga = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &env);
+            let _gb = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &env);
+            register_wave_goroot(&proj_a, goroot.as_std_path());
+            register_wave_goroot(&proj_b, goroot.as_std_path());
+
+            let probes = Arc::new(AtomicUsize::new(0));
+            let start = Arc::new(Barrier::new(6));
+            let leader_entered = Arc::new(Barrier::new(1));
+            let _ = leader_entered;
+
+            let results: Vec<GoWaveLstat> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for _ in 0..6 {
+                    let start = Arc::clone(&start);
+                    let probes = Arc::clone(&probes);
+                    let vf = version_file.as_std_path().to_path_buf();
+                    handles.push(s.spawn(move || {
+                        start.wait();
+                        wave_lstat_shared_with(&vf, |p| {
+                            probes.fetch_add(1, Ordering::SeqCst);
+                            std::thread::yield_now();
+                            GoWaveLstat::probe_live(p)
+                        })
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                1,
+                "6 concurrent probes in one wave must coalesce to 1 live stat"
+            );
+            assert!(
+                results
+                    .iter()
+                    .all(|r| matches!(r, GoWaveLstat::RegularFile { .. }))
+            );
+            assert!(go_probe_wave().contains_lstat(version_file.as_std_path()));
+
+            // Shared ancestor probe also caches in the wave.
+            assert!(matches!(
+                probe_ancestor_dir_and_go_work_shared(&root),
+                AncestorProbe::Dir {
+                    has_go_work: false,
+                    ..
+                }
+            ));
+            assert!(go_probe_wave().contains_ancestor(&root));
+
+            // VCI_PLAN_RECHECK=1 on a thread bypasses both singleflight and wave cache.
+            let _gr = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &recheck_env);
+            let recheck_probes = AtomicUsize::new(0);
+            let r = wave_lstat_shared_with(version_file.as_std_path(), |p| {
+                recheck_probes.fetch_add(1, Ordering::SeqCst);
+                GoWaveLstat::probe_live(p)
+            });
+            assert!(matches!(r, GoWaveLstat::RegularFile { .. }));
+            assert_eq!(
+                recheck_probes.load(Ordering::SeqCst),
+                1,
+                "VCI_PLAN_RECHECK=1 must bypass GoProbeWave cache"
+            );
+        }
+
+        // 2. Drop of all guards immediately evicts every cached entry.
+        assert!(
+            !go_probe_wave().contains_lstat(version_file.as_std_path()),
+            "lstat entry must evict on wave drop"
+        );
+        assert!(
+            !go_probe_wave().contains_ancestor(&root),
+            "ancestor entry must evict on wave drop"
+        );
+    }
+
+    #[test]
+    fn go_wave_coalesces_toolchain_bundle_and_evicts_on_scope_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_canon(tmp.path());
+        let proj_a = root.join("proj_a");
+        let proj_b = root.join("proj_b");
+        let path_dir = root.join("bin");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("PATH".into(), path_dir.as_str().into()),
+            ("HOME".into(), root.join("home").as_str().into()),
+        ]);
+        let key = GoToolchainWaveKey {
+            go_bin: OsString::from("go"),
+            path_env: Some(OsString::from(path_dir.as_str())),
+            gotoolchain_set: false,
+            cgo_override_is_some: false,
+            host_goos: "linux",
+            host_goarch: "amd64",
+        };
+        let dummy_fp = StatFingerprint {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 0,
+            ctime_sec: 1_700_000_000,
+            ctime_nsec: 0,
+            mode: 0o100755,
+        };
+        let make_bundle = || CachedGoToolchainBundle {
+            resolved_bin: path_dir.join("go").into_std_path_buf(),
+            canon_bin: path_dir.join("go").into_std_path_buf(),
+            canon_bin_stat: dummy_fp.clone(),
+            earlier_path_dirs_raw: Vec::new(),
+            goroot_utf8: root.join("goroot"),
+            tool_dir_stat: dummy_fp.clone(),
+            version_stat: dummy_fp.clone(),
+            goversion: "go1.26.2".into(),
+            local_ver: (1, 26, Some(2)),
+            zbootstrap_stat: dummy_fp.clone(),
+            gofips140: "off".into(),
+            arch_val: "v1".into(),
+            go_env_stat: None,
+            goroot_go_env_sha256: None,
+            cgo_enabled_default: Some("1"),
+            zdefaultcc_raw: None,
+        };
+
+        {
+            let _ga = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &env);
+            let _gb = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &env);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let start = Arc::new(Barrier::new(4));
+            std::thread::scope(|s| {
+                let mut hs = Vec::new();
+                for _ in 0..4 {
+                    let start = Arc::clone(&start);
+                    let calls = Arc::clone(&calls);
+                    let key = key.clone();
+                    let b = make_bundle();
+                    hs.push(s.spawn(move || {
+                        start.wait();
+                        let res = probe_go_toolchain_bundle_shared(key, || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            std::thread::yield_now();
+                            Ok(b)
+                        });
+                        assert_eq!(res.unwrap().goversion, "go1.26.2");
+                    }));
+                }
+                for h in hs {
+                    h.join().unwrap();
+                }
+            });
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "concurrent Go toolchain probes in one wave must coalesce to 1"
+            );
+            assert!(go_probe_wave().contains_toolchain(&key));
+        }
+        assert!(
+            !go_probe_wave().contains_toolchain(&key),
+            "toolchain bundle must evict when wave guards drop"
+        );
+    }
+}
