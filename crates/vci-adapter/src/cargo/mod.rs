@@ -7917,8 +7917,8 @@ impl CargoProbeWave {
         let st = self.stamp_read();
         st.stamp_lstats
             .range(root.to_path_buf()..)
-            .next()
-            .is_some_and(|(k, _)| k.starts_with(root) && k.as_path() != root)
+            .find(|(k, _)| k.as_path() != root)
+            .is_some_and(|(k, _)| k.starts_with(root))
     }
 
     fn record_stamps_batch(
@@ -7988,6 +7988,9 @@ impl CargoProbeWave {
             // workspace root itself with a symlink is still caught by `fstatat`.
             let mut best_parent: Option<&Path> = None;
             for s in &st.scopes {
+                if !s.owns_stamp_path(path) {
+                    continue;
+                }
                 for root in std::iter::once(s.project_dir.as_path())
                     .chain(s.workspace_roots.iter().map(PathBuf::as_path))
                 {
@@ -8018,7 +8021,7 @@ impl CargoProbeWave {
 
         let parent = candidate_parent?;
         let mut st = self.stamp_write();
-        if !st.scopes.iter().any(|s| s.owns_stamp_path(&parent)) {
+        if !st.scopes.iter().any(|s| s.owns_stamp_path(path)) {
             return None;
         }
         if let Some((_, existing)) = st.parent_dir_fds.iter().find(|(d, _)| d == &parent) {
@@ -11488,23 +11491,37 @@ fn hash_toml_value(hasher: &mut impl HashSink, val: &toml::Value) {
 pub(super) const FAST_SMALL_FILE_READ_BUF: usize = 32_768;
 
 /// Read a non-symlink regular file from an already-open descriptor `fd` using a
-/// single 32 KiB uninitialized stack `read` for small files.
+/// single 32 KiB uninitialized stack `pread(fd, buf, 32768, 0)` for small files.
 ///
-/// When `!need_stat && known_regular` (caller already proved `DT_REG` via parent
-/// `getdents64` and opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), `fstat`
-/// is elided for files `< 32 KiB`; directories fail `read()` with `EISDIR`,
-/// non-blocking FIFOs fail with `EAGAIN`, and reads filling all 32 KiB fall
-/// back to `fstat` + regular-file verification before looping to EOF.
+/// When `!need_stat`, `fstat` is elided for any non-empty file `< 32 KiB`
+/// regardless of whether the caller had a `DT_REG` hint: `O_NOFOLLOW` rejects
+/// symlinks at `open`/`openat`, and `pread(..., 0)` atomically rejects
+/// directories (`EISDIR`) and non-seekable special files such as FIFOs, pipes,
+/// sockets, and ttys (`ESPIPE`) even when a FIFO has an open writer with
+/// buffered bytes. Boundary results (`n == 0`, e.g. empty file or `/dev/null`;
+/// or `n == 32 KiB`, e.g. `>= 32 KiB` regular file or `/dev/zero`/block device)
+/// fall back to `fstat` to enforce `S_IFREG` and seek/drain any remainder.
 #[cfg(unix)]
 pub(super) fn read_opened_regular_fd_fast(
     file: &mut std::fs::File,
     need_stat: bool,
-    known_regular: bool,
+    _known_regular: bool,
+) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
+    read_opened_regular_fd_fast_with_prestat(file, need_stat, None)
+}
+
+#[cfg(unix)]
+fn read_opened_regular_fd_fast_with_prestat(
+    file: &mut std::fs::File,
+    need_stat: bool,
+    pre_stat: Option<StatFingerprint>,
 ) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
     use std::os::unix::io::AsRawFd as _;
 
     let fd = file.as_raw_fd();
-    let mut stat_opt = if need_stat || !known_regular {
+    let mut stat_opt = if let Some(st) = pre_stat {
+        Some(st)
+    } else if need_stat {
         let Some((stat, is_file, _)) = fstat_file_with_kind(file) else {
             return Err(std::io::Error::other("fstat failed"));
         };
@@ -11524,7 +11541,7 @@ pub(super) fn read_opened_regular_fd_fast(
     let n = loop {
         // SAFETY: `fd` is a valid open descriptor and `ptr` points to a
         // writable 32 KiB buffer.
-        let r = unsafe { libc::read(fd, ptr, FAST_SMALL_FILE_READ_BUF) };
+        let r = unsafe { libc::pread(fd, ptr, FAST_SMALL_FILE_READ_BUF, 0) };
         if r >= 0 {
             break r as usize;
         }
@@ -11532,11 +11549,17 @@ pub(super) fn read_opened_regular_fd_fast(
         if err.kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
+        if matches!(err.raw_os_error(), Some(libc::EISDIR | libc::ESPIPE)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
         return Err(err);
     };
     // SAFETY: kernel initialized `n <= FAST_SMALL_FILE_READ_BUF` bytes.
     let prefix = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
-    if n < FAST_SMALL_FILE_READ_BUF {
+    if n > 0 && n < FAST_SMALL_FILE_READ_BUF {
         return Ok((prefix.to_vec(), need_stat.then_some(stat_opt).flatten()));
     }
 
@@ -11551,6 +11574,21 @@ pub(super) fn read_opened_regular_fd_fast(
             ));
         }
         stat_opt = Some(stat);
+    }
+    if n == 0 {
+        return Ok((Vec::new(), need_stat.then_some(stat_opt).flatten()));
+    }
+    if stat_opt
+        .as_ref()
+        .is_some_and(|s| s.size == FAST_SMALL_FILE_READ_BUF as u64)
+    {
+        return Ok((prefix.to_vec(), need_stat.then_some(stat_opt).flatten()));
+    }
+    // `pread` does not advance the descriptor offset; seek past `n` before
+    // draining the remainder with `read_to_end`.
+    // SAFETY: `fd` is a verified `S_IFREG` descriptor.
+    if unsafe { libc::lseek(fd, n as libc::off_t, libc::SEEK_SET) } < 0 {
+        return Err(std::io::Error::last_os_error());
     }
     let cap = stat_opt
         .as_ref()
@@ -11667,7 +11705,11 @@ fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<Sta
                 if let Some((stat, is_file, _)) = fstat_file_with_kind(&file)
                     && is_file
                 {
-                    let (bytes, _) = read_opened_regular_fd_fast(&mut file, false, true)?;
+                    let (bytes, _) = read_opened_regular_fd_fast_with_prestat(
+                        &mut file,
+                        false,
+                        Some(stat.clone()),
+                    )?;
                     return Ok((bytes, Some(stat)));
                 }
                 let mut out = Vec::new();
@@ -12045,28 +12087,10 @@ fn read_rustup_settings_cached(
                     .open(settings_path)
                 {
                     Ok(mut file) => {
-                        let (stat, is_file, _) = fstat_file_with_kind(&file)?;
-                        if !is_file {
-                            return None;
-                        }
-                        let mut stack_buf = [0u8; 8192];
-                        let n = loop {
-                            match file.read(&mut stack_buf) {
-                                Ok(n) => break n,
-                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                Err(_) => return None,
-                            }
-                        };
-                        let bytes = if n < stack_buf.len() {
-                            stack_buf[..n].to_vec()
-                        } else {
-                            let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
-                            let mut out = Vec::with_capacity(cap);
-                            out.extend_from_slice(&stack_buf[..n]);
-                            file.read_to_end(&mut out).ok()?;
-                            out
-                        };
-                        (Some(bytes), Some(stat))
+                        let need_stat = now.is_some() && !cargo_wave_recheck_active();
+                        let (bytes, stat) =
+                            read_opened_regular_fd_fast(&mut file, need_stat, false).ok()?;
+                        (Some(bytes), stat)
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
                     Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
