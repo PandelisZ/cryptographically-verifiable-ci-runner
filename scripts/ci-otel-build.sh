@@ -13,6 +13,7 @@
 #   scripts/ci-otel-build.sh wait
 #   scripts/ci-otel-build.sh prune-ws
 #   scripts/ci-otel-build.sh save-manifest
+#   scripts/ci-otel-build.sh install-otelcol [otelcol-dir]
 #   scripts/ci-otel-build.sh pre-smoke
 #   scripts/ci-otel-build.sh smoke <otelcol-dir>
 set -euo pipefail
@@ -829,6 +830,41 @@ wait_done() {
   fi
 }
 
+install_otelcol() {
+  local dest_dir=${1:-"${RUNNER_TOOL_CACHE:-$HOME/.cache/vci-ci}/otelcol/0.116.1/x64"}
+  local bin="$dest_dir/otelcol"
+  if [ -x "$bin" ]; then
+    "$bin" --version
+    return 0
+  fi
+
+  local version="0.116.1"
+  local asset="otelcol_${version}_linux_amd64.tar.gz"
+  local sha256="9ec026e6e29e4caf631a4c1b415ddeb3ea7e941f349f675e2a4cea43886a7821"
+  local url="https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${version}/${asset}"
+
+  (
+    local tmp
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    curl -fsSL --retry 3 -o "$tmp/$asset" "$url"
+    echo "${sha256}  $tmp/$asset" | sha256sum -c -
+    tar -xzf "$tmp/$asset" -C "$tmp" otelcol
+    mkdir -p "$dest_dir"
+    install -m 755 "$tmp/otelcol" "$bin"
+  )
+  "$bin" --version
+}
+
+resolve_otelcol_bin() {
+  local d=${1:-}
+  if [ -n "$d" ] && [ -x "$d/otelcol" ]; then
+    printf '%s\n' "$d/otelcol"
+  elif [ -n "$d" ] && [ -x "$d/otelcol-contrib" ]; then
+    printf '%s\n' "$d/otelcol-contrib"
+  fi
+}
+
 write_otelcol_config() {
   local out=$1
   cat > "$out/config.yaml" <<YAML
@@ -850,12 +886,20 @@ YAML
 
 pre_smoke() {
   local otelcol_dir=${1:-}
-  if [ -n "$otelcol_dir" ] && [ -x "$otelcol_dir/otelcol-contrib" ]; then
+  local otelcol_bin=""
+  if [ -n "$otelcol_dir" ]; then
+    otelcol_bin=$(resolve_otelcol_bin "$otelcol_dir")
+    if [ -z "$otelcol_bin" ]; then
+      scripts/ci-bg.sh wait otelcol-install 2>/dev/null || true
+      otelcol_bin=$(resolve_otelcol_bin "$otelcol_dir")
+    fi
+  fi
+  if [ -n "$otelcol_bin" ]; then
     local out="${RUNNER_TEMP:-/tmp}/otel"
     mkdir -p "$out"
     rm -f "$out/vci-plan.txt" "$out/vci-plan.status" "$out/vci-traces.jsonl" "$dir/otelcol.pid"
     write_otelcol_config "$out"
-    nohup "$otelcol_dir/otelcol-contrib" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 </dev/null &
+    nohup "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 </dev/null &
     echo $! >"$dir/otelcol.pid"
     disown || true
   fi
@@ -913,7 +957,8 @@ smoke() {
   mkdir -p "$out"
   rm -f "$out/vci-plan.txt" "$out/vci-plan.status"
 
-  local otelcol_bin="$otelcol_dir/otelcol-contrib"
+  local otelcol_bin
+  otelcol_bin=$(resolve_otelcol_bin "$otelcol_dir")
   local otelcol_pid=""
   local reused_otelcol=0
   if [ -f "$dir/otelcol.pid" ]; then
@@ -929,7 +974,7 @@ smoke() {
   fi
   if [ "$reused_otelcol" -eq 0 ]; then
     rm -f "$out/vci-traces.jsonl"
-    if [ -x "$otelcol_bin" ]; then
+    if [ -n "$otelcol_bin" ] && [ -x "$otelcol_bin" ]; then
       write_otelcol_config "$out"
       "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
       otelcol_pid=$!
@@ -968,11 +1013,12 @@ smoke() {
     exit "$fail"
   fi
 
-  if [ -z "$otelcol_pid" ] && [ ! -x "$otelcol_bin" ]; then
-    scripts/ci-bg.sh wait otelcol-install || scripts/ci-install-otelcol.sh "$otelcol_dir" || true
+  if [ -z "$otelcol_pid" ] && [ -z "$otelcol_bin" ]; then
+    scripts/ci-bg.sh wait otelcol-install || install_otelcol "$otelcol_dir" || true
+    otelcol_bin=$(resolve_otelcol_bin "$otelcol_dir")
   fi
 
-  if [ -z "$otelcol_pid" ] && [ -x "$otelcol_bin" ]; then
+  if [ -z "$otelcol_pid" ] && [ -n "$otelcol_bin" ] && [ -x "$otelcol_bin" ]; then
     write_otelcol_config "$out"
     "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
     otelcol_pid=$!
@@ -1031,10 +1077,11 @@ case "$cmd" in
   wait) wait_done ;;
   prune-ws) prune_ws ;;
   save-manifest) save_manifest ;;
+  install-otelcol) shift; install_otelcol "$@" ;;
   pre-smoke) shift; pre_smoke "$@" ;;
   smoke) shift; smoke "$@" ;;
   *)
-    echo "usage: scripts/ci-otel-build.sh bins-key|demo-key|prepare-cache|clean-ws|prune-deps|start|wait|prune-ws|save-manifest|pre-smoke|smoke" >&2
+    echo "usage: scripts/ci-otel-build.sh bins-key|demo-key|prepare-cache|clean-ws|prune-deps|start|wait|prune-ws|save-manifest|install-otelcol|pre-smoke|smoke" >&2
     exit 2
     ;;
 esac

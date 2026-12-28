@@ -375,12 +375,13 @@ jobs:
           fi
       - uses: actions/checkout@v4
       # Coalesce prebuilt store-stock-git binaries (.vci-ci-git-main) with the
-      # three workspace library crates and vci-git's incremental cache into a
-      # single ABI-safe store-stock-git-ws-bin-v7 cache (with read-only
-      # fallback to store-stock-git-ws-v6). Exact hits skip deps-cache, rustup,
-      # and cargo compilation; misses coalesce rustup + third-party deps into
-      # store-stock-git-toolchain-deps-v1 (shared across all four
-      # store-stock-git* jobs).
+      # three workspace library crates into a single ABI-safe
+      # store-stock-git-ws-bin-v8 cache (with read-only fallback to
+      # store-stock-git-ws-bin-v7; dropping vci-git incremental dirs saves
+      # >140 MiB and compiles just as fast at opt-level=0, debug=0, 64 CGUs).
+      # Exact hits skip deps-cache, rustup, and cargo compilation; misses
+      # coalesce rustup + third-party deps into store-stock-git-toolchain-deps-v1
+      # (shared across all four store-stock-git* jobs).
       - name: Prepare store-stock-git toolchain and cache keys
         id: ws-key
         run: |
@@ -401,14 +402,14 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v7 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v8 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-v6 \
+              --fallback-prefix store-stock-git-ws-bin-v7 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v7 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v8 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-v6 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-stock-git-ws-bin-v7 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
         id: ws-bin-cache
@@ -424,7 +425,6 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
-            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -498,7 +498,7 @@ jobs:
           scripts/ci-bg.sh start stock-git-main-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
-            export CARGO_INCREMENTAL=1
+            export CARGO_INCREMENTAL=0
             offline=$1
             json_out=$2
             shift 2
@@ -615,7 +615,7 @@ jobs:
             dst="target/debug/.vci-ci-git-main/${prefix}-prebuilt"
             ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
             # Test binaries are staged into target/debug/.vci-ci-git-main for
-            # store-stock-git-ws-bin-v7; unlink the build-dir copies so they are
+            # store-stock-git-ws-bin-v8; unlink the build-dir copies so they are
             # not duplicated in target/debug/deps.
             rm -f "$b" "${b}.d"
           done
@@ -648,14 +648,15 @@ jobs:
             exec scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-main
           '
       # Save the coalesced library workspace overlay + prebuilt test binaries
-      # (store-stock-git-ws-bin-v7) in one save on main while the test suite
+      # (store-stock-git-ws-bin-v8) in one save on main while the test suite
       # runs in the background (0 PR cache saves).
       - uses: actions/cache/save@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ws-bin-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "-1"
+          ZSTD_CLEVEL: "1"
+          ZSTD_NBTHREADS: "4"
         with:
           path: |
             target/debug/.vci-ci-git-main
@@ -668,7 +669,6 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
-            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - name: Wait for git store tests
@@ -746,14 +746,14 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v7 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v8 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-v6 \
+              --fallback-prefix store-stock-git-ws-bin-v7 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v7 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v8 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-v6 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-stock-git-ws-bin-v7 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
         id: deps-cache
@@ -808,7 +808,6 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
-            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -835,7 +834,7 @@ jobs:
           scripts/ci-bg.sh start stock-git-conf-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
-            export CARGO_INCREMENTAL=1
+            export CARGO_INCREMENTAL=0
             offline=$1
             json_out=$2
             shift 2
@@ -1040,14 +1039,14 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v7 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v8 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-v6 \
+              --fallback-prefix store-stock-git-ws-bin-v7 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v7 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v8 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-v6 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-stock-git-ws-bin-v7 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
         id: deps-cache
@@ -1102,7 +1101,6 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
-            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -1129,7 +1127,7 @@ jobs:
           scripts/ci-bg.sh start stock-git-rewrite-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
-            export CARGO_INCREMENTAL=1
+            export CARGO_INCREMENTAL=0
             offline=$1
             json_out=$2
             shift 2
@@ -1374,14 +1372,14 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v7 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v8 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-v6 \
+              --fallback-prefix store-stock-git-ws-bin-v7 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v7 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-bin-v8 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-v6 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-stock-git-ws-bin-v7 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
         id: deps-cache
@@ -1436,7 +1434,6 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
-            target/debug/incremental/vci_git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -1463,7 +1460,7 @@ jobs:
           scripts/ci-bg.sh start stock-git-lazy-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
-            export CARGO_INCREMENTAL=1
+            export CARGO_INCREMENTAL=0
             offline=$1
             json_out=$2
             shift 2
@@ -2856,9 +2853,9 @@ jobs:
       # and vci-git; vci-cli rebuilds in ~3 s without incremental data) into a
       # single otel-ws-bin-v14 restore (exact hit skips deps and compile; prefix
       # hit restores workspace rlibs + incremental sessions in one step), and
-      # coalesce otelcol-contrib + pruned demo-setup-v1 into a single overlapped
-      # otel-runtime-v3 restore (down from 5 sequential restores to 2 on
-      # bins-hit / 3 on miss).
+      # coalesce minimal otelcol 0.116.1 + pruned demo-setup-v1 into a single
+      # overlapped otel-runtime-v4 restore (down from 5 sequential restores to 2
+      # on bins-hit / 3 on miss).
       - name: Prepare OpenTelemetry toolchain and cache keys
         id: otel-key
         run: |
@@ -2974,16 +2971,16 @@ jobs:
           rm -f target/release/vci target/release/vci.d
           scripts/ci-otel-build.sh start
 
-      # Coalesce the pinned standalone otelcol-contrib 0.116.1 binary and the
-      # demo-setup-v1 runtime toolchains into one overlapped restore while cargo
-      # compiles; fall back read-only to the pre-existing otelcol-contrib and
-      # demo-setup-v1 caches (owned by demo-main) on miss so PR runs still
-      # avoid any uv sync / toolchain download with 0 PR cache saves.
+      # Coalesce the pinned standalone minimal otelcol 0.116.1 binary (OTLP gRPC
+      # receiver + file exporter) and the pruned demo-setup-v1 runtime toolchains
+      # into one overlapped restore while cargo compiles; fall back read-only to
+      # otel-runtime-v3..v1 / demo-setup-v1 on miss so PR runs still avoid any
+      # uv sync / toolchain download with 0 PR cache saves.
       - uses: actions/cache/restore@v4
         id: otel-runtime-cache
         with:
           path: |
-            ${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64
+            ${{ runner.tool_cache }}/otelcol/0.116.1/x64
             ${{ runner.tool_cache }}/uv/0.11.7/x86_64
             ~/.local/share/uv/python
             demo/pytest-app/.venv
@@ -2994,21 +2991,16 @@ jobs:
             demo/rails-app/vendor/bundle
             demo/rspec-app/vendor/bundle
             ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
-          key: otel-runtime-v3-0.116.1-${{ steps.otel-key.outputs.demo_key }}
+          key: otel-runtime-v4-0.116.1-${{ steps.otel-key.outputs.demo_key }}
           restore-keys: |
+            otel-runtime-v3-0.116.1-${{ steps.otel-key.outputs.demo_key }}
             otel-runtime-v2-0.116.1-${{ steps.otel-key.outputs.demo_key }}
             otel-runtime-v1-0.116.1-${{ steps.otel-key.outputs.demo_key }}
-      - uses: actions/cache/restore@v4
-        id: otelcol-cache
-        if: steps.otel-runtime-cache.outputs.cache-matched-key == ''
-        with:
-          path: ${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64
-          key: otelcol-contrib-0.116.1-${{ runner.os }}-${{ runner.arch }}-v1
       - name: Start installing OpenTelemetry Collector 0.116.1
-        if: steps.otel-runtime-cache.outputs.cache-matched-key == '' && steps.otelcol-cache.outputs.cache-hit != 'true'
+        if: steps.otel-runtime-cache.outputs.cache-hit != 'true'
         run: >-
           scripts/ci-bg.sh start otelcol-install --
-          scripts/ci-install-otelcol.sh "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
+          scripts/ci-otel-build.sh install-otelcol "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
       - uses: actions/cache/restore@v4
         id: demo-cache
         if: steps.otel-runtime-cache.outputs.cache-matched-key == ''
@@ -3041,31 +3033,18 @@ jobs:
           tc_uv="${{ runner.tool_cache }}/uv/0.11.7/x86_64"
           # otel-build only runs `vci plan` on demo21 (never compiles Rust/Go or
           # runs clippy/rustfmt/go-vet). Keep rustc, cargo, librustc_driver,
-          # libLLVM, lib/rustlib/x86_64-unknown-linux-gnu/lib/*, rustlib
-          # manifests, Go bin/go + VERSION + go.env + zbootstrap.go +
-          # zdefaultcc.go + pkg/tool/linux_amd64 dir, Python bin/python +
-          # include/python*/patchlevel.h + stdlib + lib-dynload, Ruby + bundled
-          # gems, and otelcol-contrib completely intact.
+          # libLLVM, rustlib manifests + empty lib/rustlib/x86_64-unknown-linux-gnu/lib
+          # dir, Go bin/go + VERSION + go.env + zbootstrap.go + zdefaultcc.go +
+          # empty pkg/tool/linux_amd64 dir, Python bin/python +
+          # include/python*/patchlevel.h + stdlib + lib-dynload, uv, Ruby +
+          # bundled gems, and minimal otelcol completely intact.
           rm -rf \
+            "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64" \
             "$tc_go/doc" \
             "$tc_go/test" \
             "$tc_go/misc" \
             "$tc_go/api" \
             "$tc_go/bin/gofmt" \
-            "$tc_go/pkg/tool/linux_amd64/trace" \
-            "$tc_go/pkg/tool/linux_amd64/pprof" \
-            "$tc_go/pkg/tool/linux_amd64/doc" \
-            "$tc_go/pkg/tool/linux_amd64/vet" \
-            "$tc_go/pkg/tool/linux_amd64/fix" \
-            "$tc_go/pkg/tool/linux_amd64/covdata" \
-            "$tc_go/pkg/tool/linux_amd64/addr2line" \
-            "$tc_go/pkg/tool/linux_amd64/nm" \
-            "$tc_go/pkg/tool/linux_amd64/objdump" \
-            "$tc_go/pkg/tool/linux_amd64/cover" \
-            "$tc_go/pkg/tool/linux_amd64/dist" \
-            "$tc_go/pkg/tool/linux_amd64/distpack" \
-            "$tc_go/pkg/tool/linux_amd64/preprofile" \
-            "$tc_go/pkg/tool/linux_amd64/test2json" \
             "$tc_ruby/share/ri" \
             "$tc_ruby/share/doc" \
             "$tc_ruby/share/man" \
@@ -3119,12 +3098,19 @@ jobs:
             ~/.cache/go-build \
             ~/.cache/pip \
             ~/.cache/uv
+          if [ -d "$tc_rust/lib/rustlib/x86_64-unknown-linux-gnu/lib" ]; then
+            find "$tc_rust/lib/rustlib/x86_64-unknown-linux-gnu/lib" -mindepth 1 -delete 2>/dev/null || true
+          fi
+          if [ -d "$tc_go/pkg/tool/linux_amd64" ]; then
+            find "$tc_go/pkg/tool/linux_amd64" -mindepth 1 -delete 2>/dev/null || true
+          fi
           if [ -d "$tc_go/src" ]; then
             find "$tc_go/src" \( -type d -name 'testdata' -prune -o -type f -name '*_test.go' \) -exec rm -rf {} + 2>/dev/null || true
           fi
           find demo/pytest-app/.venv ~/.local/share/uv/python -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+          scripts/ci-bg.sh wait otelcol-install 2>/dev/null || true
           du -sh \
-            "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64" \
+            "${{ runner.tool_cache }}/otelcol/0.116.1/x64" \
             "$tc_uv" ~/.local/share/uv/python demo/pytest-app/.venv \
             "$tc_go" ~/go/pkg/mod \
             "$tc_ruby" demo/rails-app/vendor/bundle demo/rspec-app/vendor/bundle \
@@ -3133,7 +3119,7 @@ jobs:
         if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         run: >-
           scripts/ci-otel-build.sh pre-smoke
-          "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
+          "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
       - name: Wait for the OpenTelemetry release build
         if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         env:
@@ -3141,7 +3127,7 @@ jobs:
         run: scripts/ci-otel-build.sh wait
       # On PRs and bins-cache hits no post-build cache saves run, so execute
       # smoke synchronously in one step; on main bins-cache misses launch smoke
-      # in the background so the combined otel-ws-bin-v12 save overlaps with the
+      # in the background so the combined otel-ws-bin-v14 save overlaps with the
       # fetch and collector round-trip.
       - name: Run smoke fetch, span capture, and plan check
         if: github.event_name != 'push' || github.ref != 'refs/heads/main' || steps.otel-ws-bin-cache.outputs.cache-hit == 'true'
@@ -3150,7 +3136,7 @@ jobs:
           VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
           VCI_RUBY_COLLECTOR: ${{ github.workspace }}/ruby/vci-collector
         run: >-
-          scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
+          scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
       - name: Start smoke fetch, span capture, and plan check
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         env:
@@ -3159,7 +3145,7 @@ jobs:
           VCI_RUBY_COLLECTOR: ${{ github.workspace }}/ruby/vci-collector
         run: >-
           scripts/ci-bg.sh start otel-smoke --
-          scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
+          scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
       - uses: actions/cache/save@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -3216,7 +3202,7 @@ jobs:
           ZSTD_NBTHREADS: "4"
         with:
           path: |
-            ${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64
+            ${{ runner.tool_cache }}/otelcol/0.116.1/x64
             ${{ runner.tool_cache }}/uv/0.11.7/x86_64
             ~/.local/share/uv/python
             demo/pytest-app/.venv
@@ -3227,7 +3213,7 @@ jobs:
             demo/rails-app/vendor/bundle
             demo/rspec-app/vendor/bundle
             ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
-          key: otel-runtime-v3-0.116.1-${{ steps.otel-key.outputs.demo_key }}
+          key: otel-runtime-v4-0.116.1-${{ steps.otel-key.outputs.demo_key }}
 
   # The command line on each store, end to end (crates/vci-cli/tests/
   # store_select.rs, store_backends.rs and store_credential.rs): selection,
@@ -4127,9 +4113,12 @@ jobs:
             disown || true
           fi
       - uses: actions/checkout@v4
-      # Exact-hit prebuilt binary + Go overlay + sqld fast path: store_credential,
-      # store_select, and libsql token tests only execute target/debug/vci,
-      # sqld, and go (6 restores -> 1 on bins-hit).
+      # Split per-SHA target/debug/vci binary cache (store-cli-cred-bins-v16,
+      # ~26 MiB, single file) from the reusable harnesses + Go overlay + sqld
+      # cache (store-cli-cred-harnesses-go-v2, ~71 MiB) so main merges only
+      # archive target/debug/vci (~2 s) instead of re-archiving GOCACHE +
+      # GOMODCACHE + sqld + 3 harnesses (~9 s). Exact hits on both still skip
+      # deps-cache, ws-cache, rustup, and compilation.
       - name: Prepare prebuilt credential binary and Go overlay cache keys
         id: bins-key
         run: |
@@ -4139,7 +4128,7 @@ jobs:
           trap 'rm -rf "$key_tmp"' EXIT
           GITHUB_OUTPUT="$key_tmp/go" scripts/ci-setup-go.sh --overlay-hash "$overlay_hash" &
           p_go=$!
-          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v15 --cred --harness-prefix store-cli-cred-harnesses-v1 >"$key_tmp/bins" &
+          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v16 --cred --harness-prefix store-cli-cred-harnesses-v1 >"$key_tmp/bins" &
           p_bins=$!
           wait "$p_go" "$p_bins"
           go_ver=$(sed -n 's/^go_ver=//p' "$key_tmp/go" | head -n1)
@@ -4154,7 +4143,7 @@ jobs:
           harnesses_go_key="store-cli-cred-harnesses-go-v2-${harnesses_suffix}"
           harnesses_go_v1_key="store-cli-cred-harnesses-go-v1-${harnesses_suffix}"
           {
-            echo "key=${base_key}-${go_tag}"
+            echo "key=${base_key}"
             echo "harnesses_key=${harnesses_key}"
             echo "harnesses_go_key=${harnesses_go_key}"
             echo "harnesses_go_v1_key=${harnesses_go_v1_key}"
@@ -4167,21 +4156,26 @@ jobs:
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
+          path: target/debug/vci
+          key: ${{ steps.bins-key.outputs.key }}
+      - uses: actions/cache/restore@v4
+        id: cred-harnesses-go-hit
+        if: steps.bins-cache.outputs.cache-hit == 'true'
+        with:
           path: |
-            target/debug/vci
             target/debug/.vci-ci-cred-libsql
             target/debug/.vci-ci-cred-credential
             target/debug/.vci-ci-cred-select
             ${{ steps.bins-key.outputs.gocache }}
             ${{ steps.bins-key.outputs.gomodcache }}
             ~/.local/vci-sqld-0.24.32
-          key: ${{ steps.bins-key.outputs.key }}
+          key: ${{ steps.bins-key.outputs.harnesses_go_key }}
       # Share store-cli's coalesced toolchain + third-party dependency cache
       # (store-cli-toolchain-deps-v1) and read-only library workspace overlay
       # (store-cli-ws-v13; store-cli owns saving it).
       - name: Prepare credential toolchain and cache keys
         id: ws-key
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
@@ -4211,7 +4205,7 @@ jobs:
           fi
       - uses: actions/cache/restore@v4
         id: deps-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.ws-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
@@ -4227,16 +4221,16 @@ jobs:
             ${{ steps.ws-key.outputs.deps_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -4245,11 +4239,11 @@ jobs:
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh clean-ws
       - uses: actions/cache/restore@v4
         id: ws-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-*
@@ -4263,7 +4257,7 @@ jobs:
             ${{ steps.ws-key.outputs.restore_key }}
             ${{ steps.ws-key.outputs.fallback_restore_key }}
       - name: Start compiling the credential and store-selection tests
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
@@ -4347,7 +4341,7 @@ jobs:
           key: ${{ steps.bins-key.outputs.harnesses_go_key }}
       - uses: actions/cache/restore@v4
         id: cred-harnesses-go-v1-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
+        if: steps.cred-harnesses-go-hit.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/.vci-ci-cred-libsql
@@ -4358,7 +4352,7 @@ jobs:
           key: ${{ steps.bins-key.outputs.harnesses_go_v1_key }}
       - uses: actions/cache/restore@v4
         id: cred-harnesses-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-v1-cache.outputs.cache-hit != 'true'
+        if: steps.cred-harnesses-go-hit.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-v1-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/.vci-ci-cred-libsql
@@ -4367,7 +4361,7 @@ jobs:
           key: ${{ steps.bins-key.outputs.harnesses_key }}
       - uses: actions/cache/restore@v4
         id: go-overlay-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-v1-cache.outputs.cache-hit != 'true'
+        if: steps.cred-harnesses-go-hit.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-v1-cache.outputs.cache-hit != 'true'
         with:
           path: |
             ${{ steps.bins-key.outputs.gocache }}
@@ -4376,26 +4370,26 @@ jobs:
           restore-keys: |
             ${{ steps.bins-key.outputs.go_overlay_restore_key }}
       - name: Start warming Go modules and build cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-v1-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: steps.cred-harnesses-go-hit.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-v1-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: >-
           scripts/ci-bg.sh start go-warm --
           nice -n 10 scripts/ci-warm-gocache.sh --download-mods
-      # Fallback sqld 0.24.32 restore only when neither bins-cache nor
-      # cred-harnesses-go-cache already restored ~/.local/vci-sqld-0.24.32.
+      # Fallback sqld 0.24.32 restore only when neither cred-harnesses-go-hit
+      # nor cred-harnesses-go-cache already restored ~/.local/vci-sqld-0.24.32.
       - uses: actions/cache/restore@v4
         id: sqld-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
+        if: steps.cred-harnesses-go-hit.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
         with:
           path: ~/.local/vci-sqld-0.24.32
           key: sqld-0.24.32-${{ runner.os }}-${{ runner.arch }}-71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f-v1
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- nice -n 10 ionice -c 3 scripts/ci-install-sqld.sh
       - name: Wait for the credential test compile
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
-          VCI_CRED_HARNESSES_HIT: ${{ (steps.cred-harnesses-go-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-go-v1-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_CRED_HARNESSES_HIT: ${{ (steps.cred-harnesses-go-hit.outputs.cache-hit == 'true' || steps.cred-harnesses-go-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-go-v1-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: |
           set -euo pipefail
           if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
@@ -4506,65 +4500,52 @@ jobs:
             target/debug/deps/vci-*
           rm -f "$json"
       - name: Wait for Go build cache warmup
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-v1-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: steps.cred-harnesses-go-hit.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-v1-cache.outputs.cache-hit != 'true' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait go-warm
       - name: Start store selection and libSQL tokens against a server that checks them
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
-          VCI_GO_OVERLAY_WARM: ${{ (steps.bins-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-go-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-go-v1-cache.outputs.cache-hit == 'true' || steps.go-overlay-cache.outputs.cache-hit == 'true') && '1' || '0' }}
-          VCI_GOCACHE_SRC: ${{ steps.bins-key.outputs.gocache }}
-          VCI_OVERLAP_BINS_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_GO_OVERLAY_WARM: ${{ (steps.cred-harnesses-go-hit.outputs.cache-hit == 'true' || steps.cred-harnesses-go-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-go-v1-cache.outputs.cache-hit == 'true' || steps.go-overlay-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_OVERLAP_BINS_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
           CARGO_TEST_CRED_REST_THREADS: "6"
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait libsql-sqld
-          if [ "${VCI_OVERLAP_BINS_SAVE:-0}" = "1" ] && [ -d "${VCI_GOCACHE_SRC:-}" ]; then
-            test_gocache="${RUNNER_TEMP:-/tmp}/vci-test-gocache"
-            rm -rf "$test_gocache"
-            cp -a "$VCI_GOCACHE_SRC" "$test_gocache"
-            export GOCACHE="$test_gocache"
-          fi
           scripts/ci-bg.sh start credential-tests -- bash -euo pipefail -c \
             'if [ "${VCI_OVERLAP_BINS_SAVE:-0}" = "1" ]; then ionice -c 2 -n 2 -p $$ >/dev/null 2>&1 || true; else sudo -n renice -n -2 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; fi; exec scripts/ci-cargo-test.sh --store-cli-cred-lpt'
       # store-cli-libsql owns saving the shared store-cli-go-overlay-v1 cache
-      # on main. On main when cred-harnesses-go-cache hit (Go overlay already
-      # warm), save bins-cache in parallel with tests against the quiescent
-      # original GOCACHE; on harness-go-cache miss, save after tests once
-      # GOCACHE is warmed (0 PR cache saves).
+      # on main. On main save only target/debug/vci (~26 MiB, read-only during
+      # tests) in parallel with credential-tests; save harnesses + Go overlay +
+      # sqld only on the rare harnesses_go_key miss (0 PR cache saves).
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.sqld-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cred-harnesses-go-hit.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true' && steps.sqld-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: ~/.local/vci-sqld-0.24.32
           key: sqld-0.24.32-${{ runner.os }}-${{ runner.arch }}-71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f-v1
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit == 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "-1"
+          ZSTD_CLEVEL: "1"
+          ZSTD_NBTHREADS: "4"
         with:
-          path: |
-            target/debug/vci
-            target/debug/.vci-ci-cred-libsql
-            target/debug/.vci-ci-cred-credential
-            target/debug/.vci-ci-cred-select
-            ${{ steps.bins-key.outputs.gocache }}
-            ${{ steps.bins-key.outputs.gomodcache }}
-            ~/.local/vci-sqld-0.24.32
+          path: target/debug/vci
           key: ${{ steps.bins-key.outputs.key }}
       - name: Wait for store selection and libSQL tokens against a server that checks them
         run: scripts/ci-bg.sh wait credential-tests
       - uses: actions/cache/save@v4
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cred-harnesses-go-hit.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "-1"
+          ZSTD_CLEVEL: "1"
+          ZSTD_NBTHREADS: "4"
         with:
           path: |
             target/debug/.vci-ci-cred-libsql
@@ -4574,22 +4555,6 @@ jobs:
             ${{ steps.bins-key.outputs.gomodcache }}
             ~/.local/vci-sqld-0.24.32
           key: ${{ steps.bins-key.outputs.harnesses_go_key }}
-      - uses: actions/cache/save@v4
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-go-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          ZSTD_CLEVEL: "-1"
-        with:
-          path: |
-            target/debug/vci
-            target/debug/.vci-ci-cred-libsql
-            target/debug/.vci-ci-cred-credential
-            target/debug/.vci-ci-cred-select
-            ${{ steps.bins-key.outputs.gocache }}
-            ${{ steps.bins-key.outputs.gomodcache }}
-            ~/.local/vci-sqld-0.24.32
-          key: ${{ steps.bins-key.outputs.key }}
 
   # The temporary-PostgreSQL helper's own path: no server is given, so
   # vci_store_postgres::testkit starts a throwaway cluster with the runner's
