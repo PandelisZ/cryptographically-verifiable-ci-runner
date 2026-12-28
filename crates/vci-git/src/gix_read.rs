@@ -3110,12 +3110,8 @@ fn read_file_and_stamp_at_linux(
     read_file_and_stamp_from_file(f, full_path)
 }
 
-/// Read a small loose ref / HEAD file using a stack buffer so common 41-byte
-/// OIDs and short symrefs complete in one `openat` + one `read` + `close`
-/// (avoiding `std::fs::read_to_string`'s `statx(fd)` + EOF `read(0)`).
-fn read_small_ref_file(path: &Path) -> std::io::Result<String> {
+fn read_small_ref_from_file(mut f: std::fs::File) -> std::io::Result<String> {
     use std::io::Read as _;
-    let mut f = std::fs::File::open(path)?;
     let mut stack = [0u8; 256];
     let mut filled = 0usize;
     loop {
@@ -3142,6 +3138,58 @@ fn read_small_ref_file(path: &Path) -> std::io::Result<String> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Live (uncached) read of a small loose ref file for CAS-under-lock paths that
+/// must never consult or populate scoped negative `NotFound` entries.
+fn read_small_ref_file_uncached(path: &Path) -> std::io::Result<String> {
+    let f = std::fs::File::open(path)?;
+    read_small_ref_from_file(f)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn read_small_ref_file_at_linux(
+    dir_fd: std::os::fd::RawFd,
+    name_nul: &[u8],
+) -> std::io::Result<String> {
+    const O_CLOEXEC: std::ffi::c_long = 0x0008_0000;
+    let f = open_file_at_linux(dir_fd, name_nul, O_CLOEXEC)?;
+    read_small_ref_from_file(f)
+}
+
+/// Read a small loose ref / HEAD file using a stack buffer so common 41-byte
+/// OIDs and short symrefs complete in one `openat` + one `read` + `close`
+/// (avoiding `std::fs::read_to_string`'s `statx(fd)` + EOF `read(0)`).
+///
+/// Inside an active `RepoScope`, reuses scoped negative `NotFound` stamps and
+/// open `.git` directory fds via `scoped_open_via_dir_fd`, invalidated on every
+/// ref or scope mutation.
+fn read_small_ref_file(path: &Path) -> std::io::Result<String> {
+    if scoped_file_stamp_get(path) == Some(None) {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let open_res = scoped_open_via_dir_fd(path).unwrap_or_else(|| std::fs::File::open(path));
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let open_res = std::fs::File::open(path);
+    let f = match open_res {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            scoped_missing_file_insert(path);
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    read_small_ref_from_file(f)
 }
 
 /// Stat-validated cached read of `<common_dir>/config`. Skips pre-open `statx`
@@ -3896,16 +3944,82 @@ fn scoped_ref_subdir_exists(common_dir: &Path, rel_dir: &str) -> bool {
         return exists;
     }
 
-    let result = match std::fs::symlink_metadata(common_dir.join(rel_dir)) {
-        Ok(m) => {
-            let ft = m.file_type();
-            if ft.is_symlink() {
-                return true;
+    let result = {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let linux_res: Option<std::io::Result<bool>> = {
+            use std::os::fd::AsRawFd as _;
+            const S_IFMT: u32 = 0o170000;
+            const S_IFDIR: u32 = 0o040000;
+            const S_IFLNK: u32 = 0o120000;
+            REPO_SCOPE.with(|cell| {
+                let scopes = cell.borrow();
+                for entry in scopes.iter().rev() {
+                    if let Some((_, file)) = entry
+                        .git_dir_fds
+                        .iter()
+                        .rev()
+                        .find(|(d, _)| d == common_dir)
+                        && let Some(res) = with_stack_name_nul(rel_dir.as_bytes(), |nul| {
+                            fstatat_nofollow_linux(file.as_raw_fd(), nul)
+                        })
+                    {
+                        return Some(match res {
+                            Ok(st) => {
+                                let kind = st.st_mode & S_IFMT;
+                                if kind == S_IFLNK {
+                                    Err(std::io::Error::other("symlink"))
+                                } else {
+                                    Ok(kind == S_IFDIR)
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                            Err(e) => Err(e),
+                        });
+                    }
+                }
+                None
+            })
+        };
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(res) = linux_res {
+            match res {
+                Ok(b) => b,
+                Err(_) => return true,
             }
-            ft.is_dir()
+        } else {
+            match std::fs::symlink_metadata(common_dir.join(rel_dir)) {
+                Ok(m) => {
+                    let ft = m.file_type();
+                    if ft.is_symlink() {
+                        return true;
+                    }
+                    ft.is_dir()
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return true,
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => return true,
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        match std::fs::symlink_metadata(common_dir.join(rel_dir)) {
+            Ok(m) => {
+                let ft = m.file_type();
+                if ft.is_symlink() {
+                    return true;
+                }
+                ft.is_dir()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return true,
+        }
     };
 
     REPO_SCOPE.with(|cell| {
@@ -4478,7 +4592,34 @@ struct CachedPackSlot {
     idx_ino: Option<u64>,
     #[cfg(unix)]
     pack_ino: Option<u64>,
+    /// Cached `(mtime_sec, mtime_nsec)` of `.idx` for newest-first ordering
+    /// when `objects/pack` holds more than 4 packs. `None` when statting was
+    /// skipped (`<= 4` packs or freshly appended via `try_append_cached_pack`).
+    idx_mtime: Option<(i64, i64)>,
     pack: std::sync::OnceLock<Option<gix::odb::pack::data::File<gix::odb::pack::MMap>>>,
+}
+
+#[cfg(unix)]
+fn mtime_pair_for_path(path: &Path) -> Option<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.mtime(), meta.mtime_nsec()))
+}
+
+#[cfg(not(unix))]
+fn mtime_pair_for_path(path: &Path) -> Option<(i64, i64)> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => Some((
+            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            i64::from(d.subsec_nanos()),
+        )),
+        Err(e) => {
+            let d = e.duration();
+            let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            Some((-secs, -i64::from(d.subsec_nanos())))
+        }
+    }
 }
 
 impl CachedPackSlot {
@@ -4709,9 +4850,16 @@ fn open_cached_packs_uncached(
         found.map(|e| std::sync::Arc::clone(&e.packs))
     };
     let reuse_source = prev_hint.or(existing_cached.as_ref());
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let mut pack_dir_file: Option<std::fs::File> = None;
+    #[cfg(unix)]
+    type UnixPackIdxEntry = (std::path::PathBuf, u64, Option<Vec<u8>>, Option<(i64, i64)>);
     #[cfg(unix)]
     type UnixPackScan = (
-        Vec<(std::path::PathBuf, u64)>,
+        Vec<UnixPackIdxEntry>,
         std::collections::HashMap<std::ffi::OsString, u64>,
     );
     #[cfg(unix)]
@@ -4780,22 +4928,25 @@ fn open_cached_packs_uncached(
                             if !pack_inos.contains_key(stem) {
                                 continue;
                             }
+                            let mut pre_mtime = None;
                             if d_type == LINUX_DT_UNKNOWN {
-                                let is_valid = with_stack_name_nul(&name_bytes, |nul| {
+                                let st_opt = with_stack_name_nul(&name_bytes, |nul| {
                                     fstatat_nofollow_linux(dir_fd, nul)
                                 })
-                                .and_then(Result::ok)
-                                .is_some_and(|st| {
-                                    let kind = st.st_mode & S_IFMT;
-                                    kind == S_IFREG || kind == S_IFLNK
-                                });
-                                if !is_valid {
+                                .and_then(Result::ok);
+                                let Some(st) = st_opt else {
+                                    continue;
+                                };
+                                let kind = st.st_mode & S_IFMT;
+                                if kind != S_IFREG && kind != S_IFLNK {
                                     continue;
                                 }
+                                pre_mtime = Some((st.st_mtime, st.st_mtime_nsec));
                             }
                             let path = pack_dir.join(std::ffi::OsStr::from_bytes(&name_bytes));
-                            idx_entries.push((path, d_ino));
+                            idx_entries.push((path, d_ino, Some(name_bytes), pre_mtime));
                         }
+                        pack_dir_file = Some(file);
                         scanned = Some((idx_entries, pack_inos));
                     }
                 }
@@ -4816,7 +4967,7 @@ fn open_cached_packs_uncached(
                     }
                     let path = entry.path();
                     match path.extension().and_then(|s| s.to_str()) {
-                        Some("idx") => idx_entries.push((path, entry.ino())),
+                        Some("idx") => idx_entries.push((path, entry.ino(), None, None)),
                         Some("pack") => {
                             if let Some(stem) = path.file_stem() {
                                 pack_inos.insert(stem.to_os_string(), entry.ino());
@@ -4855,12 +5006,34 @@ fn open_cached_packs_uncached(
         (idx_entries, pack_stems)
     };
 
-    let mut packs = Vec::new();
-    let mut reused_count = 0usize;
-    let mut newly_opened = 0usize;
+    let reuse_index: Option<HashMap<&Path, (usize, &std::sync::Arc<CachedPackSlot>)>> =
+        reuse_source.filter(|src| src.packs.len() > 8).map(|src| {
+            src.packs
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| (slot.pack_path.as_path(), (i, slot)))
+                .collect()
+        });
+
+    let mut reused: Vec<(usize, std::sync::Arc<CachedPackSlot>)> = Vec::new();
 
     #[cfg(unix)]
-    for (path, idx_ino) in idx_entries {
+    struct NewUnixPackEntry {
+        idx_path: std::path::PathBuf,
+        pack_path: std::path::PathBuf,
+        idx_ino: u64,
+        pack_ino: u64,
+        name_bytes: Option<Vec<u8>>,
+        pre_mtime: Option<(i64, i64)>,
+    }
+
+    #[cfg(unix)]
+    let mut newly_opened_raw: Vec<NewUnixPackEntry> = Vec::new();
+    #[cfg(not(unix))]
+    let mut newly_opened_raw: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+
+    #[cfg(unix)]
+    for (path, idx_ino, name_bytes, pre_mtime) in idx_entries {
         let Some(stem) = path.file_stem() else {
             continue;
         };
@@ -4868,27 +5041,33 @@ fn open_cached_packs_uncached(
             continue;
         };
         let pack_path = path.with_extension("pack");
-        if let Some(existing) = reuse_source.and_then(|src| {
-            src.packs.iter().find(|slot| {
-                slot.pack_path == pack_path
-                    && slot.idx_ino.is_none_or(|ino| ino == idx_ino)
+        let existing = if let Some(ref map) = reuse_index {
+            map.get(pack_path.as_path()).copied().filter(|(_, slot)| {
+                slot.idx_ino.is_none_or(|ino| ino == idx_ino)
                     && slot.pack_ino.is_none_or(|ino| ino == pack_ino)
             })
-        }) {
-            packs.push(std::sync::Arc::clone(existing));
-            reused_count += 1;
         } else {
-            packs.push(std::sync::Arc::new(CachedPackSlot {
+            reuse_source.and_then(|src| {
+                src.packs.iter().enumerate().find(|(_, slot)| {
+                    slot.pack_path == pack_path
+                        && slot.idx_ino.is_none_or(|ino| ino == idx_ino)
+                        && slot.pack_ino.is_none_or(|ino| ino == pack_ino)
+                })
+            })
+        };
+        if let Some((src_idx, slot)) = existing {
+            reused.push((src_idx, std::sync::Arc::clone(slot)));
+        } else {
+            newly_opened_raw.push(NewUnixPackEntry {
                 idx_path: path,
-                idx: std::sync::OnceLock::new(),
                 pack_path,
-                idx_ino: Some(idx_ino),
-                pack_ino: Some(pack_ino),
-                pack: std::sync::OnceLock::new(),
-            }));
-            newly_opened += 1;
+                idx_ino,
+                pack_ino,
+                name_bytes,
+                pre_mtime,
+            });
         }
-        if packs.len() > MAX_CACHED_PACKS {
+        if reused.len() + newly_opened_raw.len() > MAX_CACHED_PACKS {
             return None;
         }
     }
@@ -4902,14 +5081,22 @@ fn open_cached_packs_uncached(
             continue;
         }
         let pack_path = path.with_extension("pack");
-        packs.push(std::sync::Arc::new(CachedPackSlot {
-            idx_path: path,
-            idx: std::sync::OnceLock::new(),
-            pack_path,
-            pack: std::sync::OnceLock::new(),
-        }));
-        newly_opened += 1;
-        if packs.len() > MAX_CACHED_PACKS {
+        let existing = if let Some(ref map) = reuse_index {
+            map.get(pack_path.as_path()).copied()
+        } else {
+            reuse_source.and_then(|src| {
+                src.packs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, slot)| slot.pack_path == pack_path)
+            })
+        };
+        if let Some((src_idx, slot)) = existing {
+            reused.push((src_idx, std::sync::Arc::clone(slot)));
+        } else {
+            newly_opened_raw.push((path, pack_path));
+        }
+        if reused.len() + newly_opened_raw.len() > MAX_CACHED_PACKS {
             return None;
         }
     }
@@ -4917,17 +5104,128 @@ fn open_cached_packs_uncached(
     // If every single pack slot matched `reuse_source` by `(pack_path, idx_ino, pack_ino)`
     // and the count is identical, return the existing `Arc<CachedPacks>` verbatim so
     // callers keep `Arc::ptr_eq`, avoid re-probing, and keep every mmapped `.idx`/`.pack` handle.
-    let arc = if newly_opened == 0
+    let arc = if newly_opened_raw.is_empty()
         && let Some(src) = reuse_source
-        && reused_count == src.packs.len()
+        && reused.len() == src.packs.len()
     {
         std::sync::Arc::clone(src)
     } else {
-        // Order highest `idx_ino` first (newest-created packs first on Linux
-        // filesystems without paying per-entry `fstatat`), keeping freshly
-        // appended slots (`None`) at index 0.
+        let total_packs = reused.len() + newly_opened_raw.len();
+        // When `total_packs > 4` and multiple packs are newly discovered (either
+        // on cold open or a multi-pack incremental refresh), stat only those
+        // newly discovered `.idx` entries (via `fstatat` on `pack_dir_file` on
+        // Linux) and sort newest-first by `mtime` descending so `lookup()` and
+        // `lookup_bounded()` probe the newest packs first rather than arbitrary
+        // `getdents64` / recycled-inode order. On single-pack incremental
+        // refreshes (`newly_opened_raw.len() == 1` with `reuse_source`), place
+        // the newly added pack directly at index 0 with 0 extra syscalls.
+        let need_mtime_stat =
+            total_packs > 4 && (reuse_source.is_none() || newly_opened_raw.len() > 1);
+
         #[cfg(unix)]
-        packs.sort_unstable_by_key(|a| std::cmp::Reverse(a.idx_ino.unwrap_or(u64::MAX)));
+        let mut newly_opened_slots: Vec<std::sync::Arc<CachedPackSlot>> = {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let dir_fd_opt = {
+                use std::os::fd::AsRawFd as _;
+                pack_dir_file.as_ref().map(|f| f.as_raw_fd())
+            };
+            newly_opened_raw
+                .into_iter()
+                .map(|entry| {
+                    let NewUnixPackEntry {
+                        idx_path: path,
+                        pack_path,
+                        idx_ino,
+                        pack_ino,
+                        name_bytes,
+                        pre_mtime,
+                    } = entry;
+                    let idx_mtime = if !need_mtime_stat || pre_mtime.is_some() {
+                        pre_mtime
+                    } else {
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        let st_mtime = dir_fd_opt
+                            .zip(name_bytes.as_deref())
+                            .and_then(|(dir_fd, nb)| {
+                                with_stack_name_nul(nb, |nul| fstatat_nofollow_linux(dir_fd, nul))
+                                    .and_then(Result::ok)
+                                    .map(|st| (st.st_mtime, st.st_mtime_nsec))
+                            })
+                            .or_else(|| mtime_pair_for_path(&path));
+                        #[cfg(not(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )))]
+                        let st_mtime = {
+                            let _ = name_bytes;
+                            mtime_pair_for_path(&path)
+                        };
+                        st_mtime
+                    };
+                    std::sync::Arc::new(CachedPackSlot {
+                        idx_path: path,
+                        idx: std::sync::OnceLock::new(),
+                        pack_path,
+                        idx_ino: Some(idx_ino),
+                        pack_ino: Some(pack_ino),
+                        idx_mtime,
+                        pack: std::sync::OnceLock::new(),
+                    })
+                })
+                .collect()
+        };
+
+        #[cfg(not(unix))]
+        let mut newly_opened_slots: Vec<std::sync::Arc<CachedPackSlot>> = newly_opened_raw
+            .into_iter()
+            .map(|(path, pack_path)| {
+                let idx_mtime = if need_mtime_stat {
+                    mtime_pair_for_path(&path)
+                } else {
+                    None
+                };
+                std::sync::Arc::new(CachedPackSlot {
+                    idx_path: path,
+                    idx: std::sync::OnceLock::new(),
+                    pack_path,
+                    idx_mtime,
+                    pack: std::sync::OnceLock::new(),
+                })
+            })
+            .collect();
+
+        if newly_opened_slots.len() > 1 {
+            if need_mtime_stat {
+                #[cfg(unix)]
+                newly_opened_slots.sort_unstable_by_key(|a| {
+                    std::cmp::Reverse((
+                        a.idx_mtime.unwrap_or((i64::MIN, i64::MIN)),
+                        a.idx_ino.unwrap_or(u64::MAX),
+                    ))
+                });
+                #[cfg(not(unix))]
+                newly_opened_slots.sort_unstable_by_key(|a| {
+                    std::cmp::Reverse(a.idx_mtime.unwrap_or((i64::MIN, i64::MIN)))
+                });
+            } else {
+                #[cfg(unix)]
+                newly_opened_slots
+                    .sort_unstable_by_key(|a| std::cmp::Reverse(a.idx_ino.unwrap_or(u64::MAX)));
+            }
+        }
+
+        // Preserve `reuse_source`'s newest-first order for surviving reused
+        // packs and place newly opened packs ahead of them.
+        reused.sort_unstable_by_key(|(src_idx, _)| *src_idx);
+        let mut packs = Vec::with_capacity(total_packs);
+        packs.extend(newly_opened_slots);
+        packs.extend(reused.into_iter().map(|(_, slot)| slot));
         std::sync::Arc::new(CachedPacks { packs })
     };
     let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4977,6 +5275,7 @@ fn try_append_cached_pack(
             idx_ino: None,
             #[cfg(unix)]
             pack_ino: None,
+            idx_mtime: None,
             pack: std::sync::OnceLock::new(),
         });
         packs.insert(0, new_slot);
@@ -10879,7 +11178,7 @@ fn refs_under_direct(common_dir: &Path, prefix: &str) -> Option<BTreeMap<String,
                 .or_else(|| open_dir_nofollow_linux(&dir).ok());
             if let Some(file) = opened {
                 let mut child_dirs: Vec<(std::path::PathBuf, String)> = Vec::new();
-                let mut child_files: Vec<(std::path::PathBuf, String)> = Vec::new();
+                let mut child_files: Vec<(String, std::path::PathBuf, String)> = Vec::new();
                 let mut need_fallback = false;
                 if for_each_dirent_linux(file.as_raw_fd(), |name_bytes, d_type| {
                     let Ok(name) = std::str::from_utf8(name_bytes) else {
@@ -10895,7 +11194,11 @@ fn refs_under_direct(common_dir: &Path, prefix: &str) -> Option<BTreeMap<String,
                             true
                         }
                         LINUX_DT_REG => {
-                            child_files.push((dir.join(name), format!("{rel}/{name}")));
+                            child_files.push((
+                                name.to_owned(),
+                                dir.join(name),
+                                format!("{rel}/{name}"),
+                            ));
                             true
                         }
                         _ => {
@@ -10907,15 +11210,20 @@ fn refs_under_direct(common_dir: &Path, prefix: &str) -> Option<BTreeMap<String,
                 .is_some()
                     && !need_fallback
                 {
-                    drop(file);
-                    for (child_path, child_rel) in child_files {
-                        let raw = read_small_ref_file(&child_path).ok()?;
+                    let dir_fd = file.as_raw_fd();
+                    for (child_name, child_path, child_rel) in child_files {
+                        let raw = with_stack_name_nul(child_name.as_bytes(), |nul| {
+                            read_small_ref_file_at_linux(dir_fd, nul)
+                        })
+                        .unwrap_or_else(|| read_small_ref_file(&child_path))
+                        .ok()?;
                         let t = raw.trim_end_matches(['\r', '\n']);
                         if t.len() != 40 || gix::ObjectId::from_hex(t.as_bytes()).is_err() {
                             return None;
                         }
                         out.insert(child_rel, t.to_ascii_lowercase());
                     }
+                    drop(file);
                     stack.extend(child_dirs);
                     handled_linux = true;
                 }
@@ -13954,25 +14262,13 @@ impl CachedPacks {
         None
     }
 
-    /// Best-effort bounded pack lookup for pure-optimization dedup heuristics
-    /// (never for correctness-critical reads). Checks all already-mmapped `.idx`
-    /// files; when the repository has more than 32 packs, lazily opens only
-    /// unopened `.idx` files within the `max_lazy_opens` newest pack slots so
-    /// repeated misses across a push never cascade through cold historical packs.
-    fn lookup_bounded(&self, id: gix::ObjectId, max_lazy_opens: usize) -> Option<(usize, u64)> {
-        if self.packs.len() <= 32 {
-            return self.lookup(id);
-        }
-        for (i, slot) in self.packs.iter().enumerate() {
-            if let Some(idx) = slot.idx_if_loaded()
-                && let Some(entry_idx) = idx.lookup(id)
-            {
-                return Some((i, idx.pack_offset_at_index(entry_idx)));
-            }
-        }
-        if max_lazy_opens == 0 {
-            return None;
-        }
+    /// Lazily mmap only unopened `.idx` files within the `max_lazy_opens`
+    /// newest pack slots (`self.packs[..max_lazy_opens]`).
+    fn lookup_newest_prefix(
+        &self,
+        id: gix::ObjectId,
+        max_lazy_opens: usize,
+    ) -> Option<(usize, u64)> {
         for (i, slot) in self.packs.iter().enumerate().take(max_lazy_opens) {
             if slot.idx.get().is_none()
                 && let Some(idx) = slot.idx()
@@ -13982,6 +14278,24 @@ impl CachedPacks {
             }
         }
         None
+    }
+
+    /// Best-effort bounded pack lookup for pure-optimization dedup heuristics
+    /// (never for correctness-critical reads). Checks all already-mmapped `.idx`
+    /// files; when the repository has more than 32 packs, lazily opens only
+    /// unopened `.idx` files within the `max_lazy_opens` newest pack slots so
+    /// repeated misses across a push never cascade through cold historical packs.
+    fn lookup_bounded(&self, id: gix::ObjectId, max_lazy_opens: usize) -> Option<(usize, u64)> {
+        if self.packs.len() <= 32 {
+            return self.lookup(id);
+        }
+        if let Some(hit) = self.lookup_loaded(id) {
+            return Some(hit);
+        }
+        if max_lazy_opens == 0 {
+            return None;
+        }
+        self.lookup_newest_prefix(id, max_lazy_opens)
     }
 
     fn resolve_kind_at(&self, slot_i: usize, offset: u64, depth: u8) -> Option<Kind> {
@@ -16396,9 +16710,15 @@ pub(crate) fn live_trees_direct(
                 refs_map.remove(&full_name);
                 return true;
             }
-            child_path.push(fname);
-            let raw = read_small_ref_file(&child_path);
-            child_path.pop();
+            let raw = with_stack_name_nul(fname.as_bytes(), |nul| {
+                read_small_ref_file_at_linux(file.as_raw_fd(), nul)
+            })
+            .unwrap_or_else(|| {
+                child_path.push(fname);
+                let r = read_small_ref_file(&child_path);
+                child_path.pop();
+                r
+            });
             let Ok(raw) = raw else {
                 return false;
             };
@@ -19685,7 +20005,7 @@ fn try_update_existing_loose_ref(
                 }
             };
 
-            let current_raw = read_small_ref_file(&loose_path).ok()?;
+            let current_raw = read_small_ref_file_uncached(&loose_path).ok()?;
             let current = current_raw.trim();
             if current.len() != 40 || !current.bytes().all(|b| b.is_ascii_hexdigit()) {
                 drop(lock);
@@ -23975,7 +24295,7 @@ fn direct_local_push_update_ref(
                 )));
             }
         };
-        let current_str = read_small_ref_file(&loose_path).ok()?;
+        let current_str = read_small_ref_file_uncached(&loose_path).ok()?;
         let current = current_str.trim();
         if current != advertised_old {
             return Some(DirectLocalPush::Rejected(format!(
@@ -27015,25 +27335,45 @@ fn local_repo_has_object_fast(common_dir: &Path, id: gix::ObjectId) -> bool {
     let objects_dir = common_dir.join("objects");
     let mut checked_fresh = false;
     let mut prev_packs = None;
+    let mut deferred_packs: Option<std::sync::Arc<CachedPacks>> = None;
     if let Some(peeked) = peek_cached_packs(&objects_dir) {
-        if peeked.lookup(id).is_some() {
+        if peeked.packs.len() > 8 {
+            if peeked.lookup_loaded(id).is_some() || peeked.lookup_newest_prefix(id, 4).is_some() {
+                return true;
+            }
+            deferred_packs = Some(std::sync::Arc::clone(&peeked));
+        } else if peeked.lookup(id).is_some() {
             return true;
         }
         prev_packs = Some(peeked);
     } else {
         checked_fresh = true;
-        if let Some(packs) = open_cached_packs(&objects_dir)
-            && packs.lookup(id).is_some()
-        {
-            return true;
+        if let Some(packs) = open_cached_packs(&objects_dir) {
+            if packs.packs.len() > 8 {
+                if packs.lookup_loaded(id).is_some() || packs.lookup_newest_prefix(id, 4).is_some()
+                {
+                    return true;
+                }
+                deferred_packs = Some(packs);
+            } else if packs.lookup(id).is_some() {
+                return true;
+            }
         }
     }
     let hex_s = id.to_hex().to_string();
     if objects_dir.join(&hex_s[..2]).join(&hex_s[2..]).is_file() {
         return true;
     }
+    if let Some(packs) = deferred_packs
+        && packs.lookup(id).is_some()
+    {
+        return true;
+    }
     if !checked_fresh
         && let Some(packs) = refresh_cached_packs(&objects_dir, prev_packs.as_ref())
+        && prev_packs
+            .as_ref()
+            .is_none_or(|prev| !std::sync::Arc::ptr_eq(&packs, prev))
         && packs.lookup(id).is_some()
     {
         return true;
@@ -33981,5 +34321,313 @@ mod tests {
         assert!(!remote_has_active_receive_hooks_cfg(
             &bare, &bare, None, &cfg
         ));
+    }
+
+    #[test]
+    fn open_cached_packs_orders_newest_mtime_first_and_refresh_prepends_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        let common_dir = dir.join(".git");
+        let objects_dir = common_dir.join("objects");
+        let pack_dir = objects_dir.join("pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        let pack_one = |prefix: &str, payload: &str| -> (gix::ObjectId, std::path::PathBuf) {
+            use std::io::Write as _;
+            let mut hash_child = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn git hash-object");
+            hash_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            let hash_out = hash_child.wait_with_output().unwrap();
+            assert!(hash_out.status.success());
+            let hex = String::from_utf8(hash_out.stdout).unwrap();
+            let hex = hex.trim();
+            let oid = gix::ObjectId::from_hex(hex.as_bytes()).unwrap();
+
+            let pack_prefix = pack_dir.join(prefix);
+            let mut pack_child = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["pack-objects", "--quiet", pack_prefix.to_str().unwrap()])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn git pack-objects");
+            pack_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!("{hex}\n").as_bytes())
+                .unwrap();
+            let pack_out = pack_child.wait_with_output().unwrap();
+            assert!(pack_out.status.success());
+            let hash_line = String::from_utf8(pack_out.stdout).unwrap();
+            let idx_path = pack_dir.join(format!("{prefix}-{}.idx", hash_line.trim()));
+            assert!(idx_path.is_file(), "expected idx at {}", idx_path.display());
+            let _ = std::fs::remove_file(objects_dir.join(&hex[..2]).join(&hex[2..]));
+            (oid, idx_path)
+        };
+
+        let set_mtime_secs = |p: &Path, secs: u64| {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            std::fs::set_permissions(p, perms).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        // Create the target pack FIRST (so its inode is lowest on sequential allocators),
+        // then 39 historical packs, and stamp the target pack with the newest mtime.
+        let (target_oid, target_idx) = pack_one("pack-aaa-target", "target-newest-mtime\n");
+        let mut hist_oids = Vec::new();
+        let mut hist_idxs = Vec::new();
+        for i in 0..39 {
+            let (oid, idx) = pack_one(&format!("pack-hist-{i:03}"), &format!("hist-{i:03}\n"));
+            hist_oids.push(oid);
+            hist_idxs.push(idx);
+        }
+        let base_ts = 1_700_000_000u64;
+        for (i, idx) in hist_idxs.iter().enumerate() {
+            set_mtime_secs(idx, base_ts + (i as u64) * 10);
+        }
+        set_mtime_secs(&target_idx, base_ts + 10_000);
+
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        let packs = open_cached_packs(&objects_dir).expect("40 packs");
+        assert_eq!(packs.packs.len(), 40);
+        assert_eq!(
+            packs.packs[0].idx_path, target_idx,
+            "newest-mtime pack must sort to index 0 regardless of inode/getdents order"
+        );
+        assert_eq!(
+            packs.packs[1].idx_path, hist_idxs[38],
+            "second newest pack must sort to index 1"
+        );
+
+        // `lookup_bounded(target_oid, 4)` hits slot 0 with only 1 `.idx` mmap.
+        let (slot_i, _) = packs
+            .lookup_bounded(target_oid, 4)
+            .expect("lookup_bounded must hit newest pack");
+        assert_eq!(slot_i, 0);
+        let loaded = packs
+            .packs
+            .iter()
+            .filter(|s| s.idx_if_loaded().is_some())
+            .count();
+        assert_eq!(loaded, 1, "expected only 1 .idx open for newest pack hit");
+
+        // Incremental refresh with 1 newly added pack places it at index 0
+        // ahead of all 40 reused packs while preserving reused `Arc` slots.
+        let (inc1_oid, inc1_idx) = pack_one("pack-inc-1", "incremental-pack-1\n");
+        let refreshed1 = refresh_cached_packs(&objects_dir, Some(&packs)).expect("refresh 1");
+        assert_eq!(refreshed1.packs.len(), 41);
+        assert_eq!(refreshed1.packs[0].idx_path, inc1_idx);
+        assert!(std::sync::Arc::ptr_eq(
+            &refreshed1.packs[1],
+            &packs.packs[0]
+        ));
+        assert!(refreshed1.lookup_bounded(inc1_oid, 4).is_some());
+
+        // Incremental refresh with 2 newly added packs sorts the 2 new packs
+        // newest-first ahead of all 41 reused packs.
+        let (inc2a_oid, inc2a_idx) = pack_one("pack-inc-2a", "incremental-pack-2a\n");
+        let (inc2b_oid, inc2b_idx) = pack_one("pack-inc-2b", "incremental-pack-2b\n");
+        set_mtime_secs(&inc2a_idx, base_ts + 20_000);
+        set_mtime_secs(&inc2b_idx, base_ts + 30_000);
+        let refreshed2 = refresh_cached_packs(&objects_dir, Some(&refreshed1)).expect("refresh 2");
+        assert_eq!(refreshed2.packs.len(), 43);
+        assert_eq!(refreshed2.packs[0].idx_path, inc2b_idx);
+        assert_eq!(refreshed2.packs[1].idx_path, inc2a_idx);
+        assert!(std::sync::Arc::ptr_eq(
+            &refreshed2.packs[2],
+            &refreshed1.packs[0]
+        ));
+        assert!(refreshed2.lookup_bounded(inc2b_oid, 4).is_some());
+        assert!(refreshed2.lookup_bounded(inc2a_oid, 4).is_some());
+        assert!(refreshed2.lookup(hist_oids[0]).is_some());
+    }
+
+    #[test]
+    fn local_repo_has_object_fast_bounds_pack_opens_for_newest_and_loose() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        let common_dir = dir.join(".git");
+        let objects_dir = common_dir.join("objects");
+        let pack_dir = objects_dir.join("pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        let hash_loose = |payload: &str| -> (gix::ObjectId, String) {
+            use std::io::Write as _;
+            let mut hc = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            hc.stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            let out = hc.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let hex = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+            let oid = gix::ObjectId::from_hex(hex.as_bytes()).unwrap();
+            (oid, hex)
+        };
+
+        let pack_one = |prefix: &str, payload: &str| -> (gix::ObjectId, std::path::PathBuf) {
+            use std::io::Write as _;
+            let (oid, hex) = hash_loose(payload);
+            let pack_prefix = pack_dir.join(prefix);
+            let mut pc = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["pack-objects", "--quiet", pack_prefix.to_str().unwrap()])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            pc.stdin
+                .take()
+                .unwrap()
+                .write_all(format!("{hex}\n").as_bytes())
+                .unwrap();
+            let out = pc.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let idx = pack_dir.join(format!(
+                "{prefix}-{}.idx",
+                String::from_utf8(out.stdout).unwrap().trim()
+            ));
+            let _ = std::fs::remove_file(objects_dir.join(&hex[..2]).join(&hex[2..]));
+            (oid, idx)
+        };
+
+        let base_ts = 1_700_000_000u64;
+        let mut oids = Vec::new();
+        for i in 0..16 {
+            let (oid, idx) = pack_one(&format!("pack-m-{i:02}"), &format!("multi-{i:02}\n"));
+            let mut perms = std::fs::metadata(&idx).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            std::fs::set_permissions(&idx, perms).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&idx).unwrap();
+            f.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(base_ts + i * 10),
+            )
+            .unwrap();
+            oids.push(oid);
+        }
+        let (loose_oid, _) = hash_loose("loose-in-16-pack-repo\n");
+        let missing_oid =
+            gix::ObjectId::from_hex(b"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").unwrap();
+
+        // 1. Newest packed object opens only 1 `.idx`.
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        assert!(local_repo_has_object_fast(&common_dir, oids[15]));
+        let packs_newest = peek_cached_packs(&objects_dir).expect("packs cached");
+        let loaded_newest = packs_newest
+            .packs
+            .iter()
+            .filter(|s| s.idx_if_loaded().is_some())
+            .count();
+        assert_eq!(
+            loaded_newest, 1,
+            "newest packed hit should open only 1 .idx"
+        );
+
+        // 2. Loose object in >8-pack repo opens at most 4 `.idx` files before hitting loose.
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        assert!(local_repo_has_object_fast(&common_dir, loose_oid));
+        let packs_loose = peek_cached_packs(&objects_dir).expect("packs cached");
+        let loaded_loose = packs_loose
+            .packs
+            .iter()
+            .filter(|s| s.idx_if_loaded().is_some())
+            .count();
+        assert!(
+            loaded_loose <= 4,
+            "loose hit in 16-pack repo should open <= 4 .idx files, got {loaded_loose}"
+        );
+
+        // 3. Oldest packed object still resolves via full fallback; missing returns false.
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        assert!(local_repo_has_object_fast(&common_dir, oids[0]));
+        assert!(!local_repo_has_object_fast(&common_dir, missing_oid));
+    }
+
+    #[test]
+    fn read_small_ref_file_caches_scoped_enoent_and_invalidates_on_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        run_git(dir, &["add", "a.txt"]);
+        run_git(dir, &["commit", "-q", "-m", "init"]);
+
+        let root = Utf8Path::from_path(dir).unwrap();
+        let common_dir = dir.join(".git");
+        let refname = "refs/meta/scoped-small-ref";
+        let ref_path = common_dir.join(refname);
+        let oid = "1111111111111111111111111111111111111111";
+
+        {
+            let _scope = repo_scope(root);
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                let fd_file = open_dir_nofollow_linux(&common_dir).expect("open .git");
+                scoped_git_dir_fd_put(&common_dir, fd_file);
+            }
+
+            // Missing ref records scoped negative entry.
+            assert_eq!(
+                read_small_ref_file(&ref_path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(scoped_file_stamp_get(&ref_path), Some(None));
+
+            // Write on disk without invalidating: uncached CAS reader observes live value,
+            // scoped reader still serves negative cache until invalidated.
+            std::fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+            std::fs::write(&ref_path, format!("{oid}\n")).unwrap();
+            assert_eq!(read_small_ref_file_uncached(&ref_path).unwrap().trim(), oid);
+            assert_eq!(
+                read_small_ref_file(&ref_path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+
+            // Invalidate ref cache for `common_dir`: scoped reader immediately sees new OID.
+            invalidate_ref_cache_for_dir(&common_dir, refname, false);
+            assert_eq!(scoped_file_stamp_get(&ref_path), None);
+            assert_eq!(read_small_ref_file(&ref_path).unwrap().trim(), oid);
+        }
+
+        // Outside RepoScope, reads are always live.
+        std::fs::remove_file(&ref_path).unwrap();
+        assert_eq!(
+            read_small_ref_file(&ref_path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        std::fs::write(&ref_path, format!("{oid}\n")).unwrap();
+        assert_eq!(read_small_ref_file(&ref_path).unwrap().trim(), oid);
     }
 }
