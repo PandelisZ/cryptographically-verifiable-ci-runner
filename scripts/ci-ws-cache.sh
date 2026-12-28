@@ -652,7 +652,43 @@ if mode == "vci-git":
             cand = os.path.join("crates", crate, rel)
             if os.path.exists(cand):
                 src_paths.append(cand)
-    src_inputs = git_files(src_paths)
+    # store-stock-git-ws-bin coalesces prebuilt .vci-ci-git-main test binaries
+    # with vci-{core,store,git} library artifacts and vci-git's incremental
+    # cache, keyed on lib + main-test inputs (excluding the 28 split tests
+    # owned by conformance/rewrite/lazy) so non-main test edits still exact-hit.
+    split_tests = {
+        "crates/vci-git/tests/conformance.rs",
+        "crates/vci-git/tests/store_trait.rs",
+        "crates/vci-git/tests/store_gix_and_coalesce.rs",
+        "crates/vci-git/tests/ro_scope_diverged_prune_opt.rs",
+        "crates/vci-git/tests/store_opt2_regressions.rs",
+        "crates/vci-git/tests/live_row_prune_pool_and_push_opt.rs",
+        "crates/vci-git/tests/shm_pool_fetched_prune_and_direct_ops.rs",
+        "crates/vci-git/tests/single_tx_wal_skip.rs",
+        "crates/vci-git/tests/commondir_statx_push_batch.rs",
+        "crates/vci-git/tests/store_crash_safety.rs",
+        "crates/vci-git/tests/store_deletion_records.rs",
+        "crates/vci-git/tests/store_deletion_records_unpublished.rs",
+        "crates/vci-git/tests/measure_run_state.rs",
+        "crates/vci-git/tests/store_rewrite_killed.rs",
+        "crates/vci-git/tests/store_rewrite_stale_cache.rs",
+        "crates/vci-git/tests/store_ref_damage.rs",
+        "crates/vci-git/tests/store_history_rewrite.rs",
+        "crates/vci-git/tests/store_robustness.rs",
+        "crates/vci-git/tests/store.rs",
+        "crates/vci-git/tests/store_worktrees.rs",
+        "crates/vci-git/tests/hydrate_null_lm_prune_opt.rs",
+        "crates/vci-git/tests/diverged_merge_opt.rs",
+        "crates/vci-git/tests/prune_batch_and_push_io.rs",
+        "crates/vci-git/tests/store_lazy.rs",
+        "crates/vci-git/tests/store_drop_cost.rs",
+        "crates/vci-git/tests/repo.rs",
+        "crates/vci-git/tests/store_objects.rs",
+        "crates/vci-git/tests/post_prune_serialize_precheck.rs",
+    }
+    if os.path.exists("crates/vci-git/tests"):
+        src_paths.append("crates/vci-git/tests")
+    src_inputs = [f for f in git_files(src_paths) if f not in split_tests]
 elif mode == "unit-linux":
     crates = ("vci-core", "vci-adapter")
     for crate in crates:
@@ -726,7 +762,7 @@ if deps_prefix:
     deps_key = f"{deps_restore_key}{lock_hash}"
     print(f"deps_key={deps_key}")
     print(f"deps_restore_key={deps_restore_key}")
-if mode == "unit-linux":
+if mode in ("unit-linux", "vci-git"):
     try:
         ldd_ver = subprocess.check_output(
             ["ldd", "--version"], text=True, stderr=subprocess.STDOUT
