@@ -2663,7 +2663,7 @@ jobs:
             wait "$rustup_pid"
           fi
           scripts/ci-bg.sh start unit-linux-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -8 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             export CARGO_INCREMENTAL=1
             offline=$1
@@ -2990,26 +2990,27 @@ jobs:
             ${{ runner.tool_cache }}/go/1.26.2/x64
             ${{ runner.tool_cache }}/go/1.26.2/x64.complete
             ~/go/pkg/mod
-            ~/.cache/go-build
             ${{ runner.tool_cache }}/Ruby/3.4.9/x64
             demo/rails-app/vendor/bundle
             demo/rspec-app/vendor/bundle
             ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
-          key: otel-runtime-v1-0.116.1-${{ steps.otel-key.outputs.demo_key }}
+          key: otel-runtime-v2-0.116.1-${{ steps.otel-key.outputs.demo_key }}
+          restore-keys: |
+            otel-runtime-v1-0.116.1-${{ steps.otel-key.outputs.demo_key }}
       - uses: actions/cache/restore@v4
         id: otelcol-cache
-        if: steps.otel-runtime-cache.outputs.cache-hit != 'true'
+        if: steps.otel-runtime-cache.outputs.cache-matched-key == ''
         with:
           path: ${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64
           key: otelcol-contrib-0.116.1-${{ runner.os }}-${{ runner.arch }}-v1
       - name: Start installing OpenTelemetry Collector 0.116.1
-        if: steps.otel-runtime-cache.outputs.cache-hit != 'true' && steps.otelcol-cache.outputs.cache-hit != 'true'
+        if: steps.otel-runtime-cache.outputs.cache-matched-key == '' && steps.otelcol-cache.outputs.cache-hit != 'true'
         run: >-
           scripts/ci-bg.sh start otelcol-install --
           scripts/ci-install-otelcol.sh "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
       - uses: actions/cache/restore@v4
         id: demo-cache
-        if: steps.otel-runtime-cache.outputs.cache-hit != 'true'
+        if: steps.otel-runtime-cache.outputs.cache-matched-key == ''
         with:
           path: |
             ${{ runner.tool_cache }}/uv/0.11.7/x86_64
@@ -3025,10 +3026,40 @@ jobs:
             ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
           key: ${{ steps.otel-key.outputs.demo_key }}
       - uses: ./.github/actions/demo-setup
-        if: steps.otel-runtime-cache.outputs.cache-hit != 'true' && steps.demo-cache.outputs.cache-hit != 'true'
+        if: steps.otel-runtime-cache.outputs.cache-matched-key == '' && steps.demo-cache.outputs.cache-hit != 'true'
         with:
           install-rust: "false"
           fetch-cargo: "false"
+      - name: Prune unused docs and caches from otel-runtime
+        if: steps.otel-runtime-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf \
+            "${{ runner.tool_cache }}/go/1.26.2/x64/doc" \
+            "${{ runner.tool_cache }}/go/1.26.2/x64/test" \
+            "${{ runner.tool_cache }}/go/1.26.2/x64/misc" \
+            "${{ runner.tool_cache }}/go/1.26.2/x64/api" \
+            "${{ runner.tool_cache }}/Ruby/3.4.9/x64/share/ri" \
+            "${{ runner.tool_cache }}/Ruby/3.4.9/x64/share/doc" \
+            "${{ runner.tool_cache }}/Ruby/3.4.9/x64/share/man" \
+            demo/rails-app/vendor/bundle/ruby/*/cache \
+            demo/rails-app/vendor/bundle/ruby/*/doc \
+            demo/rspec-app/vendor/bundle/ruby/*/cache \
+            demo/rspec-app/vendor/bundle/ruby/*/doc \
+            ~/.local/share/uv/python/*/share/doc \
+            ~/.local/share/uv/python/*/share/man \
+            ~/.local/share/uv/python/*/lib/python*/test \
+            ~/.local/share/uv/python/*/lib/python*/idlelib \
+            ~/.local/share/uv/python/*/lib/python*/tkinter \
+            ~/.local/share/uv/python/*/lib/python*/turtledemo \
+            ~/.local/share/uv/python/*/lib/python*/ensurepip \
+            ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/doc \
+            ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/man \
+            ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/zsh \
+            ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/etc/bash_completion.d \
+            ~/.cache/go-build \
+            ~/.cache/pip \
+            ~/.cache/uv
       - name: Pre-activate demo bundles and pre-fetch refs/meta/main
         if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         run: >-
@@ -3112,7 +3143,8 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "-1"
+          ZSTD_CLEVEL: "6"
+          ZSTD_NBTHREADS: "4"
         with:
           path: |
             ${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64
@@ -3122,12 +3154,11 @@ jobs:
             ${{ runner.tool_cache }}/go/1.26.2/x64
             ${{ runner.tool_cache }}/go/1.26.2/x64.complete
             ~/go/pkg/mod
-            ~/.cache/go-build
             ${{ runner.tool_cache }}/Ruby/3.4.9/x64
             demo/rails-app/vendor/bundle
             demo/rspec-app/vendor/bundle
             ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
-          key: otel-runtime-v1-0.116.1-${{ steps.otel-key.outputs.demo_key }}
+          key: otel-runtime-v2-0.116.1-${{ steps.otel-key.outputs.demo_key }}
 
   # The command line on each store, end to end (crates/vci-cli/tests/
   # store_select.rs, store_backends.rs and store_credential.rs): selection,

@@ -1736,77 +1736,207 @@ pub(crate) fn stat_fingerprint_from_libc_stat(st: &libc::stat) -> StatFingerprin
     }
 }
 
+#[cfg(target_os = "linux")]
+mod dirfd_scope {
+    use std::cell::RefCell;
+    use std::os::fd::{AsRawFd as _, RawFd};
+    use std::path::{Path, PathBuf};
+
+    #[derive(Default)]
+    struct ScopeState {
+        depth: usize,
+        root: Option<(PathBuf, std::fs::File)>,
+        last: Option<(PathBuf, std::fs::File)>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<ScopeState> = RefCell::new(ScopeState::default());
+    }
+
+    pub(super) struct GoDirFdScope;
+
+    impl GoDirFdScope {
+        pub(super) fn enter() -> Self {
+            STATE.with(|cell| {
+                cell.borrow_mut().depth += 1;
+            });
+            Self
+        }
+    }
+
+    impl Drop for GoDirFdScope {
+        fn drop(&mut self) {
+            STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.depth = st.depth.saturating_sub(1);
+                if st.depth == 0 {
+                    st.root = None;
+                    st.last = None;
+                }
+            });
+        }
+    }
+
+    pub(super) fn with_parent_fd<R, F: FnOnce(Option<RawFd>) -> R>(parent: &Path, f: F) -> R {
+        STATE.with(|cell| {
+            let st = cell.borrow();
+            if st.depth == 0 {
+                return f(None);
+            }
+            if let Some((p, file)) = st.last.as_ref()
+                && p.as_path() == parent
+            {
+                return f(Some(file.as_raw_fd()));
+            }
+            if let Some((p, file)) = st.root.as_ref()
+                && p.as_path() == parent
+            {
+                return f(Some(file.as_raw_fd()));
+            }
+            f(None)
+        })
+    }
+
+    pub(super) fn store_open_dir(dir: &Path, file: std::fs::File) {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.depth == 0 {
+                return;
+            }
+            if st.root.is_none() || st.root.as_ref().is_some_and(|(p, _)| p.as_path() == dir) {
+                st.root = Some((dir.to_path_buf(), file));
+            } else {
+                st.last = Some((dir.to_path_buf(), file));
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_dir(dir: &Path) -> bool {
+        STATE.with(|cell| {
+            let st = cell.borrow();
+            st.root.as_ref().is_some_and(|(p, _)| p.as_path() == dir)
+                || st.last.as_ref().is_some_and(|(p, _)| p.as_path() == dir)
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod dirfd_scope {
+    pub(super) struct GoDirFdScope;
+
+    impl GoDirFdScope {
+        pub(super) fn enter() -> Self {
+            Self
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_regular_non_symlink_at_fd_linux(
+    dir_fd: libc::c_int,
+    c_name: &std::ffi::CStr,
+) -> Result<(StatFingerprint, Vec<u8>), RegularReadErr> {
+    use std::io::Read as _;
+    use std::mem::MaybeUninit;
+    use std::os::fd::FromRawFd as _;
+
+    // SAFETY: `dir_fd` is either `AT_FDCWD` or a live open `O_DIRECTORY` fd,
+    // `c_name` is NUL-terminated, and `O_NOFOLLOW` rejects symlinks atomically
+    // with `ELOOP` without a preceding `lstat` syscall.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR) => RegularReadErr::NotFound,
+            Some(libc::ELOOP | libc::EISDIR) => RegularReadErr::NotRegular,
+            _ => RegularReadErr::Io,
+        });
+    }
+    // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let st = fstat_fd_linux(fd).ok_or(RegularReadErr::Io)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(RegularReadErr::NotRegular);
+    }
+    let stat = stat_fingerprint_from_libc_stat(&st);
+    let file_len = stat.size;
+
+    const SMALL_STACK_CAP: usize = 32 * 1024;
+    if file_len > 0 && (file_len as usize) < SMALL_STACK_CAP {
+        let req = (file_len as usize) + 1;
+        let mut stack_buf = MaybeUninit::<[u8; SMALL_STACK_CAP]>::uninit();
+        let buf_ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
+        let first_n = loop {
+            // SAFETY: `fd` is open for reading and `req <= SMALL_STACK_CAP`.
+            let n = unsafe { libc::read(fd, buf_ptr, req) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(RegularReadErr::Io);
+            }
+            break usize::try_from(n).map_err(|_| RegularReadErr::Io)?;
+        };
+        // SAFETY: kernel initialized the first `first_n` bytes of `stack_buf`.
+        let first_slice =
+            unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>().cast_const(), first_n) };
+        if first_n == file_len as usize {
+            return Ok((stat, first_slice.to_vec()));
+        }
+        let mut data = Vec::with_capacity((file_len as usize).max(first_n));
+        data.extend_from_slice(first_slice);
+        file.read_to_end(&mut data)
+            .map_err(|_| RegularReadErr::Io)?;
+        return Ok((stat, data));
+    }
+
+    let mut data = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0).min(1024 * 1024));
+    file.read_to_end(&mut data)
+        .map_err(|_| RegularReadErr::Io)?;
+    Ok((stat, data))
+}
+
+#[cfg(target_os = "linux")]
+fn clean_single_entry_cstr(name: &std::ffi::OsStr) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes == b"."
+        || bytes == b".."
+        || bytes.contains(&b'/')
+        || bytes.contains(&0)
+    {
+        return None;
+    }
+    std::ffi::CString::new(bytes).ok()
+}
+
 pub(crate) fn read_regular_non_symlink_with_stat(
     path: &Path,
 ) -> Result<(StatFingerprint, Vec<u8>), RegularReadErr> {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
-        use std::io::Read as _;
-        use std::mem::MaybeUninit;
-        use std::os::fd::FromRawFd as _;
         use std::os::unix::ffi::OsStrExt as _;
 
+        if let (Some(parent), Some(fname)) = (path.parent(), path.file_name())
+            && let Some(c_name) = clean_single_entry_cstr(fname)
+            && let Some(res) = dirfd_scope::with_parent_fd(parent, |fd_opt| {
+                fd_opt.map(|dir_fd| read_regular_non_symlink_at_fd_linux(dir_fd, &c_name))
+            })
+        {
+            return res;
+        }
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| RegularReadErr::Io)?;
-        // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW` rejects symlinks
-        // atomically with `ELOOP` without a preceding `lstat` syscall.
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(match err.raw_os_error() {
-                Some(libc::ENOENT | libc::ENOTDIR) => RegularReadErr::NotFound,
-                Some(libc::ELOOP | libc::EISDIR) => RegularReadErr::NotRegular,
-                _ => RegularReadErr::Io,
-            });
-        }
-        // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let st = fstat_fd_linux(fd).ok_or(RegularReadErr::Io)?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(RegularReadErr::NotRegular);
-        }
-        let stat = stat_fingerprint_from_libc_stat(&st);
-        let file_len = stat.size;
-
-        const SMALL_STACK_CAP: usize = 8 * 1024;
-        if file_len > 0 && (file_len as usize) < SMALL_STACK_CAP {
-            let req = (file_len as usize) + 1;
-            let mut stack_buf = MaybeUninit::<[u8; SMALL_STACK_CAP]>::uninit();
-            let buf_ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
-            let first_n = loop {
-                // SAFETY: `fd` is open for reading and `req <= SMALL_STACK_CAP`.
-                let n = unsafe { libc::read(fd, buf_ptr, req) };
-                if n < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(RegularReadErr::Io);
-                }
-                break usize::try_from(n).map_err(|_| RegularReadErr::Io)?;
-            };
-            // SAFETY: kernel initialized the first `first_n` bytes of `stack_buf`.
-            let first_slice =
-                unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>().cast_const(), first_n) };
-            if first_n == file_len as usize {
-                return Ok((stat, first_slice.to_vec()));
-            }
-            let mut data = Vec::with_capacity((file_len as usize).max(first_n));
-            data.extend_from_slice(first_slice);
-            file.read_to_end(&mut data)
-                .map_err(|_| RegularReadErr::Io)?;
-            return Ok((stat, data));
-        }
-
-        let mut data = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0).min(1024 * 1024));
-        file.read_to_end(&mut data)
-            .map_err(|_| RegularReadErr::Io)?;
-        Ok((stat, data))
+        read_regular_non_symlink_at_fd_linux(libc::AT_FDCWD, &c_path)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1838,129 +1968,148 @@ pub(crate) fn read_regular_non_symlink_bytes(path: &Path) -> Result<Vec<u8>, &'s
 
 pub(crate) type DirEntriesWithStat = (StatFingerprint, Vec<(String, DirEntryKind)>);
 
+#[cfg(target_os = "linux")]
+fn open_dir_entries_fast_with_stat_linux(
+    dir: &Utf8Path,
+) -> Result<(DirEntriesWithStat, std::fs::File), &'static str> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let std_dir = dir.as_std_path();
+    let dir_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
+    let fd = if let (Some(parent), Some(fname)) = (std_dir.parent(), std_dir.file_name())
+        && let Some(c_name) = clean_single_entry_cstr(fname)
+        && let Some(opened) = dirfd_scope::with_parent_fd(parent, |fd_opt| {
+            fd_opt.map(|parent_fd| {
+                // SAFETY: `parent_fd` is an open `O_DIRECTORY` fd and `c_name`
+                // is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` rejects
+                // symlinks and non-directories atomically.
+                unsafe { libc::openat(parent_fd, c_name.as_ptr(), dir_flags) }
+            })
+        }) {
+        opened
+    } else {
+        let c_path = CString::new(std_dir.as_os_str().as_bytes()).map_err(|_| "read_dir failed")?;
+        // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` rejects
+        // symlinks and non-directories atomically without a separate `stat`.
+        unsafe { libc::open(c_path.as_ptr(), dir_flags) }
+    };
+    if fd < 0 {
+        return Err("read_dir failed");
+    }
+    // SAFETY: `fd` is a freshly opened owned directory descriptor; `File` closes on drop.
+    let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let st = fstat_fd_linux(fd).ok_or("read_dir failed")?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err("read_dir failed");
+    }
+    let dir_stat = stat_fingerprint_from_libc_stat(&st);
+
+    // 16 KiB aligned buffer reduces `getdents64` round-trips on larger Go
+    // packages without heap allocation.
+    let mut aligned_buf = MaybeUninit::<[u64; 2048]>::uninit();
+    let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+    let buf_len = std::mem::size_of::<[u64; 2048]>();
+    let mut out = Vec::new();
+
+    loop {
+        // SAFETY: `fd` is open and `[buf_ptr, buf_ptr + buf_len)` is writable.
+        let nread = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
+        if nread < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            drop(dir_file);
+            return Err("dir entry error");
+        }
+        if nread == 0 {
+            break;
+        }
+        let total = usize::try_from(nread).map_err(|_| "dir entry error")?;
+        if total > buf_len {
+            drop(dir_file);
+            return Err("dir entry error");
+        }
+        // SAFETY: kernel initialized `total` bytes in `aligned_buf`.
+        let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
+        let mut pos = 0usize;
+        while pos < total {
+            if pos + 19 > total {
+                drop(dir_file);
+                return Err("dir entry error");
+            }
+            let reclen = usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
+            if reclen < 19 || pos + reclen > total {
+                drop(dir_file);
+                return Err("dir entry error");
+            }
+            let d_type = bytes[pos + 18];
+            let raw_name = &bytes[pos + 19..pos + reclen];
+            let name_end = raw_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw_name.len());
+            let raw_name = &raw_name[..name_end];
+            pos += reclen;
+
+            if raw_name.is_empty() || raw_name == b"." || raw_name == b".." {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(raw_name) else {
+                drop(dir_file);
+                return Err("non-utf8 entry name");
+            };
+            let kind = match d_type {
+                libc::DT_REG => DirEntryKind::File,
+                libc::DT_DIR => DirEntryKind::Dir,
+                libc::DT_LNK => DirEntryKind::Symlink,
+                libc::DT_UNKNOWN => {
+                    let Ok(c_name) = CString::new(raw_name) else {
+                        drop(dir_file);
+                        return Err("file_type error");
+                    };
+                    let mut entry_st = MaybeUninit::<libc::stat>::uninit();
+                    // SAFETY: `fd` is an open `O_NOFOLLOW | O_DIRECTORY` dirfd,
+                    // `c_name` is NUL-terminated, and `entry_st` is writable.
+                    if unsafe {
+                        libc::fstatat(
+                            fd,
+                            c_name.as_ptr(),
+                            entry_st.as_mut_ptr(),
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
+                    {
+                        drop(dir_file);
+                        return Err("file_type error");
+                    }
+                    // SAFETY: `fstatat` returned 0 so `entry_st` is initialized.
+                    match unsafe { entry_st.assume_init() }.st_mode & libc::S_IFMT {
+                        libc::S_IFLNK => DirEntryKind::Symlink,
+                        libc::S_IFDIR => DirEntryKind::Dir,
+                        libc::S_IFREG => DirEntryKind::File,
+                        _ => DirEntryKind::Other,
+                    }
+                }
+                _ => DirEntryKind::Other,
+            };
+            out.push((name.to_owned(), kind));
+        }
+    }
+    Ok(((dir_stat, out), dir_file))
+}
+
 pub(crate) fn read_dir_entries_fast_with_stat(
     dir: &Utf8Path,
 ) -> Result<DirEntriesWithStat, &'static str> {
     #[cfg(target_os = "linux")]
     {
-        use std::ffi::CString;
-        use std::mem::MaybeUninit;
-        use std::os::fd::FromRawFd as _;
-        use std::os::unix::ffi::OsStrExt as _;
-
-        let c_path = CString::new(dir.as_std_path().as_os_str().as_bytes())
-            .map_err(|_| "read_dir failed")?;
-        // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` rejects
-        // symlinks and non-directories atomically without a separate `stat`.
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY,
-            )
-        };
-        if fd < 0 {
-            return Err("read_dir failed");
-        }
-        // SAFETY: `fd` is a freshly opened owned directory descriptor; `File` closes on drop.
-        let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let st = fstat_fd_linux(fd).ok_or("read_dir failed")?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-            return Err("read_dir failed");
-        }
-        let dir_stat = stat_fingerprint_from_libc_stat(&st);
-
-        let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
-        let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-        let buf_len = std::mem::size_of::<[u64; 512]>();
-        let mut out = Vec::new();
-
-        loop {
-            // SAFETY: `fd` is open and `[buf_ptr, buf_ptr + buf_len)` is writable.
-            let nread = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
-            if nread < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                drop(dir_file);
-                return Err("dir entry error");
-            }
-            if nread == 0 {
-                break;
-            }
-            let total = usize::try_from(nread).map_err(|_| "dir entry error")?;
-            if total > buf_len {
-                drop(dir_file);
-                return Err("dir entry error");
-            }
-            // SAFETY: kernel initialized `total` bytes in `aligned_buf`.
-            let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
-            let mut pos = 0usize;
-            while pos < total {
-                if pos + 19 > total {
-                    drop(dir_file);
-                    return Err("dir entry error");
-                }
-                let reclen = usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
-                if reclen < 19 || pos + reclen > total {
-                    drop(dir_file);
-                    return Err("dir entry error");
-                }
-                let d_type = bytes[pos + 18];
-                let raw_name = &bytes[pos + 19..pos + reclen];
-                let name_end = raw_name
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(raw_name.len());
-                let raw_name = &raw_name[..name_end];
-                pos += reclen;
-
-                if raw_name.is_empty() || raw_name == b"." || raw_name == b".." {
-                    continue;
-                }
-                let Ok(name) = std::str::from_utf8(raw_name) else {
-                    drop(dir_file);
-                    return Err("non-utf8 entry name");
-                };
-                let kind = match d_type {
-                    libc::DT_REG => DirEntryKind::File,
-                    libc::DT_DIR => DirEntryKind::Dir,
-                    libc::DT_LNK => DirEntryKind::Symlink,
-                    libc::DT_UNKNOWN => {
-                        let Ok(c_name) = CString::new(raw_name) else {
-                            drop(dir_file);
-                            return Err("file_type error");
-                        };
-                        let mut entry_st = MaybeUninit::<libc::stat>::uninit();
-                        // SAFETY: `fd` is an open `O_NOFOLLOW | O_DIRECTORY` dirfd,
-                        // `c_name` is NUL-terminated, and `entry_st` is writable.
-                        if unsafe {
-                            libc::fstatat(
-                                fd,
-                                c_name.as_ptr(),
-                                entry_st.as_mut_ptr(),
-                                libc::AT_SYMLINK_NOFOLLOW,
-                            )
-                        } != 0
-                        {
-                            drop(dir_file);
-                            return Err("file_type error");
-                        }
-                        // SAFETY: `fstatat` returned 0 so `entry_st` is initialized.
-                        match unsafe { entry_st.assume_init() }.st_mode & libc::S_IFMT {
-                            libc::S_IFLNK => DirEntryKind::Symlink,
-                            libc::S_IFDIR => DirEntryKind::Dir,
-                            libc::S_IFREG => DirEntryKind::File,
-                            _ => DirEntryKind::Other,
-                        }
-                    }
-                    _ => DirEntryKind::Other,
-                };
-                out.push((name.to_owned(), kind));
-            }
-        }
-        drop(dir_file);
-        Ok((dir_stat, out))
+        let (entries, dir_file) = open_dir_entries_fast_with_stat_linux(dir)?;
+        dirfd_scope::store_open_dir(dir.as_std_path(), dir_file);
+        Ok(entries)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2549,6 +2698,7 @@ type TreeDigestWithStamps = (
 /// names, nested module edits, and syntax errors). Returns `None` on symlinks
 /// or oversized trees to fall back to live `go list`.
 fn go_module_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStamps> {
+    let _dirfd_scope = dirfd_scope::GoDirFdScope::enter();
     let mut h = Sha256::new();
     h.update(b"vci-go-tree-v2\0");
     let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
@@ -2643,6 +2793,7 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
 /// non-`testdata` `.go` file using `import "C"` / `#cgo`, any symlink, or an
 /// oversized tree returns `None` to fall back to live `go list`.
 fn go_deps_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStamps> {
+    let _dirfd_scope = dirfd_scope::GoDirFdScope::enter();
     let mut h = Sha256::new();
     h.update(b"vci-go-deps-tree-v2\0");
     let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
@@ -5422,6 +5573,7 @@ impl Adapter for GoAdapter {
                 if self.fast_list_env_ok_cached(env).is_ok()
                     && let Some((_, go_mod_bytes)) = self.direct_go_mod_with_stat()
                 {
+                    let _dirfd_scope = dirfd_scope::GoDirFdScope::enter();
                     let scan_res = if let (Some(dirs), Some(sec)) =
                         (cached.test_dirs_abs.clone(), cached.scan.clone())
                     {
@@ -5479,6 +5631,7 @@ impl Adapter for GoAdapter {
             }
         }
 
+        let _dirfd_scope = dirfd_scope::GoDirFdScope::enter();
         let mut pre_fast_dirs: Option<Vec<Utf8PathBuf>> = None;
         let fast_env_ok_direct = self.fast_list_env_ok_cached(env).is_ok();
         if fast_env_ok_direct
@@ -10111,5 +10264,84 @@ replace ( example.com/inline => ./inline )
                 .iter()
                 .any(|(name, kind)| name == "alias.go" && *kind == DirEntryKind::Symlink)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dirfd_scope_openat_and_16k_getdents64_soundness() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let pkg = root.join("pkg");
+        std::fs::create_dir(&pkg).unwrap();
+
+        // Populate enough entries to span > 16 KiB of dirents and verify
+        // multi-call 16 KiB getdents64 pagination + openat(pkg_dir_fd, ...).
+        let mut expected_names = Vec::new();
+        for i in 0..600usize {
+            let name = format!("generated_go_source_entry_{i:04}.go");
+            let body = format!("package pkg\n// entry {i}\n");
+            std::fs::write(pkg.join(&name), body).unwrap();
+            expected_names.push(name);
+        }
+        let link = pkg.join("link_inside.go");
+        symlink(
+            pkg.join(&expected_names[0]).as_std_path(),
+            link.as_std_path(),
+        )
+        .unwrap();
+
+        // Also verify files in the 8 KiB..32 KiB range read cleanly via openat.
+        let mid_file = pkg.join("mid_20k.go");
+        let mid_bytes = vec![b'x'; 20 * 1024];
+        std::fs::write(&mid_file, &mid_bytes).unwrap();
+
+        {
+            let _scope = dirfd_scope::GoDirFdScope::enter();
+            let (_root_fp, root_entries) = read_dir_entries_fast_with_stat(&root).unwrap();
+            assert!(
+                root_entries
+                    .iter()
+                    .any(|(n, k)| n == "pkg" && *k == DirEntryKind::Dir)
+            );
+            assert!(dirfd_scope::has_cached_dir(root.as_std_path()));
+
+            let (_pkg_fp, pkg_entries) = read_dir_entries_fast_with_stat(&pkg).unwrap();
+            assert!(dirfd_scope::has_cached_dir(pkg.as_std_path()));
+            assert_eq!(pkg_entries.len(), 602);
+            assert!(
+                pkg_entries
+                    .iter()
+                    .any(|(n, k)| n == "link_inside.go" && *k == DirEntryKind::Symlink)
+            );
+
+            // Regular reads under `pkg` go through openat(pkg_dir_fd, ...).
+            let (fp0, bytes0) =
+                read_regular_non_symlink_with_stat(pkg.join(&expected_names[0]).as_std_path())
+                    .unwrap();
+            let meta0 = std::fs::symlink_metadata(pkg.join(&expected_names[0])).unwrap();
+            assert_eq!(fp0, stat_fingerprint_from_meta(&meta0));
+            assert_eq!(bytes0, b"package pkg\n// entry 0\n");
+
+            let (_mid_fp, read_mid) =
+                read_regular_non_symlink_with_stat(mid_file.as_std_path()).unwrap();
+            assert_eq!(read_mid, mid_bytes);
+
+            // Symlinks still fail closed with NotRegular via openat(O_NOFOLLOW).
+            assert_eq!(
+                read_regular_non_symlink_with_stat(link.as_std_path()).unwrap_err(),
+                RegularReadErr::NotRegular
+            );
+            assert_eq!(
+                read_regular_non_symlink_with_stat(pkg.join("absent.go").as_std_path())
+                    .unwrap_err(),
+                RegularReadErr::NotFound
+            );
+        }
+
+        // Scope drop must immediately release cached directory fds.
+        assert!(!dirfd_scope::has_cached_dir(root.as_std_path()));
+        assert!(!dirfd_scope::has_cached_dir(pkg.as_std_path()));
     }
 }
