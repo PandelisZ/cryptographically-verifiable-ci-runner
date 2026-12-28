@@ -2655,7 +2655,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - name: Prefetch rustup toolchain metadata
+      - name: Prefetch rustup and Go toolchain metadata
         run: |
           if command -v rustup >/dev/null 2>&1; then
             base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
@@ -2670,6 +2670,43 @@ jobs:
             ' _ "$base" </dev/null >/dev/null 2>&1 &
             disown || true
           fi
+          go_base="${RUNNER_TEMP:-/tmp}/vci-go-env"
+          rm -f "${go_base}.out" "${go_base}.tmp" "${go_base}.done"
+          : >"${go_base}.pending"
+          nohup bash -c '
+            case "$(uname -m)" in
+              x86_64|amd64) arch="x64" ;;
+              aarch64|arm64) arch="arm64" ;;
+              *) arch="*" ;;
+            esac
+            root="${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}/go"
+            best=""
+            best_v=""
+            for p in "$root"/*/"$arch"/bin/go; do
+              [ -x "$p" ] || continue
+              v=${p#"$root"/}
+              v=${v%%/*}
+              maj=${v%%.*}
+              rest=${v#*.}
+              min=${rest%%.*}
+              if [ "$maj" = "1" ] && [ "${min:-0}" -ge 25 ] 2>/dev/null; then
+                if [ -z "$best_v" ] || [ "$(printf "%s\n%s\n" "$best_v" "$v" | sort -V | tail -n1)" = "$v" ]; then
+                  best_v="$v"
+                  best="$p"
+                fi
+              fi
+            done
+            if [ -n "$best" ]; then
+              mapfile -t vals < <("$best" env GOVERSION GOCACHE GOMODCACHE 2>/dev/null || true)
+              if [ "${#vals[@]}" -eq 3 ] && [ -n "${vals[0]}" ] && [ -n "${vals[1]}" ] && [ -n "${vals[2]}" ]; then
+                printf "go_bin=%s\ngo_ver=%s\ngocache=%s\ngomodcache=%s\n" "$best" "${vals[0]}" "${vals[1]}" "${vals[2]}" >"$1.tmp"
+                mv -f "$1.tmp" "$1.out"
+              fi
+            fi
+            : >"$1.done"
+            rm -f "$1.pending"
+          ' _ "$go_base" </dev/null >/dev/null 2>&1 &
+          disown || true
       - uses: actions/checkout@v4
       # Coalesce prebuilt unit-linux binaries with vci-core workspace artifacts
       # into a single unit-linux-ws-bin-v9 cache (with read-only fallback to
@@ -2820,7 +2857,7 @@ jobs:
       - name: Setup Go and overlay cache key
         id: go-overlay-key
         run: >-
-          scripts/ci-setup-go.sh
+          scripts/ci-ws-cache.sh go-env
           --export-gocache
           --overlay-hash "${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/hooks.rs', 'crates/vci-adapter/src/golang/vci_testlog.go') }}"
       - uses: actions/cache/restore@v4
@@ -2888,7 +2925,7 @@ jobs:
             scripts/ci-ws-cache.sh save-manifest --unit-linux
           fi
           rm -f "$json"
-      # Start the seven disjoint unit-test shards in the background immediately
+      # Start the eight disjoint unit-test shards in the background immediately
       # after staging; when main is saving unit-linux-ws-bin-v9 (VCI_WS_SAVE=1),
       # the tests yield gently during tar|zstdmt compression and then
       # restore full priority once network upload begins (PR runs skip all saves).
@@ -2969,15 +3006,13 @@ jobs:
           fetch-depth: 0 # full commit graph for repoId plus HEAD^1 for the smoke plan
       # Start the read-only refs/meta/main pre-fetch immediately alongside key
       # computation (never pushes) so its network round-trip overlaps with cache
-      # restores on both exact-hit and compile paths. Consolidate otel-bin +
-      # otel-ws (dropping target/release/incremental; real adapter/git PR diffs
-      # rebuild faster with CARGO_INCREMENTAL=0 + codegen-units=64 while cutting
-      # the cache from ~247 MiB to ~95 MiB) into a single otel-ws-bin-v15 restore
-      # (with read-only fallback to otel-ws-bin-v14; exact hit skips deps and
-      # compile; prefix hit restores workspace rlibs in one step), and coalesce
-      # minimal otelcol 0.116.1 + pruned demo-setup-v1 into a single overlapped
-      # otel-runtime-v4 restore (down from 5 sequential restores to 2 on bins-hit
-      # / 3 on miss).
+      # restores on both exact-hit and compile paths. Split exact-only
+      # otel-bin-v11 (target/release/vci, ~18 MiB at zstd -6; exact hit skips
+      # deps, ws, and compile without downloading 216 MiB of rlibs) from the
+      # zstd --long=29 packed library overlay otel-ws-v16 (~25 MiB, deduplicating
+      # libvci_*.rmeta against libvci_*.rlib and shared CGUs; read-only fallback
+      # to otel-ws-bin-v15), so code-change runs never download the discarded
+      # vci binary and vci-cli-only runs exact-hit otel-ws-v16 with zero ws save.
       - name: Prepare OpenTelemetry toolchain and cache keys
         id: otel-key
         run: |
@@ -3025,27 +3060,20 @@ jobs:
           fi
           printf '%s\n' "$prep_out" | grep -E '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
           bin_suffix="${bin_key#otel-bin-v10-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-}"
-          ws_bin_restore_key="otel-ws-bin-v15-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
-          ws_bin_fallback_restore_key="otel-ws-bin-v14-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
-          printf 'ws_bin_key=%s%s\n' "$ws_bin_restore_key" "$bin_suffix" >> "$GITHUB_OUTPUT"
-          printf 'ws_bin_restore_key=%s\n' "$ws_bin_restore_key" >> "$GITHUB_OUTPUT"
-          printf 'ws_bin_fallback_restore_key=%s\n' "$ws_bin_fallback_restore_key" >> "$GITHUB_OUTPUT"
+          ws_restore_key="otel-ws-v16-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
+          ws_fallback_restore_key="otel-ws-bin-v15-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
+          printf 'bin_key=otel-bin-v11-%s-%s-%s-%s-%s\n' "${RUNNER_OS:-Linux}" "${RUNNER_ARCH:-X64}" "$tc_id" "$ws_lock_hash" "$bin_suffix" >> "$GITHUB_OUTPUT"
+          printf 'ws_key=%s%s\n' "$ws_restore_key" "$ws_src_hash" >> "$GITHUB_OUTPUT"
+          printf 'ws_restore_key=%s\n' "$ws_restore_key" >> "$GITHUB_OUTPUT"
+          printf 'ws_fallback_restore_key=%s\n' "$ws_fallback_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
-        id: otel-ws-bin-cache
+        id: otel-bin-cache
         with:
-          path: |
-            target/release/vci
-            target/release/build/vci-*
-            target/release/deps/libvci_*
-            target/release/.fingerprint/vci-*
-            target/release/.vci-ci-src-manifest.tsv
-          key: ${{ steps.otel-key.outputs.ws_bin_key }}
-          restore-keys: |
-            ${{ steps.otel-key.outputs.ws_bin_restore_key }}
-            ${{ steps.otel-key.outputs.ws_bin_fallback_restore_key }}
+          path: target/release/vci
+          key: ${{ steps.otel-key.outputs.bin_key }}
       - uses: actions/cache/restore@v4
         id: otel-deps-cache
-        if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.otel-key.outputs.rustup_home }}/toolchains/${{ steps.otel-key.outputs.triple }}
@@ -3061,16 +3089,16 @@ jobs:
             ${{ steps.otel-key.outputs.deps_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != ''
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.otel-key.outputs.rustup_home }}/toolchains/${{ steps.otel-key.outputs.triple }}
             ${{ steps.otel-key.outputs.rustup_home }}/update-hashes/${{ steps.otel-key.outputs.triple }}
           key: ${{ steps.otel-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3079,10 +3107,31 @@ jobs:
             ${{ steps.otel-key.outputs.rustup_home }}/update-hashes/${{ steps.otel-key.outputs.triple }}
           key: ${{ steps.otel-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true'
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-otel-build.sh clean-ws
+      - uses: actions/cache/restore@v4
+        id: otel-ws-cache
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true'
+        with:
+          path: target/release/.vci-ci-otel-ws-pack
+          key: ${{ steps.otel-key.outputs.ws_key }}
+          restore-keys: |
+            ${{ steps.otel-key.outputs.ws_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: otel-ws-fallback-cache
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.ws_fallback_restore_key != ''
+        with:
+          path: |
+            target/release/vci
+            target/release/build/vci-*
+            target/release/deps/libvci_*
+            target/release/.fingerprint/vci-*
+            target/release/.vci-ci-src-manifest.tsv
+          key: ${{ steps.otel-key.outputs.ws_fallback_restore_key }}exact
+          restore-keys: |
+            ${{ steps.otel-key.outputs.ws_fallback_restore_key }}
       - name: Start the OpenTelemetry release build
-        if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.otel-deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_ACTIVATE_RUSTUP: ${{ (steps.otel-deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
@@ -3236,21 +3285,21 @@ jobs:
             "$tc_ruby" demo/rails-app/vendor/bundle demo/rspec-app/vendor/bundle \
             "$tc_rust" 2>/dev/null || true
       - name: Pre-activate demo bundles and pre-fetch refs/meta/main
-        if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true'
         run: >-
           scripts/ci-otel-build.sh pre-smoke
           "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
       - name: Wait for the OpenTelemetry release build
-        if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true'
         env:
-          VCI_SAVE_WS_MANIFEST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+          VCI_SAVE_WS_MANIFEST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: scripts/ci-ws-cache.sh otel-wait
       # On PRs and bins-cache hits no post-build cache saves run, so execute
       # smoke synchronously in one step; on main bins-cache misses launch smoke
-      # in the background so the combined otel-ws-bin-v15 save overlaps with the
-      # fetch and collector round-trip.
+      # (and zstd --long=29 otel-ws-v16 packing when library crates changed) in
+      # the background so otel-bin-v11 and otel-ws-v16 saves overlap cleanly.
       - name: Run smoke fetch, span capture, and plan check
-        if: github.event_name != 'push' || github.ref != 'refs/heads/main' || steps.otel-ws-bin-cache.outputs.cache-hit == 'true'
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main' || steps.otel-bin-cache.outputs.cache-hit == 'true'
         env:
           VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
           VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
@@ -3258,7 +3307,7 @@ jobs:
         run: >-
           scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
       - name: Start smoke fetch, span capture, and plan check
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true'
         env:
           VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
           VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
@@ -3266,23 +3315,34 @@ jobs:
         run: >-
           scripts/ci-bg.sh start otel-smoke --
           scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
+      - name: Start packing OpenTelemetry workspace cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-bg.sh start otel-ws-pack -- nice -n 5 scripts/ci-ws-cache.sh pack-otel-ws
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          ZSTD_CLEVEL: "6"
+          ZSTD_NBTHREADS: "4"
+        with:
+          path: target/release/vci
+          key: ${{ steps.otel-key.outputs.bin_key }}
+      - name: Wait for OpenTelemetry workspace cache pack
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-bg.sh wait otel-ws-pack
+      - uses: actions/cache/save@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
           ZSTD_CLEVEL: "1"
           ZSTD_NBTHREADS: "4"
         with:
-          path: |
-            target/release/vci
-            target/release/build/vci-*
-            target/release/deps/libvci_*
-            target/release/.fingerprint/vci-*
-            target/release/.vci-ci-src-manifest.tsv
-          key: ${{ steps.otel-key.outputs.ws_bin_key }}
+          path: target/release/.vci-ci-otel-ws-pack
+          key: ${{ steps.otel-key.outputs.ws_key }}
       - name: Wait for smoke plan and span capture
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait otel-smoke
       - uses: actions/upload-artifact@v4
         if: always()
@@ -3294,10 +3354,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Prune workspace artifacts before saving OpenTelemetry deps cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
         run: scripts/ci-otel-build.sh prune-deps
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-ws-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:

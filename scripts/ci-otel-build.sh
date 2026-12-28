@@ -141,6 +141,7 @@ clean_ws() {
   rm -rf \
     target/release/vci \
     target/release/vci.d \
+    target/release/.vci-ci-otel-ws-pack \
     target/release/build/vci-* \
     target/release/deps/vci-* \
     target/release/deps/vci_* \
