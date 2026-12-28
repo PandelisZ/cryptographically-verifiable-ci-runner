@@ -17,8 +17,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 
 use super::scan_cache;
 use crate::ChildEnv;
-use crate::cache_util::{StatFingerprint, stat_fingerprint_from_meta};
-use crate::pytest::env_var_pub;
+use crate::cache_util::{StatFingerprint, env_var_pub, stat_fingerprint_from_meta};
 
 thread_local! {
     static GO_WAVE_RECHECK_DEPTH: Cell<usize> = const { Cell::new(0) };

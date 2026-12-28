@@ -1123,6 +1123,13 @@ else:
     inc_prefixes = ("vci_git", "vci")
     max_crate_dirs = 1
 
+if mode == "unit-linux" and os.path.isdir("target/debug/incremental"):
+    for entry in sorted(os.listdir("target/debug/incremental")):
+        if not entry.startswith("vci_adapter-"):
+            sub = os.path.join("target/debug/incremental", entry)
+            if os.path.isdir(sub):
+                rm_tree(sub)
+
 for prefix in inc_prefixes:
     crate_dirs = sorted(
         d for d in glob.glob(f"target/debug/incremental/{prefix}-*")
@@ -1174,6 +1181,7 @@ if mode == "vci-git":
             for stale in ranked[1:]:
                 rm_tree(stale)
 elif mode == "unit-linux":
+    import re
     core_dir = "target/debug/build/vci-core"
     if os.path.isdir(core_dir):
         lib_hashes = []
@@ -1195,6 +1203,64 @@ elif mode == "unit-linux":
                 ranked = sorted(group, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
                 for stale in ranked[1:]:
                     rm_tree(stale)
+
+    # Also prune stale multi-generation vci_core artifacts in target/debug/deps
+    # and target/debug/.fingerprint so unit-linux-ws-bin-v8 keeps only the
+    # newest lib + unit-test hashes.
+    deps_dir = "target/debug/deps"
+    if os.path.isdir(deps_dir):
+        lib_mtimes = {}
+        test_mtimes = {}
+        for name in os.listdir(deps_dir):
+            p = os.path.join(deps_dir, name)
+            m_lib = re.fullmatch(r"libvci_core-([0-9a-f]{16})\.rlib", name)
+            if m_lib and os.path.isfile(p):
+                try:
+                    lib_mtimes[m_lib.group(1)] = os.lstat(p).st_mtime
+                except OSError:
+                    pass
+                continue
+            m_test = re.fullmatch(r"vci_core-([0-9a-f]{16})", name)
+            if m_test and os.path.isfile(p) and os.access(p, os.X_OK):
+                try:
+                    test_mtimes[m_test.group(1)] = os.lstat(p).st_mtime
+                except OSError:
+                    pass
+        keep_lib = max(lib_mtimes, key=lib_mtimes.get) if lib_mtimes else None
+        keep_test = max(test_mtimes, key=test_mtimes.get) if test_mtimes else None
+        if keep_lib or keep_test:
+            for name in sorted(os.listdir(deps_dir)):
+                p = os.path.join(deps_dir, name)
+                m = re.match(r"^libvci_core-([0-9a-f]{16})(?:\..+)?$", name)
+                if m and keep_lib and m.group(1) != keep_lib:
+                    try:
+                        st = os.lstat(p)
+                        os.unlink(p)
+                        removed += 1
+                        bytes_freed += st.st_size
+                    except OSError:
+                        pass
+                    continue
+                m = re.match(r"^vci_core-([0-9a-f]{16})(?:\..+)?$", name)
+                if m and keep_test and m.group(1) != keep_test:
+                    try:
+                        st = os.lstat(p)
+                        os.unlink(p)
+                        removed += 1
+                        bytes_freed += st.st_size
+                    except OSError:
+                        pass
+            kept_all = {h for h in (keep_lib, keep_test) if h}
+            fp_dir = "target/debug/.fingerprint"
+            if kept_all and os.path.isdir(fp_dir) and all(
+                os.path.isdir(os.path.join(fp_dir, f"vci-core-{h}")) for h in kept_all
+            ):
+                for entry in sorted(os.listdir(fp_dir)):
+                    m = re.fullmatch(r"vci-core-([0-9a-f]{16})", entry)
+                    if m and m.group(1) not in kept_all:
+                        sub = os.path.join(fp_dir, entry)
+                        if os.path.isdir(sub):
+                            rm_tree(sub)
 else:
     for crate_dir in sorted(glob.glob("target/debug/build/vci-*")):
         if os.path.basename(crate_dir) == "vci-cli" or not os.path.isdir(crate_dir):

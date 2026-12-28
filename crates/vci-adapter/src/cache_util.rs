@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::hash::Hash;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -1849,6 +1849,32 @@ pub(crate) fn native_binary_identity_at(original: &Path) -> Option<NativeBinaryI
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn fstat_fd_linux(fd: libc::c_int) -> Option<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is an open file descriptor and `st` is writable.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstat` succeeded so `st` is initialized.
+    Some(unsafe { st.assume_init() })
+}
+
+#[allow(clippy::unnecessary_cast)]
+#[cfg(target_os = "linux")]
+pub(crate) fn stat_fingerprint_from_libc_stat(st: &libc::stat) -> StatFingerprint {
+    StatFingerprint {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        size: u64::try_from(st.st_size).unwrap_or(0),
+        mtime_sec: st.st_mtime as i64,
+        mtime_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+        ctime_sec: st.st_ctime as i64,
+        ctime_nsec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
+        mode: st.st_mode as u32,
+    }
+}
+
 pub(crate) fn native_binary_identity_and_file(
     original: &Path,
 ) -> Option<(NativeBinaryIdentity, std::fs::File)> {
@@ -1856,25 +1882,60 @@ pub(crate) fn native_binary_identity_and_file(
     if looks_like_shim_path(original, &canonical) {
         return None;
     }
+    #[cfg(not(unix))]
     let mut f = std::fs::File::open(&canonical).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let stat = stat_fingerprint_from_meta(&meta);
+    #[cfg(unix)]
+    let f = std::fs::File::open(&canonical).ok()?;
+    #[cfg(target_os = "linux")]
+    let (stat, file_len) = {
+        use std::os::fd::AsRawFd as _;
+        let st = fstat_fd_linux(f.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return None;
+        }
+        let stat = stat_fingerprint_from_libc_stat(&st);
+        let file_len = stat.size;
+        (stat, file_len)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (stat, file_len) = {
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        (stat_fingerprint_from_meta(&meta), meta.len())
+    };
     const EDGE: usize = 4096;
-    let mut head = vec![0u8; EDGE.min(meta.len() as usize)];
-    f.read_exact(&mut head).ok()?;
-    if !is_native_binary_magic(&head) {
+    let head_len = EDGE.min(usize::try_from(file_len).unwrap_or(EDGE));
+    let mut head = [0u8; EDGE];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        f.read_exact_at(&mut head[..head_len], 0).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        f.read_exact(&mut head[..head_len]).ok()?;
+    }
+    if !is_native_binary_magic(&head[..head_len]) {
         return None;
     }
     let mut h = Sha256::new();
-    h.update(&head);
-    if meta.len() > EDGE as u64 {
-        let mut tail = vec![0u8; EDGE];
-        f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
-        f.read_exact(&mut tail).ok()?;
-        h.update(&tail);
+    h.update(&head[..head_len]);
+    if file_len > EDGE as u64 {
+        let mut tail = [0u8; EDGE];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            f.read_exact_at(&mut tail, file_len - EDGE as u64).ok()?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek as _, SeekFrom};
+            f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
+            f.read_exact(&mut tail).ok()?;
+        }
+        h.update(tail);
     }
     Some((
         NativeBinaryIdentity {
@@ -3083,5 +3144,69 @@ mod tests {
         assert_eq!(read_checked_cache::<SampleEntry>(&dirs, "empty"), None);
         assert_eq!(read_checked_cache::<SampleEntry>(&dirs, "corrupt"), None);
         assert_eq!(read_checked_cache::<SampleEntry>(&dirs, "as_dir"), None);
+    }
+
+    #[test]
+    fn native_binary_identity_and_file_uses_fstat_and_matches_edge_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+
+        // Small ELF (< 4096 B): head-only hash, no tail read.
+        let small_path = dir.join("small_elf");
+        let mut small_bytes = b"\x7fELF".to_vec();
+        small_bytes.extend_from_slice(&[0x5Au8; 512]);
+        std::fs::write(&small_path, &small_bytes).unwrap();
+
+        let (small_id, small_file) = native_binary_identity_and_file(&small_path).unwrap();
+        let small_meta = small_file.metadata().unwrap();
+        assert_eq!(small_id.canonical_path, small_path.to_string_lossy());
+        assert_eq!(small_id.stat, stat_fingerprint_from_meta(&small_meta));
+        assert_eq!(
+            small_id.edge_sha256,
+            hex::encode(Sha256::digest(&small_bytes))
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd as _;
+            let st = fstat_fd_linux(small_file.as_raw_fd()).unwrap();
+            assert_eq!(
+                stat_fingerprint_from_libc_stat(&st),
+                stat_fingerprint_from_meta(&small_meta)
+            );
+        }
+
+        // Large ELF (> 8192 B): hashes first 4096 B + last 4096 B.
+        let large_path = dir.join("large_elf");
+        let mut large_bytes = b"\x7fELF".to_vec();
+        large_bytes.extend_from_slice(&[0x11u8; 4092]);
+        large_bytes.extend_from_slice(&[0x22u8; 3000]);
+        large_bytes.extend_from_slice(&[0x33u8; 4096]);
+        std::fs::write(&large_path, &large_bytes).unwrap();
+
+        let (large_id, large_file) = native_binary_identity_and_file(&large_path).unwrap();
+        let large_meta = large_file.metadata().unwrap();
+        assert_eq!(large_id.stat, stat_fingerprint_from_meta(&large_meta));
+        let mut expected_h = Sha256::new();
+        expected_h.update(&large_bytes[..4096]);
+        expected_h.update(&large_bytes[large_bytes.len() - 4096..]);
+        assert_eq!(large_id.edge_sha256, hex::encode(expected_h.finalize()));
+
+        // Non-binary files and directories must return None.
+        let script_path = dir.join("script.sh");
+        std::fs::write(&script_path, b"#!/bin/sh\necho hi\n").unwrap();
+        assert!(native_binary_identity_and_file(&script_path).is_none());
+        assert!(native_binary_identity_and_file(&dir).is_none());
+    }
+
+    #[test]
+    fn env_var_pub_reads_override_and_missing_keys() {
+        let env: ChildEnv = Some(vec![
+            ("FOO".into(), "bar".into()),
+            ("EMPTY".into(), "".into()),
+        ]);
+        assert_eq!(env_var_pub(&env, "FOO"), Some(OsString::from("bar")));
+        assert_eq!(env_var_pub(&env, "EMPTY"), Some(OsString::from("")));
+        assert_eq!(env_var_pub(&env, "MISSING_VCI_KEY_XYZ"), None);
     }
 }
