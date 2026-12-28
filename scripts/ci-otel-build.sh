@@ -390,7 +390,7 @@ PY
 
 prune_ws() {
   python3 - <<'PY'
-import glob, os, shutil
+import glob, os, re, shutil
 
 removed = 0
 bytes_freed = 0
@@ -422,12 +422,67 @@ def rm_tree(path):
     removed += 1
     bytes_freed += sz
 
-# Keep only the newest crate dir and single newest completed session dir per
-# incremental crate (vci-adapter, vci-git, and the vci binary crate of vci-cli)
-# so otel-ws-bin-v12 never accumulates stale incremental generations.
-for prefix in ("vci_adapter", "vci_git", "vci"):
+def rm_file(path):
+    global removed, bytes_freed
+    try:
+        st = os.lstat(path)
+        os.unlink(path)
+        removed += 1
+        bytes_freed += st.st_size
+    except OSError:
+        pass
+
+def prune_session_dir(session_dir):
+    # Remove temporary / ThinLTO bitcode leftovers (unused at opt-level=0) and
+    # any CGU .o file not referenced by work-products.bin (fail-closed: only
+    # prune unreferenced .o files when work-products.bin confirms the ASCII
+    # filename encoding by matching at least one existing .o file).
+    o_files = []
+    for entry in sorted(os.listdir(session_dir)):
+        full = os.path.join(session_dir, entry)
+        if not os.path.isfile(full):
+            continue
+        if (
+            entry.endswith(".tmp")
+            or entry.endswith(".part.bin")
+            or entry.endswith(".pre-lto.bc")
+            or entry == "thin-lto-past-keys.bin"
+        ):
+            rm_file(full)
+        elif entry.endswith(".o"):
+            o_files.append((entry, full))
+    if o_files:
+        wp_path = os.path.join(session_dir, "work-products.bin")
+        try:
+            with open(wp_path, "rb") as f:
+                wp_bytes = f.read()
+        except OSError:
+            wp_bytes = b""
+        if wp_bytes:
+            matched = [fn for fn, _ in o_files if fn.encode("ascii", "ignore") in wp_bytes]
+            if matched:
+                keep = set(matched)
+                for fn, full in o_files:
+                    if fn not in keep:
+                        rm_file(full)
+
+# otel-ws-bin-v14 drops target/release/incremental/vci-* (vci-cli rebuilds in
+# ~3 s) and keeps only vci_adapter-* and vci_git-* single-session incremental
+# dirs so the cache never carries vci-cli 64-CGU incremental bloat or stale
+# generations.
+inc_root = "target/release/incremental"
+if os.path.isdir(inc_root):
+    for entry in sorted(os.listdir(inc_root)):
+        if not (entry.startswith("vci_adapter-") or entry.startswith("vci_git-")):
+            sub = os.path.join(inc_root, entry)
+            if os.path.isdir(sub):
+                rm_tree(sub)
+            else:
+                rm_file(sub)
+
+for prefix in ("vci_adapter", "vci_git"):
     crate_dirs = sorted(
-        d for d in glob.glob(f"target/release/incremental/{prefix}-*")
+        d for d in glob.glob(f"{inc_root}/{prefix}-*")
         if os.path.isdir(d)
     )
     if len(crate_dirs) > 1:
@@ -443,6 +498,7 @@ for prefix in ("vci_adapter", "vci_git", "vci"):
             d for d in glob.glob(os.path.join(crate_dir, "s-*"))
             if os.path.isdir(d) and not d.endswith("-working")
         )
+        kept_session = None
         kept_lock = None
         if len(sessions) > 1:
             ranked_s = sorted(sessions, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
@@ -450,15 +506,19 @@ for prefix in ("vci_adapter", "vci_git", "vci"):
                 rm_tree(stale)
             sessions = ranked_s[:1]
         if sessions:
-            parts = os.path.basename(sessions[0]).split("-")
+            kept_session = os.path.basename(sessions[0])
+            prune_session_dir(sessions[0])
+            parts = kept_session.split("-")
             if len(parts) >= 3:
                 kept_lock = "-".join(parts[:3]) + ".lock"
-        for lock_path in glob.glob(os.path.join(crate_dir, "s-*.lock")):
-            if kept_lock is None or os.path.basename(lock_path) != kept_lock:
-                try:
-                    os.unlink(lock_path)
-                except OSError:
-                    pass
+        for entry in sorted(os.listdir(crate_dir)):
+            if entry in (kept_session, kept_lock):
+                continue
+            full = os.path.join(crate_dir, entry)
+            if os.path.isdir(full):
+                rm_tree(full)
+            else:
+                rm_file(full)
 
 # Keep only the newest libvci_*.rlib build-dir hash per workspace library crate.
 for crate_dir in sorted(glob.glob("target/release/build/vci-*")):
@@ -475,8 +535,71 @@ for crate_dir in sorted(glob.glob("target/release/build/vci-*")):
         for stale in ranked[1:]:
             rm_tree(stale)
 
+# Prune stale multi-generation libvci_* (.rlib/.rmeta/.d) in target/release/deps
+# and matching stale target/release/.fingerprint/vci-* directories, keeping
+# strictly the newest hash per workspace library crate.
+deps_dir = "target/release/deps"
+if os.path.isdir(deps_dir):
+    crate_mtimes = {}
+    for name in os.listdir(deps_dir):
+        m = re.fullmatch(r"libvci_([a-z0-9_]+)-([0-9a-f]{16})\.rlib", name)
+        if not m:
+            continue
+        p = os.path.join(deps_dir, name)
+        if not os.path.isfile(p):
+            continue
+        try:
+            mt = os.lstat(p).st_mtime_ns
+        except OSError:
+            continue
+        crate, h = m.group(1), m.group(2)
+        prev = crate_mtimes.get(crate)
+        if prev is None or mt > prev[0]:
+            crate_mtimes[crate] = (mt, h)
+    keep_hashes = {c: h for c, (_, h) in crate_mtimes.items()}
+    if keep_hashes:
+        for name in sorted(os.listdir(deps_dir)):
+            m = re.match(r"^libvci_([a-z0-9_]+)-([0-9a-f]{16})(?:\..+)?$", name)
+            if m:
+                crate, h = m.group(1), m.group(2)
+                if crate in keep_hashes and h != keep_hashes[crate]:
+                    rm_file(os.path.join(deps_dir, name))
+        fp_dir = "target/release/.fingerprint"
+        if os.path.isdir(fp_dir):
+            for crate, keep_h in sorted(keep_hashes.items()):
+                fp_prefix = f"vci-{crate.replace('_', '-')}-"
+                if not os.path.isdir(os.path.join(fp_dir, f"{fp_prefix}{keep_h}")):
+                    continue
+                for entry in sorted(os.listdir(fp_dir)):
+                    if not entry.startswith(fp_prefix):
+                        continue
+                    suffix = entry[len(fp_prefix):]
+                    if re.fullmatch(r"[0-9a-f]{16}", suffix) and suffix != keep_h:
+                        sub = os.path.join(fp_dir, entry)
+                        if os.path.isdir(sub):
+                            rm_tree(sub)
+
+def sum_glob(pat):
+    total = 0
+    for p in glob.glob(pat):
+        if os.path.isdir(p):
+            total += dir_size_and_mtime(p)[0]
+        elif os.path.isfile(p):
+            try:
+                total += os.lstat(p).st_size
+            except OSError:
+                pass
+    return total
+
 if removed:
-    print(f"ci-otel-build: pruned {removed} stale ws dir(s) ({bytes_freed / (1024 * 1024):.1f} MiB)")
+    print(f"ci-otel-build: pruned {removed} stale ws entry(s) ({bytes_freed / (1024 * 1024):.1f} MiB)")
+print(
+    "ci-otel-build: ws-bin raw sizes: "
+    f"vci={sum_glob('target/release/vci') / 1048576:.1f} MiB, "
+    f"deps={sum_glob('target/release/deps/libvci_*') / 1048576:.1f} MiB, "
+    f"inc_adapter={sum_glob('target/release/incremental/vci_adapter-*') / 1048576:.1f} MiB, "
+    f"inc_git={sum_glob('target/release/incremental/vci_git-*') / 1048576:.1f} MiB"
+)
 PY
 }
 
@@ -691,13 +814,14 @@ wait_done() {
   fi
   test ! -L target/release/vci
   test -x target/release/vci
-  # target/release/vci is cached separately in otel-bin-v7; remove Cargo's
-  # vci-cli build/deps/fingerprint entries before saving otel-ws-v10 so only
-  # workspace library rlibs (libvci_*) are archived there.
+  # target/release/vci is cached in otel-ws-bin-v14; remove Cargo's vci-cli
+  # build/deps/fingerprint/incremental entries before saving so only workspace
+  # library rlibs (libvci_*) and vci_adapter/vci_git incremental dirs remain.
   rm -rf \
     target/release/build/vci-cli \
     target/release/.fingerprint/vci-cli-* \
-    target/release/deps/vci-*
+    target/release/deps/vci-* \
+    target/release/incremental/vci-*
   test -x target/release/vci
   if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
     prune_ws

@@ -2852,12 +2852,13 @@ jobs:
       # Start the read-only refs/meta/main pre-fetch immediately alongside key
       # computation (never pushes) so its network round-trip overlaps with cache
       # restores on both exact-hit and compile paths. Consolidate otel-bin +
-      # otel-ws (plus bounded incremental caches for vci-adapter, vci-git, and
-      # vci-cli) into a single otel-ws-bin-v12 restore (exact hit skips deps and
-      # compile; prefix hit restores workspace rlibs + incremental sessions in
-      # one step), and coalesce
-      # otelcol-contrib + demo-setup-v1 into a single overlapped otel-runtime-v1
-      # restore (down from 5 sequential restores to 2 on bins-hit / 3 on miss).
+      # otel-ws (plus bounded single-session incremental caches for vci-adapter
+      # and vci-git; vci-cli rebuilds in ~3 s without incremental data) into a
+      # single otel-ws-bin-v14 restore (exact hit skips deps and compile; prefix
+      # hit restores workspace rlibs + incremental sessions in one step), and
+      # coalesce otelcol-contrib + pruned demo-setup-v1 into a single overlapped
+      # otel-runtime-v3 restore (down from 5 sequential restores to 2 on
+      # bins-hit / 3 on miss).
       - name: Prepare OpenTelemetry toolchain and cache keys
         id: otel-key
         run: |
@@ -2905,8 +2906,8 @@ jobs:
           fi
           printf '%s\n' "$prep_out" | grep -E '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
           bin_suffix="${bin_key#otel-bin-v10-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-}"
-          ws_bin_restore_key="otel-ws-bin-v13-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
-          ws_bin_fallback_restore_key="otel-ws-bin-v12-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
+          ws_bin_restore_key="otel-ws-bin-v14-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
+          ws_bin_fallback_restore_key="otel-ws-bin-v13-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
           printf 'ws_bin_key=%s%s\n' "$ws_bin_restore_key" "$bin_suffix" >> "$GITHUB_OUTPUT"
           printf 'ws_bin_restore_key=%s\n' "$ws_bin_restore_key" >> "$GITHUB_OUTPUT"
           printf 'ws_bin_fallback_restore_key=%s\n' "$ws_bin_fallback_restore_key" >> "$GITHUB_OUTPUT"
@@ -2920,7 +2921,6 @@ jobs:
             target/release/.fingerprint/vci-*
             target/release/incremental/vci_adapter-*
             target/release/incremental/vci_git-*
-            target/release/incremental/vci-*
             target/release/.vci-ci-src-manifest.tsv
           key: ${{ steps.otel-key.outputs.ws_bin_key }}
           restore-keys: |
@@ -2994,8 +2994,9 @@ jobs:
             demo/rails-app/vendor/bundle
             demo/rspec-app/vendor/bundle
             ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
-          key: otel-runtime-v2-0.116.1-${{ steps.otel-key.outputs.demo_key }}
+          key: otel-runtime-v3-0.116.1-${{ steps.otel-key.outputs.demo_key }}
           restore-keys: |
+            otel-runtime-v2-0.116.1-${{ steps.otel-key.outputs.demo_key }}
             otel-runtime-v1-0.116.1-${{ steps.otel-key.outputs.demo_key }}
       - uses: actions/cache/restore@v4
         id: otelcol-cache
@@ -3034,32 +3035,100 @@ jobs:
         if: steps.otel-runtime-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          tc_rust="$HOME/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu"
+          tc_go="${{ runner.tool_cache }}/go/1.26.2/x64"
+          tc_ruby="${{ runner.tool_cache }}/Ruby/3.4.9/x64"
+          tc_uv="${{ runner.tool_cache }}/uv/0.11.7/x86_64"
+          # otel-build only runs `vci plan` on demo21 (never compiles Rust/Go or
+          # runs clippy/rustfmt/go-vet). Keep rustc, cargo, librustc_driver,
+          # libLLVM, lib/rustlib/x86_64-unknown-linux-gnu/lib/*, rustlib
+          # manifests, Go bin/go + VERSION + go.env + zbootstrap.go +
+          # zdefaultcc.go + pkg/tool/linux_amd64 dir, Python bin/python +
+          # include/python*/patchlevel.h + stdlib + lib-dynload, Ruby + bundled
+          # gems, and otelcol-contrib completely intact.
           rm -rf \
-            "${{ runner.tool_cache }}/go/1.26.2/x64/doc" \
-            "${{ runner.tool_cache }}/go/1.26.2/x64/test" \
-            "${{ runner.tool_cache }}/go/1.26.2/x64/misc" \
-            "${{ runner.tool_cache }}/go/1.26.2/x64/api" \
-            "${{ runner.tool_cache }}/Ruby/3.4.9/x64/share/ri" \
-            "${{ runner.tool_cache }}/Ruby/3.4.9/x64/share/doc" \
-            "${{ runner.tool_cache }}/Ruby/3.4.9/x64/share/man" \
+            "$tc_go/doc" \
+            "$tc_go/test" \
+            "$tc_go/misc" \
+            "$tc_go/api" \
+            "$tc_go/bin/gofmt" \
+            "$tc_go/pkg/tool/linux_amd64/trace" \
+            "$tc_go/pkg/tool/linux_amd64/pprof" \
+            "$tc_go/pkg/tool/linux_amd64/doc" \
+            "$tc_go/pkg/tool/linux_amd64/vet" \
+            "$tc_go/pkg/tool/linux_amd64/fix" \
+            "$tc_go/pkg/tool/linux_amd64/covdata" \
+            "$tc_go/pkg/tool/linux_amd64/addr2line" \
+            "$tc_go/pkg/tool/linux_amd64/nm" \
+            "$tc_go/pkg/tool/linux_amd64/objdump" \
+            "$tc_go/pkg/tool/linux_amd64/cover" \
+            "$tc_go/pkg/tool/linux_amd64/dist" \
+            "$tc_go/pkg/tool/linux_amd64/distpack" \
+            "$tc_go/pkg/tool/linux_amd64/preprofile" \
+            "$tc_go/pkg/tool/linux_amd64/test2json" \
+            "$tc_ruby/share/ri" \
+            "$tc_ruby/share/doc" \
+            "$tc_ruby/share/man" \
+            "$tc_ruby/include" \
+            "$tc_ruby/lib/libruby-static.a" \
+            "$tc_ruby"/lib/ruby/gems/*/cache \
+            "$tc_ruby"/lib/ruby/gems/*/doc \
             demo/rails-app/vendor/bundle/ruby/*/cache \
             demo/rails-app/vendor/bundle/ruby/*/doc \
             demo/rspec-app/vendor/bundle/ruby/*/cache \
             demo/rspec-app/vendor/bundle/ruby/*/doc \
+            "$tc_uv/uvx" \
             ~/.local/share/uv/python/*/share/doc \
             ~/.local/share/uv/python/*/share/man \
+            ~/.local/share/uv/python/*/share/terminfo \
+            ~/.local/share/uv/python/*/lib/libpython*.a \
+            ~/.local/share/uv/python/*/lib/python*/config-*/libpython*.a \
+            ~/.local/share/uv/python/*/lib/libtcl* \
+            ~/.local/share/uv/python/*/lib/libtk* \
+            ~/.local/share/uv/python/*/lib/tcl* \
+            ~/.local/share/uv/python/*/lib/tk* \
+            ~/.local/share/uv/python/*/lib/itcl* \
+            ~/.local/share/uv/python/*/lib/tdbc* \
+            ~/.local/share/uv/python/*/lib/thread* \
             ~/.local/share/uv/python/*/lib/python*/test \
             ~/.local/share/uv/python/*/lib/python*/idlelib \
             ~/.local/share/uv/python/*/lib/python*/tkinter \
             ~/.local/share/uv/python/*/lib/python*/turtledemo \
             ~/.local/share/uv/python/*/lib/python*/ensurepip \
-            ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/doc \
-            ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/man \
-            ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/zsh \
-            ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/etc/bash_completion.d \
+            ~/.local/share/uv/python/*/lib/python*/lib2to3 \
+            ~/.local/share/uv/python/*/lib/python*/pydoc_data \
+            "$tc_rust/share/doc" \
+            "$tc_rust/share/man" \
+            "$tc_rust/share/zsh" \
+            "$tc_rust/etc/bash_completion.d" \
+            "$tc_rust/bin/rustdoc" \
+            "$tc_rust/bin/clippy-driver" \
+            "$tc_rust/bin/cargo-clippy" \
+            "$tc_rust/bin/rustfmt" \
+            "$tc_rust/bin/cargo-fmt" \
+            "$tc_rust/bin/rust-analyzer" \
+            "$tc_rust/bin/rust-gdb" \
+            "$tc_rust/bin/rust-gdbgui" \
+            "$tc_rust/bin/rust-lldb" \
+            "$tc_rust/bin/miri" \
+            "$tc_rust/bin/cargo-miri" \
+            "$tc_rust/libexec/rust-analyzer-proc-macro-srv" \
+            "$tc_rust/lib/rustlib/src" \
+            "$tc_rust/lib/rustlib/etc" \
+            "$tc_rust/lib/rustlib/x86_64-unknown-linux-gnu/bin" \
             ~/.cache/go-build \
             ~/.cache/pip \
             ~/.cache/uv
+          if [ -d "$tc_go/src" ]; then
+            find "$tc_go/src" \( -type d -name 'testdata' -prune -o -type f -name '*_test.go' \) -exec rm -rf {} + 2>/dev/null || true
+          fi
+          find demo/pytest-app/.venv ~/.local/share/uv/python -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+          du -sh \
+            "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64" \
+            "$tc_uv" ~/.local/share/uv/python demo/pytest-app/.venv \
+            "$tc_go" ~/go/pkg/mod \
+            "$tc_ruby" demo/rails-app/vendor/bundle demo/rspec-app/vendor/bundle \
+            "$tc_rust" 2>/dev/null || true
       - name: Pre-activate demo bundles and pre-fetch refs/meta/main
         if: steps.otel-ws-bin-cache.outputs.cache-hit != 'true'
         run: >-
@@ -3096,7 +3165,8 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "-1"
+          ZSTD_CLEVEL: "1"
+          ZSTD_NBTHREADS: "4"
         with:
           path: |
             target/release/vci
@@ -3105,7 +3175,6 @@ jobs:
             target/release/.fingerprint/vci-*
             target/release/incremental/vci_adapter-*
             target/release/incremental/vci_git-*
-            target/release/incremental/vci-*
             target/release/.vci-ci-src-manifest.tsv
           key: ${{ steps.otel-key.outputs.ws_bin_key }}
       - name: Wait for smoke plan and span capture
@@ -3143,7 +3212,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         env:
-          ZSTD_CLEVEL: "6"
+          ZSTD_CLEVEL: "9"
           ZSTD_NBTHREADS: "4"
         with:
           path: |
@@ -3158,7 +3227,7 @@ jobs:
             demo/rails-app/vendor/bundle
             demo/rspec-app/vendor/bundle
             ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
-          key: otel-runtime-v2-0.116.1-${{ steps.otel-key.outputs.demo_key }}
+          key: otel-runtime-v3-0.116.1-${{ steps.otel-key.outputs.demo_key }}
 
   # The command line on each store, end to end (crates/vci-cli/tests/
   # store_select.rs, store_backends.rs and store_credential.rs): selection,

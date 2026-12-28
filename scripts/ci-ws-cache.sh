@@ -1109,6 +1109,50 @@ def rm_tree(path):
     removed += 1
     bytes_freed += sz
 
+def rm_file(path):
+    global removed, bytes_freed
+    try:
+        st = os.lstat(path)
+        os.unlink(path)
+        removed += 1
+        bytes_freed += st.st_size
+    except OSError:
+        pass
+
+def prune_session_dir(session_dir):
+    # Prune temporary/partial dep-graph or ThinLTO bitcode leftovers and any
+    # unreferenced CGU .o files not present in work-products.bin (fail-closed:
+    # only prune unreferenced .o files when work-products.bin matches at least
+    # one existing .o filename, confirming ASCII filename encoding).
+    o_files = []
+    for entry in sorted(os.listdir(session_dir)):
+        full = os.path.join(session_dir, entry)
+        if not os.path.isfile(full):
+            continue
+        if (
+            entry.endswith(".tmp")
+            or entry.endswith(".part.bin")
+            or entry.endswith(".pre-lto.bc")
+            or entry == "thin-lto-past-keys.bin"
+        ):
+            rm_file(full)
+        elif entry.endswith(".o"):
+            o_files.append((entry, full))
+    if o_files:
+        wp_path = os.path.join(session_dir, "work-products.bin")
+        try:
+            with open(wp_path, "rb") as f:
+                wp_bytes = f.read()
+        except OSError:
+            wp_bytes = b""
+        if wp_bytes:
+            matched = [fn for fn, _ in o_files if fn.encode("ascii", "ignore") in wp_bytes]
+            if matched:
+                keep = set(matched)
+                for fn, full in o_files:
+                    if fn not in keep:
+                        rm_file(full)
+
 if mode == "vci-git":
     # store-stock-git compiles both libvci_git (reused by all four
     # store-stock-git* jobs) and the vci-git --lib unit-test crate; keep at
@@ -1129,6 +1173,8 @@ if mode == "unit-linux" and os.path.isdir("target/debug/incremental"):
             sub = os.path.join("target/debug/incremental", entry)
             if os.path.isdir(sub):
                 rm_tree(sub)
+            else:
+                rm_file(sub)
 
 for prefix in inc_prefixes:
     crate_dirs = sorted(
@@ -1148,6 +1194,7 @@ for prefix in inc_prefixes:
             d for d in glob.glob(os.path.join(crate_dir, "s-*"))
             if os.path.isdir(d) and not d.endswith("-working")
         )
+        kept_session = None
         kept_lock = None
         if len(sessions) > 1:
             ranked_s = sorted(sessions, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
@@ -1155,15 +1202,19 @@ for prefix in inc_prefixes:
                 rm_tree(stale)
             sessions = ranked_s[:1]
         if sessions:
-            parts = os.path.basename(sessions[0]).split("-")
+            kept_session = os.path.basename(sessions[0])
+            prune_session_dir(sessions[0])
+            parts = kept_session.split("-")
             if len(parts) >= 3:
                 kept_lock = "-".join(parts[:3]) + ".lock"
-        for lock_path in glob.glob(os.path.join(crate_dir, "s-*.lock")):
-            if kept_lock is None or os.path.basename(lock_path) != kept_lock:
-                try:
-                    os.unlink(lock_path)
-                except OSError:
-                    pass
+        for entry in sorted(os.listdir(crate_dir)):
+            if entry in (kept_session, kept_lock):
+                continue
+            full = os.path.join(crate_dir, entry)
+            if os.path.isdir(full):
+                rm_tree(full)
+            else:
+                rm_file(full)
 
 if mode == "vci-git":
     for crate in ("vci-core", "vci-store", "vci-git"):
@@ -1277,7 +1328,26 @@ else:
                 rm_tree(stale)
 
 if removed:
-    print(f"ci-ws-cache: pruned {removed} stale ws dir(s) ({bytes_freed / (1024 * 1024):.1f} MiB)")
+    print(f"ci-ws-cache: pruned {removed} stale ws entry(s) ({bytes_freed / (1024 * 1024):.1f} MiB)")
+if mode == "unit-linux":
+    def sum_glob(pat):
+        total = 0
+        for p in glob.glob(pat):
+            if os.path.isdir(p):
+                total += dir_size_and_mtime(p)[0]
+            elif os.path.isfile(p):
+                try:
+                    total += os.lstat(p).st_size
+                except OSError:
+                    pass
+        return total
+    print(
+        "ci-ws-cache: unit-linux raw sizes: "
+        f"adapter_bin={sum_glob('target/debug/.vci-ci-unit-adapter') / 1048576:.1f} MiB, "
+        f"core_bin={sum_glob('target/debug/.vci-ci-unit-core') / 1048576:.1f} MiB, "
+        f"core_deps={sum_glob('target/debug/deps/libvci_core*') / 1048576:.1f} MiB, "
+        f"inc_adapter={sum_glob('target/debug/incremental/vci_adapter-*') / 1048576:.1f} MiB"
+    )
 PY
 }
 
