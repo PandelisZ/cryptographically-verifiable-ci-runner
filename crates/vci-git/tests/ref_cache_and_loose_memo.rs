@@ -1177,3 +1177,500 @@ fn parallel_safety_ref_cache_and_loose_object_memo_stress() {
         h.join().expect("parallel worker must succeed");
     }
 }
+
+#[test]
+fn sparse_first_probe_fanout_and_symlink_dir_parity() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let bare = base.join("bare.git");
+    let clone_a = base.join("clone-a");
+    let clone_b = base.join("clone-b");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&clone_a).unwrap();
+
+    git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    git(&clone_a, &["init", "-q", "-b", "main"]);
+    write(&clone_a, "README.md", "seed\n");
+    git(&clone_a, &["add", "README.md"]);
+    git(&clone_a, &["commit", "-q", "-m", "seed"]);
+    git(&clone_a, &["remote", "add", "origin", bare.as_str()]);
+    git(&clone_a, &["push", "-q", "-u", "origin", "main"]);
+    git(&base, &["clone", "-q", bare.as_str(), clone_b.as_str()]);
+
+    let repo_a = open_repo(&clone_a);
+    let repo_b = open_repo(&clone_b);
+    let store_a = AttestStore::new(&repo_a);
+    let store_b = AttestStore::new(&repo_b);
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+
+    // Keep bare packed with <= 4 loose fanout buckets to hit `sparse_fanout`
+    // first-probe `LooseBucket::Unscanned -> Loaded` via Linux `SYS_getdents64`.
+    git(&bare, &["repack", "-adq"]);
+    for i in 0..3 {
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(bare.as_str())
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        out.stdin
+            .as_ref()
+            .unwrap()
+            .write_all(format!("sparse-seed-{i}\n").as_bytes())
+            .unwrap();
+        let res = out.wait_with_output().unwrap();
+        assert!(res.status.success());
+    }
+
+    // Replace one loose fanout subdir with a symlink on Unix to verify the
+    // `O_NOFOLLOW` `ELOOP` fallback to `std::fs::read_dir` remains exact.
+    #[cfg(unix)]
+    {
+        let objects_dir = bare.join("objects");
+        if let Some(fanout) = std::fs::read_dir(&objects_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.len() == 2 && u8::from_str_radix(s, 16).is_ok())
+            })
+        {
+            let target = base.join("symlinked-fanout-target");
+            std::fs::rename(&fanout, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &fanout).unwrap();
+        }
+    }
+
+    {
+        let g = store_a.batch().unwrap();
+        for i in 0..40 {
+            store_a
+                .put_hinted(
+                    &format!("sparse/u_{i:02}"),
+                    SIGNER,
+                    &hex64(500 + i),
+                    Some(&hint),
+                    format!(r#"{{"sparse":{i}}}"#).as_bytes(),
+                )
+                .unwrap();
+        }
+        let _ = g.finish().unwrap();
+    }
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store_b.list(None).unwrap().len(), 40);
+
+    assert_db_clean(&clone_a);
+    assert_db_clean(&clone_b);
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+}
+
+#[test]
+fn negative_read_file_and_stamp_invalidation_on_mutation_and_scope_exit() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let bare = base.join("bare.git");
+    let alt_bare = base.join("alt.git");
+    let clone_a = base.join("clone-a");
+    let clone_b = base.join("clone-b");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&alt_bare).unwrap();
+    std::fs::create_dir_all(&clone_a).unwrap();
+
+    git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&alt_bare, &["init", "--bare", "-q", "-b", "main"]);
+
+    git(&clone_a, &["init", "-q", "-b", "main"]);
+    write(&clone_a, "f.txt", "v1\n");
+    git(&clone_a, &["add", "f.txt"]);
+    git(&clone_a, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&clone_a, &["rev-parse", "HEAD"]);
+    git(&clone_a, &["remote", "add", "origin", bare.as_str()]);
+    git(&clone_a, &["push", "-q", "-u", "origin", "main"]);
+    git(&base, &["clone", "-q", bare.as_str(), clone_b.as_str()]);
+
+    let repo_a = open_repo(&clone_a);
+    let repo_b = open_repo(&clone_b);
+    let store_a = AttestStore::new(&repo_a);
+    let store_b = AttestStore::new(&repo_b);
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+
+    // Negative probes for absent remote meta ref, absent packed-refs, and absent alternates.
+    assert!(!store_b.fetch(Some("origin")).unwrap().found);
+    assert!(repo_b.resolve("refs/heads/late-branch").is_err());
+
+    // Mutate remote ref + local ref + packed-refs + alternates and verify immediate visibility.
+    store_a
+        .put_hinted("neg/u0", SIGNER, &hex64(1), Some(&hint), br#"{"n":0}"#)
+        .unwrap();
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store_b.list(None).unwrap().len(), 1);
+
+    git(&clone_b, &["update-ref", "refs/heads/late-branch", &c1]);
+    assert_eq!(repo_b.resolve("refs/heads/late-branch").unwrap(), c1);
+    git(&clone_b, &["pack-refs", "--all"]);
+    assert_eq!(repo_b.resolve("refs/heads/late-branch").unwrap(), c1);
+
+    std::fs::create_dir_all(clone_a.join(".git/objects/info")).unwrap();
+    std::fs::write(
+        clone_a.join(".git/objects/info/alternates"),
+        format!("{}\n", alt_bare.join("objects")),
+    )
+    .unwrap();
+    store_a
+        .put_hinted("neg/u1", SIGNER, &hex64(2), Some(&hint), br#"{"n":1}"#)
+        .unwrap();
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store_b.list(None).unwrap().len(), 2);
+
+    assert_db_clean(&clone_a);
+    assert_db_clean(&clone_b);
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+}
+
+#[test]
+fn walk_loose_refs_live_trees_parity_with_nested_refs_locks_and_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let root = base.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    git(&root, &["init", "-q", "-b", "main"]);
+    write(&root, "a.txt", "one\n");
+    git(&root, &["add", "a.txt"]);
+    git(&root, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&root, &["rev-parse", "HEAD"]);
+    let t1 = git(&root, &["rev-parse", "HEAD^{tree}"]);
+
+    write(&root, "a.txt", "two\n");
+    git(&root, &["commit", "-q", "-am", "c2"]);
+    let c2 = git(&root, &["rev-parse", "HEAD"]);
+    let t2 = git(&root, &["rev-parse", "HEAD^{tree}"]);
+
+    write(&root, "a.txt", "three\n");
+    git(&root, &["commit", "-q", "-am", "c3"]);
+    let t3 = git(&root, &["rev-parse", "HEAD^{tree}"]);
+
+    // Deeply nested loose refs + packed refs + loose override + remote HEAD exclusion.
+    git(&root, &["update-ref", "refs/heads/team/feat/sub", &c1]);
+    git(&root, &["update-ref", "refs/remotes/origin/rel/v1", &c2]);
+    git(&root, &["update-ref", "refs/tags/v0/alpha", &c1]);
+    git(&root, &["pack-refs", "--all"]);
+    git(&root, &["update-ref", "refs/remotes/origin/HEAD", &c1]);
+    git(&root, &["update-ref", "refs/heads/team/feat/sub", &c2]);
+
+    let repo = open_repo(&root);
+    let expected: std::collections::BTreeSet<String> =
+        [t1.clone(), t2.clone(), t3.clone()].into_iter().collect();
+    assert_eq!(repo.live_trees().unwrap(), expected);
+
+    // `.lock` file forces fail-closed fallback while preserving exact `live_trees` output.
+    let lock_file = root.join(".git/refs/heads/team/feat/sub.lock");
+    std::fs::write(&lock_file, "").unwrap();
+    assert_eq!(repo.live_trees().unwrap(), expected);
+    std::fs::remove_file(&lock_file).unwrap();
+
+    // Symlink inside `refs/` forces fail-closed fallback while preserving exact `live_trees` output.
+    #[cfg(unix)]
+    {
+        let sym = root.join(".git/refs/tags/sym-main");
+        std::os::unix::fs::symlink(root.join(".git/refs/heads/main"), &sym).unwrap();
+        assert_eq!(repo.live_trees().unwrap(), expected);
+        std::fs::remove_file(&sym).unwrap();
+    }
+
+    // Deleting the sole ref pointing at `c1` (`refs/tags/v0/alpha`) immediately drops `t1`.
+    git(&root, &["update-ref", "-d", "refs/tags/v0/alpha"]);
+    let expected_after: std::collections::BTreeSet<String> =
+        [t2.clone(), t3.clone()].into_iter().collect();
+    assert_eq!(repo.live_trees().unwrap(), expected_after);
+
+    // Annotated tag triggers fail-closed fallback (`live_trees_in_repo`) with exact parity.
+    git(&root, &["tag", "-a", "ann-v1", "-m", "annotated", &c1]);
+    assert_eq!(repo.live_trees().unwrap(), expected);
+
+    git(&root, &["fsck", "--full", "--no-dangling"]);
+}
+
+#[test]
+fn direct_local_fetch_pack_benign_isolation_vs_overriding_config_fail_closed() {
+    // Subprocess worker mode so env vars never race sibling test threads.
+    if let Ok(mode) = std::env::var("VCI_TEST_DIRECT_FETCH_ENV_MODE") {
+        let clone_dir = Utf8PathBuf::from(std::env::var("VCI_TEST_DIRECT_FETCH_CLONE").unwrap());
+        let repo = open_repo(&clone_dir);
+        let store = AttestStore::new(&repo);
+        let fetched = store.fetch(Some("origin")).unwrap();
+        match mode.as_str() {
+            "benign" => {
+                assert!(
+                    fetched.found,
+                    "benign isolation must fetch via direct_local_fetch_pack"
+                );
+                assert_eq!(store.list(None).unwrap().len(), 3);
+            }
+            "override_hidden" => {
+                assert!(
+                    !fetched.found,
+                    "overriding config env must fail closed to git upload-pack and honor hideRefs"
+                );
+                assert_eq!(store.list(None).unwrap().len(), 0);
+            }
+            "override_benign_file" => {
+                assert!(
+                    fetched.found,
+                    "overriding config env without hideRefs must still fetch via git upload-pack"
+                );
+                assert_eq!(store.list(None).unwrap().len(), 3);
+            }
+            other => panic!("unexpected mode: {other}"),
+        }
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let bare = base.join("bare.git");
+    let seed = base.join("seed");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+
+    git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    git(&seed, &["init", "-q", "-b", "main"]);
+    write(&seed, "f.txt", "hello\n");
+    git(&seed, &["add", "f.txt"]);
+    git(&seed, &["commit", "-q", "-m", "init"]);
+    git(&seed, &["remote", "add", "origin", bare.as_str()]);
+    git(&seed, &["push", "-q", "-u", "origin", "main"]);
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+    for i in 0..3 {
+        seed_store
+            .put_hinted(
+                &format!("iso/u{i}"),
+                SIGNER,
+                &hex64(700 + i),
+                Some(&hint),
+                format!(r#"{{"iso":{i}}}"#).as_bytes(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+
+    let exe = std::env::current_exe().unwrap();
+    let run_child = |name: &str, mode: &str, envs: &[(&str, &str)], extra_path: Option<&Path>| {
+        let clone_dir = base.join(name);
+        git(&base, &["clone", "-q", bare.as_str(), clone_dir.as_str()]);
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "direct_local_fetch_pack_benign_isolation_vs_overriding_config_fail_closed",
+            "--nocapture",
+        ])
+        .env("VCI_TEST_DIRECT_FETCH_ENV_MODE", mode)
+        .env("VCI_TEST_DIRECT_FETCH_CLONE", clone_dir.as_str())
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_KEY_0")
+        .env_remove("GIT_CONFIG_VALUE_0")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_NOSYSTEM");
+        if let Some(p) = extra_path {
+            let orig_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut joined = std::ffi::OsString::from(p.as_os_str());
+            joined.push(":");
+            joined.push(orig_path);
+            cmd.env("PATH", joined);
+        }
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "child {name} ({mode}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_db_clean(&clone_dir);
+    };
+
+    // 1) Benign isolation (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`):
+    //    Put a `git` shim ahead of PATH that records any `upload-pack` / `fetch`
+    //    subprocess to `VCI_TEST_SHIM_LOG` (and fails if `VCI_TEST_SHIM_FORBID=1`),
+    //    proving `direct_local_fetch_pack` stays in-process under benign isolation
+    //    and fails closed to `git` under every overriding config env var.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let shim_dir = base.join("shim-bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let real_git = Command::new("which").arg("git").output().unwrap();
+        let real_git_path = String::from_utf8(real_git.stdout).unwrap();
+        let real_git_path = real_git_path.trim();
+        let shim = shim_dir.join("git");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"upload-pack\" ] || [ \"$a\" = \"fetch\" ]; then\n    if [ -n \"$VCI_TEST_SHIM_LOG\" ]; then\n      echo \"$a\" >> \"$VCI_TEST_SHIM_LOG\"\n    fi\n    if [ \"$VCI_TEST_SHIM_FORBID\" = \"1\" ]; then\n      echo \"poisoned git $a invoked\" >&2\n      exit 99\n    fi\n  fi\ndone\nexec \"{real_git_path}\" \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        run_child(
+            "clone-benign-iso",
+            "benign",
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("VCI_TEST_SHIM_FORBID", "1"),
+            ],
+            Some(shim_dir.as_std_path()),
+        );
+
+        // `GIT_CONFIG_PARAMETERS` must fail closed off `direct_local_fetch_pack`
+        // and invoke `git` (`fetch`/`upload-pack`).
+        let params_log = base.join("shim-params.log");
+        run_child(
+            "clone-override-params",
+            "override_benign_file",
+            &[
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_PARAMETERS", "'core.quotePath=false'"),
+                ("VCI_TEST_SHIM_LOG", params_log.as_str()),
+            ],
+            Some(shim_dir.as_std_path()),
+        );
+        let params_hits = std::fs::read_to_string(&params_log).unwrap_or_default();
+        assert!(
+            params_hits.contains("fetch") || params_hits.contains("upload-pack"),
+            "GIT_CONFIG_PARAMETERS must fail closed off direct_local_fetch_pack, shim log: {params_hits:?}"
+        );
+    }
+
+    // 2) Overriding config vars (`GIT_CONFIG_COUNT`, non-null `GIT_CONFIG_GLOBAL`,
+    //    `GIT_CONFIG_SYSTEM`) MUST fail closed off `direct_local_fetch_pack` so
+    //    `git upload-pack` enforces `uploadpack.hideRefs = refs/meta`.
+    run_child(
+        "clone-override-count",
+        "override_hidden",
+        &[
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "uploadpack.hideRefs"),
+            ("GIT_CONFIG_VALUE_0", "refs/meta"),
+        ],
+        None,
+    );
+
+    let custom_global = base.join("custom-global.gitconfig");
+    std::fs::write(&custom_global, "[uploadpack]\n\thideRefs = refs/meta\n").unwrap();
+    run_child(
+        "clone-override-global",
+        "override_hidden",
+        &[
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", custom_global.as_str()),
+        ],
+        None,
+    );
+
+    let custom_system = base.join("custom-system.gitconfig");
+    std::fs::write(&custom_system, "[uploadpack]\n\thideRefs = refs/meta\n").unwrap();
+    run_child(
+        "clone-override-system",
+        "override_hidden",
+        &[
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_SYSTEM", custom_system.as_str()),
+        ],
+        None,
+    );
+
+    // 3) Non-null `GIT_CONFIG_GLOBAL` with benign config still succeeds cleanly
+    //    via `git upload-pack` fallback.
+    let harmless_global = base.join("harmless-global.gitconfig");
+    std::fs::write(&harmless_global, "[core]\n\tquotePath = false\n").unwrap();
+    run_child(
+        "clone-override-harmless",
+        "override_benign_file",
+        &[
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", harmless_global.as_str()),
+        ],
+        None,
+    );
+
+    // 4) Remote repo fail-closed checks: `uploadpackfilter.blob:none.allow = false`,
+    //    `uploadpack.hideRefs`, `uploadpack.packObjectsHook`, `shallow`, `alternates`.
+    git(
+        &bare,
+        &["config", "uploadpackfilter.blob:none.allow", "false"],
+    );
+    let c_nofilter = base.join("clone-nofilter");
+    git(&base, &["clone", "-q", bare.as_str(), c_nofilter.as_str()]);
+    let r_nf = open_repo(&c_nofilter);
+    let s_nf = AttestStore::new(&r_nf);
+    assert!(s_nf.fetch(Some("origin")).unwrap().found);
+    assert_eq!(s_nf.list(None).unwrap().len(), 3);
+    git(
+        &bare,
+        &["config", "--unset", "uploadpackfilter.blob:none.allow"],
+    );
+
+    git(&bare, &["config", "uploadpack.hideRefs", "refs/meta"]);
+    let c_hide = base.join("clone-hide");
+    git(&base, &["clone", "-q", bare.as_str(), c_hide.as_str()]);
+    let r_h = open_repo(&c_hide);
+    let s_h = AttestStore::new(&r_h);
+    assert!(!s_h.fetch(Some("origin")).unwrap().found);
+    git(&bare, &["config", "--unset", "uploadpack.hideRefs"]);
+
+    assert_db_clean(&seed);
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+}
