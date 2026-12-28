@@ -240,24 +240,35 @@ struct DirectStampTracker {
     root: Utf8PathBuf,
     stamps: BTreeMap<String, DirectStampKind>,
     cacheable: bool,
+    recorded_at: Option<(i64, u32)>,
 }
 
 impl DirectStampTracker {
     #[cfg(test)]
     fn new(root: &Utf8Path) -> Self {
-        Self::new_with_cacheable(root, true)
-    }
-
-    fn new_with_cacheable(root: &Utf8Path, cacheable: bool) -> Self {
         Self {
             root: root.to_owned(),
             stamps: BTreeMap::new(),
-            cacheable,
+            cacheable: true,
+            recorded_at: None,
+        }
+    }
+
+    fn new_with_recorded_at(root: &Utf8Path, recorded_at: Option<(i64, u32)>) -> Self {
+        Self {
+            root: root.to_owned(),
+            stamps: BTreeMap::new(),
+            cacheable: recorded_at.is_some(),
+            recorded_at,
         }
     }
 
     fn is_cacheable(&self) -> bool {
         self.cacheable
+    }
+
+    fn disable_cache(&mut self) {
+        self.cacheable = false;
     }
 
     fn rel_key(&self, path: &Utf8Path) -> Option<String> {
@@ -274,6 +285,16 @@ impl DirectStampTracker {
 
     fn record(&mut self, path: &Utf8Path, kind: DirectStampKind) {
         if !self.cacheable {
+            return;
+        }
+        if let Some(rec) = self.recorded_at
+            && matches!(
+                &kind,
+                DirectStampKind::File(st) | DirectStampKind::DirStrict(st)
+                    if !stat_is_stable_for_cache(st, rec)
+            )
+        {
+            self.cacheable = false;
             return;
         }
         let Some(rel) = self.rel_key(path) else {
@@ -431,7 +452,7 @@ fn read_checked_direct_workspace_entry(
         let ptr = buf.as_mut_ptr().cast::<libc::c_void>();
         let n = loop {
             // SAFETY: `fd` is open and `ptr` points to a writable 32 KiB buffer.
-            let r = unsafe { libc::read(fd, ptr, FAST_SMALL_FILE_READ_BUF) };
+            let r = unsafe { libc::pread(fd, ptr, FAST_SMALL_FILE_READ_BUF, 0) };
             if r >= 0 {
                 break r as usize;
             }
@@ -444,6 +465,10 @@ fn read_checked_direct_workspace_entry(
         if n < FAST_SMALL_FILE_READ_BUF {
             (buf, n, None)
         } else {
+            // SAFETY: `fd` is an open regular cache entry file; advance past `n`.
+            if unsafe { libc::lseek(fd, n as libc::off_t, libc::SEEK_SET) } < 0 {
+                return None;
+            }
             // SAFETY: kernel initialized `n == FAST_SMALL_FILE_READ_BUF` bytes.
             let prefix = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
             let mut out = Vec::with_capacity(FAST_SMALL_FILE_READ_BUF * 2);
@@ -474,6 +499,7 @@ fn read_checked_direct_workspace_entry(
     serde_json::from_str::<DirectWorkspaceCacheEntry>(&env.payload).ok()
 }
 
+#[cfg(test)]
 fn validate_and_seed_root_snapshot(
     root: &Utf8Path,
     snap: &RootDirSnapshot,
@@ -482,26 +508,127 @@ fn validate_and_seed_root_snapshot(
     adapter: &CargoAdapter,
     ctx: &SharedEnvCtx,
 ) -> Option<StatFingerprint> {
+    let mut pending_lstats = Vec::new();
+    let mut pending_verified_dirs = Vec::new();
+    let fp = validate_and_seed_root_snapshot_inner(
+        root,
+        snap,
+        recorded_at,
+        now,
+        adapter,
+        ctx,
+        Some((&mut pending_lstats, &mut pending_verified_dirs)),
+    )?;
+    if !pending_lstats.is_empty() || !pending_verified_dirs.is_empty() {
+        record_wave_stamps_batch(&pending_lstats, &pending_verified_dirs);
+    }
+    Some(fp)
+}
+
+type PendingWaveBatchMut<'a> = (
+    &'a mut Vec<(std::path::PathBuf, WaveStampLstat)>,
+    &'a mut Vec<(std::path::PathBuf, StatFingerprint)>,
+);
+
+fn validate_and_seed_root_snapshot_inner(
+    root: &Utf8Path,
+    snap: &RootDirSnapshot,
+    recorded_at: (i64, u32),
+    now: (i64, u32),
+    adapter: &CargoAdapter,
+    ctx: &SharedEnvCtx,
+    mut deferred_batch: Option<PendingWaveBatchMut<'_>>,
+) -> Option<StatFingerprint> {
     if !stat_is_stable_for_cache(&snap.root_stat, recorded_at) {
         return None;
     }
     register_wave_workspace_root(&adapter.project_dir, root);
-    let use_shared = cargo_wave_active();
-    let stat_path = |p: &Path| {
+    let recheck = cargo_wave_recheck_active();
+    let use_shared = !recheck && cargo_wave_active();
+    let root_std = root.as_std_path();
+    let batch_disjoint = deferred_batch.is_some()
+        && use_shared
+        && !wave_has_overlapping_roots()
+        && !wave_has_any_stamp_under_root(root_std);
+    #[cfg(target_os = "linux")]
+    let parent_fd_ctx: Option<(Arc<std::fs::File>, Vec<u8>)> = if batch_disjoint {
+        resolve_wave_stamp_parent_fd(root_std).map(|(fd, rel_root)| {
+            let mut prefix = Vec::with_capacity(rel_root.len() + 1);
+            prefix.extend_from_slice(rel_root);
+            if !prefix.ends_with(b"/") {
+                prefix.push(b'/');
+            }
+            (fd, prefix)
+        })
+    } else {
+        None
+    };
+
+    let probe_path = |rel: &str, p: &Path| -> WaveStampLstat {
+        if batch_disjoint {
+            #[cfg(target_os = "linux")]
+            if let Some((ref dir_f, ref ws_prefix)) = parent_fd_ctx {
+                use std::os::unix::io::AsRawFd as _;
+
+                let raw_fd = dir_f.as_raw_fd();
+                if rel.is_empty() {
+                    let trimmed = ws_prefix.strip_suffix(b"/").unwrap_or(ws_prefix);
+                    return WaveStampLstat::probe_live_at_bytes(raw_fd, trimmed);
+                }
+                let total = ws_prefix.len() + rel.len();
+                if total < 512 && !ws_prefix.contains(&0) && !rel.as_bytes().contains(&0) {
+                    let mut stack = [0u8; 512];
+                    stack[..ws_prefix.len()].copy_from_slice(ws_prefix);
+                    stack[ws_prefix.len()..total].copy_from_slice(rel.as_bytes());
+                    stack[total] = 0;
+                    // SAFETY: no interior NUL and terminated at `stack[total]`.
+                    let c =
+                        unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&stack[..=total]) };
+                    return WaveStampLstat::probe_live_at_cstr(raw_fd, c);
+                }
+                let mut heap = Vec::with_capacity(total);
+                heap.extend_from_slice(ws_prefix);
+                heap.extend_from_slice(rel.as_bytes());
+                return WaveStampLstat::probe_live_at_bytes(raw_fd, &heap);
+            }
+            return WaveStampLstat::probe_live(p);
+        }
         if use_shared {
             stat_stamp_path_shared(p)
         } else {
             WaveStampLstat::probe_live(p)
         }
     };
-    let WaveStampLstat::Dir(cur_root) = stat_path(root.as_std_path()) else {
+
+    let cur_root_lstat = probe_path("", root_std);
+    let WaveStampLstat::Dir(cur_root) = cur_root_lstat else {
         return None;
     };
     if cur_root != snap.root_stat || !stat_is_stable_for_cache(&cur_root, now) {
         return None;
     }
-    if use_shared {
-        record_wave_verified_dir_fp(root.as_std_path(), &cur_root);
+    if batch_disjoint {
+        if let Some((ref mut lstats, ref mut vdirs)) = deferred_batch {
+            lstats.push((
+                root_std.to_path_buf(),
+                WaveStampLstat::Dir(cur_root.clone()),
+            ));
+            vdirs.push((root_std.to_path_buf(), cur_root.clone()));
+            if snap.dot_cargo_absent {
+                lstats.push((root_std.join(".cargo"), WaveStampLstat::NotFound));
+            }
+            if matches!(snap.dot_git, Some(CachedRootDotGit::Absent)) {
+                lstats.push((root_std.join(".git"), WaveStampLstat::NotFound));
+            }
+            if snap.target_absent {
+                lstats.push((root_std.join("target"), WaveStampLstat::NotFound));
+            }
+            if snap.rust_toolchain_plain_absent {
+                lstats.push((root_std.join("rust-toolchain"), WaveStampLstat::NotFound));
+            }
+        }
+    } else if use_shared {
+        record_wave_verified_dir_fp(root_std, &cur_root);
     }
 
     if snap.dot_cargo_absent {
@@ -516,7 +643,7 @@ fn validate_and_seed_root_snapshot(
         ctx.seed_root_target_absent();
     }
 
-    let mut path_buf = root.as_std_path().to_path_buf();
+    let mut path_buf = root_std.to_path_buf();
 
     if snap.rust_toolchain_plain_absent
         && !ctx.root_toolchain_is_loaded()
@@ -532,21 +659,26 @@ fn validate_and_seed_root_snapshot(
                 });
             }
             CachedRootFile::Present { stat, text } => {
-                if !cargo_wave_recheck_active() && stat_is_stable_for_cache(stat, recorded_at) {
+                if !recheck && stat_is_stable_for_cache(stat, recorded_at) {
                     ctx.seed_root_toolchain_toml_lazy(stat.clone(), text.clone(), recorded_at, now);
                 } else {
                     path_buf.push("rust-toolchain.toml");
-                    if stat_is_stable_for_cache(stat, recorded_at)
-                        && let WaveStampLstat::RegularFile(cur) = stat_path(&path_buf)
-                        && &cur == stat
-                        && stat_is_stable_for_cache(&cur, now)
-                    {
-                        ctx.seed_root_toolchain_files(SharedToolchainDirFiles {
-                            toml_bytes: Some(text.as_bytes().to_vec()),
-                            toml_stat: Some(cur),
-                            plain_bytes: None,
-                            portable: true,
-                        });
+                    if stat_is_stable_for_cache(stat, recorded_at) {
+                        let lstat = probe_path("rust-toolchain.toml", &path_buf);
+                        if batch_disjoint && let Some((ref mut lstats, _)) = deferred_batch {
+                            lstats.push((path_buf.clone(), lstat.clone()));
+                        }
+                        if let WaveStampLstat::RegularFile(cur) = lstat
+                            && &cur == stat
+                            && stat_is_stable_for_cache(&cur, now)
+                        {
+                            ctx.seed_root_toolchain_files(SharedToolchainDirFiles {
+                                toml_bytes: Some(text.as_bytes().to_vec()),
+                                toml_stat: Some(cur),
+                                plain_bytes: None,
+                                portable: true,
+                            });
+                        }
                     }
                     path_buf.pop();
                 }
@@ -559,7 +691,11 @@ fn validate_and_seed_root_snapshot(
         && stat_is_stable_for_cache(&lock.stat, recorded_at)
     {
         path_buf.push("Cargo.lock");
-        if let WaveStampLstat::RegularFile(cur) = stat_path(&path_buf)
+        let lstat = probe_path("Cargo.lock", &path_buf);
+        if batch_disjoint && let Some((ref mut lstats, _)) = deferred_batch {
+            lstats.push((path_buf.clone(), lstat.clone()));
+        }
+        if let WaveStampLstat::RegularFile(cur) = lstat
             && cur == lock.stat
             && stat_is_stable_for_cache(&cur, now)
         {
@@ -672,11 +808,27 @@ fn direct_workspace_cache_key(root: &Utf8Path) -> String {
     hex::encode(h.finalize())
 }
 
+type PendingWaveBatch = (
+    Vec<(std::path::PathBuf, WaveStampLstat)>,
+    Vec<(std::path::PathBuf, StatFingerprint)>,
+);
+
+#[cfg(test)]
 fn validate_direct_workspace_cache_entry(
     root: &Utf8Path,
     entry: &DirectWorkspaceCacheEntry,
     now: (i64, u32),
     verified_root_stat: Option<&StatFingerprint>,
+) -> bool {
+    validate_direct_workspace_cache_entry_with_pending(root, entry, now, verified_root_stat, None)
+}
+
+fn validate_direct_workspace_cache_entry_with_pending(
+    root: &Utf8Path,
+    entry: &DirectWorkspaceCacheEntry,
+    now: (i64, u32),
+    verified_root_stat: Option<&StatFingerprint>,
+    pending_root_batch: Option<PendingWaveBatch>,
 ) -> bool {
     if entry.workspace_root != root.as_str() || entry.stamps.is_empty() {
         return false;
@@ -714,15 +866,26 @@ fn validate_direct_workspace_cache_entry(
     } else {
         None
     };
-    let mut batch_lstats: Vec<(std::path::PathBuf, WaveStampLstat)> = if batch_disjoint {
-        Vec::with_capacity(entry.stamps.len())
+    let (mut batch_lstats, mut batch_verified_dirs) = if batch_disjoint {
+        match pending_root_batch {
+            Some((mut l, mut v)) => {
+                l.reserve(entry.stamps.len());
+                v.reserve(entry.stamps.len());
+                (l, v)
+            }
+            None => (
+                Vec::with_capacity(entry.stamps.len()),
+                Vec::with_capacity(entry.stamps.len()),
+            ),
+        }
     } else {
-        Vec::new()
-    };
-    let mut batch_verified_dirs: Vec<(std::path::PathBuf, StatFingerprint)> = if batch_disjoint {
-        Vec::with_capacity(entry.stamps.len())
-    } else {
-        Vec::new()
+        if let Some((l, v)) = pending_root_batch
+            && use_shared
+            && (!l.is_empty() || !v.is_empty())
+        {
+            record_wave_stamps_batch(&l, &v);
+        }
+        (Vec::new(), Vec::new())
     };
 
     #[cfg(unix)]
@@ -743,10 +906,7 @@ fn validate_direct_workspace_cache_entry(
 
     let mut verified_strict_dirs: BTreeSet<&str> = BTreeSet::new();
     let mut verified_absent_rels: BTreeSet<&str> = BTreeSet::new();
-    if !recheck
-        && verified_root_stat.is_some()
-        && !entry.stamps.first().is_some_and(|(r, _)| r.is_empty())
-    {
+    if !recheck && verified_root_stat.is_some() && !entry.stamps.iter().any(|(r, _)| r.is_empty()) {
         verified_strict_dirs.insert("");
     }
     let expected_strict_dirs: BTreeMap<&str, &StatFingerprint> = if !recheck && use_shared {
@@ -792,7 +952,94 @@ fn validate_direct_workspace_cache_entry(
         WaveStampLstat::probe_live(p)
     };
 
+    macro_rules! rel_to_path {
+        ($rel:expr) => {{
+            #[cfg(unix)]
+            let p: &Path = if $rel.is_empty() {
+                root_std
+            } else {
+                use std::os::unix::ffi::OsStrExt as _;
+                path_bytes.truncate(root_prefix_len);
+                path_bytes.extend_from_slice($rel.as_bytes());
+                Path::new(OsStr::from_bytes(&path_bytes))
+            };
+            #[cfg(not(unix))]
+            let p: &Path = if $rel.is_empty() {
+                root_std
+            } else {
+                path_buf.clear();
+                path_buf.push(root_std);
+                path_buf.push($rel);
+                path_buf.as_path()
+            };
+            p
+        }};
+    }
+
+    if !recheck {
+        // Phase 1: verify all `DirStrict` parent directories (workspace root,
+        // member directories, `src`, `tests`, `examples`, `benches`) before
+        // validating child stamps so direct absent/non-symlink/regular child
+        // stamps under any unchanged, non-racy member directory fold with zero
+        // extra `newfstatat` syscalls regardless of stamp ordering.
+        for (rel, kind) in &entry.stamps {
+            let DirectStampKind::DirStrict(expected) = kind else {
+                continue;
+            };
+            if !is_clean_cache_rel_path(rel) {
+                return false;
+            }
+            if !stat_is_stable_for_cache(expected, recorded_at) {
+                return false;
+            }
+            if rel.is_empty()
+                && let Some(cur_root) = verified_root_stat
+            {
+                if cur_root != expected || !stat_is_stable_for_cache(cur_root, now) {
+                    return false;
+                }
+                verified_strict_dirs.insert("");
+                if batch_disjoint {
+                    if !batch_verified_dirs.iter().any(|(d, _)| d == root_std) {
+                        batch_verified_dirs.push((root_std.to_path_buf(), cur_root.clone()));
+                    }
+                } else if use_shared {
+                    record_wave_verified_dir_fp(root_std, cur_root);
+                }
+                continue;
+            }
+            let p = rel_to_path!(rel);
+            let lstat = if batch_disjoint {
+                let v = probe_disjoint(rel, p);
+                batch_lstats.push((p.to_path_buf(), v.clone()));
+                v
+            } else if use_shared {
+                stat_stamp_path_shared(p)
+            } else {
+                WaveStampLstat::probe_live(p)
+            };
+            let WaveStampLstat::Dir(cur) = lstat else {
+                return false;
+            };
+            if &cur != expected || !stat_is_stable_for_cache(&cur, now) {
+                return false;
+            }
+            verified_strict_dirs.insert(rel.as_str());
+            if batch_disjoint {
+                batch_verified_dirs.push((p.to_path_buf(), cur));
+            } else if use_shared {
+                record_wave_verified_dir_fp(p, &cur);
+            }
+        }
+    }
+
+    // Phase 2 (or single full pass under `VCI_PLAN_RECHECK=1`): validate every
+    // remaining stamp. Mutable `File(expected)` stamps (e.g. `Cargo.toml`) are
+    // NEVER folded because file edits do not alter the parent directory mtime.
     for (rel, kind) in &entry.stamps {
+        if !recheck && matches!(kind, DirectStampKind::DirStrict(_)) {
+            continue;
+        }
         if !is_clean_cache_rel_path(rel) {
             return false;
         }
@@ -806,14 +1053,6 @@ fn validate_direct_workspace_cache_entry(
                         || !stat_is_stable_for_cache(cur_root, now)
                     {
                         return false;
-                    }
-                    if !recheck {
-                        verified_strict_dirs.insert("");
-                        if batch_disjoint {
-                            batch_verified_dirs.push((root_std.to_path_buf(), cur_root.clone()));
-                        } else if use_shared {
-                            record_wave_verified_dir_fp(root_std, cur_root);
-                        }
                     }
                     continue;
                 }
@@ -853,26 +1092,12 @@ fn validate_direct_workspace_cache_entry(
                 }
             }
         }
-        #[cfg(unix)]
-        let p: &Path = if rel.is_empty() {
-            root_std
-        } else {
-            use std::os::unix::ffi::OsStrExt as _;
-            path_bytes.truncate(root_prefix_len);
-            path_bytes.extend_from_slice(rel.as_bytes());
-            Path::new(OsStr::from_bytes(&path_bytes))
-        };
-        #[cfg(not(unix))]
-        let p: &Path = if rel.is_empty() {
-            root_std
-        } else {
-            path_buf.clear();
-            path_buf.push(root_std);
-            path_buf.push(rel);
-            path_buf.as_path()
-        };
+        let p = rel_to_path!(rel);
         match kind {
             DirectStampKind::File(expected) => {
+                if !stat_is_stable_for_cache(expected, recorded_at) {
+                    return false;
+                }
                 let lstat = if batch_disjoint {
                     let v = probe_disjoint(rel, p);
                     batch_lstats.push((p.to_path_buf(), v.clone()));
@@ -885,10 +1110,7 @@ fn validate_direct_workspace_cache_entry(
                 let WaveStampLstat::RegularFile(cur) = lstat else {
                     return false;
                 };
-                if &cur != expected
-                    || !stat_is_stable_for_cache(expected, recorded_at)
-                    || !stat_is_stable_for_cache(&cur, now)
-                {
+                if &cur != expected || !stat_is_stable_for_cache(&cur, now) {
                     return false;
                 }
             }
@@ -920,31 +1142,16 @@ fn validate_direct_workspace_cache_entry(
                 }
             }
             DirectStampKind::DirStrict(expected) => {
-                let lstat = if batch_disjoint {
-                    let v = probe_disjoint(rel, p);
-                    batch_lstats.push((p.to_path_buf(), v.clone()));
-                    v
-                } else if use_shared {
-                    stat_stamp_path_shared(p)
-                } else {
-                    WaveStampLstat::probe_live(p)
-                };
+                // Only reached under `recheck == true` (`VCI_PLAN_RECHECK=1`).
+                if !stat_is_stable_for_cache(expected, recorded_at) {
+                    return false;
+                }
+                let lstat = WaveStampLstat::probe_live(p);
                 let WaveStampLstat::Dir(cur) = lstat else {
                     return false;
                 };
-                if &cur != expected
-                    || !stat_is_stable_for_cache(expected, recorded_at)
-                    || !stat_is_stable_for_cache(&cur, now)
-                {
+                if &cur != expected || !stat_is_stable_for_cache(&cur, now) {
                     return false;
-                }
-                if !recheck {
-                    verified_strict_dirs.insert(rel.as_str());
-                    if batch_disjoint {
-                        batch_verified_dirs.push((p.to_path_buf(), cur));
-                    } else if use_shared {
-                        record_wave_verified_dir_fp(p, &cur);
-                    }
                 }
             }
             DirectStampKind::DirNonSymlink => {
@@ -1017,6 +1224,7 @@ pub(super) struct PreloadedDirectWorkspaceCache {
     entry: DirectWorkspaceCacheEntry,
     now: (i64, u32),
     verified_root: Option<StatFingerprint>,
+    pending_root_batch: Option<PendingWaveBatch>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1269,13 +1477,27 @@ pub(super) fn preload_direct_workspace_cache_primary_only(
                     let key = direct_workspace_cache_key(root);
                     let entry = read_checked_direct_workspace_entry(&dir, &key)?;
                     let recorded_at = (entry.recorded_at_sec, entry.recorded_at_nsec);
+                    let mut pending_lstats = Vec::new();
+                    let mut pending_vdirs = Vec::new();
                     let verified_root = entry.root_snapshot.as_ref().and_then(|snap| {
-                        validate_and_seed_root_snapshot(root, snap, recorded_at, now, adapter, ctx)
+                        validate_and_seed_root_snapshot_inner(
+                            root,
+                            snap,
+                            recorded_at,
+                            now,
+                            adapter,
+                            ctx,
+                            Some((&mut pending_lstats, &mut pending_vdirs)),
+                        )
                     });
+                    let pending_root_batch = (!pending_lstats.is_empty()
+                        || !pending_vdirs.is_empty())
+                    .then_some((pending_lstats, pending_vdirs));
                     Some(PreloadedDirectWorkspaceCache {
                         entry,
                         now,
                         verified_root,
+                        pending_root_batch,
                     })
                 })()
             } else {
@@ -1308,11 +1530,12 @@ fn read_direct_workspace_cache(
     preload_direct_workspace_cache_primary_only(adapter, env, ctx);
     if let Some(cell) = ctx.direct_ws_cache_preload.get()
         && let Some(preloaded) = cell.lock().unwrap_or_else(|e| e.into_inner()).take()
-        && validate_direct_workspace_cache_entry(
+        && validate_direct_workspace_cache_entry_with_pending(
             root,
             &preloaded.entry,
             preloaded.now,
             preloaded.verified_root.as_ref(),
+            preloaded.pending_root_batch,
         )
     {
         return Some(preloaded.entry.meta);
@@ -1328,10 +1551,28 @@ fn read_direct_workspace_cache(
         && let Some(entry) = read_checked_direct_workspace_entry(&dir, &key)
     {
         let recorded_at = (entry.recorded_at_sec, entry.recorded_at_nsec);
+        let mut pending_lstats = Vec::new();
+        let mut pending_vdirs = Vec::new();
         let verified_root = entry.root_snapshot.as_ref().and_then(|snap| {
-            validate_and_seed_root_snapshot(root, snap, recorded_at, now, adapter, ctx)
+            validate_and_seed_root_snapshot_inner(
+                root,
+                snap,
+                recorded_at,
+                now,
+                adapter,
+                ctx,
+                Some((&mut pending_lstats, &mut pending_vdirs)),
+            )
         });
-        if validate_direct_workspace_cache_entry(root, &entry, now, verified_root.as_ref()) {
+        let pending_root_batch = (!pending_lstats.is_empty() || !pending_vdirs.is_empty())
+            .then_some((pending_lstats, pending_vdirs));
+        if validate_direct_workspace_cache_entry_with_pending(
+            root,
+            &entry,
+            now,
+            verified_root.as_ref(),
+            pending_root_batch,
+        ) {
             return Some(entry.meta);
         }
     }
@@ -1432,7 +1673,15 @@ fn try_load_direct_workspace_with_source(
         }
 
         let parse_start = will_cache.then(now_unix_timespec).flatten();
-        let mut tracker = DirectStampTracker::new_with_cacheable(root, parse_start.is_some());
+        let mut tracker = DirectStampTracker::new_with_recorded_at(root, parse_start);
+        #[cfg(target_os = "linux")]
+        if let Some(ref scan) = cold_root_scan
+            && let Some(ref root_fp) = scan.dir_fp
+            && let Some(rec) = parse_start
+            && !stat_is_stable_for_cache(root_fp, rec)
+        {
+            tracker.disable_cache();
+        }
 
         let root_manifest_path = root.join("Cargo.toml");
         #[cfg(target_os = "linux")]
@@ -2485,18 +2734,20 @@ fn parse_member_package(
         use std::os::unix::io::AsRawFd as _;
         match scan.child_entry_kind(child_name) {
             Some(EntryKind::Dir | EntryKind::Unknown) => {
+                // Defer `fstat(pkg_dir_fd)` until after `Cargo.toml` is parsed
+                // so uncacheable/racy/explicit-target packages elide it while
+                // preserving `O_DIRECTORY | O_NOFOLLOW` safety.
                 let (e, fp, f) = scan_pkg_dir_at_no_symlink_with_options(
                     scan.dir_file.as_raw_fd(),
                     child_name,
-                    tracker.is_cacheable(),
+                    false,
                 )?;
                 (e, fp, f, None)
             }
             None | Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => return None,
         }
     } else {
-        let (e, fp, f) =
-            scan_pkg_dir_no_symlink_with_options(pkg_dir.as_std_path(), tracker.is_cacheable())?;
+        let (e, fp, f) = scan_pkg_dir_no_symlink_with_options(pkg_dir.as_std_path(), false)?;
         (e, fp, f, None)
     };
     #[cfg(target_os = "linux")]
@@ -2504,13 +2755,10 @@ fn parse_member_package(
         owned_pkg_dir_file.as_ref().or(borrowed_pkg_dir_file);
     #[cfg(not(target_os = "linux"))]
     let (dir_entries, dir_fp, owned_pkg_dir_file) =
-        scan_pkg_dir_no_symlink_with_options(pkg_dir.as_std_path(), tracker.is_cacheable())?;
+        scan_pkg_dir_no_symlink_with_options(pkg_dir.as_std_path(), false)?;
     #[cfg(not(target_os = "linux"))]
     let pkg_dir_file: Option<&std::fs::File> = owned_pkg_dir_file.as_ref();
 
-    if let Some(fp) = dir_fp {
-        tracker.record_dir_strict(pkg_dir, fp);
-    }
     let manifest_path = pkg_dir.join("Cargo.toml");
     let owned_table: toml::Table;
     let raw_bytes: Option<Vec<u8>>;
@@ -2596,6 +2844,48 @@ fn parse_member_package(
     let dependencies =
         parse_all_dependencies(ws_root, pkg_dir, tbl, ws_deps, member_dirs, is_standalone)?;
     let features = parse_features(tbl, &dependencies)?;
+
+    let autolib = opt_bool(pkg, "autolib", true)?;
+    let autobins = opt_bool(pkg, "autobins", true)?;
+    let autoexamples = opt_bool(pkg, "autoexamples", true)?;
+    let autotests = opt_bool(pkg, "autotests", true)?;
+    let autobenches = opt_bool(pkg, "autobenches", true)?;
+    let pkg_dir_needs_strict = pkg.get("readme").is_none()
+        || matches!(pkg.get("build"), None | Some(toml::Value::Boolean(true)))
+        || (tbl.get("lib").is_none() && autolib)
+        || autobins
+        || autoexamples
+        || autotests
+        || autobenches;
+    if tracker.is_cacheable() {
+        if pkg_dir_needs_strict {
+            if let Some(fp) = dir_fp {
+                tracker.record_dir_strict(pkg_dir, fp);
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::io::AsRawFd as _;
+                    let dir_f = pkg_dir_file?;
+                    let (fp, ftype) = fstat_fd_with_mode(dir_f.as_raw_fd())?;
+                    if ftype != libc::S_IFDIR {
+                        return None;
+                    }
+                    tracker.record_dir_strict(pkg_dir, fp);
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let m = std::fs::symlink_metadata(pkg_dir.as_std_path()).ok()?;
+                    if !m.file_type().is_dir() {
+                        return None;
+                    }
+                    tracker.record_dir_strict(pkg_dir, stat_fingerprint_from_meta(&m));
+                }
+            }
+        } else {
+            tracker.record_dir_non_symlink(pkg_dir);
+        }
+    }
+
     let targets = discover_targets(
         pkg_dir,
         &name,
@@ -3139,6 +3429,7 @@ fn discover_targets(
     let autobenches = opt_bool(pkg, "autobenches", true)?;
 
     let need_auto_src = (tbl.get("lib").is_none() && autolib) || autobins;
+    let need_src_dir_fp = tracker.is_cacheable() && autobins;
     let src_scan: Option<SrcDirScan> = if need_auto_src {
         match dir_entries.src {
             None => None,
@@ -3148,11 +3439,7 @@ fn discover_targets(
                 #[cfg(target_os = "linux")]
                 if let Some(dir_f) = pkg_dir_file {
                     use std::os::unix::io::AsRawFd as _;
-                    match scan_src_dir_at_no_symlink(
-                        dir_f.as_raw_fd(),
-                        src_hint,
-                        tracker.is_cacheable(),
-                    ) {
+                    match scan_src_dir_at_no_symlink(dir_f.as_raw_fd(), src_hint, need_src_dir_fp) {
                         SrcDirOpenResult::Present {
                             entries,
                             dir_fp,
@@ -3160,6 +3447,8 @@ fn discover_targets(
                         } => {
                             if let Some(fp) = dir_fp {
                                 tracker.record_dir_strict(&src_dir, fp);
+                            } else {
+                                tracker.record_dir_non_symlink(&src_dir);
                             }
                             Some(SrcDirScan {
                                 entries,
@@ -3172,7 +3461,11 @@ fn discover_targets(
                 } else {
                     match std::fs::symlink_metadata(src_dir.as_std_path()) {
                         Ok(m) if m.file_type().is_dir() => {
-                            tracker.record_dir_strict(&src_dir, stat_fingerprint_from_meta(&m));
+                            if need_src_dir_fp {
+                                tracker.record_dir_strict(&src_dir, stat_fingerprint_from_meta(&m));
+                            } else {
+                                tracker.record_dir_non_symlink(&src_dir);
+                            }
                             Some(SrcDirScan {
                                 entries: SrcDirEntries {
                                     lib_rs: Some(EntryKind::Unknown),
@@ -3192,7 +3485,11 @@ fn discover_targets(
                     let _ = (pkg_dir_file, src_hint);
                     match std::fs::symlink_metadata(src_dir.as_std_path()) {
                         Ok(m) if m.file_type().is_dir() => {
-                            tracker.record_dir_strict(&src_dir, stat_fingerprint_from_meta(&m));
+                            if need_src_dir_fp {
+                                tracker.record_dir_strict(&src_dir, stat_fingerprint_from_meta(&m));
+                            } else {
+                                tracker.record_dir_non_symlink(&src_dir);
+                            }
                             Some(SrcDirScan {
                                 entries: SrcDirEntries {
                                     lib_rs: Some(EntryKind::Unknown),
@@ -6507,5 +6804,504 @@ name = "integ"
         std::fs::create_dir_all(&home).unwrap();
         let env_nocache = isolated_cache_env(&xdg, &home, &[("VCI_CARGO_PROBE_CACHE", "0")]);
         assert!(load_and_flush(&ws_fifo, &env_nocache).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn conditional_dir_fstat_elision_need_dir_fp_false_parity_and_explicit_package_stamps() {
+        use std::os::unix::io::AsRawFd as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        std::fs::create_dir_all(ws.join("b/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             readme = false\nbuild = false\nautolib = false\nautobins = false\n\
+             autoexamples = false\nautotests = false\nautobenches = false\n\n\
+             [lib]\npath = \"src/lib.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+        std::fs::write(
+            ws.join("b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautobins = false\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("b/src/lib.rs"), "pub fn b() -> u32 { 2 }\n").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "version = 4\n").unwrap();
+
+        // 1) Direct parity between `need_dir_fp = false` and `need_dir_fp = true`
+        //    on both `scan_pkg_dir_at_no_symlink_with_options` and `scan_src_dir_at_no_symlink`.
+        let ws_f = std::fs::File::open(ws.as_std_path()).unwrap();
+        let (pkg_e_false, pkg_fp_false, pkg_f_false) =
+            scan_pkg_dir_at_no_symlink_with_options(ws_f.as_raw_fd(), "b", false).unwrap();
+        let (pkg_e_true, pkg_fp_true, _pkg_f_true) =
+            scan_pkg_dir_at_no_symlink_with_options(ws_f.as_raw_fd(), "b", true).unwrap();
+        assert!(pkg_fp_false.is_none());
+        assert!(pkg_fp_true.is_some());
+        assert_eq!(pkg_e_false.cargo_toml, pkg_e_true.cargo_toml);
+        assert_eq!(pkg_e_false.src, pkg_e_true.src);
+        assert_eq!(pkg_e_false.build_rs, pkg_e_true.build_rs);
+
+        let pkg_f = pkg_f_false.unwrap();
+        let SrcDirOpenResult::Present {
+            entries: src_e_false,
+            dir_fp: src_fp_false,
+            ..
+        } = scan_src_dir_at_no_symlink(pkg_f.as_raw_fd(), EntryKind::Dir, false)
+        else {
+            panic!("expected Present for need_dir_fp = false");
+        };
+        let SrcDirOpenResult::Present {
+            entries: src_e_true,
+            dir_fp: src_fp_true,
+            ..
+        } = scan_src_dir_at_no_symlink(pkg_f.as_raw_fd(), EntryKind::Dir, true)
+        else {
+            panic!("expected Present for need_dir_fp = true");
+        };
+        assert!(src_fp_false.is_none());
+        assert!(src_fp_true.is_some());
+        assert_eq!(src_e_false.lib_rs, src_e_true.lib_rs);
+        assert_eq!(src_e_false.main_rs, src_e_true.main_rs);
+        assert_eq!(src_e_false.bin, src_e_true.bin);
+
+        // Symlinked `src` fails closed even with `need_dir_fp = false`.
+        let sym_pkg = root.join("sym_pkg");
+        std::fs::create_dir_all(&sym_pkg).unwrap();
+        std::os::unix::fs::symlink(
+            ws.join("b/src").as_std_path(),
+            sym_pkg.join("src").as_std_path(),
+        )
+        .unwrap();
+        let sym_pkg_f = std::fs::File::open(sym_pkg.as_std_path()).unwrap();
+        assert!(matches!(
+            scan_src_dir_at_no_symlink(sym_pkg_f.as_raw_fd(), EntryKind::Unknown, false),
+            SrcDirOpenResult::FailClosed
+        ));
+
+        // 2) Early racy-stat short-circuit in `DirectStampTracker`.
+        let racy_now = now_unix_timespec().unwrap();
+        let mut racy_tracker = DirectStampTracker::new_with_recorded_at(&ws, Some(racy_now));
+        assert!(racy_tracker.is_cacheable());
+        let racy_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("Cargo.toml").as_std_path()).unwrap(),
+        );
+        racy_tracker.record_file(&ws.join("Cargo.toml"), racy_fp);
+        assert!(
+            !racy_tracker.is_cacheable(),
+            "racy file stamp must immediately disable cacheability so subsequent scans skip fstat"
+        );
+
+        // 3) End-to-end cached workspace stamps elide `DirStrict` for explicit
+        //    package `a` and for `b/src` (`autobins = false`), while preserving
+        //    sound invalidation when `b/src/lib.rs` is deleted or symlinked.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let env = isolated_cache_env(&xdg, &home, &[]);
+
+        let (ws_cold, from_cache) = load_and_flush(&ws, &env).expect("cold load must succeed");
+        assert!(!from_cache);
+        assert_eq!(ws_cold.meta.packages.len(), 2);
+
+        let cache_dir = xdg.join("vci").join(CARGO_DIRECT_WORKSPACE_CACHE_BUCKET);
+        let key = direct_workspace_cache_key(&ws);
+        let entry = read_checked_direct_workspace_entry(&cache_dir, &key)
+            .expect("explicit-target workspace must cache cleanly");
+        assert!(
+            !entry
+                .stamps
+                .iter()
+                .any(|(r, k)| r == "a" && matches!(k, DirectStampKind::DirStrict(_))),
+            "fully explicit package `a` must not require DirStrict on pkg_dir: {:?}",
+            entry.stamps
+        );
+        assert!(
+            !entry
+                .stamps
+                .iter()
+                .any(|(r, k)| r == "b/src" && matches!(k, DirectStampKind::DirStrict(_))),
+            "autobins=false package `b` must not require DirStrict on b/src: {:?}",
+            entry.stamps
+        );
+
+        // Warm hit succeeds.
+        let (_, from_cache_warm) = load_and_flush(&ws, &env).expect("warm load must succeed");
+        assert!(from_cache_warm);
+
+        // Removing `b/src/lib.rs` must invalidate the warm cache soundly.
+        std::fs::remove_file(ws.join("b/src/lib.rs")).unwrap();
+        let now2 = now_unix_timespec().unwrap();
+        assert!(
+            !validate_direct_workspace_cache_entry(&ws, &entry, now2, None),
+            "removing b/src/lib.rs must invalidate cached workspace even without DirStrict on b/src"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_free_pread64_read_opened_regular_fd_fast_boundaries_and_non_regular_rejection() {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+
+        for (name, len) in [
+            ("empty.bin", 0usize),
+            ("small.bin", 17usize),
+            ("under_32k.bin", 32_767usize),
+            ("exact_32k.bin", 32_768usize),
+            ("over_32k.bin", 32_769usize),
+            ("large_80k.bin", 80_000usize),
+        ] {
+            let payload: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+            let p = root.join(name);
+            std::fs::write(&p, &payload).unwrap();
+
+            for need_stat in [false, true] {
+                for known_regular in [false, true] {
+                    let mut f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(p.as_std_path())
+                        .unwrap();
+                    let (got, stat) =
+                        read_opened_regular_fd_fast(&mut f, need_stat, known_regular).unwrap();
+                    assert_eq!(got, payload, "mismatch for {name} need_stat={need_stat}");
+                    assert_eq!(stat.is_some(), need_stat);
+                    if let Some(st) = stat {
+                        assert_eq!(st.size, len as u64);
+                    }
+                }
+            }
+        }
+
+        // Symlink must fail with ELOOP at open (`O_NOFOLLOW`).
+        let sym = root.join("sym.bin");
+        std::os::unix::fs::symlink(root.join("small.bin").as_std_path(), sym.as_std_path())
+            .unwrap();
+        assert!(
+            read_regular_file_no_symlink_to_string_opt_stat(sym.as_std_path(), false).is_none()
+        );
+
+        // Directory must fail with InvalidInput (`EISDIR` from `pread64`).
+        let dir = root.join("sub");
+        std::fs::create_dir(&dir).unwrap();
+        let mut dir_f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.as_std_path())
+            .unwrap();
+        let dir_err = read_opened_regular_fd_fast(&mut dir_f, false, false).unwrap_err();
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // FIFO with an active open writer that has written buffered bytes MUST
+        // fail closed via `pread64 -> ESPIPE` without reading the pipe bytes.
+        let fifo = root.join("buffered.fifo");
+        let fifo_cstr = std::ffi::CString::new(fifo.as_str()).unwrap();
+        // SAFETY: `fifo_cstr` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(fifo.as_std_path())
+            .unwrap();
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo.as_std_path())
+            .unwrap();
+        writer.write_all(b"[package]\nname = \"trap\"\n").unwrap();
+        let fifo_err = read_opened_regular_fd_fast(&mut reader, false, false).unwrap_err();
+        assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Character devices (`/dev/null` -> n == 0, `/dev/zero` -> n == 32768)
+        // must hit the boundary `fstat` guard and be rejected as non-regular.
+        for dev in ["/dev/null", "/dev/zero"] {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(dev)
+            {
+                let err = read_opened_regular_fd_fast(&mut f, false, false).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "dev={dev}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warm_member_dir_absent_child_folding_invalidation_racy_mtime_and_mutable_file_safety() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "version = 4\n").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let root_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&ws).unwrap());
+        let root_toml_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(ws.join("Cargo.toml")).unwrap());
+        let member_a_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(ws.join("a")).unwrap());
+        let member_a_toml_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("a/Cargo.toml")).unwrap(),
+        );
+        let member_src_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(ws.join("a/src")).unwrap());
+
+        let now = now_unix_timespec().unwrap();
+        // Deliberately place absent child stamps BEFORE their parent `DirStrict`
+        // stamps to verify two-phase warm member-dir folding regardless of order.
+        let base_stamps = vec![
+            (".cargo".to_owned(), DirectStampKind::Absent),
+            (".cargo/config.toml".to_owned(), DirectStampKind::Absent),
+            ("a/build.rs".to_owned(), DirectStampKind::Absent),
+            ("a/tests".to_owned(), DirectStampKind::Absent),
+            ("a/benches".to_owned(), DirectStampKind::Absent),
+            ("a/examples".to_owned(), DirectStampKind::Absent),
+            ("a/src/bin".to_owned(), DirectStampKind::Absent),
+            ("a/src/main.rs".to_owned(), DirectStampKind::Absent),
+            ("a/src/lib.rs".to_owned(), DirectStampKind::RegularFile),
+            ("".to_owned(), DirectStampKind::DirStrict(root_fp.clone())),
+            (
+                "Cargo.toml".to_owned(),
+                DirectStampKind::File(root_toml_fp.clone()),
+            ),
+            (
+                "a".to_owned(),
+                DirectStampKind::DirStrict(member_a_fp.clone()),
+            ),
+            (
+                "a/Cargo.toml".to_owned(),
+                DirectStampKind::File(member_a_toml_fp.clone()),
+            ),
+            (
+                "a/src".to_owned(),
+                DirectStampKind::DirStrict(member_src_fp.clone()),
+            ),
+        ];
+        let make_entry =
+            |rec: (i64, u32), stamps: Vec<(String, DirectStampKind)>| DirectWorkspaceCacheEntry {
+                workspace_root: ws.as_str().to_owned(),
+                is_standalone: false,
+                recorded_at_sec: rec.0,
+                recorded_at_nsec: rec.1,
+                meta: Metadata {
+                    packages: Vec::new(),
+                    workspace_members: Vec::new(),
+                    workspace_root: ws.as_str().to_owned(),
+                    target_directory: ws.join("target").as_str().to_owned(),
+                },
+                stamps,
+                root_snapshot: None,
+            };
+        let base_entry = make_entry(now, base_stamps.clone());
+
+        let env = isolated_cache_env(&root.join("xdg"), &root.join("home"), &[]);
+        let recheck_env = isolated_cache_env(
+            &root.join("xdg"),
+            &root.join("home"),
+            &[("VCI_PLAN_RECHECK", "1")],
+        );
+
+        // 1) Normal warm wave: validates cleanly and folds absent children under
+        //    verified non-racy `DirStrict` parents without live-probing them.
+        {
+            let _g = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+            assert!(validate_direct_workspace_cache_entry(
+                &ws,
+                &base_entry,
+                now,
+                Some(&root_fp),
+            ));
+            // Folded absent children must NOT have been individually probed into `stamp_lstats`.
+            for folded in [
+                ".cargo",
+                ".cargo/config.toml",
+                "a/build.rs",
+                "a/tests",
+                "a/benches",
+                "a/examples",
+                "a/src/bin",
+                "a/src/main.rs",
+            ] {
+                assert!(
+                    !super::super::cargo_probe_wave()
+                        .contains_stamp_lstat(ws.join(folded).as_std_path()),
+                    "expected `{folded}` to fold into verified parent DirStrict without live probe"
+                );
+            }
+            // Regression check for `has_any_stamp_under_root`: `a` and `Cargo.toml`
+            // are children under `ws`, so it must return `true` even if `ws` itself
+            // is also present in `stamp_lstats`.
+            assert!(super::super::wave_has_any_stamp_under_root(
+                ws.as_std_path()
+            ));
+        }
+
+        // 2) Same-second / racy mtime on member directory `a` MUST fail closed.
+        {
+            let racy_recorded_entry = make_entry(
+                (member_a_fp.mtime_sec, member_a_fp.mtime_nsec),
+                base_stamps.clone(),
+            );
+            let _g = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+            assert!(
+                !validate_direct_workspace_cache_entry(
+                    &ws,
+                    &racy_recorded_entry,
+                    now,
+                    Some(&root_fp),
+                ),
+                "racy recorded_at on member dir must fail closed"
+            );
+            let racy_now = (member_a_fp.mtime_sec, member_a_fp.mtime_nsec);
+            assert!(
+                !validate_direct_workspace_cache_entry(&ws, &base_entry, racy_now, Some(&root_fp)),
+                "same-second live mtime on member dir must fail closed"
+            );
+        }
+
+        // 3) `VCI_PLAN_RECHECK=1` validates via live probes with zero folding.
+        {
+            let _gr = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &recheck_env);
+            assert!(validate_direct_workspace_cache_entry(
+                &ws,
+                &base_entry,
+                now,
+                Some(&root_fp),
+            ));
+        }
+
+        // 4) Editing mutable `a/Cargo.toml` in-place (without altering `a`'s dir
+        //    mtime!) MUST invalidate because `File` stamps are NEVER folded.
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n# edited\n",
+        )
+        .unwrap();
+        let after_edit = now_unix_timespec().unwrap();
+        assert_eq!(
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(ws.join("a")).unwrap()),
+            member_a_fp,
+            "in-place Cargo.toml edit leaves parent member dir mtime unchanged"
+        );
+        {
+            let _g = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+            assert!(
+                !validate_direct_workspace_cache_entry(
+                    &ws,
+                    &base_entry,
+                    after_edit,
+                    Some(&root_fp),
+                ),
+                "mutable Cargo.toml edit must never be folded into parent member dir"
+            );
+        }
+        // Restore `a/Cargo.toml` + update `entry_for_creation`'s `a/Cargo.toml` stamp for
+        // absent-child creation tests below.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let restored_a_toml_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("a/Cargo.toml")).unwrap(),
+        );
+        let mut creation_stamps = base_stamps;
+        for (rel, kind) in &mut creation_stamps {
+            if rel == "a/Cargo.toml" {
+                *kind = DirectStampKind::File(restored_a_toml_fp.clone());
+            }
+        }
+        let now_before_create = now_unix_timespec().unwrap();
+        let mut entry_for_creation = make_entry(now_before_create, creation_stamps);
+
+        // 5) Creating an absent `a/build.rs` invalidates via member dir `a`'s `DirStrict`.
+        std::fs::write(ws.join("a/build.rs"), "fn main() {}\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let now_after_build_rs = now_unix_timespec().unwrap();
+        {
+            let _g = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+            assert!(
+                !validate_direct_workspace_cache_entry(
+                    &ws,
+                    &entry_for_creation,
+                    now_after_build_rs,
+                    Some(&root_fp),
+                ),
+                "creating absent a/build.rs must invalidate folded member dir"
+            );
+        }
+
+        // Refresh `a`'s DirStrict after removing `a/build.rs`, then create `a/tests/`.
+        std::fs::remove_file(ws.join("a/build.rs")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let refreshed_a_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(ws.join("a")).unwrap());
+        for (rel, kind) in &mut entry_for_creation.stamps {
+            if rel == "a" {
+                *kind = DirectStampKind::DirStrict(refreshed_a_fp.clone());
+            }
+        }
+        let now_before_tests = now_unix_timespec().unwrap();
+        entry_for_creation.recorded_at_sec = now_before_tests.0;
+        entry_for_creation.recorded_at_nsec = now_before_tests.1;
+
+        std::fs::create_dir(ws.join("a/tests")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let now_after_tests = now_unix_timespec().unwrap();
+        {
+            let _g = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+            assert!(
+                !validate_direct_workspace_cache_entry(
+                    &ws,
+                    &entry_for_creation,
+                    now_after_tests,
+                    Some(&root_fp),
+                ),
+                "creating absent a/tests/ must invalidate folded member dir"
+            );
+        }
+
+        // 6) Replacing member dir `a` with a symlink MUST fail closed.
+        let real_a = root.join("real_a_outside");
+        std::fs::rename(ws.join("a"), &real_a).unwrap();
+        std::os::unix::fs::symlink(real_a.as_std_path(), ws.join("a").as_std_path()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let now_after_sym = now_unix_timespec().unwrap();
+        {
+            let _g = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+            assert!(
+                !validate_direct_workspace_cache_entry(
+                    &ws,
+                    &entry_for_creation,
+                    now_after_sym,
+                    Some(&root_fp),
+                ),
+                "replacing member dir with a symlink must fail closed"
+            );
+        }
     }
 }
