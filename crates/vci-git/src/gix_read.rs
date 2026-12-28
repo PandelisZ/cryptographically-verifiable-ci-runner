@@ -512,6 +512,28 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedLru<K, V> {
         }
     }
 
+    fn retain_keys(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        let mut cur = self.head;
+        while let Some(idx) = cur {
+            let next = self.nodes[idx].as_ref().expect("live lru node").next;
+            let drop_it = !keep(&self.nodes[idx].as_ref().expect("live lru node").key);
+            if drop_it {
+                self.unlink(idx);
+                if let Some(node) = self.nodes[idx].take() {
+                    self.map.remove(&node.key);
+                    self.bytes = self.bytes.saturating_sub(node.bytes);
+                    self.free.push(idx);
+                }
+            }
+            cur = next;
+        }
+    }
+
+    fn get_peek(&self, key: &K) -> Option<&V> {
+        let idx = *self.map.get(key)?;
+        self.nodes[idx].as_ref().map(|n| &n.val)
+    }
+
     fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let idx = *self.map.get(key)?;
         self.move_to_front(idx);
@@ -2356,7 +2378,9 @@ struct GitDirQuickScan {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn scan_git_dir_entries_linux(dot_git: &Path) -> std::io::Result<GitDirQuickScan> {
+fn scan_git_dir_entries_linux_with_fd(
+    dot_git: &Path,
+) -> std::io::Result<(GitDirQuickScan, std::fs::File)> {
     use std::os::fd::AsRawFd as _;
 
     const LINUX_DT_LNK: u8 = 10;
@@ -2391,7 +2415,7 @@ fn scan_git_dir_entries_linux(dot_git: &Path) -> std::io::Result<GitDirQuickScan
             _ => Some(false),
         }
     };
-    for_each_dirent_linux(fd, |name, d_type| {
+    for_each_dirent_linux_16k(fd, |name, d_type| {
         match name {
             b"commondir" => scan.has_commondir = flag_for(d_type),
             b"reftable" => scan.has_reftable = flag_for(d_type),
@@ -2408,7 +2432,16 @@ fn scan_git_dir_entries_linux(dot_git: &Path) -> std::io::Result<GitDirQuickScan
         true
     })
     .ok_or_else(|| std::io::Error::other("getdents64 failed"))?;
-    Ok(scan)
+    Ok((scan, file))
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg_attr(not(test), allow(dead_code))]
+fn scan_git_dir_entries_linux(dot_git: &Path) -> std::io::Result<GitDirQuickScan> {
+    scan_git_dir_entries_linux_with_fd(dot_git).map(|(scan, _)| scan)
 }
 
 /// Seed absent `.git/*` entries discovered by `scan_git_dir_entries_linux`
@@ -2514,6 +2547,181 @@ fn fstatat_exists_linux(dir_fd: std::os::fd::RawFd, rel_path_nul: &[u8]) -> Opti
     }
 }
 
+/// Stat a single entry `name_nul` (NUL-terminated) relative to `dir_fd` via
+/// Linux `SYS_newfstatat(..., AT_SYMLINK_NOFOLLOW)` without following symlinks.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn fstatat_nofollow_linux(
+    dir_fd: std::os::fd::RawFd,
+    name_nul: &[u8],
+) -> std::io::Result<LinuxKernelStat> {
+    use std::ffi::c_long;
+    use std::mem::MaybeUninit;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_NEWFSTATAT: c_long = 262;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_NEWFSTATAT: c_long = 79;
+    const AT_SYMLINK_NOFOLLOW: c_long = 0x100;
+
+    if !name_nul.ends_with(&[0]) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing NUL terminator",
+        ));
+    }
+
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+
+    let mut st = MaybeUninit::<LinuxKernelStat>::uninit();
+    // SAFETY: `dir_fd` is a valid open directory fd, `name_nul` is
+    // NUL-terminated, and `st` matches `struct stat` for `SYS_newfstatat`.
+    let rc = unsafe {
+        syscall(
+            SYS_NEWFSTATAT,
+            dir_fd,
+            name_nul.as_ptr(),
+            st.as_mut_ptr(),
+            AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `SYS_newfstatat` initialized `st` on success.
+    Ok(unsafe { st.assume_init() })
+}
+
+/// Stat a single entry `name_nul` relative to `dir_fd` via Linux
+/// `SYS_newfstatat(..., flags = 0)` (following symlinks) and convert to `FileStamp`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn fstatat_file_stamp_linux(dir_fd: std::os::fd::RawFd, name_nul: &[u8]) -> Option<FileStamp> {
+    use std::ffi::c_long;
+    use std::mem::MaybeUninit;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_NEWFSTATAT: c_long = 262;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_NEWFSTATAT: c_long = 79;
+
+    if !name_nul.ends_with(&[0]) {
+        return None;
+    }
+
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+
+    let mut st = MaybeUninit::<LinuxKernelStat>::uninit();
+    // SAFETY: `dir_fd` is a valid open directory fd, `name_nul` is
+    // NUL-terminated, and `st` matches `struct stat` for `SYS_newfstatat`.
+    let rc = unsafe {
+        syscall(
+            SYS_NEWFSTATAT,
+            dir_fd,
+            name_nul.as_ptr(),
+            st.as_mut_ptr(),
+            0 as c_long,
+        )
+    };
+    if rc < 0 {
+        return None;
+    }
+    // SAFETY: `SYS_newfstatat` initialized `st` on success.
+    let st = unsafe { st.assume_init() };
+    Some(FileStamp {
+        dev: st.st_dev,
+        ino: st.st_ino,
+        len: u64::try_from(st.st_size).unwrap_or(0),
+        mtime: system_time_from_timespec(st.st_mtime, st.st_mtime_nsec),
+        ctime: (st.st_ctime, st.st_ctime_nsec),
+    })
+}
+
+/// Read symlink target bytes of `name_nul` relative to `dir_fd` via Linux
+/// `SYS_readlinkat` without building a full path.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn readlinkat_linux(dir_fd: std::os::fd::RawFd, name_nul: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::ffi::c_long;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_READLINKAT: c_long = 267;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_READLINKAT: c_long = 78;
+
+    if !name_nul.ends_with(&[0]) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing NUL terminator",
+        ));
+    }
+
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+
+    let mut stack = [0u8; 512];
+    // SAFETY: `dir_fd` is a valid open directory fd, `name_nul` is
+    // NUL-terminated, and `stack` is writable for `stack.len()` bytes.
+    let rc = unsafe {
+        syscall(
+            SYS_READLINKAT,
+            dir_fd,
+            name_nul.as_ptr(),
+            stack.as_mut_ptr(),
+            stack.len(),
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let n = rc as usize;
+    if n < stack.len() {
+        return Ok(stack[..n].to_vec());
+    }
+    let mut cap = 2048usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `buf` has `cap` writable bytes.
+        let rc = unsafe {
+            syscall(
+                SYS_READLINKAT,
+                dir_fd,
+                name_nul.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = rc as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        cap = cap.checked_mul(2).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "symlink target too long")
+        })?;
+        if cap > 64 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "symlink target too long",
+            ));
+        }
+    }
+}
+
 fn scoped_missing_file_contains(path: &Path) -> bool {
     REPO_SCOPE.with(|cell| {
         cell.borrow()
@@ -2616,23 +2824,11 @@ fn file_stamp_scoped(path: &Path) -> Option<FileStamp> {
     stamp
 }
 
-/// Read a regular file and its `FileStamp` from a single `File::open` + one
-/// `fstat(fd)` (`metadata()` on non-Linux), caching negative `NotFound` probes
-/// strictly inside an active `RepoScope` and avoiding `File::read_to_end`'s
-/// extra internal `fstat` + `lseek`.
-fn read_file_and_stamp(path: &Path) -> std::io::Result<(FileStamp, Vec<u8>)> {
+fn read_file_and_stamp_from_file(
+    mut f: std::fs::File,
+    path: &Path,
+) -> std::io::Result<(FileStamp, Vec<u8>)> {
     use std::io::Read as _;
-    if scoped_missing_file_contains(path) {
-        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-    }
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            scoped_missing_file_insert(path);
-            return Err(e);
-        }
-        Err(e) => return Err(e),
-    };
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -2683,6 +2879,49 @@ fn read_file_and_stamp(path: &Path) -> std::io::Result<(FileStamp, Vec<u8>)> {
     Ok((stamp, buf))
 }
 
+/// Read a regular file and its `FileStamp` from a single `File::open` + one
+/// `fstat(fd)` (`metadata()` on non-Linux), caching negative `NotFound` probes
+/// strictly inside an active `RepoScope` and avoiding `File::read_to_end`'s
+/// extra internal `fstat` + `lseek`.
+fn read_file_and_stamp(path: &Path) -> std::io::Result<(FileStamp, Vec<u8>)> {
+    if scoped_missing_file_contains(path) {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            scoped_missing_file_insert(path);
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    read_file_and_stamp_from_file(f, path)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn read_file_and_stamp_at_linux(
+    dir_fd: std::os::fd::RawFd,
+    name_nul: &[u8],
+    full_path: &Path,
+) -> std::io::Result<(FileStamp, Vec<u8>)> {
+    const O_CLOEXEC: std::ffi::c_long = 0x0008_0000;
+    if scoped_missing_file_contains(full_path) {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    let f = match open_file_at_linux(dir_fd, name_nul, O_CLOEXEC) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            scoped_missing_file_insert(full_path);
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    read_file_and_stamp_from_file(f, full_path)
+}
+
 /// Read a small loose ref / HEAD file using a stack buffer so common 41-byte
 /// OIDs and short symrefs complete in one `openat` + one `read` + `close`
 /// (avoiding `std::fs::read_to_string`'s `statx(fd)` + EOF `read(0)`).
@@ -2724,6 +2963,13 @@ fn read_small_ref_file(path: &Path) -> std::io::Result<String> {
 pub(crate) fn read_local_config_bytes_cached(
     common_dir: &Path,
 ) -> Option<(FileStamp, std::sync::Arc<Vec<u8>>)> {
+    read_local_config_bytes_cached_at(common_dir, None)
+}
+
+fn read_local_config_bytes_cached_at(
+    common_dir: &Path,
+    dir_fd: DirFdOpt,
+) -> Option<(FileStamp, std::sync::Arc<Vec<u8>>)> {
     if let Some(hit) = REPO_SCOPE.with(|cell| {
         let scopes = cell.borrow();
         if let Some(hit) = scopes
@@ -2754,7 +3000,31 @@ pub(crate) fn read_local_config_bytes_cached(
             .and_then(|e| e.local_config.clone())
     };
     if let Some((cached_stamp, bytes)) = cached {
-        let stamp = file_stamp_scoped(&cfg_path)?;
+        let stamp = {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                if let Some(fd) = dir_fd {
+                    scoped_file_stamp_get(&cfg_path).flatten().or_else(|| {
+                        let st = fstatat_file_stamp_linux(fd, b"config\0");
+                        scoped_file_stamp_put(&cfg_path, st);
+                        st
+                    })?
+                } else {
+                    file_stamp_scoped(&cfg_path)?
+                }
+            }
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            {
+                let _ = dir_fd;
+                file_stamp_scoped(&cfg_path)?
+            }
+        };
         if cached_stamp == stamp {
             REPO_SCOPE.with(|cell| {
                 let mut scopes = cell.borrow_mut();
@@ -2787,7 +3057,27 @@ pub(crate) fn read_local_config_bytes_cached(
             return Some((stamp, bytes));
         }
     }
-    let (fd_stamp, buf) = read_file_and_stamp(&cfg_path).ok()?;
+    let (fd_stamp, buf) = {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            if let Some(fd) = dir_fd {
+                read_file_and_stamp_at_linux(fd, b"config\0", &cfg_path).ok()?
+            } else {
+                read_file_and_stamp(&cfg_path).ok()?
+            }
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = dir_fd;
+            read_file_and_stamp(&cfg_path).ok()?
+        }
+    };
     let bytes = std::sync::Arc::new(buf);
     with_git_dir_info_mut(common_dir, |entry| {
         entry.local_config = Some((fd_stamp, std::sync::Arc::clone(&bytes)));
@@ -2823,58 +3113,7 @@ pub(crate) fn read_local_config_bytes_cached(
     Some((fd_stamp, bytes))
 }
 
-/// Zero-syscall check for whether `name` is declared as a `[remote "<name>"]`
-/// section in already-cached `.git/config` bytes (`REPO_SCOPE` or
-/// `GIT_DIR_INFO_CACHE`). Used purely as a probe-order hint in
-/// `resolve_simple_ref_direct` — never skips higher-precedence git ref checks.
-fn is_configured_remote_name(common_dir: &Path, name: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    let bytes = REPO_SCOPE
-        .with(|cell| {
-            let scopes = cell.borrow();
-            if let Some(b) = scopes
-                .iter()
-                .rev()
-                .find(|e| e.common_dir.as_deref() == Some(common_dir))
-                .and_then(|e| {
-                    e.local_config
-                        .as_ref()
-                        .map(|(_, b)| std::sync::Arc::clone(b))
-                })
-            {
-                return Some(b);
-            }
-            scopes.iter().rev().find_map(|e| {
-                e.extra_local_configs
-                    .iter()
-                    .rev()
-                    .find(|(d, _)| d == common_dir)
-                    .map(|(_, (_, b))| std::sync::Arc::clone(b))
-            })
-        })
-        .or_else(|| {
-            let cache = GIT_DIR_INFO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .iter()
-                .rev()
-                .find(|e| e.dir == common_dir)
-                .and_then(|e| {
-                    e.local_config
-                        .as_ref()
-                        .map(|(_, b)| std::sync::Arc::clone(b))
-                })
-        });
-    let Some(bytes) = bytes else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(bytes.as_slice()) else {
-        return false;
-    };
-    config_text_has_remote(text, name)
-}
-
+#[cfg(test)]
 fn config_text_has_remote(text: &str, name: &str) -> bool {
     for line in text.lines() {
         let trimmed = line.trim();
@@ -2927,6 +3166,10 @@ fn config_text_has_remote(text: &str, name: &str) -> bool {
 }
 
 fn read_head_raw_cached(git_dir: &Path) -> Option<String> {
+    read_head_raw_cached_at(git_dir, None)
+}
+
+fn read_head_raw_cached_at(git_dir: &Path, dir_fd: DirFdOpt) -> Option<String> {
     if let Some(raw) = REPO_SCOPE.with(|cell| {
         let scopes = cell.borrow();
         if let Some(raw) = scopes
@@ -2986,13 +3229,57 @@ fn read_head_raw_cached(git_dir: &Path) -> Option<String> {
             .and_then(|e| e.head.clone())
     };
     if let Some((cached_stamp, raw)) = cached {
-        let stamp = file_stamp_scoped(&head_path)?;
+        let stamp = {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                if let Some(fd) = dir_fd {
+                    scoped_file_stamp_get(&head_path).flatten().or_else(|| {
+                        let st = fstatat_file_stamp_linux(fd, b"HEAD\0");
+                        scoped_file_stamp_put(&head_path, st);
+                        st
+                    })?
+                } else {
+                    file_stamp_scoped(&head_path)?
+                }
+            }
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            {
+                let _ = dir_fd;
+                file_stamp_scoped(&head_path)?
+            }
+        };
         if cached_stamp == stamp {
             store_scoped_head(&raw);
             return Some(raw);
         }
     }
-    let (fd_stamp, bytes) = read_file_and_stamp(&head_path).ok()?;
+    let (fd_stamp, bytes) = {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            if let Some(fd) = dir_fd {
+                read_file_and_stamp_at_linux(fd, b"HEAD\0", &head_path).ok()?
+            } else {
+                read_file_and_stamp(&head_path).ok()?
+            }
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = dir_fd;
+            read_file_and_stamp(&head_path).ok()?
+        }
+    };
     let raw = String::from_utf8(bytes).ok()?;
     with_git_dir_info_mut(git_dir, |entry| {
         entry.head = Some((fd_stamp, raw.clone()));
@@ -3045,7 +3332,7 @@ fn read_ref_dir_cached(
                 .cloned()
         };
         if let Some(rd) = cached_rd {
-            let Some(stamp) = file_stamp(&dir_path) else {
+            let Some(stamp) = file_stamp_scoped(&dir_path) else {
                 with_git_dir_info_mut(common_dir, |entry| {
                     entry.ref_dirs.remove(rel_dir);
                 });
@@ -3155,7 +3442,7 @@ fn read_ref_dir_cached(
                     let mut map = HashMap::new();
                     let mut overflow = false;
                     let mut need_fallback = false;
-                    if for_each_dirent_linux(file.as_raw_fd(), |name_bytes, d_type| {
+                    if for_each_dirent_linux_16k(file.as_raw_fd(), |name_bytes, d_type| {
                         if map.len() >= REF_DIR_SCAN_MAX_ENTRIES {
                             overflow = true;
                             return false;
@@ -3670,6 +3957,18 @@ fn read_packed_refs_cached_with_dir_stamp(
             .and_then(|e| e.packed_refs.clone())
     });
     if let Some(parsed) = scoped {
+        return Some(parsed);
+    }
+    if has_any_active_repo_scope()
+        && hydrate_scoped_dir_flags_from_cache(common_dir).is_some()
+        && let Some(parsed) = REPO_SCOPE.with(|cell| {
+            cell.borrow()
+                .iter()
+                .rev()
+                .find(|e| e.common_dir.as_deref() == Some(common_dir))
+                .and_then(|e| e.packed_refs.clone())
+        })
+    {
         return Some(parsed);
     }
     let set_scoped = |parsed: &std::sync::Arc<ParsedPackedRefs>| {
@@ -4417,12 +4716,12 @@ fn clear_odb_and_packed_caches_for_common_dir(common_dir: &Path) {
                     entry.objects_fanout_mask = None;
                     entry.packs = None;
                     entry.pack_dir_stamp = None;
-                    entry.missing_loose.clear();
-                    entry.scoped_objects.clear();
+                    entry.clear_objects_and_loose_for_common_dir(common_dir);
                     entry.recent_written = RecentWrittenCache::default();
                 } else {
                     entry.file_stamps.retain(|p, _| !p.starts_with(common_dir));
                     entry.missing_files.retain(|p| !p.starts_with(common_dir));
+                    entry.clear_objects_and_loose_for_common_dir(common_dir);
                 }
             }
         }
@@ -4752,6 +5051,8 @@ impl Drop for DotLockFile {
 }
 
 const SCOPED_MISSING_LOOSE_MAX: usize = 4096;
+const SCOPED_LOOSE_BUCKETS_MAX: usize = 512;
+const SCOPED_COMMON_DIR_IDS_MAX: usize = 16;
 const SCOPED_MISSING_FILES_MAX: usize = 256;
 const SCOPED_FILE_STAMPS_MAX: usize = 256;
 
@@ -4761,6 +5062,9 @@ type ScopedExtraFastConfig = (
     ConfigEnvKey,
     Option<std::rc::Rc<gix::config::File>>,
 );
+
+type ScopedObjectKey = (u32, gix::ObjectId);
+type ScopedObjectVal = (Kind, std::rc::Rc<[u8]>);
 
 struct ScopedRepoEntry {
     root: std::path::PathBuf,
@@ -4801,10 +5105,65 @@ struct ScopedRepoEntry {
     remote_objects_fanout_masks: Vec<(std::path::PathBuf, [u64; 4])>,
     packs: Option<(std::path::PathBuf, Option<std::sync::Arc<CachedPacks>>)>,
     pack_dir_stamp: Option<Option<FileStamp>>,
-    missing_loose: std::collections::HashSet<gix::ObjectId>,
+    /// Compact per-scope IDs for secondary/remote `common_dir`s (`0` is reserved
+    /// for `self.common_dir`), keeping object/bucket keys allocation-free.
+    extra_common_dir_ids: Vec<(std::path::PathBuf, u32)>,
+    next_common_dir_id: u32,
+    missing_loose: std::collections::HashSet<(u32, gix::ObjectId)>,
+    loaded_loose_buckets: HashMap<(u32, u8), std::rc::Rc<Vec<[u8; 19]>>>,
     recent_pack: Option<RecentSerializedPack>,
     recent_written: RecentWrittenCache,
-    scoped_objects: BoundedLru<gix::ObjectId, (Kind, std::rc::Rc<[u8]>)>,
+    scoped_objects: BoundedLru<ScopedObjectKey, ScopedObjectVal>,
+}
+
+impl ScopedRepoEntry {
+    fn common_dir_id(&self, common_dir: &Path) -> Option<u32> {
+        if self.common_dir.as_deref() == Some(common_dir) {
+            return Some(0);
+        }
+        self.extra_common_dir_ids
+            .iter()
+            .rev()
+            .find(|(d, _)| d == common_dir)
+            .map(|(_, id)| *id)
+    }
+
+    fn common_dir_id_or_insert(&mut self, common_dir: &Path) -> Option<u32> {
+        if let Some(id) = self.common_dir_id(common_dir) {
+            return Some(id);
+        }
+        if self.extra_common_dir_ids.len() >= SCOPED_COMMON_DIR_IDS_MAX {
+            return None;
+        }
+        let id = self.next_common_dir_id;
+        self.next_common_dir_id = self.next_common_dir_id.checked_add(1)?;
+        self.extra_common_dir_ids
+            .push((common_dir.to_path_buf(), id));
+        Some(id)
+    }
+
+    fn clear_loose_absence_for_id(&mut self, id: u32) {
+        self.missing_loose.retain(|&(cd_id, _)| cd_id != id);
+        self.loaded_loose_buckets
+            .retain(|&(cd_id, _), _| cd_id != id);
+    }
+
+    fn clear_objects_and_loose_for_common_dir(&mut self, common_dir: &Path) {
+        if let Some(id) = self.common_dir_id(common_dir) {
+            self.clear_loose_absence_for_id(id);
+            if id == 0 {
+                self.objects_fanout_mask = None;
+            } else {
+                self.remote_objects_fanout_masks
+                    .retain(|(d, _)| d != common_dir);
+            }
+            if id == 0 && self.extra_common_dir_ids.is_empty() {
+                self.scoped_objects.clear();
+            } else {
+                self.scoped_objects.retain_keys(|&(cd_id, _)| cd_id != id);
+            }
+        }
+    }
 }
 
 fn resolve_available_parallelism(
@@ -4988,7 +5347,10 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 remote_objects_fanout_masks: Vec::new(),
                 packs: None,
                 pack_dir_stamp: None,
+                extra_common_dir_ids: Vec::new(),
+                next_common_dir_id: 1,
                 missing_loose: std::collections::HashSet::new(),
+                loaded_loose_buckets: HashMap::new(),
                 recent_pack: None,
                 recent_written: RecentWrittenCache::default(),
                 scoped_objects: BoundedLru::new(
@@ -5036,9 +5398,10 @@ fn stash_recent_loose_objects(
         let mut scopes = cell.borrow_mut();
         if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
             entry.recent_written.insert_loose(objects);
-            if !entry.missing_loose.is_empty() {
+            if !entry.missing_loose.is_empty() || !entry.loaded_loose_buckets.is_empty() {
                 for &(_, oid, _) in objects {
-                    entry.missing_loose.remove(&oid);
+                    entry.missing_loose.remove(&(0, oid));
+                    entry.loaded_loose_buckets.remove(&(0, oid.as_bytes()[0]));
                 }
             }
         }
@@ -5099,22 +5462,47 @@ pub(crate) fn clear_scoped_config_stamps() {
 
 fn scoped_object_get(common_dir: &Path, oid: &gix::ObjectId) -> Option<(Kind, std::rc::Rc<[u8]>)> {
     REPO_SCOPE.with(|cell| {
-        let mut scopes = cell.borrow_mut();
-        let entry = scopes
-            .iter_mut()
-            .rev()
-            .find(|e| e.common_dir.as_deref() == Some(common_dir))?;
-        if let Some((k, b)) = entry.scoped_objects.get_mut(oid) {
-            return Some((*k, std::rc::Rc::clone(b)));
-        }
-        for (_, batch) in entry.recent_written.loose_batches.iter().rev() {
-            if let Some((k, b)) = batch.get(oid) {
-                return Some((*k, std::rc::Rc::clone(b)));
+        if let Ok(mut scopes) = cell.try_borrow_mut() {
+            for entry in scopes.iter_mut().rev() {
+                if let Some(cd_id) = entry.common_dir_id(common_dir) {
+                    if let Some((k, b)) = entry.scoped_objects.get_mut(&(cd_id, *oid)) {
+                        return Some((*k, std::rc::Rc::clone(b)));
+                    }
+                    if cd_id == 0 {
+                        for (_, batch) in entry.recent_written.loose_batches.iter().rev() {
+                            if let Some((k, b)) = batch.get(oid) {
+                                return Some((*k, std::rc::Rc::clone(b)));
+                            }
+                        }
+                        for p in entry.recent_written.packs.iter().rev() {
+                            if let Some((k, b)) = p.raw.get(oid) {
+                                return Some((*k, std::rc::Rc::clone(b)));
+                            }
+                        }
+                    }
+                }
             }
+            return None;
         }
-        for p in entry.recent_written.packs.iter().rev() {
-            if let Some((k, b)) = p.raw.get(oid) {
-                return Some((*k, std::rc::Rc::clone(b)));
+        if let Ok(scopes) = cell.try_borrow() {
+            for entry in scopes.iter().rev() {
+                if let Some(cd_id) = entry.common_dir_id(common_dir) {
+                    if let Some((k, b)) = entry.scoped_objects.get_peek(&(cd_id, *oid)) {
+                        return Some((*k, std::rc::Rc::clone(b)));
+                    }
+                    if cd_id == 0 {
+                        for (_, batch) in entry.recent_written.loose_batches.iter().rev() {
+                            if let Some((k, b)) = batch.get(oid) {
+                                return Some((*k, std::rc::Rc::clone(b)));
+                            }
+                        }
+                        for p in entry.recent_written.packs.iter().rev() {
+                            if let Some((k, b)) = p.raw.get(oid) {
+                                return Some((*k, std::rc::Rc::clone(b)));
+                            }
+                        }
+                    }
+                }
             }
         }
         None
@@ -5128,20 +5516,30 @@ fn scoped_object_put(common_dir: &Path, oid: gix::ObjectId, kind: Kind, data: &[
         return;
     }
     REPO_SCOPE.with(|cell| {
-        let mut scopes = cell.borrow_mut();
-        let Some(entry) = scopes
+        let Ok(mut scopes) = cell.try_borrow_mut() else {
+            return;
+        };
+        let entry = match scopes
             .iter_mut()
             .rev()
             .find(|e| e.common_dir.as_deref() == Some(common_dir))
-        else {
+        {
+            Some(e) => e,
+            None => match scopes.last_mut() {
+                Some(e) => e,
+                None => return,
+            },
+        };
+        let Some(cd_id) = entry.common_dir_id_or_insert(common_dir) else {
             return;
         };
-        if entry.scoped_objects.get_mut(&oid).is_some() {
+        let key = (cd_id, oid);
+        if entry.scoped_objects.get_mut(&key).is_some() {
             return;
         }
         entry
             .scoped_objects
-            .insert(oid, (kind, std::rc::Rc::from(data)), data.len());
+            .insert(key, (kind, std::rc::Rc::from(data)), data.len());
     });
 }
 
@@ -5162,7 +5560,7 @@ fn scoped_set_pack_dir_stamp_for_common_dir(common_dir: &Path, stamp: Option<Fil
             for entry in scopes.iter_mut() {
                 if entry.common_dir.as_deref() == Some(common_dir) {
                     if entry.pack_dir_stamp.is_some_and(|prev| prev != stamp) {
-                        entry.missing_loose.clear();
+                        entry.clear_objects_and_loose_for_common_dir(common_dir);
                     }
                     entry.pack_dir_stamp = Some(stamp);
                 }
@@ -5183,24 +5581,121 @@ fn scoped_pack_dir_stamp_or_stat(common_dir: &Path, pack_dir: &Path) -> Option<F
 fn scoped_is_missing_loose(common_dir: &Path, oid: gix::ObjectId) -> bool {
     REPO_SCOPE.with(|cell| {
         let scopes = cell.borrow();
-        scopes
-            .iter()
-            .rev()
-            .find(|e| e.common_dir.as_deref() == Some(common_dir))
-            .is_some_and(|e| e.missing_loose.contains(&oid))
+        scopes.iter().rev().any(|e| {
+            e.common_dir_id(common_dir)
+                .is_some_and(|cd_id| e.missing_loose.contains(&(cd_id, oid)))
+        })
     })
+}
+
+/// Zero-syscall negative loose-object check inside an active `RepoScope`:
+/// returns `true` when `missing_loose`, a cached `objects/` fanout mask, or an
+/// already-`Loaded` loose bucket proves `oid` does not exist as a loose file
+/// under `common_dir`.
+fn scoped_loose_definitely_absent(common_dir: &Path, oid: gix::ObjectId) -> bool {
+    let raw = oid.as_bytes();
+    if raw.len() != 20 {
+        return false;
+    }
+    let first = raw[0];
+    let suffix: [u8; 19] = raw[1..20].try_into().expect("19-byte suffix");
+    REPO_SCOPE.with(|cell| {
+        let scopes = cell.borrow();
+        for entry in scopes.iter().rev() {
+            if let Some(cd_id) = entry.common_dir_id(common_dir) {
+                if entry.missing_loose.contains(&(cd_id, oid)) {
+                    return true;
+                }
+                if let Some(bucket) = entry.loaded_loose_buckets.get(&(cd_id, first)) {
+                    return bucket.binary_search(&suffix).is_err();
+                }
+            }
+            let mask = if entry.common_dir.as_deref() == Some(common_dir) {
+                entry.objects_fanout_mask
+            } else {
+                entry
+                    .remote_objects_fanout_masks
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| d == common_dir)
+                    .map(|(_, m)| *m)
+            };
+            if let Some(m) = mask
+                && (m[(first >> 6) as usize] & (1u64 << (first & 63))) == 0
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn scoped_loaded_loose_bucket_get(
+    common_dir: &Path,
+    bucket: u8,
+) -> Option<std::rc::Rc<Vec<[u8; 19]>>> {
+    REPO_SCOPE.with(|cell| {
+        let scopes = cell.borrow();
+        scopes.iter().rev().find_map(|e| {
+            let cd_id = e.common_dir_id(common_dir)?;
+            e.loaded_loose_buckets
+                .get(&(cd_id, bucket))
+                .map(std::rc::Rc::clone)
+        })
+    })
+}
+
+fn scoped_loaded_loose_bucket_put(
+    common_dir: &Path,
+    bucket: u8,
+    entries: &std::rc::Rc<Vec<[u8; 19]>>,
+) {
+    REPO_SCOPE.with(|cell| {
+        if let Ok(mut scopes) = cell.try_borrow_mut() {
+            let entry = match scopes
+                .iter_mut()
+                .rev()
+                .find(|e| e.common_dir.as_deref() == Some(common_dir))
+            {
+                Some(e) => e,
+                None => match scopes.last_mut() {
+                    Some(e) => e,
+                    None => return,
+                },
+            };
+            let Some(cd_id) = entry.common_dir_id_or_insert(common_dir) else {
+                return;
+            };
+            if entry.loaded_loose_buckets.len() < SCOPED_LOOSE_BUCKETS_MAX
+                || entry.loaded_loose_buckets.contains_key(&(cd_id, bucket))
+            {
+                entry
+                    .loaded_loose_buckets
+                    .insert((cd_id, bucket), std::rc::Rc::clone(entries));
+            }
+        }
+    });
 }
 
 fn scoped_mark_missing_loose(common_dir: &Path, oid: gix::ObjectId) {
     REPO_SCOPE.with(|cell| {
-        if let Ok(mut scopes) = cell.try_borrow_mut()
-            && let Some(entry) = scopes
+        if let Ok(mut scopes) = cell.try_borrow_mut() {
+            let entry = match scopes
                 .iter_mut()
                 .rev()
                 .find(|e| e.common_dir.as_deref() == Some(common_dir))
-            && entry.missing_loose.len() < SCOPED_MISSING_LOOSE_MAX
-        {
-            entry.missing_loose.insert(oid);
+            {
+                Some(e) => e,
+                None => match scopes.last_mut() {
+                    Some(e) => e,
+                    None => return,
+                },
+            };
+            if entry.missing_loose.len() < SCOPED_MISSING_LOOSE_MAX
+                && let Some(cd_id) = entry.common_dir_id_or_insert(common_dir)
+            {
+                entry.missing_loose.insert((cd_id, oid));
+            }
         }
     });
 }
@@ -5280,11 +5775,14 @@ fn scoped_clear_missing_loose_oids(common_dir: &Path, oids: &[(Kind, gix::Object
     REPO_SCOPE.with(|cell| {
         if let Ok(mut scopes) = cell.try_borrow_mut() {
             for entry in scopes.iter_mut() {
-                if entry.common_dir.as_deref() == Some(common_dir)
-                    && !entry.missing_loose.is_empty()
+                if let Some(cd_id) = entry.common_dir_id(common_dir)
+                    && (!entry.missing_loose.is_empty() || !entry.loaded_loose_buckets.is_empty())
                 {
                     for &(_, oid, _) in oids {
-                        entry.missing_loose.remove(&oid);
+                        entry.missing_loose.remove(&(cd_id, oid));
+                        entry
+                            .loaded_loose_buckets
+                            .remove(&(cd_id, oid.as_bytes()[0]));
                     }
                 }
             }
@@ -5296,8 +5794,8 @@ fn scoped_clear_missing_loose_for_common_dir(common_dir: &Path) {
     REPO_SCOPE.with(|cell| {
         if let Ok(mut scopes) = cell.try_borrow_mut() {
             for entry in scopes.iter_mut() {
-                if entry.common_dir.as_deref() == Some(common_dir) {
-                    entry.missing_loose.clear();
+                if let Some(cd_id) = entry.common_dir_id(common_dir) {
+                    entry.clear_loose_absence_for_id(cd_id);
                 }
             }
         }
@@ -5467,7 +5965,10 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
             entry.remote_objects_fanout_masks.clear();
             entry.packs = None;
             entry.pack_dir_stamp = None;
+            entry.extra_common_dir_ids.clear();
+            entry.next_common_dir_id = 1;
             entry.missing_loose.clear();
+            entry.loaded_loose_buckets.clear();
             entry.recent_pack = None;
             entry.recent_written.clear();
             entry.scoped_objects.clear();
@@ -5512,7 +6013,7 @@ fn notify_pack_added_with_idx(
     REPO_SCOPE.with(|cell| {
         let mut scopes = cell.borrow_mut();
         if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
-            entry.missing_loose.clear();
+            entry.clear_loose_absence_for_id(0);
             if let Some((pack_dir, post_stamp)) = &appended_post_stamp {
                 entry.pack_dir_stamp = Some(*post_stamp);
                 if entry.file_stamps.contains_key(pack_dir) {
@@ -6088,7 +6589,16 @@ impl DirectPackOdb {
         self.packs_refreshed.set(true);
         self.packs_known.set(true);
         let prev = self.packs.borrow().clone();
-        *self.packs.borrow_mut() = refresh_cached_packs(&self.objects_dir, prev.as_ref());
+        let refreshed = refresh_cached_packs(&self.objects_dir, prev.as_ref());
+        let packs_changed = match (prev.as_ref(), refreshed.as_ref()) {
+            (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        *self.packs.borrow_mut() = refreshed;
+        if packs_changed {
+            scoped_clear_missing_loose_for_common_dir(&self.common_dir);
+        }
         let mut dc = self.delta_cache.borrow_mut();
         dc.entries.clear();
         dc.bytes = 0;
@@ -6200,13 +6710,25 @@ impl DirectPackOdb {
         {
             return Ok(Some(gix::objs::Header { kind, size: 0 }));
         }
-        if !scoped_is_missing_loose(&self.common_dir, oid) {
+        if !scoped_loose_definitely_absent(&self.common_dir, oid) {
             let mut inflate = self.inflate.borrow_mut();
-            let cache_cd = (cache_loose_blob && has_active_scope_for_common_dir(&self.common_dir))
-                .then_some(self.common_dir.as_path());
+            let in_scope = has_any_active_repo_scope();
+            let (cache_cd, cache_policy) = if in_scope {
+                (
+                    Some(self.common_dir.as_path()),
+                    if cache_loose_blob && has_active_scope_for_common_dir(&self.common_dir) {
+                        LooseCachePolicy::All
+                    } else {
+                        LooseCachePolicy::CommitAndTree
+                    },
+                )
+            } else {
+                (None, LooseCachePolicy::None)
+            };
             let hdr = self.with_objects_dir_fd(|fd| {
                 read_loose_object_header_and_maybe_cache_at(
                     cache_cd,
+                    cache_policy,
                     &self.objects_dir,
                     fd,
                     oid,
@@ -6218,7 +6740,7 @@ impl DirectPackOdb {
                     return Ok(Some(gix::objs::Header { kind, size }));
                 }
                 LooseHeader::Invalid => {
-                    if cache_cd.is_some() {
+                    if cache_loose_blob && has_active_scope_for_common_dir(&self.common_dir) {
                         return Ok(None);
                     }
                     scoped_mark_missing_loose(&self.common_dir, oid);
@@ -6330,7 +6852,7 @@ impl gix::objs::Find for DirectPackOdb {
             }));
         }
         let mut inflate = self.inflate.borrow_mut();
-        if !scoped_is_missing_loose(&self.common_dir, oid) {
+        if !scoped_loose_definitely_absent(&self.common_dir, oid) {
             if let Some((kind, data)) = self.with_objects_dir_fd(|fd| {
                 read_loose_object_full_at(&self.objects_dir, fd, oid, &mut inflate)
             }) {
@@ -6357,6 +6879,7 @@ impl gix::objs::Find for DirectPackOdb {
             };
             *packs = refreshed_packs;
             if packs_changed {
+                scoped_clear_missing_loose_for_common_dir(&self.common_dir);
                 let mut delta_cache = self.delta_cache.borrow_mut();
                 delta_cache.entries.clear();
                 delta_cache.bytes = 0;
@@ -6486,7 +7009,7 @@ impl gix::objs::Find for DirectPackOdbSync {
             }));
         }
         let mut inflate = self.inflate.borrow_mut();
-        if !scoped_is_missing_loose(&self.common_dir, oid) {
+        if !scoped_loose_definitely_absent(&self.common_dir, oid) {
             if let Some((kind, data)) = read_loose_object_full(&self.objects_dir, oid, &mut inflate)
             {
                 if matches!(kind, Kind::Commit | Kind::Tree | Kind::Blob)
@@ -7350,8 +7873,7 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
                         s.packed_refs = None;
                         s.has_loose_replace = None;
                         s.objects_fanout_mask = None;
-                        s.missing_loose.clear();
-                        s.scoped_objects.clear();
+                        s.clear_objects_and_loose_for_common_dir(&stale_common);
                     }
                 });
             }
@@ -7400,7 +7922,10 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
                     entry.packed_refs = None;
                     entry.has_loose_replace = None;
                     entry.objects_fanout_mask = None;
+                    entry.extra_common_dir_ids.clear();
+                    entry.next_common_dir_id = 1;
                     entry.missing_loose.clear();
+                    entry.loaded_loose_buckets.clear();
                     entry.scoped_objects.clear();
                 }
             }
@@ -7781,6 +8306,11 @@ pub(crate) fn present_blob_sizes(
             };
             match read_loose_object_header_and_maybe_cache_at(
                 cache_common_dir,
+                if cache_common_dir.is_some() {
+                    LooseCachePolicy::All
+                } else {
+                    LooseCachePolicy::None
+                },
                 &objects_dir,
                 dir_fd,
                 id,
@@ -8236,7 +8766,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let mut quick_scan: Option<GitDirQuickScan> = None;
+        let mut quick_scan: Option<(GitDirQuickScan, std::fs::File)> = None;
         loop {
             let dot_git = cur.join(".git");
             #[cfg(all(
@@ -8244,8 +8774,8 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             {
-                match scan_git_dir_entries_linux(&dot_git) {
-                    Ok(scan) => {
+                match scan_git_dir_entries_linux_with_fd(&dot_git) {
+                    Ok((scan, dir_file)) => {
                         let has_commondir = match scan.has_commondir {
                             Some(v) => v,
                             None => dot_git.join("commondir").exists(),
@@ -8281,7 +8811,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                                 });
                             }
                             seed_scoped_git_dir_scan(&dot_git, &scan);
-                            quick_scan = Some(scan);
+                            quick_scan = Some((scan, dir_file));
                             direct_root = Some((cur.to_path_buf(), dot_git));
                         }
                         break;
@@ -8342,38 +8872,52 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
-            let (head_present, objects_ok, refs_ok, config_present) = match &dot_git_scan {
-                Some(s) => (
-                    s.has_head,
-                    s.objects_is_dir
-                        .unwrap_or_else(|| dot_git.join("objects").is_dir()),
-                    s.refs_is_dir
-                        .unwrap_or_else(|| dot_git.join("refs").is_dir()),
-                    s.has_config,
-                ),
-                None => (
-                    true,
-                    dot_git.join("objects").is_dir(),
-                    dot_git.join("refs").is_dir(),
-                    true,
-                ),
-            };
+            let (head_present, objects_ok, refs_ok, config_present, dot_git_fd) =
+                match &dot_git_scan {
+                    Some((s, dir_file)) => {
+                        use std::os::fd::AsRawFd as _;
+                        (
+                            s.has_head,
+                            s.objects_is_dir
+                                .unwrap_or_else(|| dot_git.join("objects").is_dir()),
+                            s.refs_is_dir
+                                .unwrap_or_else(|| dot_git.join("refs").is_dir()),
+                            s.has_config,
+                            Some(dir_file.as_raw_fd()),
+                        )
+                    }
+                    None => (
+                        true,
+                        dot_git.join("objects").is_dir(),
+                        dot_git.join("refs").is_dir(),
+                        true,
+                        None,
+                    ),
+                };
             #[cfg(not(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )))]
-            let (head_present, objects_ok, refs_ok, config_present) = (
+            let (head_present, objects_ok, refs_ok, config_present, dot_git_fd): (
+                bool,
+                bool,
+                bool,
+                bool,
+                DirFdOpt,
+            ) = (
                 true,
                 dot_git.join("objects").is_dir(),
                 dot_git.join("refs").is_dir(),
                 true,
+                None,
             );
             if head_present
                 && objects_ok
                 && refs_ok
                 && config_present
-                && read_head_raw_cached(&dot_git).is_some()
-                && let Some((_, cfg_bytes)) = read_local_config_bytes_cached(&dot_git)
+                && read_head_raw_cached_at(&dot_git, dot_git_fd).is_some()
+                && let Some((_, cfg_bytes)) =
+                    read_local_config_bytes_cached_at(&dot_git, dot_git_fd)
                 && let Ok(cfg_str) = std::str::from_utf8(cfg_bytes.as_slice())
             {
                 let mut plain = true;
@@ -8580,8 +9124,26 @@ enum LooseHeader {
 /// source/JSON blobs in a single `read(2)` syscall while keeping stack usage small.
 const LOOSE_HEADER_CACHE_READ_CAP: usize = 16 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LooseCachePolicy {
+    None,
+    CommitAndTree,
+    All,
+}
+
+impl LooseCachePolicy {
+    fn allows(self, kind: Kind) -> bool {
+        match self {
+            Self::None => false,
+            Self::CommitAndTree => matches!(kind, Kind::Commit | Kind::Tree),
+            Self::All => matches!(kind, Kind::Commit | Kind::Tree | Kind::Blob),
+        }
+    }
+}
+
 fn read_loose_object_header_and_maybe_cache_at(
     common_dir: Option<&Path>,
+    cache_policy: LooseCachePolicy,
     objects_dir: &Path,
     objects_dir_fd: DirFdOpt,
     id: gix::ObjectId,
@@ -8593,7 +9155,8 @@ fn read_loose_object_header_and_maybe_cache_at(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LooseHeader::NotFound,
         Err(_) => return LooseHeader::Invalid,
     };
-    let read_cap = if common_dir.is_some() {
+    let should_cache = common_dir.is_some() && cache_policy != LooseCachePolicy::None;
+    let read_cap = if should_cache {
         LOOSE_HEADER_CACHE_READ_CAP
     } else {
         512
@@ -8653,7 +9216,7 @@ fn read_loose_object_header_and_maybe_cache_at(
             return LooseHeader::Invalid;
         }
         if let Some(cd) = common_dir
-            && matches!(kind, Kind::Commit | Kind::Tree | Kind::Blob)
+            && cache_policy.allows(kind)
             && size <= SCOPED_OBJECT_MAX_SINGLE_BYTES as u64
         {
             scoped_object_put(cd, id, kind, initial_body);
@@ -8662,7 +9225,7 @@ fn read_loose_object_header_and_maybe_cache_at(
     }
 
     if let Some(cd) = common_dir
-        && matches!(kind, Kind::Commit | Kind::Tree | Kind::Blob)
+        && cache_policy.allows(kind)
         && size <= SCOPED_OBJECT_MAX_SINGLE_BYTES as u64
     {
         let expected_len = size as usize;
@@ -8733,12 +9296,44 @@ fn read_loose_object_header_and_maybe_cache(
     id: gix::ObjectId,
     inflate: &mut gix::zlib::Decompress,
 ) -> LooseHeader {
-    read_loose_object_header_and_maybe_cache_at(common_dir, objects_dir, None, id, inflate)
+    let policy = if common_dir.is_some() {
+        LooseCachePolicy::All
+    } else {
+        LooseCachePolicy::None
+    };
+    read_loose_object_header_and_maybe_cache_at(common_dir, policy, objects_dir, None, id, inflate)
 }
 
 fn read_loose_object_header(objects_dir: &Path, id: gix::ObjectId) -> LooseHeader {
+    let common_dir = objects_dir.parent();
+    if let Some(cd) = common_dir {
+        if let Some((kind, bytes)) = scoped_object_get(cd, &id) {
+            return LooseHeader::Found(kind, bytes.len() as u64);
+        }
+        if scoped_loose_definitely_absent(cd, id) {
+            return LooseHeader::NotFound;
+        }
+    }
     let mut inflate = gix::zlib::Decompress::new();
-    read_loose_object_header_and_maybe_cache_at(None, objects_dir, None, id, &mut inflate)
+    let policy = if common_dir.is_some() && has_any_active_repo_scope() {
+        LooseCachePolicy::CommitAndTree
+    } else {
+        LooseCachePolicy::None
+    };
+    let hdr = read_loose_object_header_and_maybe_cache_at(
+        common_dir,
+        policy,
+        objects_dir,
+        None,
+        id,
+        &mut inflate,
+    );
+    if matches!(hdr, LooseHeader::NotFound)
+        && let Some(cd) = common_dir
+    {
+        scoped_mark_missing_loose(cd, id);
+    }
+    hdr
 }
 
 fn read_loose_object_kind(objects_dir: &Path, id: gix::ObjectId) -> Option<Kind> {
@@ -9043,6 +9638,13 @@ fn parse_git_config_env_overrides_from(
 /// `open_with_config` whenever config env overrides, includes, or
 /// `extensions.worktreeConfig` are present.
 fn load_config_fast_for_common_dir(common_dir: &Path) -> Option<std::rc::Rc<gix::config::File>> {
+    load_config_fast_for_common_dir_at(common_dir, None)
+}
+
+fn load_config_fast_for_common_dir_at(
+    common_dir: &Path,
+    dir_fd: DirFdOpt,
+) -> Option<std::rc::Rc<gix::config::File>> {
     if has_scrubbed_git_env()
         || std::env::var_os("GIT_CONFIG").is_some()
         || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
@@ -9123,7 +9725,7 @@ fn load_config_fast_for_common_dir(common_dir: &Path) -> Option<std::rc::Rc<gix:
 
     let env_overrides = parse_git_config_env_overrides()?;
     let local_path = common_dir.join("config");
-    let (local_stamp, local_bytes) = read_local_config_bytes_cached(common_dir)?;
+    let (local_stamp, local_bytes) = read_local_config_bytes_cached_at(common_dir, dir_fd)?;
     let mut stamps: Vec<(std::path::PathBuf, Option<FileStamp>)> = Vec::with_capacity(4);
     stamps.push((local_path, Some(local_stamp)));
 
@@ -10068,6 +10670,11 @@ pub(crate) fn present_objects<'a>(
             };
             match read_loose_object_header_and_maybe_cache_at(
                 cache_common_dir,
+                if cache_common_dir.is_some() {
+                    LooseCachePolicy::All
+                } else {
+                    LooseCachePolicy::None
+                },
                 &objects_dir,
                 dir_fd,
                 id,
@@ -13660,8 +14267,9 @@ fn read_loose_object_full(
     read_loose_object_full_at(objects_dir, None, id, inflate)
 }
 
-fn read_object_direct(
+fn read_object_direct_at(
     objects_dir: &Path,
+    objects_dir_fd: DirFdOpt,
     packs: Option<&CachedPacks>,
     id: gix::ObjectId,
     inflate: &mut gix::zlib::Decompress,
@@ -13688,11 +14296,11 @@ fn read_object_direct(
         return Some(res);
     }
     if let Some(cd) = common_dir
-        && scoped_is_missing_loose(cd, id)
+        && scoped_loose_definitely_absent(cd, id)
     {
         return None;
     }
-    let res = read_loose_object_full(objects_dir, id, inflate);
+    let res = read_loose_object_full_at(objects_dir, objects_dir_fd, id, inflate);
     if let Some(cd) = common_dir {
         match res {
             Some((kind, ref data)) => {
@@ -13707,6 +14315,15 @@ fn read_object_direct(
         }
     }
     res
+}
+
+fn read_object_direct(
+    objects_dir: &Path,
+    packs: Option<&CachedPacks>,
+    id: gix::ObjectId,
+    inflate: &mut gix::zlib::Decompress,
+) -> Option<(Kind, Vec<u8>)> {
+    read_object_direct_at(objects_dir, None, packs, id, inflate)
 }
 
 fn read_object_direct_refreshing(
@@ -13728,24 +14345,28 @@ fn read_object_direct_refreshing(
             _ => false,
         };
         *packs = refreshed;
-        if packs_changed
-            && let Some(p) = packs.as_deref()
-            && let Some((slot_i, offset)) = p.lookup(id)
-        {
-            let res = p.read_object_full_at(slot_i, offset, 0, inflate)?;
+        if packs_changed {
             if let Some(cd) = objects_dir.parent() {
-                scoped_object_put(cd, id, res.0, &res.1);
-                if matches!(res.0, Kind::Commit | Kind::Tree | Kind::Blob)
-                    && res.1.len() <= ODB_OBJ_CACHE_MAX_LOOSE_SINGLE_BYTES
-                {
-                    let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(res.1.as_slice());
-                    odb_cache_put_raw_object(cd, id, res.0, std::sync::Arc::clone(&arc));
-                    if res.0 == Kind::Tree {
-                        odb_cache_put_raw_tree(cd, id, arc);
+                scoped_clear_missing_loose_for_common_dir(cd);
+            }
+            if let Some(p) = packs.as_deref()
+                && let Some((slot_i, offset)) = p.lookup(id)
+            {
+                let res = p.read_object_full_at(slot_i, offset, 0, inflate)?;
+                if let Some(cd) = objects_dir.parent() {
+                    scoped_object_put(cd, id, res.0, &res.1);
+                    if matches!(res.0, Kind::Commit | Kind::Tree | Kind::Blob)
+                        && res.1.len() <= ODB_OBJ_CACHE_MAX_LOOSE_SINGLE_BYTES
+                    {
+                        let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(res.1.as_slice());
+                        odb_cache_put_raw_object(cd, id, res.0, std::sync::Arc::clone(&arc));
+                        if res.0 == Kind::Tree {
+                            odb_cache_put_raw_tree(cd, id, arc);
+                        }
                     }
                 }
+                return Some(res);
             }
-            return Some(res);
         }
     }
     None
@@ -14302,10 +14923,8 @@ fn resolve_simple_ref_direct(
     let mut local_dirs: HashMap<String, Option<RefDirContents>> = HashMap::new();
     let in_scope = has_active_scope_for_common_dir(common_dir);
     let slash_prefix = rev.split_once('/').map(|(first, _)| first);
-    let remote_first =
-        slash_prefix.is_some_and(|first| is_configured_remote_name(common_dir, first));
     let eager_refs_threshold = if in_scope { 2 } else { 3 };
-    let eager_refs = remote_first || bump_ref_dir_probe(common_dir, "refs") >= eager_refs_threshold;
+    let eager_refs = bump_ref_dir_probe(common_dir, "refs") >= eager_refs_threshold;
     let candidates = [
         (format!("refs/{rev}"), None),
         (format!("refs/tags/{rev}"), Some("refs/tags")),
@@ -14334,30 +14953,13 @@ fn resolve_simple_ref_direct(
             && let Some(first) = slash_prefix
             && match idx {
                 0 => {
-                    if matches!(
+                    !matches!(
                         first,
                         "heads" | "tags" | "remotes" | "meta" | "notes" | "stash" | "bisect"
-                    ) {
-                        false
-                    } else {
-                        if remote_first {
-                            let _ = read_ref_dir_cached(common_dir, "refs", &mut local_dirs);
-                        }
-                        !scoped_ref_subdir_exists(common_dir, &format!("refs/{first}"))
-                    }
+                    ) && !scoped_ref_subdir_exists(common_dir, &format!("refs/{first}"))
                 }
-                1 => {
-                    if remote_first {
-                        let _ = read_ref_dir_cached(common_dir, "refs/tags", &mut local_dirs);
-                    }
-                    !scoped_ref_subdir_exists(common_dir, &format!("refs/tags/{first}"))
-                }
-                2 => {
-                    if remote_first {
-                        let _ = read_ref_dir_cached(common_dir, "refs/heads", &mut local_dirs);
-                    }
-                    !scoped_ref_subdir_exists(common_dir, &format!("refs/heads/{first}"))
-                }
+                1 => !scoped_ref_subdir_exists(common_dir, &format!("refs/tags/{first}")),
+                2 => !scoped_ref_subdir_exists(common_dir, &format!("refs/heads/{first}")),
                 _ => false,
             }
         {
@@ -14366,8 +14968,7 @@ fn resolve_simple_ref_direct(
             let eager_leaf = match sub_key {
                 Some(sub) => {
                     let threshold = if in_scope { 2 } else { 3 };
-                    let e = (remote_first && (idx == 1 || idx == 2))
-                        || bump_ref_dir_probe(common_dir, sub) >= threshold;
+                    let e = bump_ref_dir_probe(common_dir, sub) >= threshold;
                     if idx == 3 {
                         remotes_eager = e;
                     }
@@ -14445,32 +15046,10 @@ fn resolve_simple_ref_direct(
         }
     };
 
-    if remote_first {
-        // Probe `refs/remotes/<remote>/<branch>` first for refs whose prefix
-        // matches a configured remote, while still checking higher-precedence
-        // namespaces (`refs/`, `refs/tags/`, `refs/heads/`) in exact git order
-        // so a shadowing local ref always wins.
-        let remote_probe = probe_candidate(3, &mut packed)?;
-        for idx in 0..3 {
-            match probe_candidate(idx, &mut packed)? {
-                CandidateProbe::Missing => {}
-                higher => return finish_probe(higher, &mut packed),
-            }
-        }
-        match remote_probe {
+    for idx in 0..candidates.len() {
+        match probe_candidate(idx, &mut packed)? {
             CandidateProbe::Missing => {}
             hit => return finish_probe(hit, &mut packed),
-        }
-        match probe_candidate(4, &mut packed)? {
-            CandidateProbe::Missing => {}
-            hit => return finish_probe(hit, &mut packed),
-        }
-    } else {
-        for idx in 0..candidates.len() {
-            match probe_candidate(idx, &mut packed)? {
-                CandidateProbe::Missing => {}
-                hit => return finish_probe(hit, &mut packed),
-            }
         }
     }
     cache_scoped_result(Err(()));
@@ -15606,21 +16185,40 @@ pub(crate) fn is_dirty(root: &Utf8Path) -> Option<bool> {
     is_dirty_depth(root, 0)
 }
 
+fn bytes_have_non_comment_lines(bytes: &[u8]) -> bool {
+    for line in bytes.split(|&b| b == b'\n') {
+        if let Some(&first) = line.iter().find(|b| !b.is_ascii_whitespace())
+            && first != b'#'
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_non_comment_lines(path: &Path) -> Option<bool> {
     match std::fs::read(path) {
-        Ok(bytes) => {
-            for line in bytes.split(|&b| b == b'\n') {
-                if let Some(&first) = line.iter().find(|b| !b.is_ascii_whitespace())
-                    && first != b'#'
-                {
-                    return Some(true);
-                }
-            }
-            Some(false)
-        }
+        Ok(bytes) => Some(bytes_have_non_comment_lines(&bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn has_non_comment_lines_at_linux(dir_fd: std::os::fd::RawFd, name_nul: &[u8]) -> Option<bool> {
+    use std::io::Read as _;
+    const O_CLOEXEC: std::ffi::c_long = 0x0008_0000;
+    let mut f = match open_file_at_linux(dir_fd, name_nul, O_CLOEXEC) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(bytes_have_non_comment_lines(&buf))
 }
 
 fn config_bool_or(config: &gix::config::Snapshot<'_>, key: &str, default: bool) -> Option<bool> {
@@ -16206,6 +16804,46 @@ fn stat_matches_non_racy(
     false
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn stat_matches_non_racy_linux(
+    entry: &gix::index::Entry,
+    st: &LinuxKernelStat,
+    idx_mtime_sec: i64,
+    idx_mtime_nsec: i64,
+) -> bool {
+    let Ok(len) = u64::try_from(st.st_size) else {
+        return false;
+    };
+    if entry.stat.size == 0 || len != u64::from(entry.stat.size) {
+        return false;
+    }
+    if !(entry.stat.mtime.secs == (st.st_mtime as u32)
+        && entry.stat.mtime.nsecs == (st.st_mtime_nsec as u32)
+        && entry.stat.ctime.secs == (st.st_ctime as u32)
+        && entry.stat.ctime.nsecs == (st.st_ctime_nsec as u32)
+        && entry.stat.dev == (st.st_dev as u32)
+        && entry.stat.ino == (st.st_ino as u32)
+        && entry.stat.uid == st.st_uid
+        && entry.stat.gid == st.st_gid)
+    {
+        return false;
+    }
+    if st.st_mtime < idx_mtime_sec && st.st_ctime < idx_mtime_sec {
+        return true;
+    }
+    if idx_mtime_nsec != 0 && entry.stat.mtime.nsecs != 0 && entry.stat.ctime.nsecs != 0 {
+        const RACY_MARGIN_NS: i128 = 10_000_000;
+        let idx_ns = i128::from(idx_mtime_sec) * 1_000_000_000 + i128::from(idx_mtime_nsec);
+        let mtime_ns = i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec);
+        let ctime_ns = i128::from(st.st_ctime) * 1_000_000_000 + i128::from(st.st_ctime_nsec);
+        return (idx_ns - mtime_ns) >= RACY_MARGIN_NS && (idx_ns - ctime_ns) >= RACY_MARGIN_NS;
+    }
+    false
+}
+
 #[cfg(not(unix))]
 fn stat_matches_non_racy(
     _entry: &gix::index::Entry,
@@ -16509,6 +17147,709 @@ fn collect_tracked_dirs<'a>(
         dirs.push((dir, lo..entries.len()));
     }
     dirs
+}
+
+/// Maximum open parent directory file-descriptor nesting depth during Linux
+/// parent-fd tracked-worktree traversal; deeper subtrees (or any `EMFILE`/
+/// `ENFILE`) fall back cleanly to path-based `WorkdirPathBuf` traversal.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const TRACKED_DIR_FD_MAX_DEPTH: usize = 32;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const TRACKED_NODE_NONE: u32 = u32::MAX;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct TrackedDirNode<'a> {
+    dir_rel: &'a [u8],
+    name: &'a [u8],
+    range: std::ops::Range<usize>,
+    first_child: u32,
+    last_child: u32,
+    next_sibling: u32,
+    expected_direct_non_commit: usize,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct TrackedDirTree<'a> {
+    nodes: Vec<TrackedDirNode<'a>>,
+    /// `(node_idx, entry_idx)` pairs for direct `Mode::COMMIT` entries without
+    /// `Flags::ASSUME_VALID` (empty on repos without submodules).
+    node_submodules: Vec<(u32, usize)>,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn build_tracked_dir_tree<'a>(index: &'a gix::index::State) -> TrackedDirTree<'a> {
+    use gix::index::entry::{Flags, Mode};
+
+    let entries = index.entries();
+    let mut nodes: Vec<TrackedDirNode<'a>> = Vec::with_capacity(entries.len() / 4 + 1);
+    nodes.push(TrackedDirNode {
+        dir_rel: b"",
+        name: b"",
+        range: 0..entries.len(),
+        first_child: TRACKED_NODE_NONE,
+        last_child: TRACKED_NODE_NONE,
+        next_sibling: TRACKED_NODE_NONE,
+        expected_direct_non_commit: 0,
+    });
+    let mut node_submodules: Vec<(u32, usize)> = Vec::new();
+    let mut open: Vec<u32> = Vec::with_capacity(16);
+    open.push(0);
+
+    for (i, entry) in entries.iter().enumerate() {
+        let p: &'a [u8] = entry.path(index).as_bytes();
+        while open.len() > 1 {
+            let top_idx = *open.last().expect("open non-empty") as usize;
+            if path_starts_with_dir(p, nodes[top_idx].dir_rel) {
+                break;
+            }
+            open.pop();
+            nodes[top_idx].range.end = i;
+        }
+        let mut scan_from = {
+            let top_idx = *open.last().expect("open non-empty") as usize;
+            if nodes[top_idx].dir_rel.is_empty() {
+                0
+            } else {
+                nodes[top_idx].dir_rel.len() + 1
+            }
+        };
+        while let Some(rel_slash) = p[scan_from..].find_byte(b'/') {
+            let slash_pos = scan_from + rel_slash;
+            let parent_idx = *open.last().expect("open non-empty") as usize;
+            let child_idx = nodes.len() as u32;
+            nodes.push(TrackedDirNode {
+                dir_rel: &p[..slash_pos],
+                name: &p[scan_from..slash_pos],
+                range: i..entries.len(),
+                first_child: TRACKED_NODE_NONE,
+                last_child: TRACKED_NODE_NONE,
+                next_sibling: TRACKED_NODE_NONE,
+                expected_direct_non_commit: 0,
+            });
+            let prev_last = nodes[parent_idx].last_child;
+            if prev_last == TRACKED_NODE_NONE {
+                nodes[parent_idx].first_child = child_idx;
+            } else {
+                nodes[prev_last as usize].next_sibling = child_idx;
+            }
+            nodes[parent_idx].last_child = child_idx;
+            open.push(child_idx);
+            scan_from = slash_pos + 1;
+        }
+        let cur_idx = *open.last().expect("open non-empty");
+        if !entry.flags.contains(Flags::ASSUME_VALID) {
+            if entry.mode == Mode::COMMIT {
+                node_submodules.push((cur_idx, i));
+            } else {
+                nodes[cur_idx as usize].expected_direct_non_commit += 1;
+            }
+        }
+    }
+    while open.len() > 1 {
+        let top_idx = open.pop().expect("open non-empty") as usize;
+        nodes[top_idx].range.end = entries.len();
+    }
+    TrackedDirTree {
+        nodes,
+        node_submodules,
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn with_stack_name_nul<R>(name_bytes: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    if name_bytes.is_empty() || name_bytes.contains(&0) {
+        return None;
+    }
+    let mut stack = [0u8; 256];
+    if name_bytes.len() < stack.len() {
+        stack[..name_bytes.len()].copy_from_slice(name_bytes);
+        stack[name_bytes.len()] = 0;
+        Some(f(&stack[..=name_bytes.len()]))
+    } else {
+        let mut heap = Vec::with_capacity(name_bytes.len() + 1);
+        heap.extend_from_slice(name_bytes);
+        heap.push(0);
+        Some(f(&heap))
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[allow(clippy::too_many_arguments)]
+fn scan_one_tracked_dir_fd_linux(
+    dir_fd: std::os::fd::RawFd,
+    index: &gix::index::State,
+    tree: &TrackedDirTree<'_>,
+    node_idx: usize,
+    idx_mtime: (i64, i64),
+    accum: &mut WorkerAccum,
+    early_stop: Option<&std::sync::atomic::AtomicBool>,
+) -> CheckOutcome {
+    use gix::index::entry::{Flags, Mode};
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    const LINUX_DT_REG: u8 = 8;
+    const LINUX_DT_LNK: u8 = 10;
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFDIR: u32 = 0o040_000;
+    const S_IFREG: u32 = 0o100_000;
+    const S_IFLNK: u32 = 0o120_000;
+
+    if let Some(stop) = early_stop
+        && stop.load(AtomicOrdering::Relaxed)
+    {
+        return CheckOutcome::Clean;
+    }
+
+    let node = &tree.nodes[node_idx];
+    let entries = index.entries();
+    let sub = &entries[node.range.clone()];
+    let dir_rel = node.dir_rel;
+    let prefix_len = if dir_rel.is_empty() {
+        0
+    } else {
+        dir_rel.len() + 1
+    };
+    let (idx_mtime_sec, idx_mtime_nsec) = idx_mtime;
+
+    if !tree.node_submodules.is_empty() {
+        let target = node_idx as u32;
+        for &(n_idx, entry_idx) in &tree.node_submodules {
+            if n_idx == target {
+                accum.submodules.push(entry_idx);
+            }
+        }
+    }
+
+    let mut matched_direct = 0usize;
+    let mut outcome = CheckOutcome::Clean;
+
+    let ok = for_each_dirent_linux_16k(dir_fd, |name_bytes, d_type| {
+        if name_bytes == b".git" {
+            return true;
+        }
+        let (is_dir, pre_stat) = match d_type {
+            LINUX_DT_DIR => (true, None),
+            LINUX_DT_UNKNOWN => {
+                let st_res =
+                    with_stack_name_nul(name_bytes, |nul| fstatat_nofollow_linux(dir_fd, nul));
+                match st_res {
+                    Some(Ok(st)) => ((st.st_mode & S_IFMT) == S_IFDIR, Some(st)),
+                    _ => {
+                        outcome = CheckOutcome::Fallback;
+                        return false;
+                    }
+                }
+            }
+            _ => (false, None),
+        };
+        if is_dir {
+            let exact_pos =
+                sub.partition_point(|e| e.path(index).as_bytes()[prefix_len..] < *name_bytes);
+            if exact_pos < sub.len()
+                && &sub[exact_pos].path(index).as_bytes()[prefix_len..] == name_bytes
+            {
+                if sub[exact_pos].mode == Mode::COMMIT {
+                    return true;
+                }
+                outcome = CheckOutcome::Dirty;
+                return false;
+            }
+            let child_rel_lo = exact_pos
+                + sub[exact_pos..].partition_point(|e| {
+                    cmp_bytes_with_suffix(&e.path(index)[prefix_len..], name_bytes, b'/')
+                        == Ordering::Less
+                });
+            let is_tracked_dir = child_rel_lo < sub.len()
+                && cmp_bytes_with_suffix(
+                    &sub[child_rel_lo].path(index)[prefix_len..],
+                    name_bytes,
+                    b'/',
+                ) == Ordering::Equal;
+            if is_tracked_dir {
+                return true;
+            }
+            let mut child_rel = Vec::with_capacity(
+                dir_rel.len() + usize::from(!dir_rel.is_empty()) + name_bytes.len(),
+            );
+            if !dir_rel.is_empty() {
+                child_rel.extend_from_slice(dir_rel);
+                child_rel.push(b'/');
+            }
+            child_rel.extend_from_slice(name_bytes);
+            accum.untracked.push((child_rel, true));
+            return true;
+        }
+
+        match sub.binary_search_by(|e| e.path(index).as_bytes()[prefix_len..].cmp(name_bytes)) {
+            Err(_) => {
+                if name_bytes == b".gitattributes" {
+                    match has_non_comment_lines_at_linux(dir_fd, b".gitattributes\0") {
+                        Some(false) => {}
+                        Some(true) | None => {
+                            outcome = CheckOutcome::Fallback;
+                            return false;
+                        }
+                    }
+                }
+                let mut rel = Vec::with_capacity(
+                    dir_rel.len() + usize::from(!dir_rel.is_empty()) + name_bytes.len(),
+                );
+                if !dir_rel.is_empty() {
+                    rel.extend_from_slice(dir_rel);
+                    rel.push(b'/');
+                }
+                rel.extend_from_slice(name_bytes);
+                accum.untracked.push((rel, false));
+                true
+            }
+            Ok(rel_idx) => {
+                let entry_idx = node.range.start + rel_idx;
+                let entry = &entries[entry_idx];
+                if entry.mode == Mode::COMMIT {
+                    outcome = CheckOutcome::Dirty;
+                    return false;
+                }
+                if entry.flags.contains(Flags::ASSUME_VALID) {
+                    return true;
+                }
+                matched_direct += 1;
+                if d_type != LINUX_DT_UNKNOWN {
+                    match entry.mode {
+                        Mode::SYMLINK if d_type != LINUX_DT_LNK => {
+                            outcome = CheckOutcome::Dirty;
+                            return false;
+                        }
+                        Mode::FILE | Mode::FILE_EXECUTABLE if d_type != LINUX_DT_REG => {
+                            outcome = CheckOutcome::Dirty;
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+                let st = match pre_stat {
+                    Some(st) => st,
+                    None => {
+                        match with_stack_name_nul(name_bytes, |nul| {
+                            fstatat_nofollow_linux(dir_fd, nul)
+                        }) {
+                            Some(Ok(st)) => st,
+                            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                                outcome = CheckOutcome::Dirty;
+                                return false;
+                            }
+                            _ => {
+                                outcome = CheckOutcome::Fallback;
+                                return false;
+                            }
+                        }
+                    }
+                };
+                match entry.mode {
+                    Mode::SYMLINK => {
+                        if (st.st_mode & S_IFMT) != S_IFLNK {
+                            outcome = CheckOutcome::Dirty;
+                            return false;
+                        }
+                        let Some(Ok(target_bytes)) =
+                            with_stack_name_nul(name_bytes, |nul| readlinkat_linux(dir_fd, nul))
+                        else {
+                            outcome = CheckOutcome::Fallback;
+                            return false;
+                        };
+                        let Some(oid) = sha1_blob_bytes(&target_bytes) else {
+                            outcome = CheckOutcome::Fallback;
+                            return false;
+                        };
+                        if oid != entry.id {
+                            outcome = CheckOutcome::Dirty;
+                            return false;
+                        }
+                    }
+                    Mode::FILE | Mode::FILE_EXECUTABLE => {
+                        if (st.st_mode & S_IFMT) != S_IFREG {
+                            outcome = CheckOutcome::Dirty;
+                            return false;
+                        }
+                        let is_exec = (st.st_mode & 0o100) != 0;
+                        if is_exec != (entry.mode == Mode::FILE_EXECUTABLE) {
+                            outcome = CheckOutcome::Dirty;
+                            return false;
+                        }
+                        let Ok(len) = u64::try_from(st.st_size) else {
+                            outcome = CheckOutcome::Fallback;
+                            return false;
+                        };
+                        if len == 0 {
+                            if entry.id != EMPTY_BLOB_ID {
+                                accum.need_hash.push((entry_idx, 0));
+                            }
+                        } else if !stat_matches_non_racy_linux(
+                            entry,
+                            &st,
+                            idx_mtime_sec,
+                            idx_mtime_nsec,
+                        ) {
+                            accum.need_hash.push((entry_idx, len));
+                        }
+                    }
+                    _ => {
+                        outcome = CheckOutcome::Fallback;
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    });
+
+    if !matches!(outcome, CheckOutcome::Clean) {
+        return outcome;
+    }
+    if ok.is_none() {
+        return CheckOutcome::Fallback;
+    }
+    if matched_direct != node.expected_direct_non_commit {
+        return CheckOutcome::Dirty;
+    }
+    CheckOutcome::Clean
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn collect_subtree_dirs<'a>(
+    tree: &TrackedDirTree<'a>,
+    root_node: usize,
+    out: &mut Vec<(&'a [u8], std::ops::Range<usize>)>,
+) {
+    let mut stack = Vec::with_capacity(16);
+    stack.push(root_node);
+    while let Some(idx) = stack.pop() {
+        let node = &tree.nodes[idx];
+        out.push((node.dir_rel, node.range.clone()));
+        let mut child = node.first_child;
+        while child != TRACKED_NODE_NONE {
+            stack.push(child as usize);
+            child = tree.nodes[child as usize].next_sibling;
+        }
+    }
+}
+
+/// Path-based fallback for a tracked subtree when parent-fd nesting exceeds
+/// `max_depth` or the process hits `EMFILE`/`ENFILE`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn fallback_tracked_subtree_by_path(
+    workdir: &Path,
+    index: &gix::index::State,
+    tree: &TrackedDirTree<'_>,
+    node_idx: usize,
+    idx_mtime: (i64, i64),
+    accum: &mut WorkerAccum,
+    early_stop: Option<&std::sync::atomic::AtomicBool>,
+) -> CheckOutcome {
+    let range = tree.nodes[node_idx].range.clone();
+    match check_tracked_entry_range(workdir, index, range, idx_mtime, accum, early_stop) {
+        CheckOutcome::Clean => {}
+        other => return other,
+    }
+    let mut sub_dirs = Vec::new();
+    collect_subtree_dirs(tree, node_idx, &mut sub_dirs);
+    scan_tracked_dir_slice(workdir, index, &sub_dirs, &mut accum.untracked, early_stop)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[allow(clippy::too_many_arguments)]
+fn walk_tracked_subtree_fd_linux(
+    workdir: &Path,
+    index: &gix::index::State,
+    tree: &TrackedDirTree<'_>,
+    node_idx: usize,
+    parent_fd: std::os::fd::RawFd,
+    depth: usize,
+    max_depth: usize,
+    idx_mtime: (i64, i64),
+    accum: &mut WorkerAccum,
+    early_stop: Option<&std::sync::atomic::AtomicBool>,
+) -> CheckOutcome {
+    use gix::index::entry::Flags;
+    use std::os::fd::AsRawFd as _;
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    if let Some(stop) = early_stop
+        && stop.load(AtomicOrdering::Relaxed)
+    {
+        return CheckOutcome::Clean;
+    }
+
+    if depth >= max_depth {
+        return fallback_tracked_subtree_by_path(
+            workdir, index, tree, node_idx, idx_mtime, accum, early_stop,
+        );
+    }
+
+    let node = &tree.nodes[node_idx];
+    let dir_file =
+        match with_stack_name_nul(node.name, |nul| open_dir_at_nofollow_linux(parent_fd, nul)) {
+            Some(Ok(f)) => f,
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                if index.entries()[node.range.clone()]
+                    .iter()
+                    .all(|e| e.flags.contains(Flags::ASSUME_VALID))
+                {
+                    return CheckOutcome::Clean;
+                }
+                return CheckOutcome::Dirty;
+            }
+            Some(Err(e)) if matches!(e.raw_os_error(), Some(23 /* ENFILE */ | 24 /* EMFILE */)) => {
+                return fallback_tracked_subtree_by_path(
+                    workdir, index, tree, node_idx, idx_mtime, accum, early_stop,
+                );
+            }
+            _ => return CheckOutcome::Fallback,
+        };
+
+    let dir_fd = dir_file.as_raw_fd();
+    match scan_one_tracked_dir_fd_linux(dir_fd, index, tree, node_idx, idx_mtime, accum, early_stop)
+    {
+        CheckOutcome::Clean => {}
+        other => return other,
+    }
+
+    let mut child = node.first_child;
+    while child != TRACKED_NODE_NONE {
+        match walk_tracked_subtree_fd_linux(
+            workdir,
+            index,
+            tree,
+            child as usize,
+            dir_fd,
+            depth + 1,
+            max_depth,
+            idx_mtime,
+            accum,
+            early_stop,
+        ) {
+            CheckOutcome::Clean => {}
+            other => return other,
+        }
+        child = tree.nodes[child as usize].next_sibling;
+    }
+    CheckOutcome::Clean
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn walk_tracked_worktree_fd_linux_with_limit(
+    workdir: &Path,
+    root_fd: std::os::fd::RawFd,
+    index: &gix::index::State,
+    idx_mtime: (i64, i64),
+    threads: usize,
+    max_depth: usize,
+    accum: &mut WorkerAccum,
+) -> CheckOutcome {
+    use gix::index::entry::Flags;
+    use std::os::fd::AsRawFd as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+    let tree = build_tracked_dir_tree(index);
+    match scan_one_tracked_dir_fd_linux(root_fd, index, &tree, 0, idx_mtime, accum, None) {
+        CheckOutcome::Clean => {}
+        other => return other,
+    }
+
+    let mut work_children: Vec<usize> = Vec::new();
+    let mut c = tree.nodes[0].first_child;
+    while c != TRACKED_NODE_NONE {
+        work_children.push(c as usize);
+        c = tree.nodes[c as usize].next_sibling;
+    }
+    if work_children.is_empty() {
+        return CheckOutcome::Clean;
+    }
+
+    // If the entire repo lives under a single top-level directory (e.g. `src/`),
+    // peel one level on the main thread when multi-threaded so workers share
+    // that directory's fd and parallelize across its children.
+    let mut peeled_parent_file: Option<std::fs::File> = None;
+    let mut base_parent_fd = root_fd;
+    let mut base_depth = 1usize;
+    if threads > 1 && work_children.len() == 1 && max_depth > 1 {
+        let sole = work_children[0];
+        let sole_node = &tree.nodes[sole];
+        if sole_node.first_child != TRACKED_NODE_NONE {
+            match with_stack_name_nul(sole_node.name, |nul| {
+                open_dir_at_nofollow_linux(root_fd, nul)
+            }) {
+                Some(Ok(f)) => {
+                    let fd = f.as_raw_fd();
+                    match scan_one_tracked_dir_fd_linux(
+                        fd, index, &tree, sole, idx_mtime, accum, None,
+                    ) {
+                        CheckOutcome::Clean => {}
+                        other => return other,
+                    }
+                    work_children.clear();
+                    let mut gc = sole_node.first_child;
+                    while gc != TRACKED_NODE_NONE {
+                        work_children.push(gc as usize);
+                        gc = tree.nodes[gc as usize].next_sibling;
+                    }
+                    base_parent_fd = fd;
+                    base_depth = 2;
+                    peeled_parent_file = Some(f);
+                }
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return if index.entries()[sole_node.range.clone()]
+                        .iter()
+                        .all(|e| e.flags.contains(Flags::ASSUME_VALID))
+                    {
+                        CheckOutcome::Clean
+                    } else {
+                        CheckOutcome::Dirty
+                    };
+                }
+                Some(Err(e))
+                    if matches!(e.raw_os_error(), Some(23 /* ENFILE */ | 24 /* EMFILE */)) =>
+                {
+                    return fallback_tracked_subtree_by_path(
+                        workdir, index, &tree, sole, idx_mtime, accum, None,
+                    );
+                }
+                _ => return CheckOutcome::Fallback,
+            }
+        }
+    }
+
+    let _keep_peeled_alive = peeled_parent_file;
+    if threads <= 1 || work_children.len() <= 1 {
+        for child_idx in work_children {
+            match walk_tracked_subtree_fd_linux(
+                workdir,
+                index,
+                &tree,
+                child_idx,
+                base_parent_fd,
+                base_depth,
+                max_depth,
+                idx_mtime,
+                accum,
+                None,
+            ) {
+                CheckOutcome::Clean => {}
+                other => return other,
+            }
+        }
+        return CheckOutcome::Clean;
+    }
+
+    let actual_threads = threads.min(work_children.len());
+    let stop = AtomicBool::new(false);
+    let dirty = AtomicBool::new(false);
+    let fallback = AtomicBool::new(false);
+    let next_item = AtomicUsize::new(0);
+    let children_ref: &[usize] = &work_children;
+    let tree_ref: &TrackedDirTree<'_> = &tree;
+
+    let worker_results: Vec<WorkerAccum> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(actual_threads - 1);
+        let run_worker = || {
+            let mut local = WorkerAccum {
+                need_hash: Vec::new(),
+                submodules: Vec::new(),
+                untracked: Vec::new(),
+            };
+            loop {
+                if stop.load(AtomicOrdering::Relaxed) {
+                    break;
+                }
+                let pos = next_item.fetch_add(1, AtomicOrdering::Relaxed);
+                let Some(&child_idx) = children_ref.get(pos) else {
+                    break;
+                };
+                match walk_tracked_subtree_fd_linux(
+                    workdir,
+                    index,
+                    tree_ref,
+                    child_idx,
+                    base_parent_fd,
+                    base_depth,
+                    max_depth,
+                    idx_mtime,
+                    &mut local,
+                    Some(&stop),
+                ) {
+                    CheckOutcome::Clean => {}
+                    CheckOutcome::Dirty => {
+                        dirty.store(true, AtomicOrdering::Relaxed);
+                        stop.store(true, AtomicOrdering::Relaxed);
+                        break;
+                    }
+                    CheckOutcome::Fallback => {
+                        fallback.store(true, AtomicOrdering::Relaxed);
+                        stop.store(true, AtomicOrdering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            local
+        };
+
+        for _ in 1..actual_threads {
+            handles.push(s.spawn(run_worker));
+        }
+        let main_res = run_worker();
+        let mut all = Vec::with_capacity(actual_threads);
+        all.push(main_res);
+        for h in handles {
+            all.push(h.join().expect("is_dirty fd worker"));
+        }
+        all
+    });
+
+    if fallback.load(AtomicOrdering::Relaxed) {
+        return CheckOutcome::Fallback;
+    }
+    if dirty.load(AtomicOrdering::Relaxed) {
+        return CheckOutcome::Dirty;
+    }
+    for local in worker_results {
+        accum.need_hash.extend(local.need_hash);
+        accum.submodules.extend(local.submodules);
+        accum.untracked.extend(local.untracked);
+    }
+    CheckOutcome::Clean
 }
 
 /// Scan a slice of tracked directories `(dir_rel, lo..hi)` for untracked
@@ -16968,9 +18309,11 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
     }
 
     // Phases 2 + 3: Index vs Worktree stat check AND flat tracked-directory
-    // scan (parallelized in balanced chunks across up to 4 threads).
+    // scan. On Linux, fuse both into a single parent-fd traversal (opening
+    // `workdir` once and keeping it alive for Phase 4 hashing), with automatic
+    // fallback to path-based `WorkdirPathBuf` traversal on deep nesting or
+    // `EMFILE`/`ENFILE`.
     let workdir_ref: &Path = &workdir;
-    let tracked_dirs = collect_tracked_dirs(&index);
     let mut accum = WorkerAccum {
         need_hash: Vec::new(),
         submodules: Vec::new(),
@@ -16983,122 +18326,154 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
         1
     };
 
-    if threads <= 1 {
-        match check_tracked_entry_range(
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let reused_worktree_root_dir = open_dir_linux(workdir_ref).ok();
+
+    let mut used_fd_walk = false;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(root_dir) = reused_worktree_root_dir.as_ref() {
+        use std::os::fd::AsRawFd as _;
+        used_fd_walk = true;
+        match walk_tracked_worktree_fd_linux_with_limit(
             workdir_ref,
+            root_dir.as_raw_fd(),
             &index,
-            0..entries.len(),
             (idx_mtime_sec, idx_mtime_nsec),
+            threads,
+            TRACKED_DIR_FD_MAX_DEPTH,
             &mut accum,
-            None,
         ) {
             CheckOutcome::Clean => {}
             CheckOutcome::Dirty => return Some(true),
             CheckOutcome::Fallback => return None,
         }
-        match scan_tracked_dir_slice(
-            workdir_ref,
-            &index,
-            &tracked_dirs,
-            &mut accum.untracked,
-            None,
-        ) {
-            CheckOutcome::Clean => {}
-            CheckOutcome::Dirty => return Some(true),
-            CheckOutcome::Fallback => return None,
-        }
-    } else {
-        const STAT_CHUNK: usize = 32;
-        const DIR_CHUNK: usize = 16;
-        let num_stat_chunks = entries.len().div_ceil(STAT_CHUNK);
-        let num_dir_chunks = tracked_dirs.len().div_ceil(DIR_CHUNK);
-        let total_tasks = num_dir_chunks + num_stat_chunks;
+    }
 
-        let stop = AtomicBool::new(false);
-        let dirty = AtomicBool::new(false);
-        let fallback = AtomicBool::new(false);
-        let next_task = AtomicUsize::new(0);
-        let index_ref: &gix::index::State = &index;
-        let dirs_ref: &[(&[u8], std::ops::Range<usize>)] = &tracked_dirs;
+    if !used_fd_walk {
+        let tracked_dirs = collect_tracked_dirs(&index);
+        if threads <= 1 {
+            match check_tracked_entry_range(
+                workdir_ref,
+                &index,
+                0..entries.len(),
+                (idx_mtime_sec, idx_mtime_nsec),
+                &mut accum,
+                None,
+            ) {
+                CheckOutcome::Clean => {}
+                CheckOutcome::Dirty => return Some(true),
+                CheckOutcome::Fallback => return None,
+            }
+            match scan_tracked_dir_slice(
+                workdir_ref,
+                &index,
+                &tracked_dirs,
+                &mut accum.untracked,
+                None,
+            ) {
+                CheckOutcome::Clean => {}
+                CheckOutcome::Dirty => return Some(true),
+                CheckOutcome::Fallback => return None,
+            }
+        } else {
+            const STAT_CHUNK: usize = 32;
+            const DIR_CHUNK: usize = 16;
+            let num_stat_chunks = entries.len().div_ceil(STAT_CHUNK);
+            let num_dir_chunks = tracked_dirs.len().div_ceil(DIR_CHUNK);
+            let total_tasks = num_dir_chunks + num_stat_chunks;
 
-        let worker_results: Vec<WorkerAccum> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(threads - 1);
-            let run_worker = || {
-                let mut local = WorkerAccum {
-                    need_hash: Vec::new(),
-                    submodules: Vec::new(),
-                    untracked: Vec::new(),
-                };
-                loop {
-                    if stop.load(AtomicOrdering::Relaxed) {
-                        break;
-                    }
-                    let task = next_task.fetch_add(1, AtomicOrdering::Relaxed);
-                    if task >= total_tasks {
-                        break;
-                    }
-                    let outcome = if task < num_dir_chunks {
-                        let start = task * DIR_CHUNK;
-                        let end = (start + DIR_CHUNK).min(dirs_ref.len());
-                        scan_tracked_dir_slice(
-                            workdir_ref,
-                            index_ref,
-                            &dirs_ref[start..end],
-                            &mut local.untracked,
-                            Some(&stop),
-                        )
-                    } else {
-                        let stat_idx = task - num_dir_chunks;
-                        let start = stat_idx * STAT_CHUNK;
-                        let end = (start + STAT_CHUNK).min(entries.len());
-                        check_tracked_entry_range(
-                            workdir_ref,
-                            index_ref,
-                            start..end,
-                            (idx_mtime_sec, idx_mtime_nsec),
-                            &mut local,
-                            Some(&stop),
-                        )
+            let stop = AtomicBool::new(false);
+            let dirty = AtomicBool::new(false);
+            let fallback = AtomicBool::new(false);
+            let next_task = AtomicUsize::new(0);
+            let index_ref: &gix::index::State = &index;
+            let dirs_ref: &[(&[u8], std::ops::Range<usize>)] = &tracked_dirs;
+
+            let worker_results: Vec<WorkerAccum> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads - 1);
+                let run_worker = || {
+                    let mut local = WorkerAccum {
+                        need_hash: Vec::new(),
+                        submodules: Vec::new(),
+                        untracked: Vec::new(),
                     };
-                    match outcome {
-                        CheckOutcome::Clean => {}
-                        CheckOutcome::Dirty => {
-                            dirty.store(true, AtomicOrdering::Relaxed);
-                            stop.store(true, AtomicOrdering::Relaxed);
+                    loop {
+                        if stop.load(AtomicOrdering::Relaxed) {
                             break;
                         }
-                        CheckOutcome::Fallback => {
-                            fallback.store(true, AtomicOrdering::Relaxed);
-                            stop.store(true, AtomicOrdering::Relaxed);
+                        let task = next_task.fetch_add(1, AtomicOrdering::Relaxed);
+                        if task >= total_tasks {
                             break;
+                        }
+                        let outcome = if task < num_dir_chunks {
+                            let start = task * DIR_CHUNK;
+                            let end = (start + DIR_CHUNK).min(dirs_ref.len());
+                            scan_tracked_dir_slice(
+                                workdir_ref,
+                                index_ref,
+                                &dirs_ref[start..end],
+                                &mut local.untracked,
+                                Some(&stop),
+                            )
+                        } else {
+                            let stat_idx = task - num_dir_chunks;
+                            let start = stat_idx * STAT_CHUNK;
+                            let end = (start + STAT_CHUNK).min(entries.len());
+                            check_tracked_entry_range(
+                                workdir_ref,
+                                index_ref,
+                                start..end,
+                                (idx_mtime_sec, idx_mtime_nsec),
+                                &mut local,
+                                Some(&stop),
+                            )
+                        };
+                        match outcome {
+                            CheckOutcome::Clean => {}
+                            CheckOutcome::Dirty => {
+                                dirty.store(true, AtomicOrdering::Relaxed);
+                                stop.store(true, AtomicOrdering::Relaxed);
+                                break;
+                            }
+                            CheckOutcome::Fallback => {
+                                fallback.store(true, AtomicOrdering::Relaxed);
+                                stop.store(true, AtomicOrdering::Relaxed);
+                                break;
+                            }
                         }
                     }
+                    local
+                };
+
+                for _ in 1..threads {
+                    handles.push(s.spawn(run_worker));
                 }
-                local
-            };
+                let main_res = run_worker();
+                let mut all = Vec::with_capacity(threads);
+                all.push(main_res);
+                for h in handles {
+                    all.push(h.join().expect("is_dirty worker"));
+                }
+                all
+            });
 
-            for _ in 1..threads {
-                handles.push(s.spawn(run_worker));
+            if fallback.load(AtomicOrdering::Relaxed) {
+                return None;
             }
-            let main_res = run_worker();
-            let mut all = Vec::with_capacity(threads);
-            all.push(main_res);
-            for h in handles {
-                all.push(h.join().expect("is_dirty worker"));
+            if dirty.load(AtomicOrdering::Relaxed) {
+                return Some(true);
             }
-            all
-        });
-
-        if fallback.load(AtomicOrdering::Relaxed) {
-            return None;
-        }
-        if dirty.load(AtomicOrdering::Relaxed) {
-            return Some(true);
-        }
-        for local in worker_results {
-            accum.need_hash.extend(local.need_hash);
-            accum.submodules.extend(local.submodules);
-            accum.untracked.extend(local.untracked);
+            for local in worker_results {
+                accum.need_hash.extend(local.need_hash);
+                accum.submodules.extend(local.submodules);
+                accum.untracked.extend(local.untracked);
+            }
         }
     }
 
@@ -17120,9 +18495,11 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let worktree_root_dir = (need_hash.len() >= 2)
-            .then(|| open_dir_linux(workdir_ref).ok())
-            .flatten();
+        let worktree_root_dir = reused_worktree_root_dir.or_else(|| {
+            (need_hash.len() >= 2)
+                .then(|| open_dir_linux(workdir_ref).ok())
+                .flatten()
+        });
         let worktree_root_fd: DirFdOpt = {
             #[cfg(all(
                 target_os = "linux",
@@ -19429,7 +20806,7 @@ enum LooseBucket {
     Empty,
     Unscanned,
     Probed(u8),
-    Loaded(Vec<[u8; 19]>),
+    Loaded(std::rc::Rc<Vec<[u8; 19]>>),
 }
 
 fn decode_hex_nibble(c: u8) -> Option<u8> {
@@ -19487,7 +20864,7 @@ fn scan_objects_fanout_mask_with_fd(
         match open_dir_nofollow_linux(objects_dir) {
             Ok(file) => {
                 let mut mask = [0u64; 4];
-                if for_each_dirent_linux(file.as_raw_fd(), |name, _| {
+                if for_each_dirent_linux_16k(file.as_raw_fd(), |name, _| {
                     if let Some(b) = decode_hex_u8_bytes(name) {
                         mask[(b >> 6) as usize] |= 1u64 << (b & 63);
                     }
@@ -19537,7 +20914,7 @@ fn scan_loose_fanout_dir(fanout_dir: &Path) -> Option<Vec<[u8; 19]>> {
         match open_dir_nofollow_linux(fanout_dir) {
             Ok(file) => {
                 let mut entries = Vec::new();
-                if for_each_dirent_linux(file.as_raw_fd(), |name, _| {
+                if for_each_dirent_linux_16k(file.as_raw_fd(), |name, _| {
                     if let Some(decoded) = decode_hex_19_bytes(name) {
                         entries.push(decoded);
                     }
@@ -19558,12 +20935,14 @@ fn scan_loose_fanout_dir(fanout_dir: &Path) -> Option<Vec<[u8; 19]>> {
 
 struct FastObjectLookup {
     packs: Option<std::sync::Arc<CachedPacks>>,
+    common_dir: Option<std::path::PathBuf>,
     objects_dir: std::path::PathBuf,
     objects_dir_fd: std::cell::RefCell<Option<Option<std::fs::File>>>,
     has_loose_buckets: bool,
     sparse_fanout: bool,
     expected_bucket_probes: [std::cell::Cell<u16>; 256],
     total_loose_probes: std::cell::Cell<u32>,
+    total_loose_misses: std::cell::Cell<u32>,
     buckets: std::cell::RefCell<[LooseBucket; 256]>,
 }
 
@@ -19595,18 +20974,26 @@ impl FastObjectLookup {
         let mut loose_bucket_count = 0u16;
         for (b, slot) in buckets.iter_mut().enumerate() {
             if (mask[b >> 6] & (1u64 << (b & 63))) != 0 {
-                *slot = LooseBucket::Unscanned;
+                if let Some(cd) = common_dir
+                    && let Some(cached_entries) = scoped_loaded_loose_bucket_get(cd, b as u8)
+                {
+                    *slot = LooseBucket::Loaded(cached_entries);
+                } else {
+                    *slot = LooseBucket::Unscanned;
+                }
                 loose_bucket_count += 1;
             }
         }
         Some(Self {
             packs,
+            common_dir: common_dir.map(Path::to_path_buf),
             objects_dir: objects_dir.to_path_buf(),
             objects_dir_fd: std::cell::RefCell::new(initial_fd),
             has_loose_buckets: loose_bucket_count > 0,
             sparse_fanout: loose_bucket_count <= LOOSE_BUCKET_SPARSE_FANOUT_LIMIT,
             expected_bucket_probes: std::array::from_fn(|_| std::cell::Cell::new(0)),
             total_loose_probes: std::cell::Cell::new(0),
+            total_loose_misses: std::cell::Cell::new(0),
             buckets: std::cell::RefCell::new(buckets),
         })
     }
@@ -19657,7 +21044,7 @@ impl FastObjectLookup {
         f(cached.as_ref().map(|file| file.as_raw_fd()))
     }
 
-    fn scan_loose_bucket(&self, dir_bytes: [u8; 2]) -> Option<Vec<[u8; 19]>> {
+    fn scan_loose_bucket(&self, dir_bytes: [u8; 2]) -> Option<std::rc::Rc<Vec<[u8; 19]>>> {
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -19670,7 +21057,7 @@ impl FastObjectLookup {
                 match open_dir_at_nofollow_linux(dir_fd, &name_nul) {
                     Ok(file) => {
                         let mut entries = Vec::new();
-                        if for_each_dirent_linux(file.as_raw_fd(), |name, _| {
+                        if for_each_dirent_linux_16k(file.as_raw_fd(), |name, _| {
                             if let Some(decoded) = decode_hex_19_bytes(name) {
                                 entries.push(decoded);
                             }
@@ -19689,12 +21076,119 @@ impl FastObjectLookup {
                 }
             });
             if let Some(entries) = at_res {
-                return Some(entries);
+                return Some(std::rc::Rc::new(entries));
             }
         }
         let dir_name = std::str::from_utf8(&dir_bytes).ok()?;
         let fanout_dir = self.objects_dir.join(dir_name);
-        scan_loose_fanout_dir(&fanout_dir)
+        scan_loose_fanout_dir(&fanout_dir).map(std::rc::Rc::new)
+    }
+
+    fn record_loaded_bucket(&self, first: usize, entries: &std::rc::Rc<Vec<[u8; 19]>>) {
+        if let Some(cd) = self.common_dir.as_deref() {
+            scoped_loaded_loose_bucket_put(cd, first as u8, entries);
+        }
+    }
+
+    /// Returns `true` when already-known loose fanout / `Loaded` bucket state
+    /// proves `oid` cannot exist as a loose file (0 syscalls).
+    fn loose_definitely_absent(&self, oid: gix::ObjectId) -> bool {
+        if !self.has_loose_buckets {
+            return true;
+        }
+        let raw = oid.as_bytes();
+        if raw.len() != 20 {
+            return true;
+        }
+        let first = raw[0] as usize;
+        let suffix: [u8; 19] = raw[1..20].try_into().expect("19-byte suffix");
+        let buckets = self.buckets.borrow();
+        match &buckets[first] {
+            LooseBucket::Empty => true,
+            LooseBucket::Loaded(entries) => entries.binary_search(&suffix).is_err(),
+            LooseBucket::Unscanned | LooseBucket::Probed(_) => false,
+        }
+    }
+
+    /// Read an object via `RepoScope` memoization -> `packs` -> `Loaded`-bucket
+    /// negative-skip -> `objects_dir_fd` loose read, caching decoded objects in
+    /// `RepoScope` keyed by `(common_dir_id, oid)`.
+    fn read_object_direct(
+        &self,
+        oid: gix::ObjectId,
+        inflate: &mut gix::zlib::Decompress,
+    ) -> Option<(Kind, Vec<u8>)> {
+        let common_dir = self.common_dir.as_deref();
+        if let Some(cd) = common_dir {
+            if let Some((kind, bytes)) = scoped_object_get(cd, &oid) {
+                return Some((kind, bytes.to_vec()));
+            }
+            if let Some((kind, raw)) = odb_cache_get_raw_object(cd, oid) {
+                return Some((kind, raw.to_vec()));
+            }
+        }
+        if let Some(packs) = self.packs.as_deref()
+            && let Some((slot_i, offset)) = packs.lookup(oid)
+        {
+            let res = packs.read_object_full_at(slot_i, offset, 0, inflate)?;
+            if let Some(cd) = common_dir {
+                scoped_object_put(cd, oid, res.0, &res.1);
+                if res.1.len() <= ODB_OBJ_CACHE_MAX_LOOSE_SINGLE_BYTES {
+                    odb_cache_put_raw_object(
+                        cd,
+                        oid,
+                        res.0,
+                        std::sync::Arc::from(res.1.as_slice()),
+                    );
+                }
+            }
+            return Some(res);
+        }
+        if self.loose_definitely_absent(oid) {
+            return None;
+        }
+        if let Some(cd) = common_dir
+            && scoped_loose_definitely_absent(cd, oid)
+        {
+            return None;
+        }
+        let res = {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                self.with_objects_dir_fd(|fd| {
+                    read_loose_object_full_at(&self.objects_dir, fd, oid, inflate)
+                })
+            }
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            {
+                read_loose_object_full_at(&self.objects_dir, None, oid, inflate)
+            }
+        };
+        if let Some(cd) = common_dir {
+            match res {
+                Some((kind, ref data)) => {
+                    scoped_object_put(cd, oid, kind, data);
+                    if data.len() <= ODB_OBJ_CACHE_MAX_LOOSE_SINGLE_BYTES {
+                        odb_cache_put_raw_object(
+                            cd,
+                            oid,
+                            kind,
+                            std::sync::Arc::from(data.as_slice()),
+                        );
+                    }
+                }
+                None => {
+                    scoped_mark_missing_loose(cd, oid);
+                }
+            }
+        }
+        res
     }
 
     fn effective_scan_threshold(&self, first: usize, probes: u32) -> u8 {
@@ -19744,6 +21238,7 @@ impl FastObjectLookup {
         let load_bucket = |buckets: &mut [LooseBucket; 256]| -> Option<bool> {
             let dir_bytes = [HEX[first >> 4], HEX[first & 0x0f]];
             let entries = self.scan_loose_bucket(dir_bytes)?;
+            self.record_loaded_bucket(first, &entries);
             let hit = entries.binary_search(&suffix).is_ok();
             buckets[first] = LooseBucket::Loaded(entries);
             Some(hit)
@@ -19765,7 +21260,7 @@ impl FastObjectLookup {
                 if n < threshold
                     || (!self.sparse_fanout && {
                         let exp = self.expected_bucket_probes[first].get();
-                        exp > 0 && usize::from(exp).saturating_sub(usize::from(n)) <= 2
+                        usize::from(n) < usize::from(exp) && usize::from(exp) - usize::from(n) <= 2
                     }) =>
             {
                 buckets[first] = LooseBucket::Probed(n.saturating_add(1));
@@ -19829,6 +21324,14 @@ impl FastObjectLookup {
         oid: gix::ObjectId,
         inflate: &mut gix::zlib::Decompress,
     ) -> Option<Option<Kind>> {
+        if let Some(cd) = self.common_dir.as_deref() {
+            if let Some((kind, _)) = scoped_object_get(cd, &oid) {
+                return Some(Some(kind));
+            }
+            if scoped_is_missing_loose(cd, oid) {
+                return Some(None);
+            }
+        }
         if !self.has_loose_buckets {
             return Some(None);
         }
@@ -19840,15 +21343,29 @@ impl FastObjectLookup {
         let suffix: [u8; 19] = raw[1..20].try_into().expect("19-byte suffix");
         let probes = self.total_loose_probes.get().saturating_add(1);
         self.total_loose_probes.set(probes);
-        let threshold = self.effective_scan_threshold(first, probes);
+        let exp = self.expected_bucket_probes[first].get();
+        let misses = self.total_loose_misses.get();
+        let miss_threshold = if misses >= LOOSE_PROBE_ADAPT_HIGH {
+            1
+        } else if misses >= LOOSE_PROBE_ADAPT_MED {
+            2
+        } else {
+            LOOSE_BUCKET_SCAN_THRESHOLD
+        };
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let load_bucket = |buckets: &mut [LooseBucket; 256]| -> Option<bool> {
             let dir_bytes = [HEX[first >> 4], HEX[first & 0x0f]];
             let entries = self.scan_loose_bucket(dir_bytes)?;
+            self.record_loaded_bucket(first, &entries);
             let hit = entries.binary_search(&suffix).is_ok();
             buckets[first] = LooseBucket::Loaded(entries);
             Some(hit)
         };
+        // Unlike `contains_loose`, a hit in `loose_object_kind` still has to
+        // open + read + close the loose file to validate its header. Scanning
+        // a bucket costs 4 syscalls (`openat` + 2×`getdents64` + `close`) and
+        // only saves 1-syscall `ENOENT` misses, so gate scanning on observed
+        // misses (`total_loose_misses` / per-bucket misses) or `exp >= 5`.
         let mut buckets = self.buckets.borrow_mut();
         match &buckets[first] {
             LooseBucket::Empty => return Some(None),
@@ -19857,36 +21374,34 @@ impl FastObjectLookup {
                     return Some(None);
                 }
             }
-            LooseBucket::Unscanned if threshold <= 1 => {
-                if let Some(hit) = load_bucket(&mut buckets) {
-                    if !hit {
-                        return Some(None);
-                    }
-                } else {
-                    buckets[first] = LooseBucket::Probed(1);
-                }
-            }
-            LooseBucket::Unscanned => {
-                buckets[first] = LooseBucket::Probed(1);
-            }
-            &LooseBucket::Probed(n)
-                if n < threshold
-                    || (!self.sparse_fanout && {
-                        let exp = self.expected_bucket_probes[first].get();
-                        exp > 0 && usize::from(exp).saturating_sub(usize::from(n)) <= 2
-                    }) =>
-            {
-                buckets[first] = LooseBucket::Probed(n.saturating_add(1));
-            }
-            LooseBucket::Probed(_) => {
+            LooseBucket::Unscanned if exp >= 5 => {
                 if let Some(hit) = load_bucket(&mut buckets)
                     && !hit
                 {
                     return Some(None);
                 }
             }
+            LooseBucket::Unscanned => {}
+            &LooseBucket::Probed(n)
+                if n >= miss_threshold
+                    && !(usize::from(n) < usize::from(exp)
+                        && usize::from(exp) - usize::from(n) <= 2) =>
+            {
+                if let Some(hit) = load_bucket(&mut buckets)
+                    && !hit
+                {
+                    return Some(None);
+                }
+            }
+            LooseBucket::Probed(_) => {}
         }
         drop(buckets);
+        let cache_cd = self.common_dir.as_deref();
+        let cache_policy = if cache_cd.is_some() && has_any_active_repo_scope() {
+            LooseCachePolicy::CommitAndTree
+        } else {
+            LooseCachePolicy::None
+        };
         let hdr = {
             #[cfg(all(
                 target_os = "linux",
@@ -19895,7 +21410,8 @@ impl FastObjectLookup {
             {
                 self.with_objects_dir_fd(|fd| {
                     read_loose_object_header_and_maybe_cache_at(
-                        None,
+                        cache_cd,
+                        cache_policy,
                         &self.objects_dir,
                         fd,
                         oid,
@@ -19909,7 +21425,8 @@ impl FastObjectLookup {
             )))]
             {
                 read_loose_object_header_and_maybe_cache_at(
-                    None,
+                    cache_cd,
+                    cache_policy,
                     &self.objects_dir,
                     None,
                     oid,
@@ -19919,7 +21436,22 @@ impl FastObjectLookup {
         };
         match hdr {
             LooseHeader::Found(kind, _) => Some(Some(kind)),
-            LooseHeader::NotFound => Some(None),
+            LooseHeader::NotFound => {
+                self.total_loose_misses
+                    .set(self.total_loose_misses.get().saturating_add(1));
+                if let Some(cd) = cache_cd {
+                    scoped_mark_missing_loose(cd, oid);
+                }
+                let mut buckets = self.buckets.borrow_mut();
+                match buckets[first] {
+                    LooseBucket::Unscanned => buckets[first] = LooseBucket::Probed(1),
+                    LooseBucket::Probed(n) => {
+                        buckets[first] = LooseBucket::Probed(n.saturating_add(1));
+                    }
+                    LooseBucket::Empty | LooseBucket::Loaded(_) => {}
+                }
+                Some(None)
+            }
             LooseHeader::Invalid => None,
         }
     }
@@ -19952,6 +21484,11 @@ pub(crate) fn direct_local_fetch_pack(
     enum LocalFetchRemote {
         Direct {
             objects_dir: std::path::PathBuf,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            objects_dir_fd: Option<Option<std::fs::File>>,
             packs: Option<std::sync::Arc<CachedPacks>>,
             inflate: gix::zlib::Decompress,
         },
@@ -19965,9 +21502,35 @@ pub(crate) fn direct_local_fetch_pack(
             match self {
                 Self::Direct {
                     objects_dir,
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    objects_dir_fd,
                     packs,
                     inflate,
-                } => read_object_direct(objects_dir, packs.as_deref(), oid, inflate),
+                } => {
+                    let fd: DirFdOpt = {
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        {
+                            use std::os::fd::AsRawFd as _;
+                            let cached = objects_dir_fd
+                                .get_or_insert_with(|| open_dir_nofollow_linux(objects_dir).ok());
+                            cached.as_ref().map(|f| f.as_raw_fd())
+                        }
+                        #[cfg(not(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )))]
+                        {
+                            None
+                        }
+                    };
+                    read_object_direct_at(objects_dir, fd, packs.as_deref(), oid, inflate)
+                }
                 Self::Gix { odb, buf } => {
                     buf.clear();
                     let d = odb.try_find(&oid, buf).ok()??;
@@ -20013,6 +21576,11 @@ pub(crate) fn direct_local_fetch_pack(
                     tip_hex,
                     LocalFetchRemote::Direct {
                         objects_dir,
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        objects_dir_fd: None,
                         packs,
                         inflate: gix::zlib::Decompress::new(),
                     },
@@ -20112,9 +21680,9 @@ pub(crate) fn direct_local_fetch_pack(
     struct LocalHasChecker<'a> {
         root: &'a Path,
         common_dir: &'a Path,
-        objects_dir: &'a Path,
         lookup: Option<FastObjectLookup>,
         odb: std::cell::RefCell<Option<FastLocalOdb>>,
+        inflate: std::cell::RefCell<gix::zlib::Decompress>,
     }
     impl LocalHasChecker<'_> {
         fn has(&self, oid: &gix::ObjectId) -> bool {
@@ -20132,15 +21700,12 @@ pub(crate) fn direct_local_fetch_pack(
                 if lu.contains_in_packs(*oid) {
                     return true;
                 }
-                if scoped_is_missing_loose(self.common_dir, *oid) {
+                if scoped_loose_definitely_absent(self.common_dir, *oid) {
                     return false;
                 }
-                if !lu.contains_loose(oid) {
-                    scoped_mark_missing_loose(self.common_dir, *oid);
-                    return false;
-                }
-                if read_loose_object_kind(self.objects_dir, *oid).is_some() {
-                    return true;
+                let mut inflate = self.inflate.borrow_mut();
+                if let Some(found) = lu.loose_object_kind(*oid, &mut inflate) {
+                    return found.is_some();
                 }
             }
             let mut slot = self.odb.borrow_mut();
@@ -20157,9 +21722,9 @@ pub(crate) fn direct_local_fetch_pack(
     let local_checker = LocalHasChecker {
         root: root.as_std_path(),
         common_dir: &local_common,
-        objects_dir: &local_objects_dir,
         lookup: local_lookup,
         odb: std::cell::RefCell::new(None),
+        inflate: std::cell::RefCell::new(gix::zlib::Decompress::new()),
     };
     let mut have_set: HashSet<gix::ObjectId> = HashSet::with_capacity(have_commits.len());
     for h in have_commits {
@@ -20808,10 +22373,13 @@ pub(crate) fn direct_local_push_pack(
     let remote_has_inflate = std::cell::RefCell::new(None);
 
     let remote_has = |oid: gix::ObjectId, expected_kind: Kind| -> bool {
-        if expected_kind != Kind::Blob
-            && let Some((kind, _)) = odb_cache_get_raw_object(remote_common, oid)
-        {
-            return kind == expected_kind;
+        if expected_kind != Kind::Blob {
+            if let Some((kind, _)) = scoped_object_get(remote_common, &oid) {
+                return kind == expected_kind;
+            }
+            if let Some((kind, _)) = odb_cache_get_raw_object(remote_common, oid) {
+                return kind == expected_kind;
+            }
         }
         if expected_kind == Kind::Commit && odb_cache_get_commit_tree(remote_common, oid).is_some()
         {
@@ -20943,12 +22511,7 @@ pub(crate) fn direct_local_push_pack(
     let advertised_old_tree: Option<gix::ObjectId> = existing_ref.and_then(|old_id| {
         if let Some(lu) = remote_lookup.as_ref() {
             let mut inflate = gix::zlib::Decompress::new();
-            if let Some((Kind::Commit, raw)) = read_object_direct(
-                &remote_objects_dir,
-                lu.packs.as_deref(),
-                old_id,
-                &mut inflate,
-            ) {
+            if let Some((Kind::Commit, raw)) = lu.read_object_direct(old_id, &mut inflate) {
                 return gix::objs::CommitRef::from_bytes(&raw, gix::hash::Kind::Sha1)
                     .ok()
                     .map(|c| c.tree());
@@ -21056,12 +22619,7 @@ pub(crate) fn direct_local_push_pack(
             .and_then(|p0| {
                 if let Some(lu) = remote_lookup.as_ref() {
                     let mut inflate = gix::zlib::Decompress::new();
-                    if let Some((Kind::Commit, raw)) = read_object_direct(
-                        &remote_objects_dir,
-                        lu.packs.as_deref(),
-                        p0,
-                        &mut inflate,
-                    ) {
+                    if let Some((Kind::Commit, raw)) = lu.read_object_direct(p0, &mut inflate) {
                         return gix::objs::CommitRef::from_bytes(&raw, gix::hash::Kind::Sha1)
                             .ok()
                             .map(|c| c.tree());
@@ -21107,9 +22665,13 @@ pub(crate) fn direct_local_push_pack(
         fn remote_has(&mut self, oid: gix::ObjectId, kind: Kind) -> bool {
             if kind != Kind::Blob
                 && let Some(rcd) = self.remote_objects_dir.parent()
-                && let Some((found, _)) = odb_cache_get_raw_object(rcd, oid)
             {
-                return found == kind;
+                if let Some((found, _)) = scoped_object_get(rcd, &oid) {
+                    return found == kind;
+                }
+                if let Some((found, _)) = odb_cache_get_raw_object(rcd, oid) {
+                    return found == kind;
+                }
             }
             if let Some(lu) = self.remote_lookup {
                 if let Some(found) = lu.object_kind_in_packs(oid) {
@@ -21222,12 +22784,7 @@ pub(crate) fn direct_local_push_pack(
             base_raw.clear();
             let base_map: HashMap<&[u8], (bool, gix::ObjectId)> = if let Some(bid) = base_tree_id {
                 let direct_hit = if let Some(lu) = self.remote_lookup {
-                    if let Some((Kind::Tree, raw)) = read_object_direct(
-                        self.remote_objects_dir,
-                        lu.packs.as_deref(),
-                        bid,
-                        &mut self.inflate,
-                    ) {
+                    if let Some((Kind::Tree, raw)) = lu.read_object_direct(bid, &mut self.inflate) {
                         *base_raw = raw;
                         true
                     } else {
@@ -24294,6 +25851,11 @@ fn inspect_local_repo_fast(
                 .map(|(_, c)| c.clone())
         })
     });
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let mut scanned_dir_file: Option<std::fs::File> = None;
     let common_dir = if let Some(cd) = scoped_common {
         cd
     } else {
@@ -24301,33 +25863,35 @@ fn inspect_local_repo_fast(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let linux_cd = scan_git_dir_entries_linux(repo_path)
+        let linux_cd = scan_git_dir_entries_linux_with_fd(repo_path)
             .ok()
-            .and_then(|scan| {
+            .and_then(|(scan, dir_file)| {
                 let objs_ok = scan
                     .objects_is_dir
                     .unwrap_or_else(|| repo_path.join("objects").is_dir());
                 if scan.has_config && objs_ok && scan.has_head {
-                    Some((repo_path.to_path_buf(), scan))
+                    Some((repo_path.to_path_buf(), scan, dir_file))
                 } else {
                     None
                 }
             })
             .or_else(|| {
                 let dot_git = repo_path.join(".git");
-                scan_git_dir_entries_linux(&dot_git).ok().and_then(|scan| {
-                    if scan.has_config && scan.has_head {
-                        Some((dot_git, scan))
-                    } else {
-                        None
-                    }
-                })
+                scan_git_dir_entries_linux_with_fd(&dot_git)
+                    .ok()
+                    .and_then(|(scan, dir_file)| {
+                        if scan.has_config && scan.has_head {
+                            Some((dot_git, scan, dir_file))
+                        } else {
+                            None
+                        }
+                    })
             });
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if let Some((cd, scan)) = linux_cd {
+        if let Some((cd, scan, dir_file)) = linux_cd {
             let has_commondir = scan
                 .has_commondir
                 .unwrap_or_else(|| cd.join("commondir").exists());
@@ -24366,6 +25930,7 @@ fn inspect_local_repo_fast(
             }
             seed_scoped_git_dir_scan(&cd, &scan);
             scoped_has_reftable_set(&cd, false);
+            scanned_dir_file = Some(dir_file);
             cd
         } else {
             let cd = if repo_path.join("config").is_file()
@@ -24418,7 +25983,24 @@ fn inspect_local_repo_fast(
             cd
         }
     };
-    let cfg = load_config_fast_for_common_dir(&common_dir)?;
+    let dir_fd: DirFdOpt = {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            use std::os::fd::AsRawFd as _;
+            scanned_dir_file.as_ref().map(|f| f.as_raw_fd())
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            None
+        }
+    };
+    let cfg = load_config_fast_for_common_dir_at(&common_dir, dir_fd)?;
     match cfg.integer("core.repositoryformatversion") {
         Ok(Some(ver)) if ver >= 1 => {
             if let Some(sections) = cfg.sections_by_name("extensions") {
@@ -30744,6 +32326,7 @@ mod tests {
         ] {
             let h_none = read_loose_object_header_and_maybe_cache_at(
                 None,
+                LooseCachePolicy::None,
                 &objects_dir,
                 None,
                 oid,
@@ -30751,6 +32334,7 @@ mod tests {
             );
             let h_fd = read_loose_object_header_and_maybe_cache_at(
                 None,
+                LooseCachePolicy::None,
                 &objects_dir,
                 obj_fd,
                 oid,
@@ -30768,6 +32352,7 @@ mod tests {
         assert!(matches!(
             read_loose_object_header_and_maybe_cache_at(
                 None,
+                LooseCachePolicy::None,
                 &objects_dir,
                 obj_fd,
                 missing_oid,
@@ -30805,6 +32390,7 @@ mod tests {
         assert!(matches!(
             read_loose_object_header_and_maybe_cache_at(
                 None,
+                LooseCachePolicy::None,
                 &objects_dir,
                 obj_fd,
                 corrupt_oid,
@@ -30852,5 +32438,209 @@ mod tests {
         assert!(!scoped_missing_file_contains(&commondir_path));
         assert!(read_file_and_stamp(&commondir_path).is_ok());
         std::fs::remove_file(&commondir_path).unwrap();
+    }
+
+    #[test]
+    fn repo_scope_loose_object_lru_isolates_repos_evicts_and_invalidates() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let dir_a = tmp_a.path();
+        let dir_b = tmp_b.path();
+        run_git(dir_a, &["init", "-q", "-b", "main"]);
+        run_git(dir_b, &["init", "-q", "-b", "main"]);
+        let root_a = Utf8PathBuf::from_path_buf(dir_a.to_path_buf()).unwrap();
+        let cd_a = dir_a.join(".git");
+        let cd_b = dir_b.join(".git");
+
+        let _scope = repo_scope(&root_a);
+
+        // Same OID stored under two distinct common_dirs must never collide.
+        let oid0 = gix::ObjectId::from_hex(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        scoped_object_put(&cd_a, oid0, Kind::Tree, b"repo-a-tree");
+        scoped_object_put(&cd_b, oid0, Kind::Tree, b"repo-b-tree");
+
+        let (ka, ba) = scoped_object_get(&cd_a, &oid0).expect("repo A hit");
+        let (kb, bb) = scoped_object_get(&cd_b, &oid0).expect("repo B hit");
+        assert_eq!(ka, Kind::Tree);
+        assert_eq!(kb, Kind::Tree);
+        assert_eq!(ba.as_ref(), b"repo-a-tree");
+        assert_eq!(bb.as_ref(), b"repo-b-tree");
+
+        // Writing/pack-reloading repo A must invalidate ONLY repo A, leaving repo B intact.
+        scoped_mark_missing_loose(&cd_a, oid0);
+        scoped_mark_missing_loose(&cd_b, oid0);
+        assert!(scoped_is_missing_loose(&cd_a, oid0));
+        assert!(scoped_is_missing_loose(&cd_b, oid0));
+        REPO_SCOPE.with(|cell| {
+            for entry in cell.borrow_mut().iter_mut() {
+                entry.clear_objects_and_loose_for_common_dir(&cd_a);
+            }
+        });
+        assert!(scoped_object_get(&cd_a, &oid0).is_none());
+        assert!(!scoped_is_missing_loose(&cd_a, oid0));
+        assert_eq!(
+            scoped_object_get(&cd_b, &oid0).unwrap().1.as_ref(),
+            b"repo-b-tree"
+        );
+        assert!(scoped_is_missing_loose(&cd_b, oid0));
+
+        // Bounded LRU cap: inserting more than SCOPED_OBJECTS_MAX_ENTRIES entries evicts oldest.
+        let total = SCOPED_OBJECTS_MAX_ENTRIES + 8;
+        let mut oids = Vec::with_capacity(total);
+        for i in 0..total {
+            let hex = format!("{i:040x}");
+            let oid = gix::ObjectId::from_hex(hex.as_bytes()).unwrap();
+            let payload = format!("c-{i}");
+            scoped_object_put(&cd_a, oid, Kind::Commit, payload.as_bytes());
+            oids.push(oid);
+        }
+        assert!(scoped_object_get(&cd_a, &oids[0]).is_none());
+        assert!(scoped_object_get(&cd_a, &oids[total - 1]).is_some());
+    }
+
+    #[test]
+    fn fast_object_lookup_loaded_bucket_negative_skip_and_no_lockout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("f.txt"), "hello\n").unwrap();
+        run_git(dir, &["add", "f.txt"]);
+        run_git(dir, &["commit", "-q", "-m", "init"]);
+
+        let root = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+        let dot_git = dir.join(".git");
+        let objects_dir = dot_git.join("objects");
+        let head_hex = run_git(dir, &["rev-parse", "HEAD"]);
+        let head_oid = gix::ObjectId::from_hex(head_hex.as_bytes()).unwrap();
+        let head_bucket = head_oid.as_bytes()[0];
+
+        // Also seed a dedicated bucket `0xaa` with an empty fanout dir.
+        std::fs::create_dir_all(objects_dir.join("aa")).unwrap();
+        let _scope = repo_scope(&root);
+
+        let lu = FastObjectLookup::for_objects_dir_checked(&objects_dir, true).unwrap();
+        let mut inf = gix::zlib::Decompress::new();
+
+        // Give bucket `0xaa` expected=4, then probe 6 absent OIDs.
+        // Previously `exp.saturating_sub(n) <= 2` stayed true for n >= exp and
+        // locked out scanning forever; verify it now transitions to Loaded.
+        let mut absent_aa = Vec::new();
+        for i in 0..8u8 {
+            let hex = format!("aa{i:038x}");
+            absent_aa.push(gix::ObjectId::from_hex(hex.as_bytes()).unwrap());
+        }
+        lu.note_expected_batch_oids(absent_aa[..4].iter().map(gix::ObjectId::as_ref));
+        for oid in &absent_aa[..6] {
+            assert_eq!(lu.loose_object_kind(*oid, &mut inf), Some(None));
+        }
+        assert!(
+            matches!(lu.buckets.borrow()[0xaa], LooseBucket::Loaded(_)),
+            "bucket 0xaa must transition to Loaded after 4 misses without lockout"
+        );
+        // `Loaded` bucket must be shared into `RepoScope` for negative-skip.
+        assert!(scoped_loose_definitely_absent(&dot_git, absent_aa[7]));
+
+        // Single-probe hit in `head_bucket` must NOT increment Probed or eagerly scan.
+        assert_eq!(
+            lu.loose_object_kind(head_oid, &mut inf),
+            Some(Some(Kind::Commit))
+        );
+        assert!(
+            matches!(
+                lu.buckets.borrow()[head_bucket as usize],
+                LooseBucket::Unscanned
+            ),
+            "loose_object_kind hit must not eagerly scan or count as a miss"
+        );
+
+        // Write/invalidation must drop the cached `Loaded` bucket so new objects are visible.
+        scoped_clear_missing_loose_for_common_dir(&dot_git);
+        assert!(!scoped_loose_definitely_absent(&dot_git, absent_aa[7]));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn tracked_worktree_fd_walk_depth_limit_and_symlink_parity() {
+        use std::os::fd::AsRawFd as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        std::fs::write(dir.join("a/b/c/file.txt"), "clean\n").unwrap();
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        std::os::unix::fs::symlink("a/b/c/file.txt", dir.join("link.txt")).unwrap();
+        run_git(dir, &["add", "a/b/c/file.txt", "empty.txt", "link.txt"]);
+        run_git(dir, &["commit", "-q", "-m", "init"]);
+
+        let dot_git = dir.join(".git");
+        let check = |max_depth: usize| -> (CheckOutcome, Vec<(usize, u64)>) {
+            let repo = gix::open_opts(dir, gix::open::Options::isolated()).unwrap();
+            let index = repo.index().unwrap();
+            let idx_meta = std::fs::metadata(dot_git.join("index")).unwrap();
+            let idx_stamp = file_stamp_from_meta(&idx_meta);
+            let idx_mtime = idx_stamp
+                .mtime
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+                .unwrap_or((0, 0));
+            let dir_fd = open_dir_nofollow_linux(dir).unwrap();
+            let mut accum = WorkerAccum {
+                need_hash: Vec::new(),
+                submodules: Vec::new(),
+                untracked: Vec::new(),
+            };
+            let out = walk_tracked_worktree_fd_linux_with_limit(
+                dir,
+                dir_fd.as_raw_fd(),
+                &index,
+                idx_mtime,
+                1,
+                max_depth,
+                &mut accum,
+            );
+            (out, accum.need_hash)
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        run_git(dir, &["update-index", "--refresh"]);
+        // Clean worktree: both max_depth=1 (forces path fallback) and max_depth=32 agree.
+        let (o1, h1) = check(1);
+        let (o32, h32) = check(32);
+        assert!(matches!(o1, CheckOutcome::Clean) && h1.is_empty());
+        assert!(matches!(o32, CheckOutcome::Clean) && h32.is_empty());
+
+        // Modified regular file deep in tree -> queued identically in `need_hash` under both limits.
+        std::fs::write(dir.join("a/b/c/file.txt"), "modified-longer\n").unwrap();
+        let (o1, h1) = check(1);
+        let (o32, h32) = check(32);
+        assert!(matches!(o1, CheckOutcome::Clean));
+        assert!(matches!(o32, CheckOutcome::Clean));
+        assert_eq!(h1, h32);
+        assert_eq!(h32.len(), 1);
+
+        // Deleted regular file deep in tree -> immediate Dirty under both limits.
+        std::fs::remove_file(dir.join("a/b/c/file.txt")).unwrap();
+        assert!(matches!(check(1).0, CheckOutcome::Dirty));
+        assert!(matches!(check(32).0, CheckOutcome::Dirty));
+        run_git(dir, &["checkout", "--", "a/b/c/file.txt"]);
+        assert!(matches!(check(32).0, CheckOutcome::Clean));
+
+        // Tracked symlink target changed -> immediate Dirty under both limits.
+        std::fs::remove_file(dir.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("empty.txt", dir.join("link.txt")).unwrap();
+        assert!(matches!(check(1).0, CheckOutcome::Dirty));
+        assert!(matches!(check(32).0, CheckOutcome::Dirty));
+        run_git(dir, &["checkout", "--", "link.txt"]);
+        assert!(matches!(check(32).0, CheckOutcome::Clean));
+
+        // Symlink replacing tracked directory `a/b` -> fail-closed Fallback under O_NOFOLLOW.
+        std::fs::create_dir_all(dir.join("alt_b/c")).unwrap();
+        std::fs::write(dir.join("alt_b/c/file.txt"), "clean\n").unwrap();
+        std::fs::remove_dir_all(dir.join("a/b")).unwrap();
+        std::os::unix::fs::symlink(dir.join("alt_b"), dir.join("a/b")).unwrap();
+        assert!(matches!(check(32).0, CheckOutcome::Fallback));
     }
 }
