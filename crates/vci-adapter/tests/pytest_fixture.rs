@@ -1383,3 +1383,51 @@ fn pytest_adapter_cold_xdg_coalesces_cache_buckets_and_preserves_parity() {
     let tv_warm = adapter(&dir).tool_versions_with_env(&env_cached).unwrap();
     assert_eq!(tv_warm, tv_cold);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn pytest_adapter_warm_precompile_stamp_and_cold_lazy_walk_parity() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_tmp, dir)) = copy_fixture() else {
+        return;
+    };
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = Utf8PathBuf::from_path_buf(std::fs::canonicalize(xdg_tmp.path()).unwrap()).unwrap();
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k != "VIRTUAL_ENV"
+                && k != "XDG_CACHE_HOME"
+                && k != "PYTHONPYCACHEPREFIX"
+                && k != "VCI_PYTEST_PRECOMPILE"
+                && k != "VCI_PYTEST_PROBE_CACHE"
+                && k != "VCI_PROBE_CACHE"
+                && k != "LD_LIBRARY_PATH"
+        })
+        .collect();
+    vars.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+    let env = Some(vars);
+
+    let units = vec!["tests/test_a.py".to_owned()];
+    let ad = adapter(&dir);
+    let r1 = ad.run_plain(&units, &env).unwrap();
+    assert_eq!(r1, Some(0), "cold run failed");
+
+    // Wait briefly so `.pyc` files written during the cold run age past the
+    // 20 ms racy-stat window before the warm follow-up verifies sentinels.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let r2 = ad.run_plain(&units, &env).unwrap();
+    assert_eq!(r2, Some(0), "warm run #1 failed");
+
+    let r3 = ad.run_plain(&units, &env).unwrap();
+    assert_eq!(r3, Some(0), "warm run #2 failed");
+
+    // Persistent pycache root must live under `$XDG_CACHE_HOME/vci/pycache`.
+    let pycache_root = xdg.join("vci/pycache");
+    assert!(
+        pycache_root.as_std_path().is_dir(),
+        "expected persistent pycache root at {pycache_root}"
+    );
+}
