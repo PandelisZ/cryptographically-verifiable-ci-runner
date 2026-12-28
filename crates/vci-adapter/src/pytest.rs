@@ -1865,7 +1865,29 @@ fn openat_non_symlink_regular_and_stat_with_hardlink(
     dir_fd: std::os::fd::RawFd,
     rel: &std::ffi::CStr,
 ) -> Result<Option<(std::fs::File, StatFingerprint, bool)>, ()> {
+    openat_non_symlink_regular_and_stat_with_hardlink_and_presence(dir_fd, rel, None)
+}
+
+#[cfg(target_os = "linux")]
+fn openat_non_symlink_regular_and_stat_with_hardlink_and_presence(
+    dir_fd: std::os::fd::RawFd,
+    rel: &std::ffi::CStr,
+    presence: Option<&ConfigDirPresence>,
+) -> Result<Option<(std::fs::File, StatFingerprint, bool)>, ()> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    if let Some(pres) = presence
+        && let Ok(rel_str) = rel.to_str()
+        && ConfigDirPresence::slot(rel_str).is_some()
+    {
+        match pres.get(rel_str) {
+            None => return Ok(None),
+            Some(ConfigEntryPresence::Dir | ConfigEntryPresence::SymlinkOrOther) => {
+                return Err(());
+            }
+            Some(ConfigEntryPresence::RegularFile) => {}
+        }
+    }
 
     // SAFETY: `dir_fd` is an open directory fd and `rel` is a valid NUL-terminated
     // relative path; `O_NOFOLLOW` rejects symlinked leaves and `O_NONBLOCK` avoids
@@ -1916,6 +1938,21 @@ fn read_non_symlink_file_and_stat_at(
     rel: &std::ffi::CStr,
 ) -> Result<Option<(Vec<u8>, StatFingerprint)>, ()> {
     let Some((mut file, fp)) = openat_non_symlink_regular_and_stat(dir_fd, rel)? else {
+        return Ok(None);
+    };
+    let buf = read_all_from_file(&mut file, fp.size).map_err(|_| ())?;
+    Ok(Some((buf, fp)))
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn read_non_symlink_file_and_stat_at_with_presence(
+    dir_fd: std::os::fd::RawFd,
+    rel: &std::ffi::CStr,
+    presence: Option<&ConfigDirPresence>,
+) -> Result<Option<(Vec<u8>, StatFingerprint)>, ()> {
+    let Some((mut file, fp, _)) =
+        openat_non_symlink_regular_and_stat_with_hardlink_and_presence(dir_fd, rel, presence)?
+    else {
         return Ok(None);
     };
     let buf = read_all_from_file(&mut file, fp.size).map_err(|_| ())?;
@@ -3156,6 +3193,14 @@ struct WaveDistDirEntries {
     has_record: bool,
 }
 
+#[cfg(unix)]
+#[derive(Clone)]
+struct WaveFileEntry {
+    stat: StatFingerprint,
+    bytes: Arc<[u8]>,
+    file_name: Option<OsString>,
+}
+
 #[derive(Default)]
 struct SharedFsWaveCache {
     shared_stats: HashMap<(PathBuf, bool), WaveOwned<WavePathStat>>,
@@ -3163,6 +3208,12 @@ struct SharedFsWaveCache {
     shared_canon_prefixes: HashMap<PathBuf, WaveOwned<()>>,
     #[cfg(unix)]
     shared_inodes: HashMap<(u64, u64), WaveOwned<StatFingerprint>>,
+    #[cfg(unix)]
+    shared_files_by_path: HashMap<PathBuf, WaveOwned<WaveFileEntry>>,
+    #[cfg(unix)]
+    shared_files_by_inode: HashMap<(u64, u64), WaveOwned<WaveFileEntry>>,
+    #[cfg(unix)]
+    shared_file_hardlink_names: std::collections::HashSet<OsString>,
     #[cfg(target_os = "linux")]
     shared_dist_metadata: HashMap<(u64, u64), WaveOwned<WaveDistMetadata>>,
     #[cfg(target_os = "linux")]
@@ -3220,7 +3271,12 @@ impl PytestProbeWaveState {
             fs.shared_canons.clear();
             fs.shared_canon_prefixes.clear();
             #[cfg(unix)]
-            fs.shared_inodes.clear();
+            {
+                fs.shared_inodes.clear();
+                fs.shared_files_by_path.clear();
+                fs.shared_files_by_inode.clear();
+                fs.shared_file_hardlink_names.clear();
+            }
             #[cfg(target_os = "linux")]
             {
                 fs.shared_dist_metadata.clear();
@@ -3327,6 +3383,33 @@ impl PytestProbeWaveState {
                     .as_deref()
                     .is_none_or(|o| scopes.iter().any(|s| s.env_owner == *o))
             });
+        }
+        #[cfg(unix)]
+        {
+            let fs = &mut *fs;
+            if !fs.shared_files_by_path.is_empty() {
+                fs.shared_files_by_path.retain(|_, (_, owner, _)| {
+                    owner
+                        .as_deref()
+                        .is_none_or(|o| scopes.iter().any(|s| s.env_owner == *o))
+                });
+            }
+            if !fs.shared_files_by_inode.is_empty() {
+                let before = fs.shared_files_by_inode.len();
+                fs.shared_files_by_inode.retain(|_, (_, owner, _)| {
+                    owner
+                        .as_deref()
+                        .is_none_or(|o| scopes.iter().any(|s| s.env_owner == *o))
+                });
+                if fs.shared_files_by_inode.len() != before {
+                    fs.shared_file_hardlink_names.clear();
+                    for (_, _, entry) in fs.shared_files_by_inode.values() {
+                        if let Some(ref fname) = entry.file_name {
+                            fs.shared_file_hardlink_names.insert(fname.clone());
+                        }
+                    }
+                }
+            }
         }
         #[cfg(target_os = "linux")]
         if !fs.shared_dist_metadata.is_empty() {
@@ -4107,6 +4190,84 @@ impl PytestProbeWave {
             WaveInodeStat::Unresolved => {
                 !leader_ran && stat_non_symlink(path).as_ref() == Some(expected)
             }
+        }
+    }
+
+    #[cfg(unix)]
+    fn get_shared_file_by_path_trusted(&self, path: &Path) -> Option<WaveFileEntry> {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return None;
+        }
+        let fs = self.read_shared_fs();
+        let (origin, owner, entry) = fs.shared_files_by_path.get(path)?;
+        self.can_trust_sibling(*origin, owner.as_deref())
+            .then(|| entry.clone())
+    }
+
+    #[cfg(unix)]
+    fn has_shared_file_hardlink_name(&self, name: &OsStr) -> bool {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return false;
+        }
+        let fs = self.read_shared_fs();
+        fs.shared_file_hardlink_names.contains(name)
+    }
+
+    #[cfg(unix)]
+    fn get_shared_file_by_inode_trusted(
+        &self,
+        inode_key: (u64, u64),
+        live_stat: &StatFingerprint,
+    ) -> Option<WaveFileEntry> {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return None;
+        }
+        let fs = self.read_shared_fs();
+        let (origin, owner, entry) = fs.shared_files_by_inode.get(&inode_key)?;
+        if entry.stat != *live_stat {
+            return None;
+        }
+        self.can_trust_sibling(*origin, owner.as_deref())
+            .then(|| entry.clone())
+    }
+
+    #[cfg(unix)]
+    fn insert_shared_file(
+        &self,
+        path: PathBuf,
+        stat: StatFingerprint,
+        is_hardlinked: bool,
+        bytes: &[u8],
+    ) {
+        const MAX_WAVE_SHARED_FILE_BYTES: usize = 256 * 1024;
+        if !self.has_concurrent_siblings()
+            || self.any_recheck.load(Ordering::Relaxed)
+            || bytes.len() > MAX_WAVE_SHARED_FILE_BYTES
+            || stat.dev == 0
+            || stat.ino == 0
+            || !current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&stat, now))
+        {
+            return;
+        }
+        let (origin, owner) = WaveOrigin::current_with_owner();
+        let inode_key = (stat.dev, stat.ino);
+        let file_name = path.file_name().map(OsStr::to_os_string);
+        let entry = WaveFileEntry {
+            stat,
+            bytes: Arc::from(bytes),
+            file_name: file_name.clone(),
+        };
+        let mut fs = self.write_shared_fs();
+        if fs.shared_files_by_path.len() < 128 {
+            fs.shared_files_by_path
+                .insert(path, (origin, owner.clone(), entry.clone()));
+        }
+        if is_hardlinked && fs.shared_files_by_inode.len() < 128 {
+            if let Some(fname) = file_name {
+                fs.shared_file_hardlink_names.insert(fname);
+            }
+            fs.shared_files_by_inode
+                .insert(inode_key, (origin, owner, entry));
         }
     }
 
@@ -5512,6 +5673,26 @@ impl PytestAdapter {
             #[cfg(test)]
             self.python_version_disk_reads
                 .fetch_add(1, Ordering::Relaxed);
+            // If a concurrent sibling already scanned `project_dir` in this wave
+            // and observed `.python-version` absent, fold the `ENOENT` open cleanly
+            // without issuing an extra syscall (bypassed under `VCI_PLAN_RECHECK=1`).
+            let known_absent = {
+                let wave = pytest_probe_wave();
+                wave.has_concurrent_siblings()
+                    && !wave.any_recheck.load(Ordering::Relaxed)
+                    && wave
+                        .get_config_dir_with_trust(&self.project_dir)
+                        .is_some_and(|(cached, trusted)| {
+                            trusted && cached.presence.get(".python-version").is_none()
+                        })
+            };
+            if known_absent {
+                inflight.finish(
+                    Some(Some(CachedPythonVersion::Absent)),
+                    Some(CachedPythonVersion::Absent),
+                );
+                return Ok(LoadedPythonVersion::Absent);
+            }
             match read_file_and_non_symlink_stat(pin_path.as_std_path()) {
                 Ok((bytes, stat_opt)) => {
                     let bytes = Arc::new(bytes);
@@ -5556,13 +5737,20 @@ impl PytestAdapter {
         let pyproject = self.project_dir.join("pyproject.toml");
         if let Ok(guard) = self.pyproject_memo.lock()
             && let Some(ref cached) = *guard
-            && stat_non_symlink(pyproject.as_std_path()).as_ref() == Some(&cached.stat)
         {
-            return Ok(LoadedPyproject {
-                bytes: cached.bytes.clone(),
-                stat: Some(cached.stat.clone()),
-                table: Arc::clone(&cached.table),
-            });
+            let wave = pytest_probe_wave();
+            let trusted_sibling = wave.has_concurrent_siblings()
+                && !wave.any_recheck.load(Ordering::Relaxed)
+                && wave.can_trust_sibling(cached.wave_origin, None);
+            if trusted_sibling
+                || stat_non_symlink(pyproject.as_std_path()).as_ref() == Some(&cached.stat)
+            {
+                return Ok(LoadedPyproject {
+                    bytes: cached.bytes.clone(),
+                    stat: Some(cached.stat.clone()),
+                    table: Arc::clone(&cached.table),
+                });
+            }
         }
         let (bytes, stat_opt) = read_file_and_non_symlink_stat(pyproject.as_std_path())
             .map_err(|e| format!("{pyproject}: {e}"))?;
@@ -7645,6 +7833,32 @@ impl PytestAdapter {
                     h.update(b"\0A\0");
                     continue;
                 }
+                if depth == 0
+                    && name == "pyproject.toml"
+                    && let Ok(loaded) = self.load_project_pyproject()
+                {
+                    if loaded
+                        .bytes
+                        .windows("python-install-dir".len())
+                        .any(|w| w == b"python-install-dir")
+                    {
+                        return None;
+                    }
+                    if stats_ok {
+                        if let Some(st) = loaded.stat {
+                            config_stats.push((p.to_string(), Some(st)));
+                        } else {
+                            stats_ok = false;
+                        }
+                    }
+                    let tag = format!("ancestor:{depth}:{name}");
+                    h.update(tag.as_bytes());
+                    h.update(b"\0F");
+                    h.update((loaded.bytes.len() as u64).to_le_bytes());
+                    h.update(&loaded.bytes);
+                    h.update(b"\0");
+                    continue;
+                }
                 match read_file_and_non_symlink_stat(p.as_std_path()) {
                     Ok((bytes, st_opt)) => {
                         // A project/ancestor config setting `python-install-dir`
@@ -8931,60 +9145,418 @@ const COLD_PYCACHE_STDLIB_BOOTSTRAP_REL: &[&str] = &[
 ];
 
 #[cfg(unix)]
+fn has_cached_pyc_with_lite_stat(
+    src: &Path,
+    lite: FileStatLite,
+    pycache: &Utf8Path,
+    cache_tag: &str,
+) -> Option<StatFingerprint> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let src_mtime = lite.mtime_sec as u32;
+    let src_size = lite.size as u32;
+    let src_u = Utf8Path::from_path(src)?;
+    let (parent, fname) = (src_u.parent()?, src_u.file_name()?);
+    let stem = fname.strip_suffix(".py")?;
+    let cached_dir = pycache_subpath(pycache, parent)?;
+    let cached_pyc = cached_dir.join(format!("{stem}.{cache_tag}.pyc"));
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(cached_pyc.as_std_path())
+        .ok()?;
+    #[cfg(target_os = "linux")]
+    let pyc_fp = {
+        use std::os::fd::AsRawFd as _;
+        let st = fstat_fd_linux(f.as_raw_fd()).ok()?;
+        if !libc_stat_is_reg(&st) || st.st_size <= 16 {
+            return None;
+        }
+        stat_fingerprint_from_libc_stat(&st)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let pyc_fp = {
+        let meta = f.metadata().ok()?;
+        if !meta.file_type().is_file() || meta.len() <= 16 {
+            return None;
+        }
+        stat_fingerprint_from_meta(&meta)
+    };
+    let mut hdr = [0u8; 16];
+    if f.read_exact(&mut hdr).is_err() {
+        return None;
+    }
+    is_valid_timestamp_pyc_header(&hdr, src_mtime, src_size).then_some(pyc_fp)
+}
+
+#[cfg(unix)]
 fn has_cached_pyc_with_lite(
     src: &Path,
     lite: FileStatLite,
     pycache: &Utf8Path,
     cache_tag: &str,
 ) -> bool {
+    has_cached_pyc_with_lite_stat(src, lite, pycache, cache_tag).is_some()
+}
+
+#[cfg(unix)]
+const PYCACHE_WARM_STAMP_FILENAME: &str = ".vci-precompile-warm-v1";
+#[cfg(unix)]
+const PYCACHE_WARM_STAMP_MAGIC: &str = "vci-pyc-warm-v1";
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PycacheWarmStampKey {
+    pycache: Utf8PathBuf,
+    base_lib_dir: Utf8PathBuf,
+    site_packages: Utf8PathBuf,
+    plugin_vci_dir: Option<Utf8PathBuf>,
+    cache_tag: String,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PycacheWarmSentinelEntry {
+    src_path: Utf8PathBuf,
+    src_size: u64,
+    src_mtime_sec: u64,
+    pyc_path: Utf8PathBuf,
+    pyc_stat: StatFingerprint,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PycacheWarmDirEntry {
+    dir_path: Utf8PathBuf,
+    dir_stat: StatFingerprint,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PycacheWarmStamp {
+    key: PycacheWarmStampKey,
+    sentinels: Vec<PycacheWarmSentinelEntry>,
+    dirs: Vec<PycacheWarmDirEntry>,
+}
+
+#[cfg(unix)]
+fn pycache_warm_stamp_memo() -> &'static Mutex<HashMap<PycacheWarmStampKey, PycacheWarmStamp>> {
+    static MEMO: OnceLock<Mutex<HashMap<PycacheWarmStampKey, PycacheWarmStamp>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn encode_stat_fingerprint_line(st: &StatFingerprint) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        st.dev, st.ino, st.size, st.mtime_sec, st.mtime_nsec, st.ctime_sec, st.ctime_nsec, st.mode
+    )
+}
+
+#[cfg(unix)]
+fn decode_stat_fingerprint_fields(fields: &[&str]) -> Option<StatFingerprint> {
+    if fields.len() != 8 {
+        return None;
+    }
+    Some(StatFingerprint {
+        dev: fields[0].parse().ok()?,
+        ino: fields[1].parse().ok()?,
+        size: fields[2].parse().ok()?,
+        mtime_sec: fields[3].parse().ok()?,
+        mtime_nsec: fields[4].parse().ok()?,
+        ctime_sec: fields[5].parse().ok()?,
+        ctime_nsec: fields[6].parse().ok()?,
+        mode: fields[7].parse().ok()?,
+    })
+}
+
+#[cfg(unix)]
+fn encode_pycache_warm_stamp(stamp: &PycacheWarmStamp) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "{PYCACHE_WARM_STAMP_MAGIC}");
+    let _ = writeln!(out, "tag\t{}", stamp.key.cache_tag);
+    let _ = writeln!(out, "base\t{}", stamp.key.base_lib_dir);
+    let _ = writeln!(out, "site\t{}", stamp.key.site_packages);
+    let _ = writeln!(
+        out,
+        "plug\t{}",
+        stamp
+            .key
+            .plugin_vci_dir
+            .as_deref()
+            .map(Utf8Path::as_str)
+            .unwrap_or("")
+    );
+    for s in &stamp.sentinels {
+        let _ = writeln!(
+            out,
+            "s\t{}\t{}\t{}\t{}\t{}",
+            s.src_path,
+            s.src_size,
+            s.src_mtime_sec,
+            s.pyc_path,
+            encode_stat_fingerprint_line(&s.pyc_stat)
+        );
+    }
+    for d in &stamp.dirs {
+        let _ = writeln!(
+            out,
+            "d\t{}\t{}",
+            d.dir_path,
+            encode_stat_fingerprint_line(&d.dir_stat)
+        );
+    }
+    out
+}
+
+#[cfg(unix)]
+fn decode_pycache_warm_stamp(pycache: &Utf8Path, text: &str) -> Option<PycacheWarmStamp> {
+    let mut lines = text.lines();
+    if lines.next()? != PYCACHE_WARM_STAMP_MAGIC {
+        return None;
+    }
+    let mut cache_tag: Option<String> = None;
+    let mut base_lib_dir: Option<Utf8PathBuf> = None;
+    let mut site_packages: Option<Utf8PathBuf> = None;
+    let mut plugin_vci_dir: Option<Option<Utf8PathBuf>> = None;
+    let mut sentinels: Vec<PycacheWarmSentinelEntry> = Vec::with_capacity(5);
+    let mut dirs: Vec<PycacheWarmDirEntry> = Vec::with_capacity(4);
+
+    for line in lines {
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts.first().copied()? {
+            "tag" if parts.len() == 2 => cache_tag = Some(parts[1].to_owned()),
+            "base" if parts.len() == 2 => base_lib_dir = Some(Utf8PathBuf::from(parts[1])),
+            "site" if parts.len() == 2 => site_packages = Some(Utf8PathBuf::from(parts[1])),
+            "plug" if parts.len() == 2 => {
+                plugin_vci_dir = Some(if parts[1].is_empty() {
+                    None
+                } else {
+                    Some(Utf8PathBuf::from(parts[1]))
+                });
+            }
+            "s" if parts.len() == 13 => {
+                sentinels.push(PycacheWarmSentinelEntry {
+                    src_path: Utf8PathBuf::from(parts[1]),
+                    src_size: parts[2].parse().ok()?,
+                    src_mtime_sec: parts[3].parse().ok()?,
+                    pyc_path: Utf8PathBuf::from(parts[4]),
+                    pyc_stat: decode_stat_fingerprint_fields(&parts[5..13])?,
+                });
+            }
+            "d" if parts.len() == 10 => {
+                dirs.push(PycacheWarmDirEntry {
+                    dir_path: Utf8PathBuf::from(parts[1]),
+                    dir_stat: decode_stat_fingerprint_fields(&parts[2..10])?,
+                });
+            }
+            _ => return None,
+        }
+    }
+    if sentinels.is_empty() || dirs.is_empty() {
+        return None;
+    }
+    Some(PycacheWarmStamp {
+        key: PycacheWarmStampKey {
+            pycache: pycache.to_owned(),
+            base_lib_dir: base_lib_dir?,
+            site_packages: site_packages?,
+            plugin_vci_dir: plugin_vci_dir?,
+            cache_tag: cache_tag?,
+        },
+        sentinels,
+        dirs,
+    })
+}
+
+#[cfg(unix)]
+fn pycache_warm_stamp_is_fresh_live(
+    stamp: &PycacheWarmStamp,
+    expected_key: &PycacheWarmStampKey,
+    now: (i64, u32),
+) -> bool {
+    if stamp.key != *expected_key || stamp.sentinels.is_empty() || stamp.dirs.is_empty() {
+        return false;
+    }
+    // Every recorded sentinel source `.py` must still be a regular non-symlink
+    // file with exact `(size, mtime_sec)` and non-racy mtime strictly older
+    // than `now.0`, and its cached `.pyc` must still have an identical,
+    // non-racy `StatFingerprint`.
+    for s in &stamp.sentinels {
+        let Some(live_src) = FileStatLite::from_path(s.src_path.as_std_path()) else {
+            return false;
+        };
+        if live_src.size != s.src_size
+            || live_src.mtime_sec != s.src_mtime_sec
+            || i64::try_from(live_src.mtime_sec).is_err_and(|_| true)
+            || (live_src.mtime_sec as i64) >= now.0
+        {
+            return false;
+        }
+        let Some(live_pyc) = stat_non_symlink(s.pyc_path.as_std_path()) else {
+            return false;
+        };
+        if live_pyc != s.pyc_stat || !stat_is_stable_for_cache(&live_pyc, now) {
+            return false;
+        }
+    }
+    // Every `pycache` unit/sentinel directory must still have an identical,
+    // non-racy `StatFingerprint` so any deletion/replacement inside `pycache`
+    // fails closed.
+    for d in &stamp.dirs {
+        let Some(live_dir) = stat_non_symlink(d.dir_path.as_std_path()) else {
+            return false;
+        };
+        if live_dir != d.dir_stat || !stat_is_stable_for_cache(&live_dir, now) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn try_validate_pycache_warm_stamp(key: &PycacheWarmStampKey) -> bool {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let src_mtime = lite.mtime_sec as u32;
-    let src_size = lite.size as u32;
-    let Some(src_u) = Utf8Path::from_path(src) else {
+    let Some(now) = current_unix_time() else {
         return false;
     };
-    let (Some(parent), Some(fname)) = (src_u.parent(), src_u.file_name()) else {
+    if let Ok(guard) = pycache_warm_stamp_memo().lock()
+        && let Some(cached) = guard.get(key).cloned()
+    {
+        drop(guard);
+        if pycache_warm_stamp_is_fresh_live(&cached, key, now) {
+            return true;
+        }
+        if let Ok(mut guard) = pycache_warm_stamp_memo().lock() {
+            guard.remove(key);
+        }
         return false;
-    };
-    let Some(stem) = fname.strip_suffix(".py") else {
-        return false;
-    };
-    let Some(cached_dir) = pycache_subpath(pycache, parent) else {
-        return false;
-    };
-    let cached_pyc = cached_dir.join(format!("{stem}.{cache_tag}.pyc"));
+    }
+
+    let stamp_path = key.pycache.join(PYCACHE_WARM_STAMP_FILENAME);
     let Ok(mut f) = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(cached_pyc.as_std_path())
+        .open(stamp_path.as_std_path())
     else {
         return false;
     };
     #[cfg(target_os = "linux")]
-    {
+    let len = {
         use std::os::fd::AsRawFd as _;
         let Ok(st) = fstat_fd_linux(f.as_raw_fd()) else {
             return false;
         };
-        if !libc_stat_is_reg(&st) || st.st_size <= 16 {
+        if !libc_stat_is_reg(&st) || st.st_size <= 0 || st.st_size > 16 * 1024 {
             return false;
         }
-    }
+        st.st_size as u64
+    };
     #[cfg(not(target_os = "linux"))]
-    {
+    let len = {
         let Ok(meta) = f.metadata() else {
             return false;
         };
-        if !meta.file_type().is_file() || meta.len() <= 16 {
+        if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > 16 * 1024 {
             return false;
         }
-    }
-    let mut hdr = [0u8; 16];
-    if f.read_exact(&mut hdr).is_err() {
+        meta.len()
+    };
+    let Ok(raw) = read_all_from_file(&mut f, len) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return false;
+    };
+    let Some(stamp) = decode_pycache_warm_stamp(&key.pycache, text) else {
+        return false;
+    };
+    if !pycache_warm_stamp_is_fresh_live(&stamp, key, now) {
         return false;
     }
-    is_valid_timestamp_pyc_header(&hdr, src_mtime, src_size)
+    if let Ok(mut guard) = pycache_warm_stamp_memo().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key.clone(), stamp);
+    }
+    true
+}
+
+#[cfg(unix)]
+fn write_pycache_warm_stamp(key: PycacheWarmStampKey, sentinels: Vec<PycacheWarmSentinelEntry>) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    static STAMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    let Some(now) = current_unix_time() else {
+        return;
+    };
+    if sentinels.is_empty() {
+        return;
+    }
+    let mut seen_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+    let mut dirs: Vec<PycacheWarmDirEntry> = Vec::with_capacity(4);
+    for s in &sentinels {
+        if i64::try_from(s.src_mtime_sec).is_err_and(|_| true)
+            || (s.src_mtime_sec as i64) >= now.0
+            || !stat_is_stable_for_cache(&s.pyc_stat, now)
+        {
+            return;
+        }
+        let Some(parent) = s.pyc_path.parent() else {
+            return;
+        };
+        if seen_dirs.insert(parent.to_owned()) {
+            let Some(dir_stat) = stat_non_symlink(parent.as_std_path()) else {
+                return;
+            };
+            if !stat_is_stable_for_cache(&dir_stat, now) {
+                return;
+            }
+            dirs.push(PycacheWarmDirEntry {
+                dir_path: parent.to_owned(),
+                dir_stat,
+            });
+        }
+    }
+    let stamp = PycacheWarmStamp {
+        key: key.clone(),
+        sentinels,
+        dirs,
+    };
+    let encoded = encode_pycache_warm_stamp(&stamp);
+    let target = key.pycache.join(PYCACHE_WARM_STAMP_FILENAME);
+    let seq = STAMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = key.pycache.join(format!(
+        ".{PYCACHE_WARM_STAMP_FILENAME}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp.as_std_path())
+    else {
+        return;
+    };
+    if f.write_all(encoded.as_bytes()).is_err() {
+        drop(f);
+        let _ = std::fs::remove_file(tmp.as_std_path());
+        return;
+    }
+    drop(f);
+    if std::fs::rename(tmp.as_std_path(), target.as_std_path()).is_err() {
+        let _ = std::fs::remove_file(tmp.as_std_path());
+        return;
+    }
+    if let Ok(mut guard) = pycache_warm_stamp_memo().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, stamp);
+    }
 }
 
 #[cfg(all(unix, test))]
@@ -9487,9 +10059,11 @@ def process_item(it, pid, dirs, pc_ok):
     global in_write
     sz, src, mt, allow_sh, _w = it
     tmp = ""
+    sfd_open = -1
     try:
         if sz < 0:
-            st = posix.lstat(src)
+            sfd_open = posix.open(src, o_r)
+            st = posix.fstat(sfd_open)
             if not s_isreg(st.st_mode):
                 return
             sz = st.st_size
@@ -9537,7 +10111,8 @@ def process_item(it, pid, dirs, pc_ok):
                     except OSError:
                         pass
         if data is None:
-            fd = posix.open(src, o_r)
+            fd = sfd_open if sfd_open >= 0 else posix.open(src, o_r)
+            sfd_open = -1
             try:
                 raw = posix.read(fd, sz + 1) if sz > 0 else b""
                 if sz > 0 and len(raw) != sz:
@@ -9554,6 +10129,9 @@ def process_item(it, pid, dirs, pc_ok):
             if stop:
                 return
             data = to_pyc(code, mt, len(raw))
+        elif sfd_open >= 0:
+            posix.close(sfd_open)
+            sfd_open = -1
         d, _, _ = dst.rpartition("/")
         if d not in dirs:
             makedirs(d, dirs)
@@ -9582,6 +10160,12 @@ def process_item(it, pid, dirs, pc_ok):
         if tmp:
             try:
                 posix.unlink(tmp)
+            except OSError:
+                pass
+    finally:
+        if sfd_open >= 0:
+            try:
+                posix.close(sfd_open)
             except OSError:
                 pass
 def work(bi):
@@ -9796,6 +10380,20 @@ impl PytestAdapter {
         let base_lib_dir = canon_base_lib_dir.as_path();
 
         let plugin_vci_dir = plugin_dir.map(|p| p.join(PLUGIN_MODULE));
+        let warm_stamp_key = PycacheWarmStampKey {
+            pycache: pycache.to_owned(),
+            base_lib_dir: base_lib_dir.to_owned(),
+            site_packages: venv.site_packages.clone(),
+            plugin_vci_dir: plugin_vci_dir.clone(),
+            cache_tag: cache_tag.to_owned(),
+        };
+        // Warm-run fast path #1: validate the fail-closed `pycache` warm stamp
+        // (source `.py` size/mtime + cached `.pyc` & `pycache` subdir
+        // `StatFingerprint`s, all strictly non-racy) with zero `.pyc` opens.
+        if try_validate_pycache_warm_stamp(&warm_stamp_key) {
+            return None;
+        }
+
         let mut dir_cache = PycacheDirPresenceCache::new(
             pycache,
             base_lib_dir,
@@ -9803,6 +10401,7 @@ impl PytestAdapter {
             plugin_vci_dir.as_deref(),
         );
         let mut any_sentinel_missed = false;
+        let mut verified_sentinels: Vec<PycacheWarmSentinelEntry> = Vec::with_capacity(5);
         let mut sentinel_is_cached = |path: &Utf8Path, lite: FileStatLite| -> bool {
             if any_sentinel_missed
                 && let Some(parent) = path.parent()
@@ -9812,14 +10411,29 @@ impl PytestAdapter {
             {
                 return false;
             }
-            let hit = has_cached_pyc_with_lite(path.as_std_path(), lite, pycache, cache_tag);
-            if !hit {
+            if let Some(pyc_stat) =
+                has_cached_pyc_with_lite_stat(path.as_std_path(), lite, pycache, cache_tag)
+            {
+                if let (Some(parent), Some(fname)) = (path.parent(), path.file_name())
+                    && let Some(stem) = fname.strip_suffix(".py")
+                    && let Some(cached_dir) = pycache_subpath(pycache, parent)
+                {
+                    verified_sentinels.push(PycacheWarmSentinelEntry {
+                        src_path: path.to_owned(),
+                        src_size: lite.size,
+                        src_mtime_sec: lite.mtime_sec,
+                        pyc_path: cached_dir.join(format!("{stem}.{cache_tag}.pyc")),
+                        pyc_stat,
+                    });
+                }
+                true
+            } else {
                 any_sentinel_missed = true;
+                false
             }
-            hit
         };
 
-        // Warm-run fast path: check 4–5 sentinel `.pyc` files strictly inside
+        // Warm-run fast path #2: check 4–5 sentinel `.pyc` files strictly inside
         // `PYTHONPYCACHEPREFIX` with exact mtime/size validation (~0.02 ms),
         // keeping each sentinel's stat so cold runs never re-stat them and
         // short-circuiting remaining `pycache` probes after the first miss.
@@ -9858,6 +10472,7 @@ impl PytestAdapter {
             .is_some_and(|(coll, lite)| !sentinel_is_cached(coll, lite));
 
         if !need_stdlib && !need_venv && !need_pygments && !need_plugin {
+            write_pycache_warm_stamp(warm_stamp_key, verified_sentinels);
             return None;
         }
 
@@ -9872,9 +10487,131 @@ impl PytestAdapter {
         //   4 = late/post-fork stdlib (`EARLY` + `TAIL`, size-desc),
         //   5 = deferred boot prefix fallback,
         //   6 = Wave 3 tail modules.
-        let mut items: Vec<(i64, String, u64, bool, u8, u8, u32)> = Vec::with_capacity(288);
-        let mut next_seq: u32 = 0;
-        let mut seen: BTreeSet<String> = BTreeSet::new();
+        #[cfg(unix)]
+        struct PrecompileQueue<'a> {
+            pycache: &'a Utf8Path,
+            cache_tag: &'a str,
+            items: Vec<(i64, String, u64, bool, u8, u8, u32)>,
+            next_seq: u32,
+            seen: BTreeSet<String>,
+        }
+
+        #[cfg(unix)]
+        impl<'a> PrecompileQueue<'a> {
+            fn new(pycache: &'a Utf8Path, cache_tag: &'a str) -> Self {
+                Self {
+                    pycache,
+                    cache_tag,
+                    items: Vec::with_capacity(288),
+                    next_seq: 0,
+                    seen: BTreeSet::new(),
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            fn push_lazy_cold_regular(&mut self, path: &Path, wave: u8, prio_band: u8) -> bool {
+                let Some(s) = path.to_str() else {
+                    return false;
+                };
+                if !self.seen.insert(s.to_owned()) {
+                    return false;
+                }
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.items
+                    .push((-1, s.to_owned(), 0, false, wave, prio_band, seq));
+                true
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn enqueue_with_lite(
+                &mut self,
+                path: &Path,
+                lite_opt: Option<FileStatLite>,
+                allow_shipped: bool,
+                wave: u8,
+                prio_band: u8,
+                copy_shipped: bool,
+                dir_cache: &mut PycacheDirPresenceCache<'_>,
+                shipped_dir_exists: &mut HashMap<PathBuf, bool>,
+                shipped_pyc_absent: &mut BTreeSet<PathBuf>,
+                boot_seq: &mut u32,
+                sync_copied_any: &mut bool,
+            ) -> bool {
+                let Some(lite) = lite_opt.or_else(|| FileStatLite::from_path(path)) else {
+                    return false;
+                };
+                let dir_cached = path
+                    .parent()
+                    .and_then(Utf8Path::from_path)
+                    .and_then(|parent| dir_cache.cached_dir_exists_for_parent(parent))
+                    .is_some_and(|(cached_dir, present)| {
+                        present && dir_cache.may_have_preexisting_pyc(&cached_dir)
+                    });
+                if dir_cached && has_cached_pyc_with_lite(path, lite, self.pycache, self.cache_tag)
+                {
+                    return false;
+                }
+                let mut effective_allow_shipped = allow_shipped;
+                if allow_shipped {
+                    let has_shipped_dir = path.parent().is_some_and(|parent| {
+                        *shipped_dir_exists
+                            .entry(parent.to_path_buf())
+                            .or_insert_with(|| {
+                                std::fs::symlink_metadata(parent.join("__pycache__"))
+                                    .is_ok_and(|m| m.file_type().is_dir())
+                            })
+                    });
+                    if !has_shipped_dir || shipped_pyc_absent.contains(path) {
+                        effective_allow_shipped = false;
+                    } else if copy_shipped {
+                        if let Some(u) = Utf8Path::from_path(path)
+                            && try_copy_shipped_pyc_to_cache_with_state(
+                                u,
+                                Some(lite),
+                                self.pycache,
+                                self.cache_tag,
+                                dir_cache,
+                                shipped_dir_exists,
+                                shipped_pyc_absent,
+                                boot_seq,
+                            )
+                        {
+                            *sync_copied_any = true;
+                            return false;
+                        }
+                        if shipped_pyc_absent.contains(path) {
+                            effective_allow_shipped = false;
+                        }
+                    } else if has_valid_shipped_pyc_with_lite(path, lite, self.cache_tag) {
+                        return false;
+                    } else {
+                        shipped_pyc_absent.insert(path.to_path_buf());
+                        effective_allow_shipped = false;
+                    }
+                }
+                let Some(s) = path.to_str() else {
+                    return false;
+                };
+                if !self.seen.insert(s.to_owned()) {
+                    return false;
+                }
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.items.push((
+                    i64::try_from(lite.size).unwrap_or(i64::MAX),
+                    s.to_owned(),
+                    lite.mtime_sec,
+                    effective_allow_shipped,
+                    wave,
+                    prio_band,
+                    seq,
+                ));
+                true
+            }
+        }
+
+        let mut queue = PrecompileQueue::new(pycache, cache_tag);
         let mut boot_seq: u32 = 0;
         let mut sync_copied_any = false;
         // Memoize `<parent>/__pycache__` existence and proved-absent shipped `.pyc`
@@ -9883,90 +10620,6 @@ impl PytestAdapter {
         // `_install_readonly_shipped_pyc()` loads directly without compiling).
         let mut shipped_dir_exists: HashMap<PathBuf, bool> = HashMap::with_capacity(32);
         let mut shipped_pyc_absent: BTreeSet<PathBuf> = BTreeSet::new();
-
-        #[allow(clippy::too_many_arguments)]
-        let mut enqueue_with_lite = |path: &Path,
-                                     lite_opt: Option<FileStatLite>,
-                                     allow_shipped: bool,
-                                     wave: u8,
-                                     prio_band: u8,
-                                     copy_shipped: bool,
-                                     dir_cache: &mut PycacheDirPresenceCache<'_>,
-                                     shipped_dir_exists: &mut HashMap<PathBuf, bool>,
-                                     shipped_pyc_absent: &mut BTreeSet<PathBuf>,
-                                     boot_seq: &mut u32,
-                                     sync_copied_any: &mut bool|
-         -> bool {
-            let Some(lite) = lite_opt.or_else(|| FileStatLite::from_path(path)) else {
-                return false;
-            };
-            let dir_cached = path
-                .parent()
-                .and_then(Utf8Path::from_path)
-                .and_then(|parent| dir_cache.cached_dir_exists_for_parent(parent))
-                .is_some_and(|(cached_dir, present)| {
-                    present && dir_cache.may_have_preexisting_pyc(&cached_dir)
-                });
-            if dir_cached && has_cached_pyc_with_lite(path, lite, pycache, cache_tag) {
-                return false;
-            }
-            let mut effective_allow_shipped = allow_shipped;
-            if allow_shipped {
-                let has_shipped_dir = path.parent().is_some_and(|parent| {
-                    *shipped_dir_exists
-                        .entry(parent.to_path_buf())
-                        .or_insert_with(|| {
-                            std::fs::symlink_metadata(parent.join("__pycache__"))
-                                .is_ok_and(|m| m.file_type().is_dir())
-                        })
-                });
-                if !has_shipped_dir || shipped_pyc_absent.contains(path) {
-                    effective_allow_shipped = false;
-                } else if copy_shipped {
-                    if let Some(u) = Utf8Path::from_path(path)
-                        && try_copy_shipped_pyc_to_cache_with_state(
-                            u,
-                            Some(lite),
-                            pycache,
-                            cache_tag,
-                            dir_cache,
-                            shipped_dir_exists,
-                            shipped_pyc_absent,
-                            boot_seq,
-                        )
-                    {
-                        *sync_copied_any = true;
-                        return false;
-                    }
-                    if shipped_pyc_absent.contains(path) {
-                        effective_allow_shipped = false;
-                    }
-                } else if has_valid_shipped_pyc_with_lite(path, lite, cache_tag) {
-                    return false;
-                } else {
-                    shipped_pyc_absent.insert(path.to_path_buf());
-                    effective_allow_shipped = false;
-                }
-            }
-            let Some(s) = path.to_str() else {
-                return false;
-            };
-            if !seen.insert(s.to_owned()) {
-                return false;
-            }
-            let seq = next_seq;
-            next_seq = next_seq.wrapping_add(1);
-            items.push((
-                i64::try_from(lite.size).unwrap_or(i64::MAX),
-                s.to_owned(),
-                lite.mtime_sec,
-                effective_allow_shipped,
-                wave,
-                prio_band,
-                seq,
-            ));
-            true
-        };
 
         let mut missing_stdlib_boot_wave0: usize = 0;
         let mut missing_stdlib_total: usize = 0;
@@ -9990,6 +10643,62 @@ impl PytestAdapter {
                 };
                 shipped_dir_exists.insert(base_lib_dir.as_std_path().to_path_buf(), has_shipped);
             }
+            #[cfg(target_os = "linux")]
+            type SubdirEntriesScan = Option<(HashMap<OsString, FastDirEntryType>, bool)>;
+            #[cfg(target_os = "linux")]
+            let mut stdlib_sub_scans: HashMap<&'static str, SubdirEntriesScan> =
+                HashMap::with_capacity(24);
+            #[cfg(target_os = "linux")]
+            let mut stdlib_sub_lookup = |sub: &'static str,
+                                         leaf: Option<&str>,
+                                         shipped_dir_exists: &mut HashMap<PathBuf, bool>|
+             -> Option<Option<FastDirEntryType>> {
+                use std::os::fd::AsRawFd as _;
+                if !stdlib_sub_scans.contains_key(sub) {
+                    let entry = if let Some((ref base_fd, ref base_entries)) = base_lib_scan {
+                        let top = sub.split('/').next().unwrap_or(sub);
+                        let top_ok = matches!(
+                            base_entries.get(OsStr::new(top)),
+                            Some(FastDirEntryType::Dir | FastDirEntryType::Unknown)
+                        );
+                        if !top_ok {
+                            None
+                        } else {
+                            std::ffi::CString::new(sub.as_bytes())
+                                .ok()
+                                .and_then(|c| {
+                                    open_and_list_dir_entries_linux(base_fd.as_raw_fd(), &c)
+                                })
+                                .map(|(sub_fd, sub_entries)| {
+                                    let has_shipped = match sub_entries
+                                        .get(OsStr::new("__pycache__"))
+                                    {
+                                        Some(FastDirEntryType::Dir) => true,
+                                        Some(FastDirEntryType::Unknown) => fstatat_no_follow_linux(
+                                            sub_fd.as_raw_fd(),
+                                            c"__pycache__",
+                                        )
+                                        .is_ok_and(|st| libc_stat_is_dir(&st)),
+                                        _ => false,
+                                    };
+                                    shipped_dir_exists.insert(
+                                        base_lib_dir.join(sub).into_std_path_buf(),
+                                        has_shipped,
+                                    );
+                                    (sub_entries, has_shipped)
+                                })
+                        }
+                    } else {
+                        None
+                    };
+                    stdlib_sub_scans.insert(sub, entry);
+                }
+                stdlib_sub_scans.get(sub).and_then(|opt| {
+                    opt.as_ref().map(|(entries, _)| {
+                        leaf.and_then(|name| entries.get(OsStr::new(name)).copied())
+                    })
+                })
+            };
 
             let mut stdlib_lites: HashMap<&str, Option<FileStatLite>> = HashMap::with_capacity(64);
             stdlib_lites.insert("inspect.py", inspect_lite);
@@ -10037,6 +10746,19 @@ impl PytestAdapter {
             // without a valid shipped `.pyc` falls through to the queues below.
             let mut boot_copied: BTreeSet<&str> = BTreeSet::new();
             for &rel in COLD_PYCACHE_STDLIB_BOOTSTRAP_REL {
+                #[cfg(target_os = "linux")]
+                if base_lib_scan.is_some() {
+                    if let Some((sub, _)) = rel.rsplit_once('/') {
+                        let _ = stdlib_sub_lookup(sub, None, &mut shipped_dir_exists);
+                    }
+                    let parent_path = match rel.rsplit_once('/') {
+                        Some((sub, _)) => base_lib_dir.join(sub).into_std_path_buf(),
+                        None => base_lib_dir.as_std_path().to_path_buf(),
+                    };
+                    if shipped_dir_exists.get(&parent_path) == Some(&false) {
+                        continue;
+                    }
+                }
                 let Some(lite) = stat_stdlib_rel(rel) else {
                     continue;
                 };
@@ -10057,16 +10779,29 @@ impl PytestAdapter {
 
             let base_lib_fresh = pycache_subpath(pycache, base_lib_dir)
                 .is_some_and(|d| !dir_cache.may_have_preexisting_pyc(&d));
+            let base_has_shipped_opt = shipped_dir_exists.get(base_lib_dir.as_std_path()).copied();
             let mut try_copy_or_check_shipped = |rel: &'static str,
                                                  can_copy_directly: bool,
                                                  absent_ok: bool,
                                                  boot_copied: &mut BTreeSet<&'static str>,
                                                  sync_copied_any: &mut bool|
              -> bool {
+                let full = base_lib_dir.join(rel);
+                if let Some(parent) = full.as_std_path().parent()
+                    && shipped_dir_exists.get(parent) == Some(&false)
+                {
+                    if absent_ok {
+                        // Still check whether the file itself is absent when
+                        // `absent_ok` is true; on top-level `base_lib_dir`
+                        // (`absent_ok == false`), a missing `__pycache__`
+                        // immediately proves unshipped with zero `fstatat`.
+                        return stat_stdlib_rel(rel).is_none();
+                    }
+                    return false;
+                }
                 let Some(lite) = stat_stdlib_rel(rel) else {
                     return absent_ok;
                 };
-                let full = base_lib_dir.join(rel);
                 if can_copy_directly {
                     if try_copy_shipped_pyc_to_cache_with_state(
                         &full,
@@ -10105,31 +10840,35 @@ impl PytestAdapter {
                 }
             };
 
-            let stdlib_shipped = try_copy_or_check_shipped(
-                "inspect.py",
-                !inspect_cached,
-                false,
-                &mut boot_copied,
-                &mut sync_copied_any,
-            ) && try_copy_or_check_shipped(
-                "typing.py",
-                base_lib_fresh || inspect_cached,
-                false,
-                &mut boot_copied,
-                &mut sync_copied_any,
-            ) && try_copy_or_check_shipped(
-                "asyncio/base_events.py",
-                false,
-                true,
-                &mut boot_copied,
-                &mut sync_copied_any,
-            ) && try_copy_or_check_shipped(
-                "unittest/case.py",
-                false,
-                true,
-                &mut boot_copied,
-                &mut sync_copied_any,
-            );
+            let stdlib_shipped = if base_has_shipped_opt == Some(false) {
+                false
+            } else {
+                try_copy_or_check_shipped(
+                    "inspect.py",
+                    !inspect_cached,
+                    false,
+                    &mut boot_copied,
+                    &mut sync_copied_any,
+                ) && try_copy_or_check_shipped(
+                    "typing.py",
+                    base_lib_fresh || inspect_cached,
+                    false,
+                    &mut boot_copied,
+                    &mut sync_copied_any,
+                ) && try_copy_or_check_shipped(
+                    "asyncio/base_events.py",
+                    false,
+                    true,
+                    &mut boot_copied,
+                    &mut sync_copied_any,
+                ) && try_copy_or_check_shipped(
+                    "unittest/case.py",
+                    false,
+                    true,
+                    &mut boot_copied,
+                    &mut sync_copied_any,
+                )
+            };
             if stdlib_shipped {
                 for rel in [
                     "inspect.py",
@@ -10157,7 +10896,7 @@ impl PytestAdapter {
                         sync_copied_any = true;
                         continue;
                     }
-                    if enqueue_with_lite(
+                    if queue.enqueue_with_lite(
                         full.as_std_path(),
                         Some(lite),
                         true,
@@ -10183,6 +10922,19 @@ impl PytestAdapter {
                     if boot_copied.contains(rel) {
                         continue;
                     }
+                    #[cfg(target_os = "linux")]
+                    if base_lib_scan.is_some() {
+                        if let Some((sub, _)) = rel.rsplit_once('/') {
+                            let _ = stdlib_sub_lookup(sub, None, &mut shipped_dir_exists);
+                        }
+                        let parent_path = match rel.rsplit_once('/') {
+                            Some((sub, _)) => base_lib_dir.join(sub).into_std_path_buf(),
+                            None => base_lib_dir.as_std_path().to_path_buf(),
+                        };
+                        if shipped_dir_exists.get(&parent_path) == Some(&false) {
+                            continue;
+                        }
+                    }
                     let Some(lite) = stat_stdlib_rel(rel) else {
                         continue;
                     };
@@ -10201,20 +10953,92 @@ impl PytestAdapter {
                         sync_copied_any = true;
                     }
                 }
-                for &rel in COLD_PYCACHE_STDLIB_BOOT_PREFIX_REL {
+                let mut enqueue_stdlib_rel = |rel: &'static str,
+                                              wave: u8,
+                                              prio_band: u8,
+                                              queue: &mut PrecompileQueue<'_>,
+                                              dir_cache: &mut PycacheDirPresenceCache<'_>,
+                                              shipped_dir_exists: &mut HashMap<PathBuf, bool>,
+                                              shipped_pyc_absent: &mut BTreeSet<PathBuf>,
+                                              boot_seq: &mut u32,
+                                              sync_copied_any: &mut bool|
+                 -> bool {
                     if boot_copied.contains(rel) {
-                        continue;
+                        return false;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some((_, ref base_entries)) = base_lib_scan {
+                        let (parent_utf8, entry_type, has_shipped) = if let Some((sub, leaf)) =
+                            rel.rsplit_once('/')
+                        {
+                            let Some(ent) = stdlib_sub_lookup(sub, Some(leaf), shipped_dir_exists)
+                            else {
+                                return false;
+                            };
+                            let parent = base_lib_dir.join(sub);
+                            let has_sh = shipped_dir_exists
+                                .get(parent.as_std_path())
+                                .copied()
+                                .unwrap_or(true);
+                            (parent, ent, has_sh)
+                        } else {
+                            let has_sh = shipped_dir_exists
+                                .get(base_lib_dir.as_std_path())
+                                .copied()
+                                .unwrap_or(true);
+                            (
+                                base_lib_dir.to_owned(),
+                                base_entries.get(OsStr::new(rel)).copied(),
+                                has_sh,
+                            )
+                        };
+                        match entry_type {
+                            None
+                            | Some(
+                                FastDirEntryType::Dir
+                                | FastDirEntryType::Symlink
+                                | FastDirEntryType::Other,
+                            ) => return false,
+                            Some(FastDirEntryType::File) if !has_shipped => {
+                                let dir_cached = dir_cache
+                                    .cached_dir_exists_for_parent(&parent_utf8)
+                                    .is_some_and(|(cached_dir, present)| {
+                                        present && dir_cache.may_have_preexisting_pyc(&cached_dir)
+                                    });
+                                if !dir_cached {
+                                    return queue.push_lazy_cold_regular(
+                                        base_lib_dir.join(rel).as_std_path(),
+                                        wave,
+                                        prio_band,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     let Some(lite) = stat_stdlib_rel(rel) else {
-                        continue;
+                        return false;
                     };
-                    if enqueue_with_lite(
+                    queue.enqueue_with_lite(
                         base_lib_dir.join(rel).as_std_path(),
                         Some(lite),
                         true,
-                        0,
-                        0,
+                        wave,
+                        prio_band,
                         false,
+                        dir_cache,
+                        shipped_dir_exists,
+                        shipped_pyc_absent,
+                        boot_seq,
+                        sync_copied_any,
+                    )
+                };
+                for &rel in COLD_PYCACHE_STDLIB_BOOT_PREFIX_REL {
+                    if enqueue_stdlib_rel(
+                        rel,
+                        0,
+                        0,
+                        &mut queue,
                         &mut dir_cache,
                         &mut shipped_dir_exists,
                         &mut shipped_pyc_absent,
@@ -10226,19 +11050,11 @@ impl PytestAdapter {
                     }
                 }
                 for &rel in COLD_PYCACHE_STDLIB_WAVE0_REL {
-                    if boot_copied.contains(rel) {
-                        continue;
-                    }
-                    let Some(lite) = stat_stdlib_rel(rel) else {
-                        continue;
-                    };
-                    if enqueue_with_lite(
-                        base_lib_dir.join(rel).as_std_path(),
-                        Some(lite),
-                        true,
+                    if enqueue_stdlib_rel(
+                        rel,
                         0,
                         1,
-                        false,
+                        &mut queue,
                         &mut dir_cache,
                         &mut shipped_dir_exists,
                         &mut shipped_pyc_absent,
@@ -10250,19 +11066,11 @@ impl PytestAdapter {
                     }
                 }
                 for &rel in COLD_PYCACHE_STDLIB_EARLY_REL {
-                    if boot_copied.contains(rel) {
-                        continue;
-                    }
-                    let Some(lite) = stat_stdlib_rel(rel) else {
-                        continue;
-                    };
-                    if enqueue_with_lite(
-                        base_lib_dir.join(rel).as_std_path(),
-                        Some(lite),
-                        true,
+                    if enqueue_stdlib_rel(
+                        rel,
                         2,
                         4,
-                        false,
+                        &mut queue,
                         &mut dir_cache,
                         &mut shipped_dir_exists,
                         &mut shipped_pyc_absent,
@@ -10273,19 +11081,11 @@ impl PytestAdapter {
                     }
                 }
                 for &rel in COLD_PYCACHE_STDLIB_TAIL_REL {
-                    if boot_copied.contains(rel) {
-                        continue;
-                    }
-                    let Some(lite) = stat_stdlib_rel(rel) else {
-                        continue;
-                    };
-                    if enqueue_with_lite(
-                        base_lib_dir.join(rel).as_std_path(),
-                        Some(lite),
-                        true,
+                    if enqueue_stdlib_rel(
+                        rel,
                         2,
                         5,
-                        false,
+                        &mut queue,
                         &mut dir_cache,
                         &mut shipped_dir_exists,
                         &mut shipped_pyc_absent,
@@ -10296,19 +11096,11 @@ impl PytestAdapter {
                     }
                 }
                 for &rel in COLD_PYCACHE_STDLIB_DEFERRED_REL {
-                    if boot_copied.contains(rel) {
-                        continue;
-                    }
-                    let Some(lite) = stat_stdlib_rel(rel) else {
-                        continue;
-                    };
-                    if enqueue_with_lite(
-                        base_lib_dir.join(rel).as_std_path(),
-                        Some(lite),
-                        true,
+                    if enqueue_stdlib_rel(
+                        rel,
                         3,
                         7,
-                        false,
+                        &mut queue,
                         &mut dir_cache,
                         &mut shipped_dir_exists,
                         &mut shipped_pyc_absent,
@@ -10331,7 +11123,7 @@ impl PytestAdapter {
                 } else {
                     None
                 };
-                if enqueue_with_lite(
+                if queue.enqueue_with_lite(
                     dir.join(name).as_std_path(),
                     lite,
                     false,
@@ -10385,9 +11177,86 @@ impl PytestAdapter {
             ) {
                 sync_copied_any = true;
             } else {
+                #[cfg(target_os = "linux")]
+                type PygSubdirScan = Option<(HashMap<OsString, FastDirEntryType>, bool)>;
+                #[cfg(target_os = "linux")]
+                let mut pyg_sub_scans: HashMap<&'static str, PygSubdirScan> =
+                    HashMap::with_capacity(4);
                 for &rel in COLD_PYCACHE_PYGMENTS_REL {
                     let wave = cold_pycache_venv_wave(rel);
                     let band = cold_pycache_venv_prio_band(rel, wave);
+                    #[cfg(target_os = "linux")]
+                    if rel != "pygments/lexers/_mapping.py"
+                        && let Some((ref sp_fd, ref sp_entries)) = site_packages_scan
+                        && let Some((sub, leaf)) = rel.rsplit_once('/')
+                    {
+                        use std::os::fd::AsRawFd as _;
+                        if !pyg_sub_scans.contains_key(sub) {
+                            let top = sub.split('/').next().unwrap_or(sub);
+                            let entry = if matches!(
+                                sp_entries.get(OsStr::new(top)),
+                                Some(FastDirEntryType::Dir | FastDirEntryType::Unknown)
+                            ) {
+                                std::ffi::CString::new(sub.as_bytes())
+                                    .ok()
+                                    .and_then(|c| {
+                                        open_and_list_dir_entries_linux(sp_fd.as_raw_fd(), &c)
+                                    })
+                                    .map(|(sub_fd, sub_entries)| {
+                                        let has_shipped =
+                                            match sub_entries.get(OsStr::new("__pycache__")) {
+                                                Some(FastDirEntryType::Dir) => true,
+                                                Some(FastDirEntryType::Unknown) => {
+                                                    fstatat_no_follow_linux(
+                                                        sub_fd.as_raw_fd(),
+                                                        c"__pycache__",
+                                                    )
+                                                    .is_ok_and(|st| libc_stat_is_dir(&st))
+                                                }
+                                                _ => false,
+                                            };
+                                        shipped_dir_exists.insert(
+                                            venv.site_packages.join(sub).into_std_path_buf(),
+                                            has_shipped,
+                                        );
+                                        (sub_entries, has_shipped)
+                                    })
+                            } else {
+                                None
+                            };
+                            pyg_sub_scans.insert(sub, entry);
+                        }
+                        if let Some(Some((sub_entries, has_shipped))) = pyg_sub_scans.get(sub) {
+                            match sub_entries.get(OsStr::new(leaf)) {
+                                None
+                                | Some(
+                                    FastDirEntryType::Dir
+                                    | FastDirEntryType::Symlink
+                                    | FastDirEntryType::Other,
+                                ) => continue,
+                                Some(FastDirEntryType::File) if !*has_shipped => {
+                                    let parent_utf8 = venv.site_packages.join(sub);
+                                    let dir_cached = dir_cache
+                                        .cached_dir_exists_for_parent(&parent_utf8)
+                                        .is_some_and(|(cached_dir, present)| {
+                                            present
+                                                && dir_cache.may_have_preexisting_pyc(&cached_dir)
+                                        });
+                                    if !dir_cached {
+                                        queue.push_lazy_cold_regular(
+                                            venv.site_packages.join(rel).as_std_path(),
+                                            wave,
+                                            band,
+                                        );
+                                        continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
                     let lite = if rel == "pygments/lexers/_mapping.py" {
                         pygments_lite
                     } else {
@@ -10413,7 +11282,7 @@ impl PytestAdapter {
                     let Some(lite) = lite else {
                         continue;
                     };
-                    enqueue_with_lite(
+                    queue.enqueue_with_lite(
                         venv.site_packages.join(rel).as_std_path(),
                         Some(lite),
                         true,
@@ -10464,6 +11333,13 @@ impl PytestAdapter {
                     use std::os::fd::AsRawFd as _;
                     use std::os::unix::ffi::OsStrExt as _;
 
+                    let sp_has_shipped = shipped_dir_exists.get(site_std).copied().unwrap_or(true);
+                    let sp_dir_cached = dir_cache
+                        .cached_dir_exists_for_parent(&venv.site_packages)
+                        .is_some_and(|(cached_dir, present)| {
+                            present && dir_cache.may_have_preexisting_pyc(&cached_dir)
+                        });
+
                     for &pkg in COLD_PYCACHE_VENV_PACKAGES {
                         let Some(&etype) = sp_entries.get(OsStr::new(pkg)) else {
                             continue;
@@ -10479,6 +11355,13 @@ impl PytestAdapter {
                             if etype == FastDirEntryType::Dir {
                                 continue;
                             }
+                            let wave = cold_pycache_venv_wave(pkg);
+                            let band = cold_pycache_venv_prio_band(pkg, wave);
+                            if etype == FastDirEntryType::File && !sp_dir_cached && !sp_has_shipped
+                            {
+                                queue.push_lazy_cold_regular(&root, wave, band);
+                                continue;
+                            }
                             let Ok(st) = fstatat_no_follow_linux(sp_fd.as_raw_fd(), &pkg_cstr)
                             else {
                                 continue;
@@ -10486,9 +11369,7 @@ impl PytestAdapter {
                             let Some(lite) = FileStatLite::from_libc_stat(&st) else {
                                 continue;
                             };
-                            let wave = cold_pycache_venv_wave(pkg);
-                            let band = cold_pycache_venv_prio_band(pkg, wave);
-                            enqueue_with_lite(
+                            queue.enqueue_with_lite(
                                 &root,
                                 Some(lite),
                                 true,
@@ -10522,6 +11403,11 @@ impl PytestAdapter {
                                 _ => false,
                             };
                             shipped_dir_exists.insert(dir.clone(), has_shipped);
+                            let dir_cached = Utf8Path::from_path(&dir)
+                                .and_then(|parent| dir_cache.cached_dir_exists_for_parent(parent))
+                                .is_some_and(|(cached_dir, present)| {
+                                    present && dir_cache.may_have_preexisting_pyc(&cached_dir)
+                                });
 
                             for (fname, ent_type) in entries {
                                 if fname == OsStr::new("__pycache__")
@@ -10551,6 +11437,35 @@ impl PytestAdapter {
                                         if !fname.to_str().is_some_and(|n| n.ends_with(".py")) {
                                             continue;
                                         }
+                                        let rel = full
+                                            .strip_prefix(site_std)
+                                            .ok()
+                                            .and_then(Path::to_str)
+                                            .unwrap_or_default();
+                                        let wave = cold_pycache_venv_wave(rel);
+                                        let band = cold_pycache_venv_prio_band(rel, wave);
+                                        if !dir_cached && !has_shipped {
+                                            if full == venv_cfg_sentinel.as_std_path()
+                                                && let Some(lite) = venv_cfg_lite
+                                            {
+                                                queue.enqueue_with_lite(
+                                                    &full,
+                                                    Some(lite),
+                                                    false,
+                                                    wave,
+                                                    band,
+                                                    false,
+                                                    &mut dir_cache,
+                                                    &mut shipped_dir_exists,
+                                                    &mut shipped_pyc_absent,
+                                                    &mut boot_seq,
+                                                    &mut sync_copied_any,
+                                                );
+                                            } else {
+                                                queue.push_lazy_cold_regular(&full, wave, band);
+                                            }
+                                            continue;
+                                        }
                                         let lite = if full == venv_cfg_sentinel.as_std_path() {
                                             venv_cfg_lite
                                         } else {
@@ -10561,14 +11476,7 @@ impl PytestAdapter {
                                         let Some(lite) = lite else {
                                             continue;
                                         };
-                                        let rel = full
-                                            .strip_prefix(site_std)
-                                            .ok()
-                                            .and_then(Path::to_str)
-                                            .unwrap_or_default();
-                                        let wave = cold_pycache_venv_wave(rel);
-                                        let band = cold_pycache_venv_prio_band(rel, wave);
-                                        enqueue_with_lite(
+                                        queue.enqueue_with_lite(
                                             &full,
                                             Some(lite),
                                             true,
@@ -10607,7 +11515,7 @@ impl PytestAdapter {
                                                 .unwrap_or_default();
                                             let wave = cold_pycache_venv_wave(rel);
                                             let band = cold_pycache_venv_prio_band(rel, wave);
-                                            enqueue_with_lite(
+                                            queue.enqueue_with_lite(
                                                 &full,
                                                 Some(lite),
                                                 true,
@@ -10636,7 +11544,7 @@ impl PytestAdapter {
                         if rmeta.file_type().is_file() && pkg.ends_with(".py") {
                             let wave = cold_pycache_venv_wave(pkg);
                             let band = cold_pycache_venv_prio_band(pkg, wave);
-                            enqueue_with_lite(
+                            queue.enqueue_with_lite(
                                 &root,
                                 FileStatLite::from_meta(&rmeta),
                                 true,
@@ -10687,7 +11595,7 @@ impl PytestAdapter {
                                         .unwrap_or_default();
                                     let wave = cold_pycache_venv_wave(rel);
                                     let band = cold_pycache_venv_prio_band(rel, wave);
-                                    enqueue_with_lite(
+                                    queue.enqueue_with_lite(
                                         &full,
                                         Some(lite),
                                         true,
@@ -10717,7 +11625,7 @@ impl PytestAdapter {
                                         .unwrap_or_default();
                                     let wave = cold_pycache_venv_wave(rel);
                                     let band = cold_pycache_venv_prio_band(rel, wave);
-                                    enqueue_with_lite(
+                                    queue.enqueue_with_lite(
                                         &full,
                                         FileStatLite::from_meta(&emeta),
                                         true,
@@ -10744,7 +11652,7 @@ impl PytestAdapter {
                     if rmeta.file_type().is_file() && pkg.ends_with(".py") {
                         let wave = cold_pycache_venv_wave(pkg);
                         let band = cold_pycache_venv_prio_band(pkg, wave);
-                        enqueue_with_lite(
+                        queue.enqueue_with_lite(
                             &root,
                             FileStatLite::from_meta(&rmeta),
                             true,
@@ -10795,7 +11703,7 @@ impl PytestAdapter {
                                     .unwrap_or_default();
                                 let wave = cold_pycache_venv_wave(rel);
                                 let band = cold_pycache_venv_prio_band(rel, wave);
-                                enqueue_with_lite(
+                                queue.enqueue_with_lite(
                                     &full,
                                     Some(lite),
                                     true,
@@ -10825,7 +11733,7 @@ impl PytestAdapter {
                                     .unwrap_or_default();
                                 let wave = cold_pycache_venv_wave(rel);
                                 let band = cold_pycache_venv_prio_band(rel, wave);
-                                enqueue_with_lite(
+                                queue.enqueue_with_lite(
                                     &full,
                                     FileStatLite::from_meta(&emeta),
                                     true,
@@ -10845,6 +11753,7 @@ impl PytestAdapter {
             }
         }
 
+        let mut items = queue.items;
         let missing_venv_total = items
             .len()
             .saturating_sub(missing_stdlib_total + missing_plugin_total);
@@ -10889,10 +11798,17 @@ impl PytestAdapter {
 
         let wave012_count = items.iter().filter(|it| it.4 <= 2).count();
         let workers = cold_pycache_worker_count(ncpu, wave012_count);
+        let est_item_bytes = |sz: i64| -> u64 {
+            if sz >= 0 {
+                sz as u64
+            } else {
+                COLD_PYCACHE_HEAVYWEIGHT_MIN_BYTES as u64
+            }
+        };
         let total_hot_bytes: u64 = items
             .iter()
             .filter(|it| it.4 <= 2)
-            .map(|it| u64::try_from(it.0).unwrap_or(0))
+            .map(|it| est_item_bytes(it.0))
             .sum();
         let defer_bytes = if workers > 1
             && missing_stdlib_boot_wave0 < COLD_PYCACHE_VIRGIN_STDLIB_BOOT_THRESHOLD
@@ -10906,7 +11822,7 @@ impl PytestAdapter {
             let mut deferred_acc: u64 = 0;
             for it in &mut items {
                 if it.5 == 0 {
-                    let sz = u64::try_from(it.0).unwrap_or(0);
+                    let sz = est_item_bytes(it.0);
                     if deferred_acc < defer_bytes {
                         it.5 = 6;
                         deferred_acc = deferred_acc.saturating_add(sz);
@@ -10925,7 +11841,7 @@ impl PytestAdapter {
         //   tier 4: deferred boot-prefix fallback (band 6),
         //   tier 5: Wave 3 tail modules (band 7).
         let tier_of = |it: &(i64, String, u64, bool, u8, u8, u32)| -> u8 {
-            let is_small = it.0 < COLD_PYCACHE_HEAVYWEIGHT_MIN_BYTES;
+            let is_small = it.0 >= 0 && it.0 < COLD_PYCACHE_HEAVYWEIGHT_MIN_BYTES;
             match it.5 {
                 0..=3 => u8::from(is_small),
                 4 => {
@@ -21769,12 +22685,42 @@ fn read_all_from_file(f: &mut std::fs::File, len_hint: u64) -> std::io::Result<V
 /// `open` and `fstat` pair on Unix. If `path` is a symlink (`ELOOP`), falls
 /// back to `std::fs::read` with `stat = None` so callers that still hash
 /// symlinked inputs keep exact parity while failing closed on stat caching.
+///
+/// Inside an active concurrent multi-project probe wave (and never under
+/// `VCI_PLAN_RECHECK=1`), non-racy regular files are deduplicated across
+/// sibling threads by exact path and by hardlinked `(dev, ino)` after live
+/// `AT_SYMLINK_NOFOLLOW` stat validation.
 fn read_file_and_non_symlink_stat(
     path: &Path,
 ) -> std::io::Result<(Vec<u8>, Option<StatFingerprint>)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
+
+        let wave = pytest_probe_wave();
+        if !wave.any_recheck.load(Ordering::Relaxed)
+            && wave.has_concurrent_siblings()
+            && let Some(fname) = path.file_name().and_then(OsStr::to_str)
+            && ConfigDirPresence::slot(fname).is_some()
+            && let Some(parent) = path.parent().and_then(Utf8Path::from_path)
+            && let Some((cached_dir, true)) = wave.get_config_dir_with_trust(parent)
+            && cached_dir.presence.get(fname).is_none()
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        if let Some(hit) = wave.get_shared_file_by_path_trusted(path) {
+            return Ok((hit.bytes.to_vec(), Some(hit.stat)));
+        }
+        if let Some(fname) = path.file_name()
+            && wave.has_shared_file_hardlink_name(fname)
+            && let Some(live_st) = stat_non_symlink(path)
+            && (live_st.mode & 0o170000) == 0o100000
+            && current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&live_st, now))
+            && let Some(hit) =
+                wave.get_shared_file_by_inode_trusted((live_st.dev, live_st.ino), &live_st)
+        {
+            return Ok((hit.bytes.to_vec(), Some(hit.stat)));
+        }
 
         match std::fs::OpenOptions::new()
             .read(true)
@@ -21783,23 +22729,29 @@ fn read_file_and_non_symlink_stat(
         {
             Ok(mut f) => {
                 #[cfg(target_os = "linux")]
-                let fp = {
+                let (fp, is_hardlinked) = {
                     use std::os::fd::AsRawFd as _;
                     let st = fstat_fd_linux(f.as_raw_fd())?;
                     if !libc_stat_is_reg(&st) {
                         return Err(std::io::Error::other("not a regular file"));
                     }
-                    stat_fingerprint_from_libc_stat(&st)
+                    #[allow(clippy::unnecessary_cast)]
+                    let hl = (st.st_nlink as u64) > 1;
+                    (stat_fingerprint_from_libc_stat(&st), hl)
                 };
                 #[cfg(not(target_os = "linux"))]
-                let fp = {
+                let (fp, is_hardlinked) = {
+                    use std::os::unix::fs::MetadataExt as _;
                     let meta = f.metadata()?;
                     if !meta.file_type().is_file() {
                         return Err(std::io::Error::other("not a regular file"));
                     }
-                    stat_fingerprint_from_meta(&meta)
+                    (stat_fingerprint_from_meta(&meta), meta.nlink() > 1)
                 };
                 let buf = read_all_from_file(&mut f, fp.size)?;
+                if wave.has_concurrent_siblings() {
+                    wave.insert_shared_file(path.to_path_buf(), fp.clone(), is_hardlinked, &buf);
+                }
                 Ok((buf, Some(fp)))
             }
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
@@ -34945,6 +35897,288 @@ dependencies = [
                 wave.read_git_commondir_wave(&wt_git).is_some(),
                 "VCI_PLAN_RECHECK=1 must read live .git/commondir"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pycache_warm_stamp_roundtrip_and_fail_closed_invalidation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let base_lib = root.join("stdlib");
+        let site_pkgs = root.join("site-packages");
+        let pycache = root.join("pycache");
+        std::fs::create_dir_all(&base_lib).unwrap();
+        std::fs::create_dir_all(site_pkgs.join("_pytest/config")).unwrap();
+        std::fs::create_dir_all(&pycache).unwrap();
+
+        let src = base_lib.join("inspect.py");
+        std::fs::write(&src, b"def f():\n    return 1\n").unwrap();
+        let cached_dir = pycache_subpath(&pycache, &base_lib).unwrap();
+        std::fs::create_dir_all(&cached_dir).unwrap();
+        let pyc = cached_dir.join("inspect.cpython-314.pyc");
+        std::fs::write(&pyc, b"0123456789abcdefcompiled_body").unwrap();
+
+        // Backdate source `.py` mtime and let `.pyc` / `pycache` subdir age past
+        // the 20 ms racy-stat window so `stat_is_stable_for_cache` accepts them.
+        let past = libc::timespec {
+            tv_sec: current_unix_time().unwrap().0 - 10,
+            tv_nsec: 0,
+        };
+        let times = [past, past];
+        let c = std::ffi::CString::new(src.as_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(rc, 0, "utimensat failed for {src}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let key = PycacheWarmStampKey {
+            pycache: pycache.clone(),
+            base_lib_dir: base_lib.clone(),
+            site_packages: site_pkgs.clone(),
+            plugin_vci_dir: None,
+            cache_tag: "cpython-314".to_owned(),
+        };
+        let src_lite = FileStatLite::from_path(src.as_std_path()).unwrap();
+        let pyc_stat = stat_non_symlink(pyc.as_std_path()).unwrap();
+
+        assert!(!try_validate_pycache_warm_stamp(&key));
+
+        write_pycache_warm_stamp(
+            key.clone(),
+            vec![PycacheWarmSentinelEntry {
+                src_path: src.clone(),
+                src_size: src_lite.size,
+                src_mtime_sec: src_lite.mtime_sec,
+                pyc_path: pyc.clone(),
+                pyc_stat,
+            }],
+        );
+        assert!(
+            pycache.join(PYCACHE_WARM_STAMP_FILENAME).is_file(),
+            "warm stamp must be written inside PYTHONPYCACHEPREFIX"
+        );
+        assert!(
+            !base_lib.join(PYCACHE_WARM_STAMP_FILENAME).exists(),
+            "warm stamp must never touch stdlib"
+        );
+        assert!(try_validate_pycache_warm_stamp(&key));
+
+        // Clear in-process memo to verify cross-process disk reload works.
+        pycache_warm_stamp_memo().lock().unwrap().remove(&key);
+        assert!(try_validate_pycache_warm_stamp(&key));
+
+        // Mutating `.pyc` in place (e.g. corruption) must fail closed immediately.
+        std::fs::write(&pyc, b"corrupted_pyc_payload_bytes!!").unwrap();
+        assert!(!try_validate_pycache_warm_stamp(&key));
+
+        // Let the updated `.pyc` and `pycache` dir age past the racy-stat window,
+        // rewrite stamp, then mutate `.py` source -> must fail closed.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let pyc_stat2 = stat_non_symlink(pyc.as_std_path()).unwrap();
+        write_pycache_warm_stamp(
+            key.clone(),
+            vec![PycacheWarmSentinelEntry {
+                src_path: src.clone(),
+                src_size: src_lite.size,
+                src_mtime_sec: src_lite.mtime_sec,
+                pyc_path: pyc.clone(),
+                pyc_stat: pyc_stat2.clone(),
+            }],
+        );
+        assert!(try_validate_pycache_warm_stamp(&key));
+        std::fs::write(&src, b"def f():\n    return 2 # changed\n").unwrap();
+        assert!(!try_validate_pycache_warm_stamp(&key));
+
+        // Read-only `pycache` directory must fail closed without panicking or writing.
+        let ro_pycache = root.join("ro_pycache");
+        std::fs::create_dir_all(&ro_pycache).unwrap();
+        std::fs::set_permissions(
+            ro_pycache.as_std_path(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let ro_key = PycacheWarmStampKey {
+            pycache: ro_pycache.clone(),
+            base_lib_dir: base_lib,
+            site_packages: site_pkgs,
+            plugin_vci_dir: None,
+            cache_tag: "cpython-314".to_owned(),
+        };
+        write_pycache_warm_stamp(
+            ro_key.clone(),
+            vec![PycacheWarmSentinelEntry {
+                src_path: src,
+                src_size: src_lite.size,
+                src_mtime_sec: src_lite.mtime_sec,
+                pyc_path: pyc,
+                pyc_stat: pyc_stat2,
+            }],
+        );
+        assert!(!ro_pycache.join(PYCACHE_WARM_STAMP_FILENAME).exists());
+        assert!(!try_validate_pycache_warm_stamp(&ro_key));
+        let _ = std::fs::set_permissions(
+            ro_pycache.as_std_path(),
+            std::fs::Permissions::from_mode(0o755),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_dir_presence_folding_and_wave_shared_file_dedup() {
+        use std::os::fd::AsRawFd as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let proj_a = root.join("py_a");
+        let proj_b = root.join("py_b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let pyproj_a = proj_a.join("pyproject.toml");
+        std::fs::write(&pyproj_a, b"[project]\nname = \"a\"\n").unwrap();
+        let pyproj_b = proj_b.join("pyproject.toml");
+        std::fs::hard_link(pyproj_a.as_std_path(), pyproj_b.as_std_path()).unwrap();
+
+        let sym_cfg = proj_a.join("uv.toml");
+        std::os::unix::fs::symlink(pyproj_a.as_std_path(), sym_cfg.as_std_path()).unwrap();
+
+        // Let files age past the 20 ms racy-stat window so wave caching engages.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // 1. `ConfigDirPresence` folds absent tracked files to `Ok(None)` and
+        //    rejects symlinked tracked files with `Err(())`.
+        let scanned_a = scan_config_dir_live(&proj_a).unwrap();
+        let dir_file = std::fs::File::open(proj_a.as_std_path()).unwrap();
+        assert!(
+            read_non_symlink_file_and_stat_at_with_presence(
+                dir_file.as_raw_fd(),
+                c".python-version",
+                Some(&scanned_a.presence),
+            )
+            .unwrap()
+            .is_none(),
+            "absent tracked config file must fold to Ok(None)"
+        );
+        assert!(
+            read_non_symlink_file_and_stat_at_with_presence(
+                dir_file.as_raw_fd(),
+                c"uv.toml",
+                Some(&scanned_a.presence),
+            )
+            .is_err(),
+            "symlinked tracked config file must fail closed"
+        );
+        let (bytes, _) = read_non_symlink_file_and_stat_at_with_presence(
+            dir_file.as_raw_fd(),
+            c"pyproject.toml",
+            Some(&scanned_a.presence),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bytes, b"[project]\nname = \"a\"\n");
+
+        // 2. Concurrent sibling wave scopes deduplicate exact-path and hardlinked
+        //    `(dev, ino)` reads in `read_file_and_non_symlink_stat` while
+        //    failing closed on symlinks and `VCI_PLAN_RECHECK=1`.
+        let env: ChildEnv = Some(Vec::new());
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let wave = pytest_probe_wave();
+            let _ga = wave.enter_inner(&proj_a, &proj_a, OsStr::new("uv"), &env, true);
+
+            // Sibling thread enters its own scope on `proj_b` concurrently while
+            // main thread holds `_ga`, so both threads have active distinct
+            // scopes with matching `WaveEnvOwner`.
+            let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+            let (tx_go, rx_go) = std::sync::mpsc::channel();
+            let pa_clone = pyproj_a.clone();
+            let pb_clone = pyproj_b.clone();
+            let proj_b_clone = proj_b.clone();
+            let env_clone = env.clone();
+            let st1_expected = stat_non_symlink(pyproj_a.as_std_path()).unwrap();
+            let st1_clone = st1_expected.clone();
+            let handle = std::thread::spawn(move || {
+                let wave = pytest_probe_wave();
+                let _gb = wave.enter_inner(
+                    &proj_b_clone,
+                    &proj_b_clone,
+                    OsStr::new("uv"),
+                    &env_clone,
+                    true,
+                );
+                tx_ready.send(()).unwrap();
+                rx_go.recv().unwrap();
+                assert!(
+                    wave.get_shared_file_by_path_trusted(pa_clone.as_std_path())
+                        .is_some(),
+                    "sibling thread must hit wave shared file by exact path"
+                );
+                assert!(
+                    wave.get_shared_file_by_inode_trusted(
+                        (st1_clone.dev, st1_clone.ino),
+                        &st1_clone,
+                    )
+                    .is_some(),
+                    "sibling thread must hit wave shared file by hardlinked (dev, ino)"
+                );
+                let (b2, st2) = read_file_and_non_symlink_stat(pb_clone.as_std_path()).unwrap();
+                assert_eq!(b2, b"[project]\nname = \"a\"\n");
+                assert_eq!(st2, Some(st1_clone));
+            });
+
+            rx_ready.recv().unwrap();
+            let (b1, st1) = read_file_and_non_symlink_stat(pyproj_a.as_std_path()).unwrap();
+            let st1 = st1.expect("regular file must capture StatFingerprint");
+            assert_eq!(b1, b"[project]\nname = \"a\"\n");
+            assert_eq!(st1, st1_expected);
+
+            // Symlink read returns bytes with `stat = None`.
+            let (sb, sst) = read_file_and_non_symlink_stat(sym_cfg.as_std_path()).unwrap();
+            assert_eq!(sb, b1);
+            assert!(sst.is_none());
+
+            tx_go.send(()).unwrap();
+            handle.join().unwrap();
+        }
+
+        // 3. `VCI_PLAN_RECHECK=1` disables wave file dedup cleanly.
+        {
+            let _wr = WAVE_RECHECK_TEST_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let recheck_env: ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
+            let wave = pytest_probe_wave();
+            let _ga = wave.enter_inner(&proj_a, &proj_a, OsStr::new("uv"), &recheck_env, true);
+            let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+            let (tx_go, rx_go) = std::sync::mpsc::channel();
+            let pa_clone = pyproj_a.clone();
+            let proj_b_clone = proj_b.clone();
+            let env_clone = recheck_env.clone();
+            let handle = std::thread::spawn(move || {
+                let wave = pytest_probe_wave();
+                let _gb = wave.enter_inner(
+                    &proj_b_clone,
+                    &proj_b_clone,
+                    OsStr::new("uv"),
+                    &env_clone,
+                    true,
+                );
+                tx_ready.send(()).unwrap();
+                rx_go.recv().unwrap();
+                assert!(
+                    wave.get_shared_file_by_path_trusted(pa_clone.as_std_path())
+                        .is_none(),
+                    "VCI_PLAN_RECHECK=1 must disable wave shared file cache"
+                );
+            });
+            rx_ready.recv().unwrap();
+            let _ = read_file_and_non_symlink_stat(pyproj_a.as_std_path()).unwrap();
+            tx_go.send(()).unwrap();
+            handle.join().unwrap();
         }
     }
 }
