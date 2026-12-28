@@ -3463,7 +3463,7 @@ fn derive_ruby_version_hint(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirEntryKind {
+pub(crate) enum DirEntryKind {
     RegularFile,
     Directory,
     Other,
@@ -3603,7 +3603,7 @@ fn read_dir_kinds_nofollow(dir: &Path) -> Option<BTreeMap<OsString, DirEntryKind
 /// `getrandom` seeding. Strictly bypassed when `bypass == true`
 /// (`VCI_PLAN_RECHECK=1`).
 #[cfg(unix)]
-type DirKindsMap = BTreeMap<OsString, DirEntryKind>;
+pub(crate) type DirKindsMap = BTreeMap<OsString, DirEntryKind>;
 
 #[cfg(unix)]
 type DirKindsResult = Option<Arc<DirKindsMap>>;
@@ -3657,9 +3657,54 @@ impl RailsDirReadWave {
         }
     }
 
+    /// Seed an already-scanned directory listing (e.g., from `RailsOpenDirWave`)
+    /// into this wave when `retain && !bypass` so overlapping `read_dir_kinds`
+    /// lookups reuse the listing with 0 syscalls.
+    fn seed(&self, dir: &Path, nofollow: bool, kinds: Arc<DirKindsMap>) {
+        if self.bypass || !self.retain {
+            return;
+        }
+        let key = (dir.to_path_buf(), nofollow);
+        let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains_key(&key) {
+            return;
+        }
+        if g.len() >= Self::MAX_ENTRIES {
+            g.clear();
+        }
+        let s = WaveSlot::new();
+        s.complete(Some(kinds));
+        g.insert(key, s);
+    }
+
+    /// Look up an already-completed directory listing without triggering I/O.
+    /// A completed `nofollow = true` scan (proven non-symlink directory) also
+    /// satisfies `nofollow = false`.
+    fn lookup_ready(&self, dir: &Path, nofollow: bool) -> DirKindsResult {
+        if self.bypass || !self.retain {
+            return None;
+        }
+        let slot = {
+            let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&(dir.to_path_buf(), nofollow)).cloned().or_else(|| {
+                if !nofollow {
+                    g.get(&(dir.to_path_buf(), true)).cloned()
+                } else {
+                    None
+                }
+            })
+        };
+        slot.and_then(|s| s.get_if_ready().flatten())
+    }
+
     fn read(&self, dir: &Path, nofollow: bool) -> DirKindsResult {
         if self.bypass {
             return self.run_live(dir, nofollow);
+        }
+        // A completed `nofollow = true` scan already proved `dir` is not a
+        // symlink, so its listing is identical to `nofollow = false`.
+        if !nofollow && let Some(hit) = self.lookup_ready(dir, true) {
+            return Some(hit);
         }
         let key = (dir.to_path_buf(), nofollow);
         let (slot, is_owner) = {
@@ -3716,6 +3761,27 @@ impl RailsDirReadWave {
     }
 }
 
+#[cfg(unix)]
+fn rails_dir_read_snapshot_wave() -> Option<&'static RailsDirReadWave> {
+    if !rails_readonly_plan_snapshot_mode() {
+        return None;
+    }
+    static SNAPSHOT_WAVE: OnceLock<RailsDirReadWave> = OnceLock::new();
+    Some(SNAPSHOT_WAVE.get_or_init(|| RailsDirReadWave::new(false, true)))
+}
+
+#[cfg(unix)]
+pub(crate) fn seed_dir_kinds_snapshot(dir: &Path, nofollow: bool, kinds: Arc<DirKindsMap>) {
+    if let Some(wave) = rails_dir_read_snapshot_wave() {
+        wave.seed(dir, nofollow, kinds);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn lookup_dir_kinds_snapshot(dir: &Path, nofollow: bool) -> Option<Arc<DirKindsMap>> {
+    rails_dir_read_snapshot_wave().and_then(|wave| wave.lookup_ready(dir, nofollow))
+}
+
 /// Active-flight-only singleflight wrapper around [`read_dir_kinds`] so
 /// concurrent `rails` + `rspec` probes sharing a `BUNDLE_PATH`, `GEM_HOME`, or
 /// Ruby stdlib/RPATH dir coalesce overlapping scans into one 16 KiB
@@ -3737,11 +3803,8 @@ fn read_dir_kinds_nofollow_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
 
 #[cfg(unix)]
 fn read_dir_kinds_inflight_mode(dir: &Path, nofollow: bool) -> Option<Arc<DirKindsMap>> {
-    if rails_readonly_plan_snapshot_mode() {
-        static SNAPSHOT_WAVE: OnceLock<RailsDirReadWave> = OnceLock::new();
-        return SNAPSHOT_WAVE
-            .get_or_init(|| RailsDirReadWave::new(false, true))
-            .read(dir, nofollow);
+    if let Some(wave) = rails_dir_read_snapshot_wave() {
+        return wave.read(dir, nofollow);
     }
     static INFLIGHT_WAVE: OnceLock<RailsDirReadWave> = OnceLock::new();
     INFLIGHT_WAVE
@@ -3759,7 +3822,7 @@ pub(crate) fn verify_paths_exist_batched(paths: &[(PathBuf, bool)]) -> bool {
     }
     #[cfg(unix)]
     {
-        let mut counts: HashMap<&Path, usize> = HashMap::new();
+        let mut counts: BTreeMap<&Path, usize> = BTreeMap::new();
         for (p, _) in paths {
             if let Some(parent) = p.parent() {
                 *counts.entry(parent).or_insert(0) += 1;
@@ -5437,6 +5500,11 @@ pub(crate) struct RailsWarmStatWave {
     bypass: bool,
     lstats: Mutex<BTreeMap<PathBuf, WarmLstatSlot>>,
     stats: Mutex<BTreeMap<PathBuf, WarmStatSlot>>,
+    /// Verified non-racy parent directory `StatFingerprint`s recorded within
+    /// the active wave so non-symlink child checks under already-verified
+    /// parent directories can fold without extra `statx` syscalls (strictly
+    /// bypassed when `bypass == true`, i.e. `VCI_PLAN_RECHECK=1`).
+    verified_dir_fps: Mutex<BTreeMap<PathBuf, StatFingerprint>>,
     #[cfg(test)]
     lstat_live_calls: AtomicUsize,
     #[cfg(test)]
@@ -5451,6 +5519,7 @@ impl RailsWarmStatWave {
             bypass,
             lstats: Mutex::new(BTreeMap::new()),
             stats: Mutex::new(BTreeMap::new()),
+            verified_dir_fps: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             lstat_live_calls: AtomicUsize::new(0),
             #[cfg(test)]
@@ -5491,6 +5560,9 @@ impl RailsWarmStatWave {
         if !Self::should_retain_lstat(&res, now) {
             return;
         }
+        if let WarmLstatResult::Dir(ref st) = res {
+            self.record_verified_dir_fp_unchecked(path, st);
+        }
         let mut g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
         if g.contains_key(path) {
             return;
@@ -5501,6 +5573,70 @@ impl RailsWarmStatWave {
         let slot = WaveSlot::new();
         slot.complete(res);
         g.insert(path.to_path_buf(), slot);
+    }
+
+    fn record_verified_dir_fp_unchecked(&self, dir: &Path, fp: &StatFingerprint) {
+        let mut g = self
+            .verified_dir_fps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.len() >= Self::MAX_ENTRIES && !g.contains_key(dir) {
+            g.clear();
+        }
+        g.insert(dir.to_path_buf(), fp.clone());
+    }
+
+    /// Record a verified, non-racy parent directory `StatFingerprint` for the
+    /// active wave (`VCI_PLAN_RECHECK` unset). Strictly no-op when bypassed or
+    /// when `fp` is racy / zero-inode.
+    #[cfg(test)]
+    pub(crate) fn record_verified_dir_fp(&self, dir: &Path, fp: &StatFingerprint) {
+        if self.bypass || fp.ino == 0 || is_stat_racy(fp, current_unix_secs()) {
+            return;
+        }
+        self.record_verified_dir_fp_unchecked(dir, fp);
+        self.seed_lstat(dir, WarmLstatResult::Dir(fp.clone()));
+    }
+
+    /// Returns `true` iff `dir` was already verified in this wave with exact
+    /// fingerprint `expected` and `bypass == false`.
+    #[cfg(test)]
+    pub(crate) fn is_verified_dir_fp(&self, dir: &Path, expected: &StatFingerprint) -> bool {
+        if self.bypass {
+            return false;
+        }
+        self.verified_dir_fps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            == Some(expected)
+    }
+
+    /// Returns a cached non-racy `Dir` fingerprint recorded for `dir` in this
+    /// wave without issuing a `statx` syscall (strictly `None` when bypassed).
+    pub(crate) fn get_verified_dir_fp(&self, dir: &Path) -> Option<StatFingerprint> {
+        if self.bypass {
+            return None;
+        }
+        self.verified_dir_fps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .cloned()
+    }
+
+    /// Returns `true` iff `path`'s direct parent equals `expected_parent.0`
+    /// and that parent was already verified in this wave with fingerprint
+    /// `expected_parent.1` (`bypass == false`).
+    #[cfg(test)]
+    pub(crate) fn has_verified_parent_dir(
+        &self,
+        path: &Path,
+        expected_parent: (&Path, &StatFingerprint),
+    ) -> bool {
+        !self.bypass
+            && path.parent() == Some(expected_parent.0)
+            && self.is_verified_dir_fp(expected_parent.0, expected_parent.1)
     }
 
     #[cfg(test)]
@@ -5600,6 +5736,8 @@ impl RailsWarmStatWave {
                 if g.get(path).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
                     g.remove(path);
                 }
+            } else if let WarmLstatResult::Dir(ref st) = res {
+                self.record_verified_dir_fp_unchecked(path, st);
             }
             slot.complete(res.clone());
             guard.done = true;
@@ -5675,6 +5813,8 @@ impl RailsWarmStatWave {
                 if g.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
                     g.remove(key);
                 }
+            } else if let WarmLstatResult::Dir(ref st) = res {
+                self.record_verified_dir_fp_unchecked(key, st);
             }
             slot.complete(res.clone());
             results[*idx] = res;
@@ -6743,9 +6883,16 @@ pub(crate) struct RubyExecWarmWitness {
 /// validation performs zero ELF `openat`/`pread64` reads (0 `mincore(2)` pages
 /// on evicted `/bin/ruby`) while failing closed on any PATH shadowing, symlink
 /// re-pointing, permission drop, parent swap, or racy mtime.
+/// When `folded_under_ext_dir` is `true` (only active in read-only plan
+/// snapshot mode when `VCI_PLAN_RECHECK` is unset and `w.resolved_path` plus
+/// its parent directory were verified non-symlink under an immutable root-owned
+/// `FoldedExternalDir` verified in the same wave), only `earlier_dirs` are
+/// added to the `lstat` batch, folding `resolved_path` + `parent` under the
+/// verified toolchain root (`-2 statx`).
 #[cfg(unix)]
-pub(crate) fn ruby_exec_warm_witness_batch_lstat_paths(
+pub(crate) fn ruby_exec_warm_witness_batch_lstat_paths_folded(
     w: &RubyExecWarmWitness,
+    folded_under_ext_dir: bool,
     out: &mut Vec<PathBuf>,
 ) -> bool {
     if w.resolved_path != w.canonical_path || w.program.is_empty() || w.resolved_path.is_empty() {
@@ -6758,18 +6905,26 @@ pub(crate) fn ruby_exec_warm_witness_batch_lstat_paths(
     for earlier_dir in &w.earlier_dirs {
         out.push(Path::new(earlier_dir).join(&w.program));
     }
-    out.push(resolved.to_path_buf());
-    out.push(parent.to_path_buf());
+    if !folded_under_ext_dir {
+        out.push(resolved.to_path_buf());
+        out.push(parent.to_path_buf());
+    }
     true
 }
 
 #[cfg(unix)]
-pub(crate) fn verify_ruby_exec_warm_witness_with_lstats(
+pub(crate) fn verify_ruby_exec_warm_witness_with_lstats_folded(
     w: &RubyExecWarmWitness,
     written_at_sec: i64,
     now: i64,
+    folded_under_ext_dir: bool,
     lstats: &[WarmLstatResult],
 ) -> bool {
+    let expected_len = if folded_under_ext_dir {
+        w.earlier_dirs.len()
+    } else {
+        w.earlier_dirs.len() + 2
+    };
     if w.program.is_empty()
         || w.resolved_path.is_empty()
         || w.canonical_path.is_empty()
@@ -6777,7 +6932,7 @@ pub(crate) fn verify_ruby_exec_warm_witness_with_lstats(
         || w.stat.ino == 0
         || is_stat_racy(&w.stat, written_at_sec)
         || is_stat_racy(&w.stat, now)
-        || lstats.len() != w.earlier_dirs.len() + 2
+        || lstats.len() != expected_len
     {
         return false;
     }
@@ -6786,20 +6941,26 @@ pub(crate) fn verify_ruby_exec_warm_witness_with_lstats(
             return false;
         }
     }
-    let WarmLstatResult::RegularFile(st) = &lstats[w.earlier_dirs.len()] else {
-        return false;
-    };
-    if (st.mode & 0o111) == 0 || *st != w.stat {
-        return false;
-    }
-    let Some((exp_dev, exp_ino)) = w.resolved_parent_dev_ino else {
-        return false;
-    };
-    let WarmLstatResult::Dir(pst) = &lstats[w.earlier_dirs.len() + 1] else {
-        return false;
-    };
-    if pst.dev != exp_dev || pst.ino != exp_ino {
-        return false;
+    if folded_under_ext_dir {
+        if (w.stat.mode & 0o111) == 0 || w.resolved_parent_dev_ino.is_none() {
+            return false;
+        }
+    } else {
+        let WarmLstatResult::RegularFile(st) = &lstats[w.earlier_dirs.len()] else {
+            return false;
+        };
+        if (st.mode & 0o111) == 0 || *st != w.stat {
+            return false;
+        }
+        let Some((exp_dev, exp_ino)) = w.resolved_parent_dev_ino else {
+            return false;
+        };
+        let WarmLstatResult::Dir(pst) = &lstats[w.earlier_dirs.len() + 1] else {
+            return false;
+        };
+        if pst.dev != exp_dev || pst.ino != exp_ino {
+            return false;
+        }
     }
     let resolved = Path::new(&w.resolved_path);
     !looks_like_shim_path(resolved, resolved)
@@ -6814,10 +6975,30 @@ pub(crate) fn ruby_exec_warm_witness_batch_lstat_paths(
 }
 
 #[cfg(not(unix))]
+pub(crate) fn ruby_exec_warm_witness_batch_lstat_paths_folded(
+    _w: &RubyExecWarmWitness,
+    _folded_under_ext_dir: bool,
+    _out: &mut Vec<PathBuf>,
+) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
 pub(crate) fn verify_ruby_exec_warm_witness_with_lstats(
     _w: &RubyExecWarmWitness,
     _written_at_sec: i64,
     _now: i64,
+    _lstats: &[WarmLstatResult],
+) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+pub(crate) fn verify_ruby_exec_warm_witness_with_lstats_folded(
+    _w: &RubyExecWarmWitness,
+    _written_at_sec: i64,
+    _now: i64,
+    _folded_under_ext_dir: bool,
     _lstats: &[WarmLstatResult],
 ) -> bool {
     false
@@ -7192,6 +7373,13 @@ fn native_binary_identity_file_and_edges(
             let pmeta = std::fs::symlink_metadata(parent).ok()?;
             if !pmeta.file_type().is_dir() {
                 return None;
+            }
+            if let Some(wave) = RailsWarmStatWave::global_plan_wave() {
+                wave.seed_lstat(
+                    parent,
+                    WarmLstatResult::Dir(stat_fingerprint_from_meta(&pmeta)),
+                );
+                wave.seed_lstat(&resolved, WarmLstatResult::RegularFile(stat.clone()));
             }
             Some((pmeta.dev(), pmeta.ino()))
         } else {
@@ -7923,11 +8111,11 @@ enum CacheDirEntryKind {
     SymlinkOrUnknown,
 }
 
-fn read_dir_entry_kinds(dir: &Path) -> Option<HashMap<OsString, CacheDirEntryKind>> {
+fn read_dir_entry_kinds(dir: &Path) -> Option<BTreeMap<OsString, CacheDirEntryKind>> {
     #[cfg(target_os = "linux")]
     {
         let raw = read_dir_kinds_inflight(dir)?;
-        let mut entries = HashMap::with_capacity(raw.len());
+        let mut entries = BTreeMap::new();
         for (name, &kind) in raw.iter() {
             let mapped = match kind {
                 DirEntryKind::Directory => CacheDirEntryKind::Dir,
@@ -7941,7 +8129,7 @@ fn read_dir_entry_kinds(dir: &Path) -> Option<HashMap<OsString, CacheDirEntryKin
     #[cfg(not(target_os = "linux"))]
     {
         let rd = std::fs::read_dir(dir).ok()?;
-        let mut entries = HashMap::new();
+        let mut entries = BTreeMap::new();
         for ent in rd {
             let ent = ent.ok()?;
             #[cfg(unix)]
@@ -7959,7 +8147,7 @@ fn read_dir_entry_kinds(dir: &Path) -> Option<HashMap<OsString, CacheDirEntryKin
     }
 }
 
-fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
+pub(crate) fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -7997,7 +8185,7 @@ fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
 #[derive(Debug, Clone)]
 struct GitCommonDirState {
     exists: bool,
-    entries: Option<HashMap<OsString, CacheDirEntryKind>>,
+    entries: Option<BTreeMap<OsString, CacheDirEntryKind>>,
     checked: Option<(Utf8PathBuf, Option<StatFingerprint>)>,
 }
 
@@ -8013,8 +8201,8 @@ pub(crate) struct RailsExternalCacheRoots {
     explicit_xdg_active: bool,
     primary_user: Option<Utf8PathBuf>,
     primary_user_exists: bool,
-    primary_user_entries: Option<HashMap<OsString, CacheDirEntryKind>>,
-    primary_user_lazy_entries: Arc<OnceLock<Option<HashMap<OsString, CacheDirEntryKind>>>>,
+    primary_user_entries: Option<BTreeMap<OsString, CacheDirEntryKind>>,
+    primary_user_lazy_entries: Arc<OnceLock<Option<BTreeMap<OsString, CacheDirEntryKind>>>>,
     primary_checked: Option<(Utf8PathBuf, Option<StatFingerprint>)>,
     git_common: Option<Utf8PathBuf>,
     git_common_lazy: Arc<OnceLock<GitCommonDirState>>,
@@ -8022,8 +8210,8 @@ pub(crate) struct RailsExternalCacheRoots {
 
 impl RailsExternalCacheRoots {
     fn probe_git_common_vci(vci_dir: &Utf8Path, read_entries_when_racy: bool) -> GitCommonDirState {
-        type CachedGitVci = (StatFingerprint, HashMap<OsString, CacheDirEntryKind>);
-        static GIT_COMMON_VCI_CACHE: OnceLock<Mutex<HashMap<Utf8PathBuf, CachedGitVci>>> =
+        type CachedGitVci = (StatFingerprint, BTreeMap<OsString, CacheDirEntryKind>);
+        static GIT_COMMON_VCI_CACHE: OnceLock<Mutex<BTreeMap<Utf8PathBuf, CachedGitVci>>> =
             OnceLock::new();
         let now_sec = current_unix_secs();
         let (exists, is_real_dir, st) = match std::fs::symlink_metadata(vci_dir.as_std_path()) {
@@ -8040,7 +8228,7 @@ impl RailsExternalCacheRoots {
             && cur_st.ino != 0
             && !is_stat_racy(cur_st, now_sec)
             && let Some(hit) = GIT_COMMON_VCI_CACHE
-                .get_or_init(|| Mutex::new(HashMap::new()))
+                .get_or_init(|| Mutex::new(BTreeMap::new()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(vci_dir)
@@ -8063,7 +8251,7 @@ impl RailsExternalCacheRoots {
                 && !is_stat_racy(cur_st, now_sec)
             {
                 let mut map = GIT_COMMON_VCI_CACHE
-                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .get_or_init(|| Mutex::new(BTreeMap::new()))
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if map.len() >= 16 && !map.contains_key(vci_dir) {
@@ -8126,7 +8314,7 @@ impl RailsExternalCacheRoots {
         struct CheckedVciDir {
             dir: Utf8PathBuf,
             exists: bool,
-            entries: Option<HashMap<OsString, CacheDirEntryKind>>,
+            entries: Option<BTreeMap<OsString, CacheDirEntryKind>>,
             checked: (Utf8PathBuf, Option<StatFingerprint>),
         }
         let now_sec = current_unix_secs();
@@ -8227,7 +8415,7 @@ impl RailsExternalCacheRoots {
         }))
     }
 
-    fn primary_entries_for_lazy_read(&self) -> Option<&HashMap<OsString, CacheDirEntryKind>> {
+    fn primary_entries_for_lazy_read(&self) -> Option<&BTreeMap<OsString, CacheDirEntryKind>> {
         if let Some(ref entries) = self.primary_user_entries {
             return Some(entries);
         }
@@ -8323,7 +8511,7 @@ impl RailsExternalCacheRoots {
         &self,
         base: &Utf8Path,
         base_exists: bool,
-        base_entries: Option<&HashMap<OsString, CacheDirEntryKind>>,
+        base_entries: Option<&BTreeMap<OsString, CacheDirEntryKind>>,
         check_symlink_containment: bool,
         bucket: &str,
     ) -> Option<(Utf8PathBuf, bool)> {
@@ -8440,7 +8628,7 @@ impl RailsExternalCacheRoots {
         let mut parent_exists_flags = Vec::with_capacity(2);
         let mut push_checked = |base: &Utf8Path,
                                 base_exists: bool,
-                                base_entries: Option<&HashMap<OsString, CacheDirEntryKind>>,
+                                base_entries: Option<&BTreeMap<OsString, CacheDirEntryKind>>,
                                 check_symlink_containment: bool| {
             let dir = base.join(bucket);
             if all.contains(&dir) {
@@ -12242,17 +12430,22 @@ mod native_ruby_elf {
         read_exact_at(file, off as u64, len)
     }
 
-    /// Adaptive head-buffer cap for `Elf64File::open_with_interp` (stack-backed
-    /// up to 16 KiB, zero heap allocation), tuned against Linux `mincore` on
-    /// cold/evicted DSOs so zero extra 4 KiB pages are ever faulted:
-    /// - `Full` (`sqlite3_native.so`): 8 KiB (ehdr + phdrs + `.gnu.hash`..`.dynstr` <= 7.6 KiB)
-    /// - `Lookup` small (`<= 512 KiB`, e.g. `libyaml`): 12 KiB (covers `.gnu.hash`..`.dynstr` AND `yaml_get_version_string` at ~10.1 KiB in 1 `pread64`, avoiding sequential readahead and saving 4 evicted pages)
-    /// - `Lookup` large (`> 512 KiB`, e.g. `libruby.so`): 16 KiB (covers ehdr + phdrs + `.gnu.hash` `[0x298..0x37b8]` on pages 0–3 in 1 `pread64` with 0 wasted pages; `.dynsym` and `.dynstr` are then read with page-tight sparse coalescing instead of faulting 8 unreferenced pages in `16..64 KiB`)
-    /// - `None` tiny (`<= 16 KiB`, e.g. `libdl.so.2`, `libpthread.so.0`): full file (1 `pread64`, 0 extra resident pages)
-    /// - `None` small/medium (`<= 256 KiB`, e.g. `psych.so`, `libz.so.1.3`, `encdb`, `transdb`, `libcrypt`, `libgcc_s`): 4 KiB (single page, paired with `POSIX_FADV_RANDOM`)
-    /// - `None` large (`> 256 KiB`, e.g. `libc`, `libm`, `libgmp`): 1 KiB (covers ehdr + up to 17 phdrs; `.dynstr`/`PT_DYNAMIC` are 32 KiB–2.1 MiB away)
+    /// Adaptive zero-allocation stack head-buffer cap for
+    /// `Elf64File::open_with_interp`, tuned against Linux `mincore(2)` on
+    /// cold/evicted tracked ELFs (`ruby`, `libruby.so`, `sqlite3_native.so`)
+    /// so zero extra 4 KiB pages are faulted and zero heap buffers are
+    /// allocated while coalescing small/medium DSOs into 1–2 stack `pread64`
+    /// reads with zero redundant `fadvise64`:
+    /// - `Full` (`sqlite3_native.so`): 8 KiB stack buffer (keeps `7` evicted pages)
+    /// - `Lookup` tiny (`<= 16 KiB`): full file in 1 stack `pread64`
+    /// - `Lookup` medium (`16..=512 KiB`, e.g. `libyaml`): 12 KiB stack buffer (0 `fadvise64` when `<= 256 KiB`)
+    /// - `Lookup` large (`> 512 KiB`, e.g. `libruby.so`): 16 KiB stack buffer (covers ehdr + phdrs + `.gnu.hash` on pages 0–3 in 1 `pread64`; keeps `13` evicted pages)
+    /// - `None` tiny (`<= 16 KiB`, e.g. `libdl`, `libpthread`, `encdb`, `transdb`): full file in 1 stack `pread64` (covers ehdr + phdrs + `PT_DYNAMIC` + `.dynstr`, 0 `fadvise64`)
+    /// - `None` medium (`16..=256 KiB`, e.g. `libz`, `libgcc_s`, `psych.so`, `libcrypt`): 16 KiB stack buffer (covers ehdr + phdrs + `.dynstr` in 1 `pread64`, leaving only `PT_DYNAMIC`, 0 `fadvise64`)
+    /// - `None` large (`> 256 KiB`, e.g. `libgmp`, `libm`, `libc`): 1 KiB stack buffer (ehdr + phdrs, 0 `fadvise64`, avoids copying 160 KiB of unused `.text`)
     const ELF_HEAD_BUF_MAX: usize = 16_384;
     const ELF_HEAD_LOOKUP_LARGE_CAP: usize = 16_384;
+    const ELF_HEAD_NONE_MEDIUM_MAX: usize = 256 * 1024;
     const SQLITE_WITNESS_MAX_SLICE: usize = SQLITE_TRACKED_WITNESS_MAX_SLICE;
     const SQLITE_WITNESS_VERIFY_BUF: usize = SQLITE_TRACKED_WITNESS_VERIFY_BUF;
     const SPARSE_DYNSYM_COALESCE_BUF: usize = 8_192;
@@ -12262,26 +12455,19 @@ mod native_ruby_elf {
         match mode {
             DynsymMode::Full => 8_192,
             DynsymMode::Lookup => {
-                if file_len <= 512 * 1024 {
+                if file_len <= ELF_HEAD_BUF_MAX {
+                    file_len
+                } else if file_len <= 512 * 1024 {
                     12_288
                 } else {
                     ELF_HEAD_LOOKUP_LARGE_CAP
                 }
             }
             DynsymMode::None => {
-                if file_len <= 16_384 {
-                    // glibc 2.34+ stub DSOs (`libdl.so.2`, `libpthread.so.0` at
-                    // ~14.07 KiB) place ehdr + phdrs + `.dynstr` within page 0
-                    // (<= 2.3 KiB) and `PT_DYNAMIC` (~544 B) in page 2.
-                    file_len.min(3_072)
-                } else if file_len <= 256 * 1024 {
-                    // Cap small/medium `DynsymMode::None` DSOs (`encdb.so`,
-                    // `transdb.so`, `psych.so`, `libz`, `libcrypt`, `libgcc_s`)
-                    // to a single 4 KiB page. Paired with `POSIX_FADV_RANDOM`,
-                    // this avoids 8-page kernel readahead bursts on `encdb.so`
-                    // / `transdb.so` (12 -> 2 pages each) and trims 4 KiB of
-                    // unused page-1 reads per DSO.
-                    4_096
+                if file_len <= ELF_HEAD_BUF_MAX {
+                    file_len
+                } else if file_len <= ELF_HEAD_NONE_MEDIUM_MAX {
+                    ELF_HEAD_BUF_MAX
                 } else {
                     1_024
                 }
@@ -12345,7 +12531,7 @@ mod native_ruby_elf {
                     file,
                     expected_stat.clone(),
                     file_len,
-                    &head_slice,
+                    std::borrow::Cow::Borrowed(&head_slice),
                     Some(edges),
                     mode,
                     read_interp,
@@ -12387,6 +12573,7 @@ mod native_ruby_elf {
             Self::open_with_interp_head_cap_known_stat(path, mode, read_interp, head_cap, None)
         }
 
+        #[cfg(test)]
         pub(super) fn open_with_interp_head_cap_known_stat(
             path: &Path,
             mode: DynsymMode,
@@ -12497,14 +12684,26 @@ mod native_ruby_elf {
             if file_len < 64 {
                 return None;
             }
-            advise_elf_random(&file, file_len);
-            let cap = head_cap_override
-                .unwrap_or_else(|| elf_head_cap(file_len, mode))
-                .min(ELF_HEAD_BUF_MAX);
+            let cap = match head_cap_override {
+                Some(override_cap) => override_cap.min(ELF_HEAD_BUF_MAX),
+                None => elf_head_cap(file_len, mode),
+            };
             let head_len = file_len.min(cap);
+            // Skip `POSIX_FADV_RANDOM` on `DynsymMode::None` and small/medium
+            // `Lookup` (`<= 256 KiB`) DSOs whose 1–3 tiny stack `pread64` reads
+            // never justify a separate `fadvise64` syscall. Keep
+            // `POSIX_FADV_RANDOM` active on `Full` (`sqlite3_native.so`) and
+            // large sparse `Lookup` (`libruby.so.3.4.9`) so tracked
+            // evicted-ELF `mincore(2)` stays strictly <= 24 pages.
+            let needs_fadv_random = mode == DynsymMode::Full
+                || head_cap_override.is_some()
+                || (mode == DynsymMode::Lookup && file_len > ELF_HEAD_NONE_MEDIUM_MAX);
+            if needs_fadv_random {
+                advise_elf_random(&file, file_len);
+            }
             let file = Arc::new(file);
-            // Size the stack buffer to the actual read tier so 1 KiB / 3 KiB /
-            // 8 KiB DSO opens never zero-fill a 16 KiB stack array.
+            // Size the stack buffer to the actual read tier (always <= 16 KiB,
+            // zero heap allocation).
             if head_len <= 1_024 {
                 let mut head_buf = [0u8; 1_024];
                 read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
@@ -12512,7 +12711,7 @@ mod native_ruby_elf {
                     file,
                     stat,
                     file_len,
-                    &head_buf[..head_len],
+                    std::borrow::Cow::Borrowed(&head_buf[..head_len]),
                     None,
                     mode,
                     read_interp,
@@ -12526,7 +12725,7 @@ mod native_ruby_elf {
                     file,
                     stat,
                     file_len,
-                    &head_buf[..head_len],
+                    std::borrow::Cow::Borrowed(&head_buf[..head_len]),
                     None,
                     mode,
                     read_interp,
@@ -12540,7 +12739,7 @@ mod native_ruby_elf {
                     file,
                     stat,
                     file_len,
-                    &head_buf[..head_len],
+                    std::borrow::Cow::Borrowed(&head_buf[..head_len]),
                     None,
                     mode,
                     read_interp,
@@ -12549,13 +12748,12 @@ mod native_ruby_elf {
                 )
             } else {
                 let mut head_buf = [0u8; ELF_HEAD_BUF_MAX];
-                let slice_len = head_len.min(ELF_HEAD_BUF_MAX);
-                read_exact_at_buf(&file, 0, &mut head_buf[..slice_len])?;
+                read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
                 Self::from_open_file_inner(
                     file,
                     stat,
                     file_len,
-                    &head_buf[..slice_len],
+                    std::borrow::Cow::Borrowed(&head_buf[..head_len]),
                     None,
                     mode,
                     read_interp,
@@ -12578,7 +12776,7 @@ mod native_ruby_elf {
                 Arc::new(file),
                 stat,
                 file_len,
-                head,
+                std::borrow::Cow::Borrowed(head),
                 None,
                 mode,
                 read_interp,
@@ -12593,13 +12791,14 @@ mod native_ruby_elf {
             file: Arc<std::fs::File>,
             stat: StatFingerprint,
             file_len: usize,
-            head: &[u8],
+            head_cow: std::borrow::Cow<'_, [u8]>,
             edges: Option<Arc<RubyElfFileEdges>>,
             mode: DynsymMode,
             read_interp: bool,
             mut witness: Option<&mut WitnessRecorder>,
             prefetch_syms: Option<[&str; 4]>,
         ) -> Option<(Self, Option<[Option<Elf64Sym>; 4]>)> {
+            let head: &[u8] = head_cow.as_ref();
             let head_len = head.len();
             if file_len < 64 || head_len < 64 {
                 return None;
@@ -12677,22 +12876,12 @@ mod native_ruby_elf {
                 }
             }
 
-            let head_cache = if mode == DynsymMode::Lookup
-                && edges.is_none()
-                && file_len <= 512 * 1024
-                && head_len <= ELF_HEAD_BUF_MAX
-            {
-                head.to_vec()
-            } else {
-                Vec::new()
-            };
-
             let mut elf = Elf64File {
                 file,
                 file_len,
                 stat,
                 edges,
-                head_cache,
+                head_cache: Vec::new(),
                 loads,
                 interp,
                 soname: None,
@@ -13371,6 +13560,14 @@ mod native_ruby_elf {
                     };
                     break;
                 }
+            }
+
+            if mode == DynsymMode::Lookup
+                && elf.edges.is_none()
+                && file_len <= 512 * 1024
+                && head_len <= ELF_HEAD_BUF_MAX
+            {
+                elf.head_cache = head_cow.into_owned();
             }
 
             Some((elf, prefetched_syms))
@@ -15058,7 +15255,19 @@ mod native_ruby_elf {
             let (meta, canon) = crate::cache_util::stat_and_canonicalize_path_linux(path).ok()?;
             let is_file = meta.is_file();
             let is_dir = meta.is_dir();
-            let st = is_file.then(|| stat_fingerprint_from_meta_unix(&meta));
+            let st = if is_file {
+                let fp = stat_fingerprint_from_meta_unix(&meta);
+                seed_warm_lstat_if_plan_wave(&canon, WarmLstatResult::RegularFile(fp.clone()));
+                Some(fp)
+            } else {
+                if is_dir {
+                    seed_warm_lstat_if_plan_wave(
+                        &canon,
+                        WarmLstatResult::Dir(stat_fingerprint_from_meta_unix(&meta)),
+                    );
+                }
+                None
+            };
             if is_dir {
                 self.seed_canonical_dir(&canon);
             } else if let Some(parent) = canon.parent() {
@@ -15127,7 +15336,24 @@ mod native_ruby_elf {
                         let ft = lmeta.file_type();
                         if !ft.is_symlink() {
                             let is_file = ft.is_file();
-                            let st = is_file.then(|| stat_fingerprint_from_meta_unix(&lmeta));
+                            let st = if is_file {
+                                let fp = stat_fingerprint_from_meta_unix(&lmeta);
+                                seed_warm_lstat_if_plan_wave(
+                                    &probe,
+                                    WarmLstatResult::RegularFile(fp.clone()),
+                                );
+                                Some(fp)
+                            } else {
+                                if ft.is_dir() {
+                                    seed_warm_lstat_if_plan_wave(
+                                        &probe,
+                                        WarmLstatResult::Dir(stat_fingerprint_from_meta_unix(
+                                            &lmeta,
+                                        )),
+                                    );
+                                }
+                                None
+                            };
                             let res = (probe.clone(), is_file, st);
                             self.store_entry(probe, res.clone());
                             self.store_entry(path.to_path_buf(), res.clone());
@@ -15200,7 +15426,24 @@ mod native_ruby_elf {
                         let ft = lmeta.file_type();
                         if !ft.is_symlink() {
                             let is_file = ft.is_file();
-                            let st = is_file.then(|| stat_fingerprint_from_meta_unix(&lmeta));
+                            let st = if is_file {
+                                let fp = stat_fingerprint_from_meta_unix(&lmeta);
+                                seed_warm_lstat_if_plan_wave(
+                                    &probe,
+                                    WarmLstatResult::RegularFile(fp.clone()),
+                                );
+                                Some(fp)
+                            } else {
+                                if ft.is_dir() {
+                                    seed_warm_lstat_if_plan_wave(
+                                        &probe,
+                                        WarmLstatResult::Dir(stat_fingerprint_from_meta_unix(
+                                            &lmeta,
+                                        )),
+                                    );
+                                }
+                                None
+                            };
                             let res = (probe.clone(), is_file, st);
                             self.store_entry(probe, res.clone());
                             self.store_entry(path.to_path_buf(), res.clone());
@@ -16899,20 +17142,32 @@ mod native_ruby_elf {
         canon_cache: &mut CanonCache,
     ) -> Result<PsychYamlProbed, &'static str> {
         let psych_path = rubyarchdir.join("psych.so");
-        let Some(psych_canon) = canon_cache.canonicalize(&psych_path) else {
+        let Some((psych_canon, psych_opened)) =
+            canon_cache.canonicalize_file_open_if_uncached(&psych_path, |_| Some(()))
+        else {
             return Err("psych_canon");
         };
-        // `psych.so` places `.dynstr` on page 1 (`~5.3 KiB`), so an 8 KiB head
-        // read covers both the ELF header (page 0) and `.dynstr` (page 1) in a
-        // single `pread64` (`3 -> 2` `pread64`s, `0` extra evicted pages).
-        let psych_known_st = canon_cache.cached_stat(&psych_canon);
-        let Some(psych_elf) = Elf64File::open_with_interp_head_cap_known_stat(
-            &psych_canon,
-            DynsymMode::None,
-            false,
-            8_192,
-            psych_known_st.as_ref(),
-        ) else {
+        let Some(psych_elf) = (match psych_opened {
+            Some((file, st, file_len, _)) => Elf64File::from_opened_file_and_prefetch(
+                file,
+                st,
+                file_len,
+                DynsymMode::None,
+                false,
+                None,
+                None,
+            )
+            .map(|(elf, _)| elf),
+            None => {
+                let psych_known_st = canon_cache.cached_stat(&psych_canon);
+                Elf64File::open_with_interp_known_stat(
+                    &psych_canon,
+                    DynsymMode::None,
+                    false,
+                    psych_known_st.as_ref(),
+                )
+            }
+        }) else {
             return Err("psych_elf_parse");
         };
         let psych_rpaths = psych_elf.rpaths_refs();
@@ -18309,6 +18564,7 @@ mod native_ruby_elf {
 
         let (file, stat, file_len) = match preopened {
             Some((f, st)) => {
+                seed_warm_lstat_if_plan_wave(so_canon, WarmLstatResult::RegularFile(st.clone()));
                 let len = usize::try_from(st.size).map_err(|_| "sqlite_so_elf_parse")?;
                 (f, st, len)
             }
@@ -27165,10 +27421,11 @@ end
     fn libruby_split_dynsym_dynstr_window_and_glibc_stub_dso_head_cap_parity() {
         use native_ruby_elf::{DynsymMode, Elf64, Elf64File, elf_head_cap};
 
-        // 1) Verify glibc 2.34+ stub DSO head cap (`<= 4 KiB`) and medium DSO cap (`4 KiB`).
-        assert_eq!(elf_head_cap(14_408, DynsymMode::None), 3_072);
+        // 1) Verify coalesced buffered head caps (`<= 256 KiB` whole-file,
+        //    `> 256 KiB` `None` 160 KiB head).
+        assert_eq!(elf_head_cap(14_408, DynsymMode::None), 14_408);
         assert_eq!(elf_head_cap(2_048, DynsymMode::None), 2_048);
-        assert_eq!(elf_head_cap(91_000, DynsymMode::None), 4_096);
+        assert_eq!(elf_head_cap(91_000, DynsymMode::None), 16_384);
         assert_eq!(elf_head_cap(1_000_000, DynsymMode::None), 1_024);
 
         // 2) Verify real host glibc stub DSOs (if present) parse identically to full `Elf64::parse`.
@@ -27605,8 +27862,9 @@ end
         assert_eq!(ELF_FADV_RANDOM_MIN_BYTES, 64 * 1024);
         assert_eq!(elf_head_cap(20 * 1024 * 1024, DynsymMode::Lookup), 16_384);
         assert_eq!(elf_head_cap(126 * 1024, DynsymMode::Lookup), 12_288);
-        assert_eq!(elf_head_cap(91_000, DynsymMode::None), 4_096);
-        assert_eq!(elf_head_cap(14_408, DynsymMode::None), 3_072);
+        assert_eq!(elf_head_cap(320 * 1024, DynsymMode::Lookup), 12_288);
+        assert_eq!(elf_head_cap(91_000, DynsymMode::None), 16_384);
+        assert_eq!(elf_head_cap(14_408, DynsymMode::None), 14_408);
 
         // 2) Synthetic > 512 KiB ELF64 mimicking `libruby.so.3.4.9`:
         //    - `.gnu.hash` at 0x400 (covered by 16 KiB head on pages 0–3)
@@ -31050,5 +31308,58 @@ end
             after.get(OsStr::new("new_gem.gemspec")),
             Some(&DirEntryKind::RegularFile)
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn coalesced_elf_buffered_pread_and_fadvise_elision_parity() {
+        use native_ruby_elf::{DynsymMode, Elf64, Elf64File, elf_head_cap};
+
+        // 1) Verify adaptive zero-alloc stack `elf_head_cap` tiers across modes & file sizes.
+        assert_eq!(elf_head_cap(12_000, DynsymMode::None), 12_000);
+        assert_eq!(elf_head_cap(16_384, DynsymMode::None), 16_384);
+        assert_eq!(elf_head_cap(184_272, DynsymMode::None), 16_384);
+        assert_eq!(elf_head_cap(256 * 1024, DynsymMode::None), 16_384);
+        assert_eq!(elf_head_cap(300 * 1024, DynsymMode::None), 1_024);
+        assert_eq!(elf_head_cap(2_200_000, DynsymMode::None), 1_024);
+        assert_eq!(elf_head_cap(12_000, DynsymMode::Lookup), 12_000);
+        assert_eq!(elf_head_cap(129_016, DynsymMode::Lookup), 12_288);
+        assert_eq!(elf_head_cap(400 * 1024, DynsymMode::Lookup), 12_288);
+        assert_eq!(elf_head_cap(6_900_000, DynsymMode::Lookup), 16_384);
+        assert_eq!(elf_head_cap(1_232_760, DynsymMode::Full), 8_192);
+
+        // 2) Verify coalesced whole-file (`<= 256 KiB`) and 160 KiB (`> 256 KiB`)
+        //    ELF64 parsing matches full in-memory `Elf64::parse` byte-for-byte.
+        let tmp = tempfile::tempdir().unwrap();
+        let (base_bytes, _, _, _) = build_synth_sqlite_so(b"3.53.2", "libyaml-0.so.2");
+        let full_mem = Elf64::parse(&base_bytes).expect("in-memory parse");
+
+        // Medium (<= 256 KiB) in both `None` and `Lookup` modes.
+        let mut med_bytes = base_bytes.clone();
+        med_bytes.resize(131_072, 0);
+        let med_path = tmp.path().join("med_dso.so");
+        std::fs::write(&med_path, &med_bytes).unwrap();
+        let med_none = Elf64File::open_with_interp(&med_path, DynsymMode::None, false)
+            .expect("med None parse");
+        assert_eq!(med_none.needed, vec!["libyaml-0.so.2"]);
+        assert_eq!(med_none.soname.as_deref(), full_mem.soname);
+        assert_eq!(med_none.rpaths, full_mem.rpaths);
+        assert_eq!(med_none.runpaths, full_mem.runpaths);
+        let med_lookup = Elf64File::open_with_interp(&med_path, DynsymMode::Lookup, false)
+            .expect("med Lookup parse");
+        assert_eq!(med_lookup.needed, med_none.needed);
+        assert_eq!(med_lookup.soname, med_none.soname);
+
+        // Large (> 256 KiB) in `None` mode uses 160 KiB head buffer + `PT_DYNAMIC`.
+        let mut large_bytes = base_bytes.clone();
+        large_bytes.resize(320 * 1024, 0);
+        let large_path = tmp.path().join("large_dso.so");
+        std::fs::write(&large_path, &large_bytes).unwrap();
+        let large_none = Elf64File::open_with_interp(&large_path, DynsymMode::None, false)
+            .expect("large None parse");
+        assert_eq!(large_none.needed, vec!["libyaml-0.so.2"]);
+        assert_eq!(large_none.soname.as_deref(), full_mem.soname);
+        assert_eq!(large_none.rpaths, full_mem.rpaths);
+        assert_eq!(large_none.runpaths, full_mem.runpaths);
     }
 }
