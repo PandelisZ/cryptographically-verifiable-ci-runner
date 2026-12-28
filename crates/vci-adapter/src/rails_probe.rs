@@ -3153,20 +3153,11 @@ fn stat_fingerprint_with_nonsymlink(path: &Path) -> Option<(StatFingerprint, boo
 /// Retains zero state after the in-flight call completes so sequential calls
 /// always observe fresh metadata fail-closed.
 fn stat_fingerprint_inflight(path: &Path) -> Option<StatFingerprint> {
+    if let Some(wave) = RailsWarmStatWave::global_plan_wave() {
+        return wave.stat(path);
+    }
     type StatSlot = Arc<(Mutex<Option<Option<StatFingerprint>>>, Condvar)>;
     static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, StatSlot>>> = OnceLock::new();
-    static SNAPSHOT: OnceLock<Mutex<HashMap<PathBuf, Option<StatFingerprint>>>> = OnceLock::new();
-
-    if rails_readonly_plan_snapshot_mode()
-        && let Some(hit) = SNAPSHOT
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
-            .cloned()
-    {
-        return hit;
-    }
 
     struct Cleanup {
         key: PathBuf,
@@ -3218,16 +3209,6 @@ fn stat_fingerprint_inflight(path: &Path) -> Option<StatFingerprint> {
         slot: Arc::clone(&slot),
     };
     let val = stat_fingerprint(path);
-    if rails_readonly_plan_snapshot_mode() {
-        let mut snap = SNAPSHOT
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if snap.len() >= 1024 && !snap.contains_key(&key) {
-            snap.clear();
-        }
-        snap.insert(key, val.clone());
-    }
     let (lock, cv) = &*slot;
     *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(val.clone());
     cv.notify_all();
@@ -5162,7 +5143,7 @@ pub(crate) fn insert_inproc_inode_blake3(st: &StatFingerprint, hex: &str) {
     let _ = (st, hex);
 }
 
-fn cached_available_parallelism() -> usize {
+pub(crate) fn cached_available_parallelism() -> usize {
     static CPUS: OnceLock<usize> = OnceLock::new();
     *CPUS.get_or_init(|| {
         #[cfg(target_os = "linux")]
@@ -5219,265 +5200,490 @@ pub(crate) fn warm_lstat_live(path: &Path) -> WarmLstatResult {
     }
 }
 
-/// Process-wide per-path singleflight + snapshot `symlink_metadata` for shared
-/// paths (e.g. `ruby`, `vci_probe.rb`, `$HOME/.bundle/config`, `$HOME/.gemrc`,
-/// `repo/.bundle/config`) during single-shot read-only `vci plan`/`explain`
-/// processes. Always calls `warm_lstat_live` directly outside snapshot mode
-/// (including tests, `vci run`, and `VCI_PLAN_RECHECK=1`).
+struct WaveSlot<T> {
+    state: Mutex<(Option<T>, usize)>,
+    cvar: Condvar,
+}
+
+impl<T: Clone> WaveSlot<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((None, 0)),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn complete(&self, val: T) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = Some(val);
+        let has_waiters = g.1 > 0;
+        drop(g);
+        if has_waiters {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn complete_if_empty(&self, fallback: T) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.is_none() {
+            g.0 = Some(fallback);
+        }
+        let has_waiters = g.1 > 0;
+        drop(g);
+        if has_waiters {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn wait(&self, fallback: T) -> T {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = g.0.clone() {
+            return v;
+        }
+        g.1 += 1;
+        while g.0.is_none() {
+            g = self.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.1 -= 1;
+        g.0.clone().unwrap_or(fallback)
+    }
+
+    fn get_if_ready(&self) -> Option<T> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone()
+    }
+}
+
+type WarmLstatSlot = Arc<WaveSlot<WarmLstatResult>>;
+type WarmStatSlot = Arc<WaveSlot<Option<StatFingerprint>>>;
+
+/// Wave-scoped per-path singleflight coalescing `warm_lstat_live` (`lstat`) and
+/// `StatFingerprint` (`stat`) checks across sibling `rails`/`rspec` projects
+/// (Ruby runtime binaries, shared ancestors, collector candidates, optional
+/// `.bundle`/`.gemrc` configs, and external `.so`/gem paths).
+///
+/// Soundness invariants:
+/// - Strictly bypassed (`bypass == true`) whenever `VCI_PLAN_RECHECK=1` or
+///   outside read-only plan snapshot mode.
+/// - Racy-mtime fail-closed: any `StatFingerprint` with `ino == 0` or
+///   `is_stat_racy(st, now)` is removed from the wave map before waking
+///   in-flight waiters so subsequent checks re-stat live from the kernel.
+/// - Symlink fail-closed: `WarmLstatResult::Other` (which includes symlinks and
+///   unreadable entries) is never retained after waking in-flight waiters and
+///   never promoted into `stat` results.
+/// - Non-symlink promotion: a completed, non-racy `RegularFile(st)` or `Dir(st)`
+///   from `lstat` is reused by `stat(path)` without a second `statx`.
+/// - Zero file opens: preserves `0` evicted-ELF `mincore(2)` pages.
+pub(crate) struct RailsWarmStatWave {
+    bypass: bool,
+    lstats: Mutex<BTreeMap<PathBuf, WarmLstatSlot>>,
+    stats: Mutex<BTreeMap<PathBuf, WarmStatSlot>>,
+    #[cfg(test)]
+    lstat_live_calls: AtomicUsize,
+    #[cfg(test)]
+    stat_live_calls: AtomicUsize,
+}
+
+impl RailsWarmStatWave {
+    const MAX_ENTRIES: usize = 4096;
+
+    pub(crate) fn new(bypass: bool) -> Self {
+        Self {
+            bypass,
+            lstats: Mutex::new(BTreeMap::new()),
+            stats: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            lstat_live_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            stat_live_calls: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_env(env: &ChildEnv) -> Self {
+        let is_on = |v: Option<OsString>| v.is_some_and(|x| !x.is_empty() && x != OsStr::new("0"));
+        let bypass = is_on(env_var_pub(env, "VCI_PLAN_RECHECK"))
+            || is_on(std::env::var_os("VCI_PLAN_RECHECK"));
+        Self::new(bypass)
+    }
+
+    pub(crate) fn global_plan_wave() -> Option<&'static Self> {
+        if !rails_readonly_plan_snapshot_mode() {
+            return None;
+        }
+        static WAVE: OnceLock<RailsWarmStatWave> = OnceLock::new();
+        Some(WAVE.get_or_init(|| Self::new(false)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lstat_live_calls(&self) -> usize {
+        self.lstat_live_calls.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stat_live_calls(&self) -> usize {
+        self.stat_live_calls.load(Ordering::Relaxed)
+    }
+
+    fn run_lstat_live(&self, path: &Path) -> WarmLstatResult {
+        #[cfg(test)]
+        self.lstat_live_calls.fetch_add(1, Ordering::Relaxed);
+        warm_lstat_live(path)
+    }
+
+    fn run_stat_live(&self, path: &Path) -> Option<StatFingerprint> {
+        #[cfg(test)]
+        self.stat_live_calls.fetch_add(1, Ordering::Relaxed);
+        stat_fingerprint(path)
+    }
+
+    fn should_retain_lstat(res: &WarmLstatResult, now: i64) -> bool {
+        match res {
+            WarmLstatResult::RegularFile(st) | WarmLstatResult::Dir(st) => {
+                st.ino != 0 && !is_stat_racy(st, now)
+            }
+            WarmLstatResult::Absent => true,
+            WarmLstatResult::Other => false,
+        }
+    }
+
+    fn should_retain_stat(res: &Option<StatFingerprint>, now: i64) -> bool {
+        matches!(res, Some(st) if st.ino != 0 && !is_stat_racy(st, now))
+    }
+
+    fn try_promote_from_lstat_slot(slot: &WarmLstatSlot, now: i64) -> Option<StatFingerprint> {
+        match slot.get_if_ready() {
+            Some(WarmLstatResult::RegularFile(st) | WarmLstatResult::Dir(st))
+                if st.ino != 0 && !is_stat_racy(&st, now) =>
+            {
+                Some(st)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lstat(&self, path: &Path) -> WarmLstatResult {
+        if self.bypass {
+            return self.run_lstat_live(path);
+        }
+        let (slot, is_owner) = {
+            let mut g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = g.get(path) {
+                (Arc::clone(existing), false)
+            } else {
+                if g.len() >= Self::MAX_ENTRIES {
+                    g.clear();
+                }
+                let new_slot = WaveSlot::new();
+                g.insert(path.to_path_buf(), Arc::clone(&new_slot));
+                (new_slot, true)
+            }
+        };
+        if is_owner {
+            struct Guard<'a> {
+                map: &'a Mutex<BTreeMap<PathBuf, WarmLstatSlot>>,
+                key: PathBuf,
+                slot: WarmLstatSlot,
+                done: bool,
+            }
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        {
+                            let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                                g.remove(&self.key);
+                            }
+                        }
+                        self.slot.complete_if_empty(WarmLstatResult::Other);
+                    }
+                }
+            }
+            let mut guard = Guard {
+                map: &self.lstats,
+                key: path.to_path_buf(),
+                slot: Arc::clone(&slot),
+                done: false,
+            };
+            let res = self.run_lstat_live(path);
+            let now = current_unix_secs();
+            if !Self::should_retain_lstat(&res, now) {
+                let mut g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(path).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                    g.remove(path);
+                }
+            }
+            slot.complete(res.clone());
+            guard.done = true;
+            res
+        } else {
+            slot.wait(WarmLstatResult::Other)
+        }
+    }
+
+    pub(crate) fn lstat_batch(&self, paths: &[PathBuf]) -> Vec<WarmLstatResult> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        if self.bypass {
+            return paths.iter().map(|p| self.run_lstat_live(p)).collect();
+        }
+        let mut owned: Vec<(usize, PathBuf, WarmLstatSlot)> = Vec::new();
+        let mut waiters: Vec<(usize, WarmLstatSlot)> = Vec::new();
+        {
+            let mut g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() + paths.len() > Self::MAX_ENTRIES {
+                g.clear();
+            }
+            for (idx, p) in paths.iter().enumerate() {
+                if let Some(existing) = g.get(p) {
+                    waiters.push((idx, Arc::clone(existing)));
+                } else {
+                    let slot = WaveSlot::new();
+                    g.insert(p.clone(), Arc::clone(&slot));
+                    owned.push((idx, p.clone(), slot));
+                }
+            }
+        }
+
+        struct BatchGuard<'a> {
+            map: &'a Mutex<BTreeMap<PathBuf, WarmLstatSlot>>,
+            owned: Vec<(usize, PathBuf, WarmLstatSlot)>,
+            completed: usize,
+        }
+        impl Drop for BatchGuard<'_> {
+            fn drop(&mut self) {
+                if self.completed < self.owned.len() {
+                    {
+                        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                        for (_, key, slot) in &self.owned[self.completed..] {
+                            if g.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+                                g.remove(key);
+                            }
+                        }
+                    }
+                    for (_, _, slot) in &self.owned[self.completed..] {
+                        slot.complete_if_empty(WarmLstatResult::Other);
+                    }
+                }
+            }
+        }
+
+        let mut results = vec![WarmLstatResult::Other; paths.len()];
+        let mut guard = BatchGuard {
+            map: &self.lstats,
+            owned,
+            completed: 0,
+        };
+        let now = current_unix_secs();
+        // Complete all owned slots before waiting on any waiter slot so
+        // overlapping batches across threads (or duplicate paths within one
+        // slice) can never deadlock.
+        for i in 0..guard.owned.len() {
+            let (idx, key, slot) = &guard.owned[i];
+            let res = self.run_lstat_live(key);
+            if !Self::should_retain_lstat(&res, now) {
+                let mut g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+                    g.remove(key);
+                }
+            }
+            slot.complete(res.clone());
+            results[*idx] = res;
+            guard.completed = i + 1;
+        }
+        drop(guard);
+
+        // Drain waiters in reverse order so a sibling thread racing on the
+        // same prefix blocks at most once on the tail slot while all earlier
+        // slots complete without per-path futex ping-pong.
+        for (idx, slot) in waiters.into_iter().rev() {
+            results[idx] = slot.wait(WarmLstatResult::Other);
+        }
+        results
+    }
+
+    pub(crate) fn stat(&self, path: &Path) -> Option<StatFingerprint> {
+        if self.bypass {
+            return self.run_stat_live(path);
+        }
+        let now = current_unix_secs();
+        let lslot = {
+            let g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(path).cloned()
+        };
+        if let Some(ref ls) = lslot
+            && let Some(promoted) = Self::try_promote_from_lstat_slot(ls, now)
+        {
+            return Some(promoted);
+        }
+        let (slot, is_owner) = {
+            let mut g = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = g.get(path) {
+                (Arc::clone(existing), false)
+            } else {
+                if g.len() >= Self::MAX_ENTRIES {
+                    g.clear();
+                }
+                let new_slot = WaveSlot::new();
+                g.insert(path.to_path_buf(), Arc::clone(&new_slot));
+                (new_slot, true)
+            }
+        };
+        if is_owner {
+            struct Guard<'a> {
+                map: &'a Mutex<BTreeMap<PathBuf, WarmStatSlot>>,
+                key: PathBuf,
+                slot: WarmStatSlot,
+                done: bool,
+            }
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        {
+                            let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                                g.remove(&self.key);
+                            }
+                        }
+                        self.slot.complete_if_empty(None);
+                    }
+                }
+            }
+            let mut guard = Guard {
+                map: &self.stats,
+                key: path.to_path_buf(),
+                slot: Arc::clone(&slot),
+                done: false,
+            };
+            let res = self.run_stat_live(path);
+            let done_now = current_unix_secs();
+            if !Self::should_retain_stat(&res, done_now) {
+                let mut g = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(path).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                    g.remove(path);
+                }
+            }
+            slot.complete(res.clone());
+            guard.done = true;
+            res
+        } else {
+            slot.wait(None)
+        }
+    }
+
+    pub(crate) fn stat_batch(&self, paths: &[PathBuf]) -> Vec<Option<StatFingerprint>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        if self.bypass {
+            return paths.iter().map(|p| self.run_stat_live(p)).collect();
+        }
+        let now = current_unix_secs();
+        let mut results: Vec<Option<StatFingerprint>> = vec![None; paths.len()];
+        let mut lstat_hits: Vec<(usize, WarmLstatSlot)> = Vec::new();
+        {
+            let lg = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
+            if !lg.is_empty() {
+                for (idx, p) in paths.iter().enumerate() {
+                    if let Some(ls) = lg.get(p) {
+                        lstat_hits.push((idx, Arc::clone(ls)));
+                    }
+                }
+            }
+        }
+        let mut promoted_mask = vec![false; paths.len()];
+        for (idx, ls) in lstat_hits {
+            if let Some(st) = Self::try_promote_from_lstat_slot(&ls, now) {
+                results[idx] = Some(st);
+                promoted_mask[idx] = true;
+            }
+        }
+
+        let mut owned: Vec<(usize, PathBuf, WarmStatSlot)> = Vec::new();
+        let mut waiters: Vec<(usize, WarmStatSlot)> = Vec::new();
+        {
+            let mut g = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() + paths.len() > Self::MAX_ENTRIES {
+                g.clear();
+            }
+            for (idx, p) in paths.iter().enumerate() {
+                if promoted_mask[idx] {
+                    continue;
+                }
+                if let Some(existing) = g.get(p) {
+                    waiters.push((idx, Arc::clone(existing)));
+                } else {
+                    let slot = WaveSlot::new();
+                    g.insert(p.clone(), Arc::clone(&slot));
+                    owned.push((idx, p.clone(), slot));
+                }
+            }
+        }
+
+        struct BatchGuard<'a> {
+            map: &'a Mutex<BTreeMap<PathBuf, WarmStatSlot>>,
+            owned: Vec<(usize, PathBuf, WarmStatSlot)>,
+            completed: usize,
+        }
+        impl Drop for BatchGuard<'_> {
+            fn drop(&mut self) {
+                if self.completed < self.owned.len() {
+                    {
+                        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                        for (_, key, slot) in &self.owned[self.completed..] {
+                            if g.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+                                g.remove(key);
+                            }
+                        }
+                    }
+                    for (_, _, slot) in &self.owned[self.completed..] {
+                        slot.complete_if_empty(None);
+                    }
+                }
+            }
+        }
+
+        let mut guard = BatchGuard {
+            map: &self.stats,
+            owned,
+            completed: 0,
+        };
+        let done_now = current_unix_secs();
+        for i in 0..guard.owned.len() {
+            let (idx, key, slot) = &guard.owned[i];
+            let res = self.run_stat_live(key);
+            if !Self::should_retain_stat(&res, done_now) {
+                let mut g = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+                    g.remove(key);
+                }
+            }
+            slot.complete(res.clone());
+            results[*idx] = res;
+            guard.completed = i + 1;
+        }
+        drop(guard);
+
+        for (idx, slot) in waiters.into_iter().rev() {
+            results[idx] = slot.wait(None);
+        }
+        results
+    }
+}
+
+/// Process-wide per-path singleflight + wave-scoped `symlink_metadata` for
+/// shared paths (e.g. `ruby`, `vci_probe.rb`, `$HOME/.bundle/config`,
+/// `$HOME/.gemrc`, `repo/.bundle/config`) during single-shot read-only
+/// `vci plan`/`explain` processes. Always calls `warm_lstat_live` directly
+/// outside snapshot mode (including tests, `vci run`, and `VCI_PLAN_RECHECK=1`).
 pub(crate) fn warm_lstat_shared(path: &Path) -> WarmLstatResult {
-    if !rails_readonly_plan_snapshot_mode() {
-        return warm_lstat_live(path);
-    }
-    type LstatSlot = Arc<(Mutex<Option<WarmLstatResult>>, Condvar)>;
-    static SNAPSHOT: OnceLock<Mutex<HashMap<PathBuf, LstatSlot>>> = OnceLock::new();
-    let map = SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
-    let (slot, is_owner) = {
-        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.get(path) {
-            (Arc::clone(existing), false)
-        } else {
-            if g.len() >= 4096 {
-                g.clear();
-            }
-            let new_slot = Arc::new((Mutex::new(None), Condvar::new()));
-            g.insert(path.to_path_buf(), Arc::clone(&new_slot));
-            (new_slot, true)
-        }
-    };
-    if is_owner {
-        struct Guard {
-            slot: LstatSlot,
-            done: bool,
-        }
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                if !self.done {
-                    let (lock, cv) = &*self.slot;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.is_none() {
-                        *st = Some(WarmLstatResult::Other);
-                    }
-                    cv.notify_all();
-                }
-            }
-        }
-        let mut guard = Guard {
-            slot: Arc::clone(&slot),
-            done: false,
-        };
-        let res = warm_lstat_live(path);
-        {
-            let (lock, cv) = &*slot;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *st = Some(res.clone());
-            cv.notify_all();
-        }
-        guard.done = true;
-        res
-    } else {
-        let (lock, cv) = &*slot;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while st.is_none() {
-            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        st.clone().unwrap_or(WarmLstatResult::Other)
-    }
-}
-
-/// Process-wide per-path singleflight + snapshot `stat_fingerprint` for shared
-/// external (`!is_in_repo`) paths during single-shot read-only `vci plan`/
-/// `explain` processes. Coalesces concurrent `rails` + `rspec` threads even
-/// when their tracked-file batch lists differ. Always calls `stat_fingerprint`
-/// directly outside snapshot mode.
-pub(crate) fn warm_stat_shared(path: &Path) -> Option<StatFingerprint> {
-    if !rails_readonly_plan_snapshot_mode() {
-        return stat_fingerprint(path);
-    }
-    type StatSlot = Arc<(Mutex<Option<Option<StatFingerprint>>>, Condvar)>;
-    static SNAPSHOT: OnceLock<Mutex<HashMap<PathBuf, StatSlot>>> = OnceLock::new();
-    let map = SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
-    let (slot, is_owner) = {
-        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.get(path) {
-            (Arc::clone(existing), false)
-        } else {
-            if g.len() >= 4096 {
-                g.clear();
-            }
-            let new_slot = Arc::new((Mutex::new(None), Condvar::new()));
-            g.insert(path.to_path_buf(), Arc::clone(&new_slot));
-            (new_slot, true)
-        }
-    };
-    if is_owner {
-        struct Guard {
-            slot: StatSlot,
-            done: bool,
-        }
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                if !self.done {
-                    let (lock, cv) = &*self.slot;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.is_none() {
-                        *st = Some(None);
-                    }
-                    cv.notify_all();
-                }
-            }
-        }
-        let mut guard = Guard {
-            slot: Arc::clone(&slot),
-            done: false,
-        };
-        let res = stat_fingerprint(path);
-        {
-            let (lock, cv) = &*slot;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *st = Some(res.clone());
-            cv.notify_all();
-        }
-        guard.done = true;
-        res
-    } else {
-        let (lock, cv) = &*slot;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while st.is_none() {
-            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        st.clone().unwrap_or(None)
-    }
-}
-
-/// Process-wide batch singleflight + snapshot `symlink_metadata` for shared
-/// warm-envelope path lists during single-shot read-only `vci plan`/`explain`
-/// processes. Coalesces concurrent `rails` + `rspec` threads checking the same
-/// shared paths into a single lock/wait instead of per-path futex ping-pong.
-pub(crate) fn warm_lstat_batch_shared(paths: &[PathBuf]) -> Vec<WarmLstatResult> {
-    if !rails_readonly_plan_snapshot_mode() || paths.is_empty() {
-        return paths.iter().map(|p| warm_lstat_live(p)).collect();
-    }
-    type BatchSlot = Arc<(Mutex<Option<Vec<WarmLstatResult>>>, Condvar)>;
-    static BATCH_SNAPSHOT: OnceLock<Mutex<HashMap<Vec<PathBuf>, BatchSlot>>> = OnceLock::new();
-    let map = BATCH_SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
-    let (slot, is_owner) = {
-        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.get(paths) {
-            (Arc::clone(existing), false)
-        } else {
-            if g.len() >= 128 {
-                g.clear();
-            }
-            let new_slot = Arc::new((Mutex::new(None), Condvar::new()));
-            g.insert(paths.to_vec(), Arc::clone(&new_slot));
-            (new_slot, true)
-        }
-    };
-    if is_owner {
-        struct Guard {
-            slot: BatchSlot,
-            len: usize,
-            done: bool,
-        }
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                if !self.done {
-                    let (lock, cv) = &*self.slot;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.is_none() {
-                        *st = Some(vec![WarmLstatResult::Other; self.len]);
-                    }
-                    cv.notify_all();
-                }
-            }
-        }
-        let mut guard = Guard {
-            slot: Arc::clone(&slot),
-            len: paths.len(),
-            done: false,
-        };
-        let res: Vec<WarmLstatResult> = paths.iter().map(|p| warm_lstat_live(p)).collect();
-        {
-            let (lock, cv) = &*slot;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *st = Some(res.clone());
-            cv.notify_all();
-        }
-        guard.done = true;
-        res
-    } else {
-        let (lock, cv) = &*slot;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while st.is_none() {
-            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        st.clone()
-            .unwrap_or_else(|| vec![WarmLstatResult::Other; paths.len()])
-    }
-}
-
-/// Process-wide batch singleflight + snapshot `stat_fingerprint` for shared
-/// external (`!is_in_repo`) warm-envelope path lists during single-shot
-/// read-only `vci plan`/`explain` processes.
-pub(crate) fn warm_stat_batch_shared(paths: &[PathBuf]) -> Vec<Option<StatFingerprint>> {
-    if !rails_readonly_plan_snapshot_mode() || paths.is_empty() {
-        return paths.iter().map(|p| stat_fingerprint(p)).collect();
-    }
-    type BatchSlot = Arc<(Mutex<Option<Vec<Option<StatFingerprint>>>>, Condvar)>;
-    static BATCH_SNAPSHOT: OnceLock<Mutex<HashMap<Vec<PathBuf>, BatchSlot>>> = OnceLock::new();
-    let map = BATCH_SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()));
-    let (slot, is_owner) = {
-        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.get(paths) {
-            (Arc::clone(existing), false)
-        } else {
-            if g.len() >= 128 {
-                g.clear();
-            }
-            let new_slot = Arc::new((Mutex::new(None), Condvar::new()));
-            g.insert(paths.to_vec(), Arc::clone(&new_slot));
-            (new_slot, true)
-        }
-    };
-    if is_owner {
-        struct Guard {
-            slot: BatchSlot,
-            len: usize,
-            done: bool,
-        }
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                if !self.done {
-                    let (lock, cv) = &*self.slot;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.is_none() {
-                        *st = Some(vec![None; self.len]);
-                    }
-                    cv.notify_all();
-                }
-            }
-        }
-        let mut guard = Guard {
-            slot: Arc::clone(&slot),
-            len: paths.len(),
-            done: false,
-        };
-        let res: Vec<Option<StatFingerprint>> = paths.iter().map(|p| stat_fingerprint(p)).collect();
-        {
-            let (lock, cv) = &*slot;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *st = Some(res.clone());
-            cv.notify_all();
-        }
-        guard.done = true;
-        res
-    } else {
-        let (lock, cv) = &*slot;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while st.is_none() {
-            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        st.clone().unwrap_or_else(|| vec![None; paths.len()])
+    match RailsWarmStatWave::global_plan_wave() {
+        Some(wave) => wave.lstat(path),
+        None => warm_lstat_live(path),
     }
 }
 
@@ -5490,8 +5696,8 @@ pub(crate) fn warm_stat_batch_shared(paths: &[PathBuf]) -> Vec<Option<StatFinger
 /// panic via `Drop`), so zero state is retained across sequential calls and
 /// any filesystem mutation between calls always observes fresh metadata.
 pub(crate) fn stat_fingerprints_batch_inflight(paths: &[PathBuf]) -> Vec<Option<StatFingerprint>> {
-    if rails_readonly_plan_snapshot_mode() {
-        return paths.iter().map(|p| warm_stat_shared(p)).collect();
+    if let Some(wave) = RailsWarmStatWave::global_plan_wave() {
+        return wave.stat_batch(paths);
     }
     stat_fingerprints_batch_inflight_live(paths)
 }
@@ -6426,11 +6632,26 @@ pub(crate) fn verify_ruby_exec_warm_witness_with_lstats(
     false
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(crate) fn verify_ruby_exec_warm_witness(
     w: &RubyExecWarmWitness,
     written_at_sec: i64,
     now: i64,
+) -> bool {
+    verify_ruby_exec_warm_witness_with_wave(
+        w,
+        written_at_sec,
+        now,
+        RailsWarmStatWave::global_plan_wave(),
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_ruby_exec_warm_witness_with_wave(
+    w: &RubyExecWarmWitness,
+    written_at_sec: i64,
+    now: i64,
+    wave: Option<&RailsWarmStatWave>,
 ) -> bool {
     if w.program.is_empty()
         || w.resolved_path.is_empty()
@@ -6442,16 +6663,25 @@ pub(crate) fn verify_ruby_exec_warm_witness(
         return false;
     }
 
+    let do_lstat = |p: &Path| match wave {
+        Some(wv) => wv.lstat(p),
+        None => warm_lstat_live(p),
+    };
+    let do_stat = |p: &Path| match wave {
+        Some(wv) => wv.stat(p),
+        None => stat_fingerprint(p),
+    };
+
     for earlier_dir in &w.earlier_dirs {
         let cand = Path::new(earlier_dir).join(&w.program);
-        if !matches!(warm_lstat_shared(&cand), WarmLstatResult::Absent) {
+        if !matches!(do_lstat(&cand), WarmLstatResult::Absent) {
             return false;
         }
     }
 
     let resolved = Path::new(&w.resolved_path);
     if w.resolved_path == w.canonical_path {
-        let WarmLstatResult::RegularFile(st) = warm_lstat_shared(resolved) else {
+        let WarmLstatResult::RegularFile(st) = do_lstat(resolved) else {
             return false;
         };
         if (st.mode & 0o111) == 0 || st != w.stat {
@@ -6463,7 +6693,7 @@ pub(crate) fn verify_ruby_exec_warm_witness(
         let Some(parent) = resolved.parent() else {
             return false;
         };
-        let WarmLstatResult::Dir(pst) = warm_lstat_shared(parent) else {
+        let WarmLstatResult::Dir(pst) = do_lstat(parent) else {
             return false;
         };
         if pst.dev != exp_dev || pst.ino != exp_ino {
@@ -6482,7 +6712,7 @@ pub(crate) fn verify_ruby_exec_warm_witness(
         if looks_like_shim_path(resolved, &canon) {
             return false;
         }
-        let Some(st) = warm_stat_shared(&canon) else {
+        let Some(st) = do_stat(&canon) else {
             return false;
         };
         if (st.mode & 0o111) == 0 || st != w.stat {
@@ -6497,6 +6727,16 @@ pub(crate) fn verify_ruby_exec_warm_witness(
     _w: &RubyExecWarmWitness,
     _written_at_sec: i64,
     _now: i64,
+) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+pub(crate) fn verify_ruby_exec_warm_witness_with_wave(
+    _w: &RubyExecWarmWitness,
+    _written_at_sec: i64,
+    _now: i64,
+    _wave: Option<&RailsWarmStatWave>,
 ) -> bool {
     false
 }
@@ -7132,13 +7372,6 @@ impl Drop for SharedOptFlightGuard {
     }
 }
 
-type DirLstatSnapshotMap = Mutex<HashMap<PathBuf, Option<(StatFingerprint, bool)>>>;
-
-fn shared_ancestor_dir_lstat_snapshot() -> &'static DirLstatSnapshotMap {
-    static SNAPSHOT: OnceLock<DirLstatSnapshotMap> = OnceLock::new();
-    SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn memoized_dir_lstat(
     dir: &Path,
     memo: &mut HashMap<PathBuf, Option<(StatFingerprint, bool)>>,
@@ -7146,29 +7379,22 @@ fn memoized_dir_lstat(
     if let Some(hit) = memo.get(dir) {
         return hit.clone();
     }
-    if rails_readonly_plan_snapshot_mode()
-        && let Some(hit) = shared_ancestor_dir_lstat_snapshot()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(dir)
-            .cloned()
-    {
-        memo.insert(dir.to_path_buf(), hit.clone());
-        return hit;
+    if let Some(wave) = RailsWarmStatWave::global_plan_wave() {
+        let mapped = match wave.lstat(dir) {
+            WarmLstatResult::Dir(st) => Some(Some((st, true))),
+            WarmLstatResult::RegularFile(st) => Some(Some((st, false))),
+            WarmLstatResult::Absent => Some(None),
+            WarmLstatResult::Other => None,
+        };
+        if let Some(res) = mapped {
+            memo.insert(dir.to_path_buf(), res.clone());
+            return res;
+        }
     }
     let res = std::fs::symlink_metadata(dir).ok().map(|meta| {
         let ft = meta.file_type();
         (stat_fingerprint_from_meta(&meta), ft.is_dir())
     });
-    if rails_readonly_plan_snapshot_mode() {
-        let mut snap = shared_ancestor_dir_lstat_snapshot()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if snap.len() >= 512 && !snap.contains_key(dir) {
-            snap.clear();
-        }
-        snap.insert(dir.to_path_buf(), res.clone());
-    }
     memo.insert(dir.to_path_buf(), res.clone());
     res
 }
@@ -14653,89 +14879,172 @@ mod native_ruby_elf {
             None
         }
 
+        #[cfg(target_os = "linux")]
+        fn canonicalize_opath_linux(&mut self, path: &Path) -> Option<CanonEntry> {
+            let (meta, canon) = crate::cache_util::stat_and_canonicalize_path_linux(path).ok()?;
+            let is_file = meta.is_file();
+            let is_dir = meta.is_dir();
+            let st = is_file.then(|| stat_fingerprint_from_meta_unix(&meta));
+            if is_dir {
+                self.seed_canonical_dir(&canon);
+            } else if let Some(parent) = canon.parent() {
+                self.seed_canonical_dir(parent);
+            }
+            let res = (canon.clone(), is_file, st);
+            self.store_entry(canon, res.clone());
+            if path.is_absolute() {
+                self.store_entry(path.to_path_buf(), res.clone());
+            }
+            Some(res)
+        }
+
+        #[cfg(not(target_os = "linux"))]
         fn canonicalize_fallback(&mut self, path: &Path) -> Option<CanonEntry> {
             let canon = std::fs::canonicalize(path).ok()?;
             let meta = std::fs::metadata(&canon).ok()?;
             let is_file = meta.is_file();
             let st = is_file.then(|| stat_fingerprint_from_meta_unix(&meta));
             let res = (canon.clone(), is_file, st);
-            self.store_entry(path.to_path_buf(), res.clone());
+            if path.is_absolute() {
+                self.store_entry(path.to_path_buf(), res.clone());
+            }
             self.store_entry(canon, res.clone());
             Some(res)
         }
 
         fn canonicalize_inner(&mut self, path: &Path, depth: u8) -> Option<CanonEntry> {
+            let has_trailing_slash =
+                path.as_os_str().as_encoded_bytes().ends_with(b"/") && path.as_os_str().len() > 1;
             if let Some(hit) = self.lookup_entry(path) {
+                if has_trailing_slash && hit.1 {
+                    return None;
+                }
                 return Some(hit);
             }
-            if depth > 32
-                || !path.is_absolute()
-                || (path != Path::new("/") && path.as_os_str().as_encoded_bytes().ends_with(b"/"))
-            {
-                return self.canonicalize_fallback(path);
+            if path == Path::new("/") {
+                return Some((PathBuf::from("/"), false, None));
             }
-            use std::path::Component;
-            let last = path.components().next_back()?;
-            match last {
-                Component::RootDir => Some((PathBuf::from("/"), false, None)),
-                Component::CurDir => {
+            #[cfg(target_os = "linux")]
+            {
+                use std::path::Component;
+                // When the direct parent is already in `CanonCache` and the path
+                // is a clean absolute normal component, a single `lstat` (1 syscall)
+                // beats `O_PATH` + `readlink("/proc/self/fd/...")` + `fstat` + `close`
+                // (4 syscalls). Otherwise (uncached ancestor chain, symlink hops >= 4,
+                // relative / `.` / `..` / trailing `/`), resolve the full path in one
+                // kernel walk via `stat_and_canonicalize_path_linux` and seed all
+                // canonical ancestor directories for subsequent siblings.
+                if depth < 4
+                    && path.is_absolute()
+                    && !has_trailing_slash
+                    && let Some(Component::Normal(name)) = path.components().next_back()
+                {
                     let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-                    let res = self.canonicalize_inner(parent, depth + 1)?;
-                    if res.1 {
-                        return None;
-                    }
-                    self.store_entry(path.to_path_buf(), res.clone());
-                    Some(res)
-                }
-                Component::ParentDir => {
-                    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-                    let (canon_parent, parent_is_file, _) =
-                        self.canonicalize_inner(parent, depth + 1)?;
-                    if parent_is_file {
-                        return None;
-                    }
-                    let popped = canon_parent
-                        .parent()
-                        .unwrap_or_else(|| Path::new("/"))
-                        .to_path_buf();
-                    let res = (popped, false, None);
-                    self.store_entry(path.to_path_buf(), res.clone());
-                    Some(res)
-                }
-                Component::Normal(name) => {
-                    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-                    let (canon_parent, parent_is_file, _) =
-                        self.canonicalize_inner(parent, depth + 1)?;
-                    if parent_is_file {
-                        return None;
-                    }
-                    let probe = canon_parent.join(name);
-                    if let Some(res) = self.lookup_entry(&probe) {
-                        self.store_entry(path.to_path_buf(), res.clone());
-                        return Some(res);
-                    }
-                    let lmeta = std::fs::symlink_metadata(&probe).ok()?;
-                    let ft = lmeta.file_type();
-                    if !ft.is_symlink() {
-                        let is_file = ft.is_file();
-                        let st = is_file.then(|| stat_fingerprint_from_meta_unix(&lmeta));
-                        let res = (probe.clone(), is_file, st);
+                    if let Some((canon_parent, parent_is_file, _)) = self.lookup_entry(parent) {
+                        if parent_is_file {
+                            return None;
+                        }
+                        let probe = canon_parent.join(name);
+                        if let Some(res) = self.lookup_entry(&probe) {
+                            self.store_entry(path.to_path_buf(), res.clone());
+                            return Some(res);
+                        }
+                        let lmeta = std::fs::symlink_metadata(&probe).ok()?;
+                        let ft = lmeta.file_type();
+                        if !ft.is_symlink() {
+                            let is_file = ft.is_file();
+                            let st = is_file.then(|| stat_fingerprint_from_meta_unix(&lmeta));
+                            let res = (probe.clone(), is_file, st);
+                            self.store_entry(probe, res.clone());
+                            self.store_entry(path.to_path_buf(), res.clone());
+                            return Some(res);
+                        }
+                        let target = std::fs::read_link(&probe).ok()?;
+                        let next = if target.is_absolute() {
+                            target
+                        } else {
+                            canon_parent.join(target)
+                        };
+                        let res = self.canonicalize_inner(&next, depth + 1)?;
                         self.store_entry(probe, res.clone());
                         self.store_entry(path.to_path_buf(), res.clone());
                         return Some(res);
                     }
-                    let target = std::fs::read_link(&probe).ok()?;
-                    let next = if target.is_absolute() {
-                        target
-                    } else {
-                        canon_parent.join(target)
-                    };
-                    let res = self.canonicalize_inner(&next, depth + 1)?;
-                    self.store_entry(probe, res.clone());
-                    self.store_entry(path.to_path_buf(), res.clone());
-                    Some(res)
                 }
-                Component::Prefix(_) => self.canonicalize_fallback(path),
+                self.canonicalize_opath_linux(path)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if depth > 32
+                    || !path.is_absolute()
+                    || (path != Path::new("/")
+                        && path.as_os_str().as_encoded_bytes().ends_with(b"/"))
+                {
+                    return self.canonicalize_fallback(path);
+                }
+                use std::path::Component;
+                let last = path.components().next_back()?;
+                match last {
+                    Component::RootDir => Some((PathBuf::from("/"), false, None)),
+                    Component::CurDir => {
+                        let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+                        let res = self.canonicalize_inner(parent, depth + 1)?;
+                        if res.1 {
+                            return None;
+                        }
+                        self.store_entry(path.to_path_buf(), res.clone());
+                        Some(res)
+                    }
+                    Component::ParentDir => {
+                        let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+                        let (canon_parent, parent_is_file, _) =
+                            self.canonicalize_inner(parent, depth + 1)?;
+                        if parent_is_file {
+                            return None;
+                        }
+                        let popped = canon_parent
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .to_path_buf();
+                        let res = (popped, false, None);
+                        self.store_entry(path.to_path_buf(), res.clone());
+                        Some(res)
+                    }
+                    Component::Normal(name) => {
+                        let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+                        let (canon_parent, parent_is_file, _) =
+                            self.canonicalize_inner(parent, depth + 1)?;
+                        if parent_is_file {
+                            return None;
+                        }
+                        let probe = canon_parent.join(name);
+                        if let Some(res) = self.lookup_entry(&probe) {
+                            self.store_entry(path.to_path_buf(), res.clone());
+                            return Some(res);
+                        }
+                        let lmeta = std::fs::symlink_metadata(&probe).ok()?;
+                        let ft = lmeta.file_type();
+                        if !ft.is_symlink() {
+                            let is_file = ft.is_file();
+                            let st = is_file.then(|| stat_fingerprint_from_meta_unix(&lmeta));
+                            let res = (probe.clone(), is_file, st);
+                            self.store_entry(probe, res.clone());
+                            self.store_entry(path.to_path_buf(), res.clone());
+                            return Some(res);
+                        }
+                        let target = std::fs::read_link(&probe).ok()?;
+                        let next = if target.is_absolute() {
+                            target
+                        } else {
+                            canon_parent.join(target)
+                        };
+                        let res = self.canonicalize_inner(&next, depth + 1)?;
+                        self.store_entry(probe, res.clone());
+                        self.store_entry(path.to_path_buf(), res.clone());
+                        Some(res)
+                    }
+                    Component::Prefix(_) => self.canonicalize_fallback(path),
+                }
             }
         }
     }
@@ -30171,5 +30480,258 @@ end
             fast_rails_xdg_bucket_dir(&env_ok, "rails-light-warm-v1", &proj, &proj, Some(&repo)),
             Some(xdg_out.join("vci/rails-light-warm-v1"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rails_warm_stat_wave_coalesces_siblings_handles_invalidation_symlinks_racy_and_recheck() {
+        use std::os::unix::fs::symlink;
+
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let shared_dir = root.join("ruby_runtime");
+        let shared_ruby = shared_dir.join("ruby");
+        let local_a = root.join("app_a_gemfile");
+        let local_b = root.join("app_b_gemfile");
+        let absent_shared = root.join("missing_shared");
+        let sym_to_ruby = root.join("ruby_symlink");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::write(&shared_ruby, b"\x7fELF-fake-ruby-never-opened").unwrap();
+        std::fs::write(&local_a, b"source 'https://rubygems.org'\n").unwrap();
+        std::fs::write(&local_b, b"source 'https://rubygems.org'\ngem 'rspec'\n").unwrap();
+        symlink(&shared_ruby, &sym_to_ruby).unwrap();
+        // Wait >1s so mtime and ctime of the initial fixture files are strictly
+        // older than `current_unix_secs()` (non-racy).
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        // 1. Partially-overlapping sibling batches coalesce shared paths.
+        let wave = RailsWarmStatWave::new(false);
+        let batch_a = vec![
+            shared_ruby.clone(),
+            shared_dir.clone(),
+            local_a.clone(),
+            absent_shared.clone(),
+        ];
+        let batch_b = vec![
+            shared_ruby.clone(),
+            shared_dir.clone(),
+            local_b.clone(),
+            absent_shared.clone(),
+        ];
+        let res_a = wave.lstat_batch(&batch_a);
+        assert_eq!(wave.lstat_live_calls(), 4);
+        let res_b = wave.lstat_batch(&batch_b);
+        assert_eq!(
+            wave.lstat_live_calls(),
+            5,
+            "sibling batch must coalesce shared_ruby, shared_dir, and absent_shared"
+        );
+        assert_eq!(res_a[0], res_b[0]);
+        assert_eq!(res_a[1], res_b[1]);
+        assert_eq!(res_a[3], WarmLstatResult::Absent);
+        assert_eq!(res_b[3], WarmLstatResult::Absent);
+        assert!(matches!(res_a[0], WarmLstatResult::RegularFile(_)));
+        assert!(matches!(res_a[1], WarmLstatResult::Dir(_)));
+
+        // 2. Duplicate paths inside a single batch never deadlock and perform 0 extra syscalls.
+        let dup_res = wave.lstat_batch(&[local_a.clone(), local_a.clone(), shared_ruby.clone()]);
+        assert_eq!(dup_res[0], res_a[2]);
+        assert_eq!(dup_res[1], res_a[2]);
+        assert_eq!(dup_res[2], res_a[0]);
+        assert_eq!(wave.lstat_live_calls(), 5);
+
+        // 3. Non-symlink lstat entries promote directly to stat with 0 live stat syscalls.
+        let stats = wave.stat_batch(&[shared_ruby.clone(), shared_dir.clone()]);
+        assert_eq!(wave.stat_live_calls(), 0);
+        assert_eq!(stats[0], stat_fingerprint(&shared_ruby));
+        assert_eq!(stats[1], stat_fingerprint(&shared_dir));
+
+        // 4. Symlinks fail closed: never retained by lstat and never promoted to stat.
+        let calls_before_sym = wave.lstat_live_calls();
+        assert_eq!(wave.lstat(&sym_to_ruby), WarmLstatResult::Other);
+        assert_eq!(wave.lstat(&sym_to_ruby), WarmLstatResult::Other);
+        assert_eq!(
+            wave.lstat_live_calls(),
+            calls_before_sym + 2,
+            "symlink lstat must not be cached"
+        );
+        let stat_calls_before_sym = wave.stat_live_calls();
+        assert_eq!(wave.stat(&sym_to_ruby), stat_fingerprint(&shared_ruby));
+        assert_eq!(
+            wave.stat_live_calls(),
+            stat_calls_before_sym + 1,
+            "symlink must execute live stat rather than promoting lstat"
+        );
+
+        // 5. Racy-mtime files (mtime == now) fail closed and are never retained.
+        let racy_file = root.join("racy_file");
+        std::fs::write(&racy_file, b"fresh-now").unwrap();
+        let lcalls0 = wave.lstat_live_calls();
+        let r1 = wave.lstat(&racy_file);
+        let r2 = wave.lstat(&racy_file);
+        assert!(matches!(r1, WarmLstatResult::RegularFile(_)));
+        assert_eq!(r1, r2);
+        assert_eq!(
+            wave.lstat_live_calls(),
+            lcalls0 + 2,
+            "racy lstat must not be retained"
+        );
+        let scalls0 = wave.stat_live_calls();
+        assert!(wave.stat(&racy_file).is_some());
+        assert!(wave.stat(&racy_file).is_some());
+        assert_eq!(
+            wave.stat_live_calls(),
+            scalls0 + 2,
+            "racy stat must not be retained"
+        );
+
+        // 6. Cross-wave invalidation observes filesystem mutations immediately.
+        std::fs::write(&local_a, b"source 'https://rubygems.org'\ngem 'rails'\n").unwrap();
+        let wave2 = RailsWarmStatWave::new(false);
+        assert_ne!(wave2.lstat(&local_a), res_a[2]);
+
+        // 7. VCI_PLAN_RECHECK=1 strictly bypasses wave coalescing.
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        let wave_recheck = RailsWarmStatWave::for_env(&recheck_env);
+        assert_eq!(wave_recheck.lstat(&shared_ruby), res_a[0]);
+        assert_eq!(wave_recheck.lstat(&shared_ruby), res_a[0]);
+        assert_eq!(wave_recheck.lstat_live_calls(), 2);
+        assert_eq!(wave_recheck.stat(&shared_ruby), stats[0]);
+        assert_eq!(wave_recheck.stat(&shared_ruby), stats[0]);
+        assert_eq!(wave_recheck.stat_live_calls(), 2);
+
+        // 8. Multi-threaded singleflight across 8 concurrent threads.
+        let wave_mt = Arc::new(RailsWarmStatWave::new(false));
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let w = Arc::clone(&wave_mt);
+            let paths = if tid % 2 == 0 {
+                batch_a.clone()
+            } else {
+                batch_b.clone()
+            };
+            let ext = vec![shared_ruby.clone(), shared_dir.clone()];
+            handles.push(std::thread::spawn(move || {
+                let l = w.lstat_batch(&paths);
+                let s = w.stat_batch(&ext);
+                (l, s)
+            }));
+        }
+        for (tid, h) in handles.into_iter().enumerate() {
+            let (l, s) = h.join().unwrap();
+            assert_eq!(l[0], res_a[0]);
+            assert_eq!(l[1], res_a[1]);
+            assert_eq!(l[3], WarmLstatResult::Absent);
+            if tid % 2 == 1 {
+                assert_eq!(l[2], res_b[2]);
+            }
+            assert_eq!(s, stats);
+        }
+        // `local_a` was just rewritten (racy), so only `local_a` may re-stat
+        // while `shared_ruby`, `shared_dir`, `local_b`, `absent_shared` are
+        // strictly single-stat'd (<= 4 + 4 threads touching racy local_a).
+        assert!(
+            wave_mt.lstat_live_calls() <= 8,
+            "expected shared non-racy paths to coalesce across threads, got {}",
+            wave_mt.lstat_live_calls()
+        );
+        assert_eq!(
+            wave_mt.stat_live_calls(),
+            0,
+            "non-symlink lstat results should promote to stat across threads"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canon_cache_opath_handles_symlinks_enoent_loops_and_non_canonical_paths() {
+        use std::os::unix::fs::symlink;
+
+        let td = tempfile::tempdir().unwrap();
+        let root_canon = std::fs::canonicalize(td.path()).unwrap();
+        let deep = root_canon.join("a/b/c");
+        std::fs::create_dir_all(&deep).unwrap();
+        let lib_foo = deep.join("libfoo.so");
+        let lib_bar = deep.join("libbar.so");
+        std::fs::write(&lib_foo, b"foo").unwrap();
+        std::fs::write(&lib_bar, b"bar").unwrap();
+
+        let sym_direct = root_canon.join("direct.so");
+        let sym_chained = root_canon.join("chained.so");
+        let sym_dir = root_canon.join("sym_a");
+        let sym_dangling = root_canon.join("dangling.so");
+        let loop_a = root_canon.join("loop_a");
+        let loop_b = root_canon.join("loop_b");
+        symlink(&lib_foo, &sym_direct).unwrap();
+        symlink(&sym_direct, &sym_chained).unwrap();
+        symlink(root_canon.join("a"), &sym_dir).unwrap();
+        symlink(root_canon.join("does_not_exist"), &sym_dangling).unwrap();
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+
+        let mut cache = native_ruby_elf::CanonCache::new();
+
+        // Direct, chained, and symlinked-ancestor canonicalization + stat parity.
+        let exp_foo_st = stat_fingerprint(&lib_foo).unwrap();
+        assert_eq!(cache.canonicalize(&lib_foo), Some(lib_foo.clone()));
+        assert_eq!(cache.cached_stat(&lib_foo), Some(exp_foo_st));
+        assert_eq!(cache.canonicalize(&sym_direct), Some(lib_foo.clone()));
+        assert_eq!(cache.canonicalize(&sym_chained), Some(lib_foo.clone()));
+        assert_eq!(
+            cache.canonicalize(&sym_dir.join("b/c/libfoo.so")),
+            Some(lib_foo.clone())
+        );
+
+        // Sibling in already-seeded canonical dir exercises fast-path parent hit.
+        let exp_bar_st = stat_fingerprint(&lib_bar).unwrap();
+        assert_eq!(cache.canonicalize(&lib_bar), Some(lib_bar.clone()));
+        assert_eq!(cache.cached_stat(&lib_bar), Some(exp_bar_st));
+        assert_eq!(cache.canonicalize(&deep), Some(deep.clone()));
+        assert_eq!(cache.cached_stat(&deep), None);
+
+        // ENOENT, dangling symlinks, and symlink loops fail closed.
+        assert_eq!(cache.canonicalize(&root_canon.join("missing.so")), None);
+        assert_eq!(cache.canonicalize(&root_canon.join("no_dir/x.so")), None);
+        assert_eq!(cache.canonicalize(&sym_dangling), None);
+        assert_eq!(cache.canonicalize(&loop_a), None);
+        assert_eq!(cache.canonicalize(&loop_b), None);
+
+        // Non-canonical paths: `.`, `..`, double slashes, trailing slash on dir vs file.
+        let with_dot = PathBuf::from(format!("{}/./libfoo.so", deep.display()));
+        let with_dotdot = PathBuf::from(format!(
+            "{}/b/../b/c/libfoo.so",
+            root_canon.join("a").display()
+        ));
+        let with_double_slash = PathBuf::from(format!("{}//libfoo.so", deep.display()));
+        let dir_trailing_slash = PathBuf::from(format!("{}/", deep.display()));
+        let file_trailing_slash = PathBuf::from(format!("{}/", lib_foo.display()));
+        assert_eq!(cache.canonicalize(&with_dot), Some(lib_foo.clone()));
+        assert_eq!(cache.canonicalize(&with_dotdot), Some(lib_foo.clone()));
+        assert_eq!(
+            cache.canonicalize(&with_double_slash),
+            Some(lib_foo.clone())
+        );
+        assert_eq!(cache.canonicalize(&dir_trailing_slash), Some(deep.clone()));
+        assert_eq!(
+            cache.canonicalize(&file_trailing_slash),
+            None,
+            "trailing slash on regular file must fail closed"
+        );
+    }
+
+    #[test]
+    fn cached_available_parallelism_is_positive_and_stable_across_threads() {
+        let expected = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        assert!(expected >= 1);
+        assert_eq!(cached_available_parallelism(), expected);
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(cached_available_parallelism))
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), expected);
+        }
     }
 }
