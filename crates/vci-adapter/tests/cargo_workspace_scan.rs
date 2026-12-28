@@ -489,3 +489,96 @@ fn cargo_workspace_scan_explicit_target_fstat_elision_and_member_dir_folding_inv
         unit_ids(&CargoAdapter::new(&ws), &env_recheck)
     );
 }
+
+#[test]
+fn cargo_workspace_scan_dot_cargo_config_creation_symlink_mutation_and_recheck_soundness() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: cargo is not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+    let repo = root.join("repo");
+    let ws = repo.join("ws");
+    let xdg = root.join("xdg");
+    let xdg_meta = root.join("xdg-meta");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(&xdg_meta).unwrap();
+
+    // Freshly created (racy) workspace root must still produce exact metadata
+    // parity without poisoning the cache.
+    create_minimal_workspace(&ws, 0, false);
+    let env_cached = base_env(&[("XDG_CACHE_HOME", xdg.as_str())]);
+    let env_recheck = base_env(&[("XDG_CACHE_HOME", xdg.as_str()), ("VCI_PLAN_RECHECK", "1")]);
+    let env_meta = base_env(&[
+        ("XDG_CACHE_HOME", xdg_meta.as_str()),
+        ("VCI_CARGO_DIRECT_WORKSPACE", "0"),
+    ]);
+
+    let racy_ids = unit_ids(&CargoAdapter::new(&ws), &env_cached);
+    let meta_ids = unit_ids(&CargoAdapter::new(&ws), &env_meta);
+    assert_eq!(racy_ids, meta_ids);
+
+    // Wait past the 1-second racy window so negative `.cargo` and workspace
+    // caches populate cleanly.
+    wait_past_racy_window();
+    let before = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_cached)
+        .unwrap();
+    let before_warm = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_cached)
+        .unwrap();
+    assert_eq!(before, before_warm);
+    assert!(!before.rust_cfg.iter().any(|c| c == "vci_wave_probe_cfg"));
+
+    // Create `<repo>/.cargo/config.toml` after negative `.cargo` probes were
+    // memoized in the previous wave: both cached and VCI_PLAN_RECHECK=1 must
+    // immediately observe the new config and surface the new rust_cfg flag.
+    write_file(
+        &repo.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"--cfg\", \"vci_wave_probe_cfg\"]\n",
+    );
+    let after_cached = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_cached)
+        .unwrap();
+    let after_recheck = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_recheck)
+        .unwrap();
+    assert!(
+        after_cached
+            .rust_cfg
+            .iter()
+            .any(|c| c == "vci_wave_probe_cfg"),
+        "creating .cargo/config.toml must immediately invalidate cached probe / rust_cfg"
+    );
+    assert_eq!(after_cached, after_recheck);
+
+    // Replacing `<ws>/.cargo` with a symlinked directory containing a config
+    // overriding rustflags must also be observed immediately (cached and recheck).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_cfg = root.join("external_dot_cargo");
+        write_file(
+            &sym_cfg.join("config.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"vci_symlink_dot_cargo_cfg\"]\n",
+        );
+        symlink(sym_cfg.as_std_path(), ws.join(".cargo").as_std_path()).unwrap();
+        let sym_cached = CargoAdapter::new(&ws)
+            .tool_versions_with_env(&env_cached)
+            .unwrap();
+        let sym_recheck = CargoAdapter::new(&ws)
+            .tool_versions_with_env(&env_recheck)
+            .unwrap();
+        assert!(
+            sym_cached
+                .rust_cfg
+                .iter()
+                .any(|c| c == "vci_symlink_dot_cargo_cfg"),
+            "symlinked .cargo/config.toml must be observed immediately"
+        );
+        assert_eq!(sym_cached, sym_recheck);
+    }
+}
