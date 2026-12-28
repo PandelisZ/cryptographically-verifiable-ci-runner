@@ -1684,6 +1684,71 @@ pub(crate) fn read_regular_file_with_stat_or_missing(
     Some(Some((st, buf)))
 }
 
+#[cfg(target_os = "linux")]
+fn readlink_proc_self_fd_linux(raw_fd: libc::c_int) -> Option<PathBuf> {
+    use std::io::Write as _;
+    let mut proc_path = [0u8; 32];
+    let proc_str = {
+        let mut cursor = std::io::Cursor::new(&mut proc_path[..]);
+        write!(cursor, "/proc/self/fd/{raw_fd}").ok()?;
+        let n = usize::try_from(cursor.position()).ok()?;
+        std::str::from_utf8(&proc_path[..n]).ok()?
+    };
+    let resolved = std::fs::read_link(proc_str).ok()?;
+    let bytes = resolved.as_os_str().as_encoded_bytes();
+    if !bytes.starts_with(b"/") || bytes.ends_with(b" (deleted)") {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Like [`read_regular_file_with_stat_nonsymlink_pub`], additionally seeding
+/// proven non-symlink ancestor directories in the active plan wave when the
+/// kernel `/proc/self/fd/<fd>` canonical path equals `path` verbatim.
+fn read_regular_file_with_stat_nonsymlink_seed_ancestors(
+    path: &Path,
+) -> Option<(StatFingerprint, Vec<u8>, bool)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+
+        let (mut f, is_non_symlink) = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(f) => (f, true),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                (std::fs::File::open(path).ok()?, false)
+            }
+            Err(_) => return None,
+        };
+        let raw_fd = f.as_raw_fd();
+        let st = fstat_fingerprint_fd(raw_fd).ok()?;
+        if !fstat_is_regular_file(&st) {
+            return None;
+        }
+        let len = st.size;
+        let buf = read_regular_file_bytes_sized(&mut f, len, None).ok()??;
+        if is_non_symlink {
+            seed_warm_lstat_if_plan_wave(path, WarmLstatResult::RegularFile(st.clone()));
+            if RailsWarmStatWave::global_plan_wave().is_some_and(|w| !w.is_bypass())
+                && path.is_absolute()
+                && readlink_proc_self_fd_linux(raw_fd).as_deref() == Some(path)
+                && let Some(parent) = path.parent()
+            {
+                seed_proven_non_symlink_ancestors_if_plan_wave(parent);
+            }
+        }
+        Some((st, buf, is_non_symlink))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        read_regular_file_with_stat_nonsymlink_pub(path)
+    }
+}
+
 /// Like [`read_regular_file_with_stat`], also returning whether `path`'s leaf
 /// component is guaranteed not to be a symlink (`O_NOFOLLOW` single-open on
 /// Unix; `symlink_metadata` check on non-Unix).
@@ -5457,7 +5522,8 @@ fn compute_tz_source(
     if selected.contains_key("tzinfo-data") {
         let dir = gem_dirs.get("tzinfo-data")?;
         let data_rb = dir.join("lib").join("tzinfo").join("data.rb");
-        let (st, bytes, is_non_symlink) = read_regular_file_with_stat_nonsymlink_pub(&data_rb)?;
+        let (st, bytes, is_non_symlink) =
+            read_regular_file_with_stat_nonsymlink_seed_ancestors(&data_rb)?;
         let data_rb_s = data_rb.to_string_lossy().into_owned();
         if is_non_symlink {
             non_symlink_paths.insert(data_rb_s.clone());
@@ -6573,6 +6639,65 @@ pub(crate) fn warm_lstat_live_at(
     }
 }
 
+/// Direct Linux `fstatat(dir_fd, rel_bytes, &mut st, 0)` (symlink-following)
+/// using a stack-allocated 512-byte NUL-terminated buffer (zero heap
+/// allocation). Falls back to [`stat_fingerprint`] on very long paths or
+/// embedded NULs.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+fn warm_stat_live_at(
+    dir_fd: libc::c_int,
+    rel_bytes: &[u8],
+    full_path: &Path,
+) -> Option<StatFingerprint> {
+    if rel_bytes.is_empty() || rel_bytes.len() >= 512 || rel_bytes.contains(&0) {
+        return stat_fingerprint(full_path);
+    }
+    let mut buf = [0u8; 512];
+    buf[..rel_bytes.len()].copy_from_slice(rel_bytes);
+    buf[rel_bytes.len()] = 0;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            buf.as_ptr().cast::<libc::c_char>(),
+            st.as_mut_ptr(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let st = unsafe { st.assume_init() };
+    let fp = StatFingerprint {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        size: st.st_size as u64,
+        mtime_sec: st.st_mtime as i64,
+        mtime_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+        ctime_sec: st.st_ctime as i64,
+        ctime_nsec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
+        mode: st.st_mode as u32,
+    };
+    let ftype = (st.st_mode as u32) & (libc::S_IFMT as u32);
+    if ftype == (libc::S_IFDIR as u32) {
+        seed_readonly_external_dir_owner(full_path, &fp, st.st_uid as u32);
+    }
+    Some(fp)
+}
+
+fn warm_stat_live(path: &Path) -> Option<StatFingerprint> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        warm_stat_live_at(libc::AT_FDCWD, path.as_os_str().as_bytes(), path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        stat_fingerprint(path)
+    }
+}
+
 pub(crate) fn warm_lstat_live(path: &Path) -> WarmLstatResult {
     #[cfg(target_os = "linux")]
     {
@@ -7166,7 +7291,7 @@ impl RailsWarmStatWave {
     fn run_stat_live(&self, path: &Path) -> Option<StatFingerprint> {
         #[cfg(test)]
         self.stat_live_calls.fetch_add(1, Ordering::Relaxed);
-        stat_fingerprint(path)
+        warm_stat_live(path)
     }
 
     fn should_retain_lstat(res: &WarmLstatResult, now: i64) -> bool {
@@ -7262,14 +7387,34 @@ impl RailsWarmStatWave {
         if self.bypass {
             return paths.iter().map(|p| self.run_lstat_live(p)).collect();
         }
+        // Deduplicate repeated paths within the same batch before locking the
+        // shared wave map so duplicate entries (e.g. a native-ext DSO or gem
+        // root appearing in multiple check lists) never issue redundant map
+        // lookups, `Arc::clone`s, or `WaveSlot::wait` acquisitions.
+        let mut unique_indices: Vec<usize> = Vec::with_capacity(paths.len());
+        let mut local_dups: Vec<(usize, usize)> = Vec::new();
+        if paths.len() > 1 {
+            let mut seen: HashMap<&Path, usize> = HashMap::with_capacity(paths.len());
+            for (idx, p) in paths.iter().enumerate() {
+                if let Some(&first_idx) = seen.get(p.as_path()) {
+                    local_dups.push((idx, first_idx));
+                } else {
+                    seen.insert(p.as_path(), idx);
+                    unique_indices.push(idx);
+                }
+            }
+        } else {
+            unique_indices.push(0);
+        }
         let mut owned: Vec<(usize, PathBuf, WarmLstatSlot)> = Vec::new();
         let mut waiters: Vec<(usize, WarmLstatSlot)> = Vec::new();
         {
             let mut g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
-            if g.len() + paths.len() > Self::MAX_ENTRIES {
+            if g.len() + unique_indices.len() > Self::MAX_ENTRIES {
                 g.clear();
             }
-            for (idx, p) in paths.iter().enumerate() {
+            for &idx in &unique_indices {
+                let p = &paths[idx];
                 if let Some(existing) = g.get(p) {
                     waiters.push((idx, Arc::clone(existing)));
                 } else {
@@ -7340,6 +7485,9 @@ impl RailsWarmStatWave {
         // slots complete without per-path futex ping-pong.
         for (idx, slot) in waiters.into_iter().rev() {
             results[idx] = slot.wait(WarmLstatResult::Other);
+        }
+        for (dup_idx, first_idx) in local_dups {
+            results[dup_idx] = results[first_idx].clone();
         }
         results
     }
@@ -7420,14 +7568,29 @@ impl RailsWarmStatWave {
         if self.bypass {
             return paths.iter().map(|p| self.run_stat_live(p)).collect();
         }
+        let mut unique_indices: Vec<usize> = Vec::with_capacity(paths.len());
+        let mut local_dups: Vec<(usize, usize)> = Vec::new();
+        if paths.len() > 1 {
+            let mut seen: HashMap<&Path, usize> = HashMap::with_capacity(paths.len());
+            for (idx, p) in paths.iter().enumerate() {
+                if let Some(&first_idx) = seen.get(p.as_path()) {
+                    local_dups.push((idx, first_idx));
+                } else {
+                    seen.insert(p.as_path(), idx);
+                    unique_indices.push(idx);
+                }
+            }
+        } else {
+            unique_indices.push(0);
+        }
         let now = current_unix_secs();
         let mut results: Vec<Option<StatFingerprint>> = vec![None; paths.len()];
         let mut lstat_hits: Vec<(usize, WarmLstatSlot)> = Vec::new();
         {
             let lg = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
             if !lg.is_empty() {
-                for (idx, p) in paths.iter().enumerate() {
-                    if let Some(ls) = lg.get(p) {
+                for &idx in &unique_indices {
+                    if let Some(ls) = lg.get(&paths[idx]) {
                         lstat_hits.push((idx, Arc::clone(ls)));
                     }
                 }
@@ -7445,13 +7608,14 @@ impl RailsWarmStatWave {
         let mut waiters: Vec<(usize, WarmStatSlot)> = Vec::new();
         {
             let mut g = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-            if g.len() + paths.len() > Self::MAX_ENTRIES {
+            if g.len() + unique_indices.len() > Self::MAX_ENTRIES {
                 g.clear();
             }
-            for (idx, p) in paths.iter().enumerate() {
+            for &idx in &unique_indices {
                 if promoted_mask[idx] {
                     continue;
                 }
+                let p = &paths[idx];
                 if let Some(existing) = g.get(p) {
                     waiters.push((idx, Arc::clone(existing)));
                 } else {
@@ -7508,6 +7672,9 @@ impl RailsWarmStatWave {
 
         for (idx, slot) in waiters.into_iter().rev() {
             results[idx] = slot.wait(None);
+        }
+        for (dup_idx, first_idx) in local_dups {
+            results[dup_idx] = results[first_idx].clone();
         }
         results
     }
@@ -8652,9 +8819,9 @@ fn read_ruby_exec_xdg_cache_with_witness(
     }
     let program_str = program.to_str()?;
     let cache_key = ruby_exec_xdg_cache_key(program, env)?;
-    let (entry, _, _): (RubyExecXdgCacheEntry, _, _) = cache_roots
+    let entry: RubyExecXdgCacheEntry = cache_roots
         .read_bucket_with_lazy_fallback(RAILS_RUBY_EXEC_CACHE_BUCKET, |dirs| {
-            read_checked_cache_with_path_and_stat(dirs, &cache_key)
+            read_rails_checked_cache_no_stat(dirs, &cache_key)
         })?;
     if entry.version != RAILS_RUBY_EXEC_CACHE_VERSION
         || entry.program != program_str
@@ -12887,6 +13054,37 @@ struct LocalCheckedCacheEnvelope {
     payload: String,
 }
 
+/// Read and SHA-256-verify a checked JSON cache entry without issuing an extra
+/// `fstat` syscall (single `openat` + stack-buffered `pread64` for entries under
+/// 32 KiB). Use [`read_checked_cache_with_path_and_stat`] only when the caller
+/// genuinely needs the cache file's own path and `StatFingerprint`.
+pub(crate) fn read_rails_checked_cache_no_stat<T: for<'de> Deserialize<'de>>(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+) -> Option<T> {
+    let fname = format!("{key}.json");
+    for dir in dirs {
+        let path = dir.join(&fname);
+        let Some(bytes) = read_regular_file_bytes_follow_no_stat(path.as_std_path()) else {
+            continue;
+        };
+        let Ok(env) = serde_json::from_slice::<LocalCheckedCacheEnvelope>(&bytes) else {
+            continue;
+        };
+        if env.version != PROBE_CACHE_ENVELOPE_VERSION {
+            continue;
+        }
+        let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
+        if actual != env.sha256 {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<T>(&env.payload) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 pub(crate) fn read_checked_cache_with_path_and_stat<T: for<'de> Deserialize<'de>>(
     dirs: &[Utf8PathBuf],
     key: &str,
@@ -14663,18 +14861,19 @@ mod native_ruby_elf {
                 if capped > 256 * 1024 {
                     return None;
                 }
-                let mut dbuf_stack = [0u8; 1024];
+                let mut dbuf_stack = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
                 let dbuf_owned;
                 let dbuf: &[u8] = if doff.checked_add(capped)? <= head_len {
                     &head[doff..doff + capped]
                 } else if let Some(slice) = elf.edges.as_ref().and_then(|e| e.slice(doff, capped)) {
                     slice
                 } else if capped <= dbuf_stack.len() {
-                    read_exact_at_buf(&elf.file, doff as u64, &mut dbuf_stack[..capped])?;
+                    let s =
+                        read_exact_at_uninit(&elf.file, doff as u64, &mut dbuf_stack[..capped])?;
                     if let Some(w) = witness.as_deref_mut() {
-                        w.record(doff as u64, &dbuf_stack[..capped]);
+                        w.record(doff as u64, s);
                     }
-                    &dbuf_stack[..capped]
+                    s
                 } else {
                     dbuf_owned = read_exact_at(&elf.file, doff as u64, capped)?;
                     if let Some(w) = witness.as_deref_mut() {
@@ -14774,13 +14973,16 @@ mod native_ruby_elf {
                     if win_len > 4 * 1024 * 1024 {
                         return None;
                     }
-                    let mut sbuf_stack = [0u8; 1024];
+                    let mut sbuf_stack = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
                     let sbuf_owned;
                     let sbuf: &[u8] = if win_start.checked_add(win_len)? <= head_len {
                         &head[win_start..win_start + win_len]
                     } else if win_start >= head_len && win_len <= sbuf_stack.len() {
-                        read_exact_at_buf(&elf.file, win_start as u64, &mut sbuf_stack[..win_len])?;
-                        &sbuf_stack[..win_len]
+                        read_exact_at_uninit(
+                            &elf.file,
+                            win_start as u64,
+                            &mut sbuf_stack[..win_len],
+                        )?
                     } else {
                         sbuf_owned =
                             read_range_from_head_or_file(&elf.file, head, win_start, win_len)?;
@@ -14879,7 +15081,8 @@ mod native_ruby_elf {
                                         Vec::with_capacity(raw_cands.len());
                                     let mut dynstr_ranges: Vec<(usize, usize)> =
                                         Vec::with_capacity(raw_cands.len() + 1);
-                                    let mut dynsym_stack = [0u8; SPARSE_DYNSYM_COALESCE_BUF];
+                                    let mut dynsym_stack = [std::mem::MaybeUninit::<u8>::uninit();
+                                        SPARSE_DYNSYM_COALESCE_BUF];
 
                                     let mut dynsym_groups: Vec<(usize, usize, usize, usize)> =
                                         Vec::with_capacity(raw_cands.len());
@@ -14918,12 +15121,11 @@ mod native_ruby_elf {
                                         } else if group_start >= head_len
                                             && group_len <= dynsym_stack.len()
                                         {
-                                            read_exact_at_buf(
+                                            read_exact_at_uninit(
                                                 &elf.file,
                                                 group_start as u64,
                                                 &mut dynsym_stack[..group_len],
-                                            )?;
-                                            &dynsym_stack[..group_len]
+                                            )?
                                         } else {
                                             group_owned = read_range_from_head_or_file(
                                                 &elf.file,
@@ -15029,7 +15231,8 @@ mod native_ruby_elf {
                                     let mut out: [Option<Elf64Sym>; 4] = [None, None, None, None];
                                     let mut best_order = [usize::MAX; 4];
                                     let mut dt_populated = dt_win.is_none();
-                                    let mut dynstr_stack = [0u8; SPARSE_DYNSTR_COALESCE_BUF];
+                                    let mut dynstr_stack = [std::mem::MaybeUninit::<u8>::uninit();
+                                        SPARSE_DYNSTR_COALESCE_BUF];
 
                                     // Coalesce `.dynstr` ranges across consecutive resident
                                     // pages freely (0 extra pages) and allow at most 1 bridged
@@ -15068,12 +15271,11 @@ mod native_ruby_elf {
                                         } else if batch_start >= head_len
                                             && batch_len <= dynstr_stack.len()
                                         {
-                                            read_exact_at_buf(
+                                            read_exact_at_uninit(
                                                 &elf.file,
                                                 batch_start as u64,
                                                 &mut dynstr_stack[..batch_len],
-                                            )?;
-                                            &dynstr_stack[..batch_len]
+                                            )?
                                         } else {
                                             batch_owned = read_range_from_head_or_file(
                                                 &elf.file,
@@ -16951,6 +17153,32 @@ mod native_ruby_elf {
             is_file.then_some(canon)
         }
 
+        /// Returns `true` for ELF shared-library SONAMEs (`libfoo.so.<major>`)
+        /// that are typically symlinks to `libfoo.so.<major>.<minor>` on Linux
+        /// (e.g. `libyaml-0.so.2`, `libz.so.1`, `libgmp.so.10`, `libcrypt.so.1`,
+        /// `libsqlite3.so.0`), excluding glibc/libgcc real files so direct
+        /// symlink-following opens avoid wasted `O_NOFOLLOW` `ELOOP` syscalls.
+        #[cfg(target_os = "linux")]
+        fn is_likely_soname_symlink(name: &OsStr) -> bool {
+            let b = name.as_encoded_bytes();
+            if b.starts_with(b"libc.so.")
+                || b.starts_with(b"libm.so.")
+                || b.starts_with(b"libdl.so.")
+                || b.starts_with(b"libpthread.so.")
+                || b.starts_with(b"libgcc_s.so.")
+                || b.starts_with(b"librt.so.")
+                || b.starts_with(b"libresolv.so.")
+                || b.starts_with(b"ld-linux")
+            {
+                return false;
+            }
+            let Some(pos) = b.windows(4).position(|w| w == b".so.") else {
+                return false;
+            };
+            let rest = &b[pos + 4..];
+            !rest.is_empty() && rest.iter().all(|c| c.is_ascii_digit())
+        }
+
         /// Canonicalize `path` and, when `try_claim_open` grants an open claim
         /// (meaning the target is neither cached nor being opened by a sibling
         /// thread), open the leaf with `O_NOFOLLOW | O_NONBLOCK` + `fstat`
@@ -16960,6 +17188,25 @@ mod native_ruby_elf {
         pub(super) fn canonicalize_file_open_if_uncached<G>(
             &mut self,
             path: &Path,
+            try_claim_open: impl Fn(&Path) -> Option<G>,
+        ) -> Option<(PathBuf, Option<(std::fs::File, StatFingerprint, usize, G)>)> {
+            self.canonicalize_file_open_if_uncached_inner(path, false, try_claim_open)
+        }
+
+        #[allow(clippy::type_complexity)]
+        pub(super) fn canonicalize_file_open_direct_if_uncached<G>(
+            &mut self,
+            path: &Path,
+            try_claim_open: impl Fn(&Path) -> Option<G>,
+        ) -> Option<(PathBuf, Option<(std::fs::File, StatFingerprint, usize, G)>)> {
+            self.canonicalize_file_open_if_uncached_inner(path, true, try_claim_open)
+        }
+
+        #[allow(clippy::type_complexity)]
+        fn canonicalize_file_open_if_uncached_inner<G>(
+            &mut self,
+            path: &Path,
+            direct_if_parent_uncached: bool,
             try_claim_open: impl Fn(&Path) -> Option<G>,
         ) -> Option<(PathBuf, Option<(std::fs::File, StatFingerprint, usize, G)>)> {
             if let Some((canon, is_file, _)) = self.lookup_entry(path) {
@@ -16983,19 +17230,22 @@ mod native_ruby_elf {
                 };
                 let parent = cur.parent().unwrap_or_else(|| Path::new("/"));
                 // On Linux, when `rpath_dir_names` already proved `(parent, name)`
-                // is a symlink (e.g. `libruby.so.3.4 -> libruby.so.3.4.9`), open
-                // `cur` directly with `O_RDONLY | O_NONBLOCK | O_CLOEXEC`, verify
-                // `S_IFREG` via `fstat(fd)`, and resolve its exact kernel canonical
-                // path via `readlink("/proc/self/fd/{fd}")` in 3 syscalls instead
-                // of `openat(ELOOP) + readlink + openat + fstat` (4) or
-                // `lstat + readlink + lstat + openat + fstat` (5).
+                // is a symlink (e.g. `libruby.so.3.4 -> libruby.so.3.4.9`), or
+                // `name` is a versioned SONAME symlink (`libz.so.1`,
+                // `libyaml-0.so.2`, ...), or the caller explicitly opted in for
+                // an uncached canonical subtree (`psych.so`, `enc/trans/transdb.so`),
+                // open `cur` directly with `O_RDONLY | O_NONBLOCK | O_CLOEXEC`,
+                // verify `S_IFREG` via `fstat(fd)`, and resolve its exact kernel
+                // canonical path via `readlink("/proc/self/fd/{fd}")`.
                 #[cfg(target_os = "linux")]
                 let prefer_direct_follow_open = self
                     .rpath_dir_names
                     .get(parent)
                     .and_then(|o| o.as_ref())
                     .and_then(|m| m.get(name))
-                    .is_some_and(|k| *k == DirEntryKind::Other);
+                    .is_some_and(|k| *k == DirEntryKind::Other)
+                    || Self::is_likely_soname_symlink(name)
+                    || (direct_if_parent_uncached && self.lookup_entry(parent).is_none());
                 #[cfg(target_os = "linux")]
                 if prefer_direct_follow_open {
                     use std::os::unix::io::AsRawFd as _;
@@ -17012,23 +17262,9 @@ mod native_ruby_elf {
                         return None;
                     }
                     let file_len = usize::try_from(st.size).ok()?;
-                    let mut proc_path = [0u8; 32];
-                    let proc_str = {
-                        use std::io::Write as _;
-                        let mut cursor = std::io::Cursor::new(&mut proc_path[..]);
-                        write!(cursor, "/proc/self/fd/{raw_fd}").ok()?;
-                        let n = usize::try_from(cursor.position()).ok()?;
-                        std::str::from_utf8(&proc_path[..n]).ok()?
-                    };
-                    let canon = std::fs::read_link(proc_str).ok()?;
-                    if !canon.is_absolute()
-                        || canon
-                            .as_os_str()
-                            .as_encoded_bytes()
-                            .ends_with(b" (deleted)")
-                    {
+                    let Some(canon) = readlink_proc_self_fd_linux(raw_fd) else {
                         return self.canonicalize_file(path).map(|c| (c, None));
-                    }
+                    };
                     if let Some(canon_parent) = canon.parent() {
                         self.seed_canonical_dir(canon_parent);
                         seed_proven_non_symlink_ancestors_if_plan_wave(canon_parent);
@@ -17043,6 +17279,8 @@ mod native_ruby_elf {
                     let opened = try_claim_open(&canon).map(|claim| (file, st, file_len, claim));
                     return Some((canon, opened));
                 }
+                #[cfg(not(target_os = "linux"))]
+                let _ = direct_if_parent_uncached;
                 let (canon_parent, parent_is_file, _) = self.canonicalize_inner(parent, 0)?;
                 if parent_is_file {
                     return None;
@@ -18516,13 +18754,7 @@ mod native_ruby_elf {
     #[cfg(target_os = "linux")]
     fn canonicalize_open_file_linux(file: &std::fs::File) -> Option<PathBuf> {
         use std::os::unix::io::AsRawFd;
-        let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let resolved = std::fs::read_link(fd_path).ok()?;
-        let bytes = resolved.as_os_str().as_encoded_bytes();
-        if !bytes.starts_with(b"/") || bytes.ends_with(b" (deleted)") {
-            return None;
-        }
-        Some(resolved)
+        readlink_proc_self_fd_linux(file.as_raw_fd())
     }
 
     type OpenedSqliteSo = (PathBuf, PathBuf, Option<(std::fs::File, StatFingerprint)>);
@@ -19052,16 +19284,9 @@ mod native_ruby_elf {
         ld_resolver: &mut LdCacheResolver<'_>,
         canon_cache: &mut CanonCache,
     ) -> Result<PsychYamlProbed, &'static str> {
-        if let Some(p2) = rubyarchdir.parent() {
-            if let Some(p1) = p2.parent() {
-                let _ = canon_cache.canonicalize(p1);
-            }
-            let _ = canon_cache.canonicalize(p2);
-        }
-        let _ = canon_cache.canonicalize(rubyarchdir);
         let psych_path = rubyarchdir.join("psych.so");
         let Some((psych_canon, psych_opened)) =
-            canon_cache.canonicalize_file_open_if_uncached(&psych_path, |_| Some(()))
+            canon_cache.canonicalize_file_open_direct_if_uncached(&psych_path, |_| Some(()))
         else {
             return Err("psych_canon");
         };
@@ -19492,17 +19717,21 @@ mod native_ruby_elf {
             }
         }
 
-        // Boot encoding extensions.
+        // Boot encoding extensions (probe deeper `enc/trans/transdb.so` first so
+        // its direct-follow-open seeds `enc/trans`, `enc`, and `rubyarchdir` in
+        // `canon_cache` in a single `readlink`, avoiding separate parent `statx`
+        // walks before `enc/encdb.so`).
         for boot_ext in [
-            Path::new(&rubyarchdir).join("enc").join("encdb.so"),
             Path::new(&rubyarchdir)
                 .join("enc")
                 .join("trans")
                 .join("transdb.so"),
+            Path::new(&rubyarchdir).join("enc").join("encdb.so"),
         ] {
-            if let Some((canon, opened)) = canon_cache
-                .canonicalize_file_open_if_uncached(&boot_ext, sys_elf_meta_try_claim_preopen)
-            {
+            if let Some((canon, opened)) = canon_cache.canonicalize_file_open_direct_if_uncached(
+                &boot_ext,
+                sys_elf_meta_try_claim_preopen,
+            ) {
                 if let Some(of) = opened {
                     opened_files.entry(canon.clone()).or_insert(of);
                 }
@@ -20233,7 +20462,7 @@ mod native_ruby_elf {
         if candidates.is_empty() {
             return None;
         }
-        let mut verify_buf = [0u8; SQLITE_WITNESS_VERIFY_BUF];
+        let mut verify_buf = [std::mem::MaybeUninit::<u8>::uninit(); SQLITE_WITNESS_VERIFY_BUF];
         'cand: for w in candidates {
             let slices = &w.extra_slices;
             let mut i = 0usize;
@@ -20266,13 +20495,15 @@ mod native_ruby_elf {
                 if batch_len > verify_buf.len() {
                     continue 'cand;
                 }
-                if read_exact_at_buf(file, batch_start, &mut verify_buf[..batch_len]).is_none() {
+                let Some(batch_bytes) =
+                    read_exact_at_uninit(file, batch_start, &mut verify_buf[..batch_len])
+                else {
                     continue 'cand;
-                }
+                };
                 for (off, expected) in &slices[i..j] {
                     let rel = usize::try_from(off.saturating_sub(batch_start)).ok()?;
                     let end = rel.checked_add(expected.len())?;
-                    if end > batch_len || &verify_buf[rel..end] != expected.as_slice() {
+                    if end > batch_len || &batch_bytes[rel..end] != expected.as_slice() {
                         continue 'cand;
                     }
                 }
@@ -20360,22 +20591,65 @@ mod native_ruby_elf {
         );
     }
 
+    fn sqlite_dso_cache_bypassed(env: Option<&ChildEnv>) -> bool {
+        let is_on = |v: Option<OsString>| v.is_some_and(|s| !s.is_empty() && s != OsStr::new("0"));
+        RailsWarmStatWave::global_plan_wave().is_some_and(|w| w.is_bypass())
+            || env.is_some_and(|e| is_on(env_var_pub(e, "VCI_PLAN_RECHECK")))
+            || is_on(std::env::var_os("VCI_PLAN_RECHECK"))
+    }
+
     fn inspect_sqlite_native_so_uncached(
         so_canon: &Path,
         need_blake3: bool,
         preopened: Option<(std::fs::File, StatFingerprint)>,
     ) -> Result<InspectedSqliteSo, &'static str> {
+        inspect_sqlite_native_so_uncached_with_bypass(
+            so_canon,
+            need_blake3,
+            preopened,
+            sqlite_dso_cache_bypassed(None),
+        )
+    }
+
+    fn inspect_sqlite_native_so_uncached_with_bypass(
+        so_canon: &Path,
+        need_blake3: bool,
+        mut preopened: Option<(std::fs::File, StatFingerprint)>,
+        bypass: bool,
+    ) -> Result<InspectedSqliteSo, &'static str> {
         if need_blake3 {
-            if let Some((stat, bytes)) =
-                read_regular_file_with_stat_max(so_canon, Some(SQLITE_INMEM_MAX_BYTES))
-            {
+            let inmem = match preopened.take() {
+                Some((mut f, st)) if st.size <= SQLITE_INMEM_MAX_BYTES => {
+                    seed_warm_lstat_if_plan_wave(
+                        so_canon,
+                        WarmLstatResult::RegularFile(st.clone()),
+                    );
+                    let bytes = read_regular_file_bytes_sized(
+                        &mut f,
+                        st.size,
+                        Some(SQLITE_INMEM_MAX_BYTES),
+                    )
+                    .map_err(|_| "sqlite_so_elf_parse")?
+                    .ok_or("sqlite_so_size_changed")?;
+                    Some((st, bytes))
+                }
+                Some(pair) => {
+                    // Exceeds `SQLITE_INMEM_MAX_BYTES`: keep the preopened fd
+                    // for the targeted `Elf64File` fall-through below.
+                    preopened = Some(pair);
+                    None
+                }
+                None => read_regular_file_with_stat_max(so_canon, Some(SQLITE_INMEM_MAX_BYTES)),
+            };
+            if let Some((stat, bytes)) = inmem {
                 if bytes.len() as u64 != stat.size {
                     return Err("sqlite_so_size_changed");
                 }
                 let now_sec = current_unix_secs();
                 let mut blake3_got: Option<String> = None;
                 #[cfg(unix)]
-                if stat.ino != 0
+                if !bypass
+                    && stat.ino != 0
                     && !is_stat_racy(&stat, now_sec)
                     && let Ok(m) = inproc_inode_blake3_map().lock()
                     && let Some((cached_st, digest)) = m.get(&(stat.dev, stat.ino))
@@ -20387,15 +20661,18 @@ mod native_ruby_elf {
                     Some(d) => d,
                     None => {
                         let d = vci_core::blake3_hex(&bytes);
-                        insert_inproc_inode_blake3(&stat, &d);
+                        if !bypass {
+                            insert_inproc_inode_blake3(&stat, &d);
+                        }
                         d
                     }
                 };
-                if let Some(meta) = sqlite_elf_by_blake3_map()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&b3)
-                    .cloned()
+                if !bypass
+                    && let Some(meta) = sqlite_elf_by_blake3_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&b3)
+                        .cloned()
                 {
                     #[cfg(test)]
                     record_sqlite_so_blake3_reuse(so_canon);
@@ -20408,8 +20685,10 @@ mod native_ruby_elf {
                 // holding the flight-map lock so a sibling that raced past the
                 // fast-path lookup right as the owner finished and removed the
                 // flight slot still reuses the cached metadata instead of
-                // reparsing the ELF.
-                let b3_flight_guard = {
+                // reparsing the ELF. Bypassed under `VCI_PLAN_RECHECK=1`.
+                let b3_flight_guard = if bypass {
+                    None
+                } else {
                     let (slot, is_owner, raced_meta) = {
                         let mut map = sqlite_blake3_flight_map()
                             .lock()
@@ -20500,7 +20779,7 @@ mod native_ruby_elf {
                     static_ver,
                     libsqlite_soname,
                 };
-                {
+                if !bypass {
                     let mut m = sqlite_elf_by_blake3_map()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -20517,9 +20796,11 @@ mod native_ruby_elf {
             }
             // Fall through to targeted `Elf64File` only when the file exceeded
             // `SQLITE_INMEM_MAX_BYTES`; otherwise fail closed immediately.
-            let meta = std::fs::metadata(so_canon).map_err(|_| "sqlite_so_elf_parse")?;
-            if !meta.is_file() || meta.len() <= SQLITE_INMEM_MAX_BYTES {
-                return Err("sqlite_so_elf_parse");
+            if preopened.is_none() {
+                let meta = std::fs::metadata(so_canon).map_err(|_| "sqlite_so_elf_parse")?;
+                if !meta.is_file() || meta.len() <= SQLITE_INMEM_MAX_BYTES {
+                    return Err("sqlite_so_elf_parse");
+                }
             }
         }
 
@@ -20547,7 +20828,8 @@ mod native_ruby_elf {
         // in-process (and is non-racy), reuse ELF metadata keyed strictly on
         // the 256-bit BLAKE3 digest with zero `pread64` calls.
         #[cfg(unix)]
-        if SQLITE_BLAKE3_NONEMPTY.load(std::sync::atomic::Ordering::Acquire)
+        if !bypass
+            && SQLITE_BLAKE3_NONEMPTY.load(std::sync::atomic::Ordering::Acquire)
             && stat.ino != 0
             && !is_stat_racy(&stat, current_unix_secs())
             && let Ok(im) = inproc_inode_blake3_map().lock()
@@ -20566,10 +20848,10 @@ mod native_ruby_elf {
         }
 
         advise_elf_random(&file, file_len);
-        let mut head_buf = [0u8; 8_192];
+        let mut head_buf = [std::mem::MaybeUninit::<u8>::uninit(); 8_192];
         let head_len = file_len.min(head_buf.len());
-        read_exact_at_buf(&file, 0, &mut head_buf[..head_len]).ok_or("sqlite_so_elf_parse")?;
-        let head = &head_buf[..head_len];
+        let head = read_exact_at_uninit(&file, 0, &mut head_buf[..head_len])
+            .ok_or("sqlite_so_elf_parse")?;
         let head_blake3 = vci_core::blake3_hex(head);
 
         // Cryptographically fail-closed cross-inode witness path: verifies
@@ -20577,8 +20859,9 @@ mod native_ruby_elf {
         // `PT_DYNAMIC` and static version slices) that the deterministic ELF
         // parser + FFI scanner + x86-64 disassembler inspected. Any single-bit
         // mismatch falls through seamlessly to full parsing on the already-open file.
-        if let Some((meta, tracked_witness)) =
-            verify_sqlite_exact_witness(&file, file_len, head_len, &head_blake3)
+        if !bypass
+            && let Some((meta, tracked_witness)) =
+                verify_sqlite_exact_witness(&file, file_len, head_len, &head_blake3)
         {
             #[cfg(test)]
             record_sqlite_so_witness_hit(so_canon);
@@ -20604,7 +20887,9 @@ mod native_ruby_elf {
             Owner(SqliteContentFlightGuard),
             RecheckWitness,
         }
-        let content_flight_guard = {
+        let content_flight_guard = if bypass {
+            None
+        } else {
             let action = {
                 let mut map = sqlite_content_flight_map()
                     .lock()
@@ -20827,6 +21112,14 @@ mod native_ruby_elf {
         now_sec: i64,
         existing_xdg_dirs: &[Utf8PathBuf],
     ) -> Result<InspectedSqliteSo, &'static str> {
+        if sqlite_dso_cache_bypassed(None) {
+            return inspect_sqlite_native_so_uncached_with_bypass(
+                so_canon,
+                need_blake3,
+                preopened,
+                true,
+            );
+        }
         let cur_stat = preopened
             .as_ref()
             .map(|(_, st)| st.clone())
@@ -20998,7 +21291,7 @@ mod native_ruby_elf {
         rb_blake3: String,
         rb_sha256: String,
         so_raw: PathBuf,
-        so_canon: PathBuf,
+        pub(super) so_canon: PathBuf,
         so_elf: InspectedSqliteSo,
         canon_dirs: Vec<(PathBuf, PathBuf)>,
     }
@@ -21079,6 +21372,64 @@ mod native_ruby_elf {
         canon_cache: &mut CanonCache,
         existing_sqlite_cache_dirs: &[Utf8PathBuf],
     ) -> Result<Arc<SharedSqliteResolved>, &'static str> {
+        let bypass = sqlite_dso_cache_bypassed(Some(env));
+        let compute_fresh =
+            |canon_cache: &mut CanonCache| -> Result<Arc<SharedSqliteResolved>, &'static str> {
+                let Some(located) = locate_sqlite_gem_with_stats(
+                    bundle_cfg,
+                    api_ver,
+                    default_gem_dir,
+                    sqlite_candidates,
+                    env,
+                ) else {
+                    return Err("sqlite_gem_missing");
+                };
+                #[cfg(test)]
+                record_shared_sqlite_resolve_disk(&located.rb_path);
+                if !is_standard_sqlite_loader(&located.rb_src) {
+                    return Err("sqlite_nonstandard_loader");
+                }
+                let Some((so_raw, so_canon, preopened)) = resolve_sqlite_native_so_open(
+                    &located.root,
+                    &located.full_name,
+                    arch,
+                    api_ver,
+                    minor_ver,
+                    canon_cache,
+                ) else {
+                    return Err("sqlite_so_missing");
+                };
+                let known_stat = canon_cache.cached_stat(&so_canon);
+                let so_elf = if bypass {
+                    inspect_sqlite_native_so_uncached_with_bypass(
+                        &so_canon, false, preopened, true,
+                    )?
+                } else {
+                    inspect_sqlite_native_so_open_cached(
+                        &so_canon,
+                        known_stat.as_ref(),
+                        preopened,
+                        false,
+                        existing_sqlite_cache_dirs,
+                    )?
+                };
+                let rb_blake3 = vci_core::blake3_hex(located.rb_src.as_bytes());
+                let rb_sha256 = hex::encode(Sha256::digest(located.rb_src.as_bytes()));
+                let canon_dirs = canon_cache.export_dir_mappings();
+                Ok(Arc::new(SharedSqliteResolved {
+                    located,
+                    rb_blake3,
+                    rb_sha256,
+                    so_raw,
+                    so_canon,
+                    so_elf,
+                    canon_dirs,
+                }))
+            };
+        if bypass {
+            return compute_fresh(canon_cache);
+        }
+
         let roots = sqlite_gem_search_roots(bundle_cfg, api_ver, default_gem_dir, env);
         let key: SharedSqliteKey = (
             roots,
@@ -21125,54 +21476,6 @@ mod native_ruby_elf {
                 }
             }
         };
-
-        let compute_fresh =
-            |canon_cache: &mut CanonCache| -> Result<Arc<SharedSqliteResolved>, &'static str> {
-                let Some(located) = locate_sqlite_gem_with_stats(
-                    bundle_cfg,
-                    api_ver,
-                    default_gem_dir,
-                    sqlite_candidates,
-                    env,
-                ) else {
-                    return Err("sqlite_gem_missing");
-                };
-                #[cfg(test)]
-                record_shared_sqlite_resolve_disk(&located.rb_path);
-                if !is_standard_sqlite_loader(&located.rb_src) {
-                    return Err("sqlite_nonstandard_loader");
-                }
-                let Some((so_raw, so_canon, preopened)) = resolve_sqlite_native_so_open(
-                    &located.root,
-                    &located.full_name,
-                    arch,
-                    api_ver,
-                    minor_ver,
-                    canon_cache,
-                ) else {
-                    return Err("sqlite_so_missing");
-                };
-                let known_stat = canon_cache.cached_stat(&so_canon);
-                let so_elf = inspect_sqlite_native_so_open_cached(
-                    &so_canon,
-                    known_stat.as_ref(),
-                    preopened,
-                    false,
-                    existing_sqlite_cache_dirs,
-                )?;
-                let rb_blake3 = vci_core::blake3_hex(located.rb_src.as_bytes());
-                let rb_sha256 = hex::encode(Sha256::digest(located.rb_src.as_bytes()));
-                let canon_dirs = canon_cache.export_dir_mappings();
-                Ok(Arc::new(SharedSqliteResolved {
-                    located,
-                    rb_blake3,
-                    rb_sha256,
-                    so_raw,
-                    so_canon,
-                    so_elf,
-                    canon_dirs,
-                }))
-            };
 
         let cacheable = |v: &SharedSqliteResolved, now: i64| -> bool {
             v.located.matched_first_root
@@ -33795,5 +34098,444 @@ end
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn rails_warm_stat_wave_deduplicates_duplicate_paths_in_same_lstat_and_stat_batch_and_respects_recheck()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let gem_root = tmp.path().join("vendor/bundle/ruby/3.4.0/gems");
+        let sqlite_dir = gem_root.join("sqlite3-2.9.6-x86_64-linux-gnu/lib/sqlite3/3.4");
+        std::fs::create_dir_all(&sqlite_dir).unwrap();
+        let so_path = sqlite_dir.join("sqlite3_native.so");
+        std::fs::write(&so_path, b"fake-sqlite-dso-v1").unwrap();
+        let target_file = tmp.path().join("real_dso.so");
+        std::fs::write(&target_file, b"real-dso-bytes").unwrap();
+        #[cfg(unix)]
+        let sym_dso = tmp.path().join("libfoo.so.1");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_file, &sym_dso).unwrap();
+        let absent_path = tmp.path().join("does_not_exist.rb");
+
+        // Sleep >1s so both `mtime` and `ctime` are non-racy and retained by the wave.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+
+        let wave = RailsWarmStatWave::new(false);
+        let lstat_paths = vec![
+            so_path.clone(),
+            gem_root.clone(),
+            so_path.clone(),
+            absent_path.clone(),
+            gem_root.clone(),
+            absent_path.clone(),
+        ];
+        let lres = wave.lstat_batch(&lstat_paths);
+        assert_eq!(lres.len(), lstat_paths.len());
+        assert_eq!(lres[0], lres[2]);
+        assert_eq!(lres[1], lres[4]);
+        assert_eq!(lres[3], WarmLstatResult::Absent);
+        assert_eq!(lres[5], WarmLstatResult::Absent);
+        assert_eq!(
+            wave.lstat_live_calls(),
+            3,
+            "duplicate paths within the same lstat_batch must stat once per unique path"
+        );
+
+        // Second project in the same wave querying the same gem root + DSO hits 0 live lstats.
+        let lres2 = wave.lstat_batch(&[gem_root.clone(), so_path.clone()]);
+        assert_eq!(lres2[0], lres[1]);
+        assert_eq!(lres2[1], lres[0]);
+        assert_eq!(wave.lstat_live_calls(), 3);
+
+        // stat_batch promotes non-symlink lstats (0 live stat calls for so_path/gem_root)
+        // and deduplicates symlink targets within the same batch (1 live stat call for sym_dso).
+        #[cfg(unix)]
+        {
+            let stat_paths = vec![
+                so_path.clone(),
+                sym_dso.clone(),
+                so_path.clone(),
+                sym_dso.clone(),
+            ];
+            let sres = wave.stat_batch(&stat_paths);
+            assert_eq!(sres.len(), 4);
+            assert_eq!(sres[0], sres[2]);
+            assert_eq!(sres[1], sres[3]);
+            assert_eq!(sres[1], stat_fingerprint(&target_file));
+            assert_eq!(
+                wave.stat_live_calls(),
+                1,
+                "stat_batch must promote cached non-symlink lstats and deduplicate duplicate symlink entries"
+            );
+        }
+
+        // VCI_PLAN_RECHECK=1 bypass wave never folds duplicates and observes mutations live.
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        let bypass_wave = RailsWarmStatWave::for_env(&recheck_env);
+        assert!(bypass_wave.is_bypass());
+        let bres = bypass_wave.lstat_batch(&lstat_paths);
+        assert_eq!(bres.len(), lstat_paths.len());
+        assert_eq!(
+            bypass_wave.lstat_live_calls(),
+            lstat_paths.len(),
+            "VCI_PLAN_RECHECK=1 must bypass intra-batch and wave lstat dedup"
+        );
+        std::fs::write(&so_path, b"mutated-sqlite-dso-v2-longer").unwrap();
+        let mutated_res = bypass_wave.lstat_batch(&[so_path.clone(), so_path.clone()]);
+        assert_eq!(mutated_res[0], warm_lstat_live(&so_path));
+        assert_ne!(mutated_res[0], lres[0]);
+        assert_eq!(bypass_wave.lstat_live_calls(), lstat_paths.len() + 2);
+    }
+
+    #[test]
+    fn read_rails_checked_cache_no_stat_roundtrips_and_rejects_tampering() {
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct SampleCache {
+            tag: String,
+            payload: String,
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let dirs = vec![dir.clone()];
+
+        // Small entry (< 32 KiB fast path)
+        let small = SampleCache {
+            tag: "small".into(),
+            payload: "hello-rails-warm".into(),
+        };
+        write_rails_checked_cache(&dirs, "small-key", &small);
+        assert_eq!(
+            read_rails_checked_cache_no_stat::<SampleCache>(&dirs, "small-key"),
+            Some(small)
+        );
+
+        // Large entry (> 32 KiB tail fallback path)
+        let large = SampleCache {
+            tag: "large".into(),
+            payload: "x".repeat(48 * 1024),
+        };
+        write_rails_checked_cache(&dirs, "large-key", &large);
+        assert_eq!(
+            read_rails_checked_cache_no_stat::<SampleCache>(&dirs, "large-key"),
+            Some(large)
+        );
+
+        // Tampered payload rejected fail-closed by SHA-256 envelope verification
+        let tampered_path = dir.join("small-key.json");
+        let raw = std::fs::read_to_string(&tampered_path).unwrap();
+        let tampered = raw.replacen("hello-rails-warm", "hello-rails-warp", 1);
+        assert_ne!(raw, tampered);
+        std::fs::write(&tampered_path, tampered).unwrap();
+        assert_eq!(
+            read_rails_checked_cache_no_stat::<SampleCache>(&dirs, "small-key"),
+            None
+        );
+
+        // Missing key returns None
+        assert_eq!(
+            read_rails_checked_cache_no_stat::<SampleCache>(&dirs, "missing-key"),
+            None
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn sqlite_dso_preopened_need_blake3_reuses_fd_invalidates_on_mutation_and_bypasses_under_recheck()
+     {
+        use std::os::unix::io::AsRawFd as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(td.path().to_path_buf()).unwrap();
+        let bundle_path = base.join("bundle");
+        let gem_root = bundle_path.join("ruby/3.4.0");
+        let spec_dir = gem_root.join("specifications");
+        let lib_dir = gem_root.join("gems/sqlite3-2.9.6-x86_64-linux-gnu/lib");
+        let so_dir = lib_dir.join("sqlite3/3.4");
+        std::fs::create_dir_all(&spec_dir).unwrap();
+        std::fs::create_dir_all(&so_dir).unwrap();
+        let gemspec = spec_dir.join("sqlite3-2.9.6-x86_64-linux-gnu.gemspec");
+        let sqlite_rb = lib_dir.join("sqlite3.rb");
+        let sqlite_so = so_dir.join("sqlite3_native.so");
+        std::fs::write(&gemspec, b"Gem::Specification.new {}\n").unwrap();
+        std::fs::write(&sqlite_rb, b"require 'sqlite3/sqlite3_native'\n").unwrap();
+
+        let build_fake_sqlite_so = |pad_bytes: usize| -> Vec<u8> {
+            let mut img = vec![0u8; 0x4200 + pad_bytes];
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2;
+            img[5] = 1;
+            img[6] = 1;
+            img[16..18].copy_from_slice(&3u16.to_le_bytes());
+            img[18..20].copy_from_slice(&62u16.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[32..40].copy_from_slice(&64u64.to_le_bytes());
+            img[40..48].copy_from_slice(&0x4000u64.to_le_bytes());
+            img[54..56].copy_from_slice(&56u16.to_le_bytes());
+            img[56..58].copy_from_slice(&2u16.to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&1u16.to_le_bytes());
+
+            let dyn_off = 0x3000usize;
+            let dyn_sz = 0x100usize;
+            let p0 = 64usize;
+            img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+            img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes());
+            img[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes());
+            img[p0 + 16..p0 + 24].copy_from_slice(&0u64.to_le_bytes());
+            let img_len = img.len() as u64;
+            img[p0 + 32..p0 + 40].copy_from_slice(&img_len.to_le_bytes());
+            img[p0 + 40..p0 + 48].copy_from_slice(&img_len.to_le_bytes());
+            let p1 = p0 + 56;
+            img[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+            img[p1 + 4..p1 + 8].copy_from_slice(&6u32.to_le_bytes());
+            img[p1 + 8..p1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+            img[p1 + 16..p1 + 24].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+            img[p1 + 32..p1 + 40].copy_from_slice(&(dyn_sz as u64).to_le_bytes());
+            img[p1 + 40..p1 + 48].copy_from_slice(&(dyn_sz as u64).to_le_bytes());
+
+            let gh_off = 0x200usize;
+            let sym_off = 0x240usize;
+            let str_off = 0x280usize;
+            let mut dynstr = vec![0u8];
+            let needed_off = dynstr.len() as u32;
+            dynstr.extend_from_slice(b"libsqlite3.so.0\0");
+            let init_name_off = dynstr.len() as u32;
+            dynstr.extend_from_slice(b"Init_sqlite3_native\0");
+            img[str_off..str_off + dynstr.len()].copy_from_slice(&dynstr);
+
+            let mut h = 5381u32;
+            for &b in b"Init_sqlite3_native" {
+                h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+            }
+            img[gh_off..gh_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 4..gh_off + 8].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 8..gh_off + 12].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 12..gh_off + 16].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 16..gh_off + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+            img[gh_off + 24..gh_off + 28].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 28..gh_off + 32].copy_from_slice(&(h | 1).to_le_bytes());
+            let s1 = sym_off + 24;
+            img[s1..s1 + 4].copy_from_slice(&init_name_off.to_le_bytes());
+            img[s1 + 4] = (1 << 4) | 2;
+            img[s1 + 6..s1 + 8].copy_from_slice(&1u16.to_le_bytes());
+            img[s1 + 8..s1 + 16].copy_from_slice(&0x3800u64.to_le_bytes());
+            img[s1 + 16..s1 + 24].copy_from_slice(&16u64.to_le_bytes());
+            let entries: [(u64, u64); 7] = [
+                (1, u64::from(needed_off)),
+                (5, str_off as u64),
+                (10, dynstr.len() as u64),
+                (6, sym_off as u64),
+                (11, 24),
+                (0x6ffffef5, gh_off as u64),
+                (0, 0),
+            ];
+            for (idx, (tag, val)) in entries.iter().enumerate() {
+                let o = dyn_off + idx * 16;
+                img[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+                img[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+            }
+            img
+        };
+
+        let v1_bytes = build_fake_sqlite_so(0);
+        std::fs::write(&sqlite_so, &v1_bytes).unwrap();
+        // Sleep >1s so `mtime` and `ctime` are non-racy and cacheable.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+
+        // 1. Preopened fd + need_blake3=true reuses the open fd and populates coalesced cache.
+        let preopen = std::fs::File::open(sqlite_so.as_std_path()).unwrap();
+        let pre_st = fstat_fingerprint_fd(preopen.as_raw_fd()).unwrap();
+        let parse_before = native_ruby_elf::sqlite_so_elf_parse_count(sqlite_so.as_std_path());
+        let first = native_ruby_elf::inspect_sqlite_native_so_open_cached(
+            sqlite_so.as_std_path(),
+            Some(&pre_st),
+            Some((preopen, pre_st.clone())),
+            true,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            first.blake3.as_deref(),
+            Some(vci_core::blake3_hex(&v1_bytes).as_str())
+        );
+        assert_eq!(first.libsqlite_soname.as_deref(), Some("libsqlite3.so.0"));
+        assert_eq!(
+            native_ruby_elf::sqlite_so_elf_parse_count(sqlite_so.as_std_path()),
+            parse_before + 1
+        );
+
+        // Repeat call hits in-process coalesced cache without reparsing.
+        let second = native_ruby_elf::inspect_sqlite_native_so_open_cached(
+            sqlite_so.as_std_path(),
+            Some(&pre_st),
+            None,
+            true,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(second.blake3, first.blake3);
+        assert_eq!(
+            native_ruby_elf::sqlite_so_elf_parse_count(sqlite_so.as_std_path()),
+            parse_before + 1
+        );
+
+        // 2. Mutating sqlite3_native.so on disk invalidates coalesced cache fail-closed.
+        let v2_bytes = build_fake_sqlite_so(128);
+        std::fs::write(&sqlite_so, &v2_bytes).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        let preopen2 = std::fs::File::open(sqlite_so.as_std_path()).unwrap();
+        let pre_st2 = fstat_fingerprint_fd(preopen2.as_raw_fd()).unwrap();
+        let mutated = native_ruby_elf::inspect_sqlite_native_so_open_cached(
+            sqlite_so.as_std_path(),
+            Some(&pre_st2),
+            Some((preopen2, pre_st2.clone())),
+            true,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            mutated.blake3.as_deref(),
+            Some(vci_core::blake3_hex(&v2_bytes).as_str())
+        );
+        assert_ne!(mutated.blake3, first.blake3);
+        assert_eq!(
+            native_ruby_elf::sqlite_so_elf_parse_count(sqlite_so.as_std_path()),
+            parse_before + 2
+        );
+
+        // 3. resolve_sqlite_gem_and_so_shared coalesces normally, and VCI_PLAN_RECHECK=1
+        //    strictly bypasses both shared_sqlite_resolved_map and sqlite DSO caches.
+        let bundle_cfg = BundleConfig {
+            path: Some(bundle_path.into_std_path_buf()),
+            isolated: true,
+        };
+        let candidate = "sqlite3-2.9.6-x86_64-linux-gnu";
+        let normal_env: ChildEnv = Some(vec![("HOME".into(), base.as_str().into())]);
+        let disk_before =
+            native_ruby_elf::shared_sqlite_resolve_disk_count(sqlite_rb.as_std_path());
+        let mut cc1 = native_ruby_elf::CanonCache::new();
+        let s1 = native_ruby_elf::resolve_sqlite_gem_and_so_shared(
+            &bundle_cfg,
+            "3.4.0",
+            "3.4",
+            "x86_64-linux",
+            base.as_str(),
+            candidate,
+            &normal_env,
+            &mut cc1,
+            &[],
+        )
+        .unwrap();
+        let mut cc2 = native_ruby_elf::CanonCache::new();
+        let s2 = native_ruby_elf::resolve_sqlite_gem_and_so_shared(
+            &bundle_cfg,
+            "3.4.0",
+            "3.4",
+            "x86_64-linux",
+            base.as_str(),
+            candidate,
+            &normal_env,
+            &mut cc2,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(s1.so_canon, s2.so_canon);
+        assert_eq!(
+            native_ruby_elf::shared_sqlite_resolve_disk_count(sqlite_rb.as_std_path())
+                - disk_before,
+            1,
+            "second normal resolution must hit shared_sqlite_resolved_map"
+        );
+
+        let recheck_env: ChildEnv = Some(vec![
+            ("HOME".into(), base.as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+        let parse_before_recheck =
+            native_ruby_elf::sqlite_so_elf_parse_count(sqlite_so.as_std_path());
+        let mut cc3 = native_ruby_elf::CanonCache::new();
+        let s3 = native_ruby_elf::resolve_sqlite_gem_and_so_shared(
+            &bundle_cfg,
+            "3.4.0",
+            "3.4",
+            "x86_64-linux",
+            base.as_str(),
+            candidate,
+            &recheck_env,
+            &mut cc3,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(s3.so_canon, s1.so_canon);
+        assert_eq!(
+            native_ruby_elf::shared_sqlite_resolve_disk_count(sqlite_rb.as_std_path())
+                - disk_before,
+            2,
+            "VCI_PLAN_RECHECK=1 must bypass shared_sqlite_resolved_map"
+        );
+        assert_eq!(
+            native_ruby_elf::sqlite_so_elf_parse_count(sqlite_so.as_std_path()),
+            parse_before_recheck + 1,
+            "VCI_PLAN_RECHECK=1 must bypass in-process sqlite DSO ELF caches and re-parse"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canon_cache_direct_follow_open_resolves_soname_symlinks_and_uncached_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_lib = tmp.path().join("usr/lib/x86_64-linux-gnu");
+        let enc_trans = tmp.path().join("ruby/3.4.0/x86_64-linux/enc/trans");
+        std::fs::create_dir_all(&real_lib).unwrap();
+        std::fs::create_dir_all(&enc_trans).unwrap();
+
+        let real_yaml = real_lib.join("libyaml-0.so.2.0.9");
+        std::fs::write(&real_yaml, b"yaml-bytes").unwrap();
+        let soname_yaml = real_lib.join("libyaml-0.so.2");
+        std::os::unix::fs::symlink("libyaml-0.so.2.0.9", &soname_yaml).unwrap();
+
+        let dir_link = tmp.path().join("dir_link");
+        std::os::unix::fs::symlink(&real_lib, &dir_link).unwrap();
+        let via_dir_link = dir_link.join("libyaml-0.so.2");
+
+        let transdb = enc_trans.join("transdb.so");
+        let encdb = enc_trans.parent().unwrap().join("encdb.so");
+        std::fs::write(&transdb, b"transdb").unwrap();
+        std::fs::write(&encdb, b"encdb").unwrap();
+
+        let canon_real_yaml = std::fs::canonicalize(&real_yaml).unwrap();
+        let canon_transdb = std::fs::canonicalize(&transdb).unwrap();
+        let canon_encdb = std::fs::canonicalize(&encdb).unwrap();
+
+        let mut cc = native_ruby_elf::CanonCache::new();
+        let (c1, o1) = cc
+            .canonicalize_file_open_if_uncached(&via_dir_link, |_| Some(()))
+            .unwrap();
+        assert_eq!(c1, canon_real_yaml);
+        assert!(
+            o1.is_some(),
+            "direct-follow-open should return preopened fd"
+        );
+        // Symlinked directory `dir_link` must NOT be cached as canonical self.
+        assert_ne!(
+            cc.canonicalize(&dir_link).as_deref(),
+            Some(dir_link.as_path())
+        );
+
+        let (c2, o2) = cc
+            .canonicalize_file_open_direct_if_uncached(&transdb, |_| Some(()))
+            .unwrap();
+        assert_eq!(c2, canon_transdb);
+        assert!(o2.is_some());
+        // Sibling `enc/encdb.so` succeeds cleanly using seeded `enc` ancestor.
+        let (c3, o3) = cc
+            .canonicalize_file_open_if_uncached(&encdb, |_| Some(()))
+            .unwrap();
+        assert_eq!(c3, canon_encdb);
+        assert!(o3.is_some());
     }
 }
