@@ -1864,6 +1864,7 @@ fn local_cold_fetch(
     index_pack: PackIndexer<'_>,
 ) -> Option<ColdFetchOutcome> {
     if std::env::var("VCI_DIRECT_LOCAL_FETCH").ok().as_deref() != Some("0")
+        && !gix_read::has_overriding_git_config_env()
         && let Some(direct) = gix_read::direct_local_fetch_pack(
             root,
             remote_path,
