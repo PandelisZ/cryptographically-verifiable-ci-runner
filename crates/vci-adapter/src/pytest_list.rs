@@ -878,7 +878,7 @@ impl Walker<'_> {
 }
 
 fn read(path: &Utf8Path) -> Vec<u8> {
-    std::fs::read(path).unwrap_or_default()
+    crate::pytest::read_regular_file_bytes_fast(path.as_std_path()).unwrap_or_default()
 }
 
 /// The doctest plugin's `_is_setup_py`.
@@ -1141,7 +1141,8 @@ fn load_config(
     {
         return load_pyproject_table(p, &table);
     }
-    let text = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+    let text = crate::pytest::read_regular_file_to_string_fast(p.as_std_path())
+        .map_err(|e| format!("{p}: {e}"))?;
     match p.extension() {
         Some("ini") => {
             let ini = parse_ini(&text).map_err(|e| format!("{p}: {e}"))?;
