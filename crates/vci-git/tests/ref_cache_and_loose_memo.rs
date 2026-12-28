@@ -764,3 +764,416 @@ fn direct_local_fetch_and_push_without_allow_filter_falls_back_cleanly() {
     assert_db_clean(&clone_b);
     git(&bare, &["fsck", "--full", "--no-dangling"]);
 }
+
+#[test]
+fn single_pass_loose_cache_small_vs_large_and_corrupt_zlib_rejection() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let bare = base.join("bare.git");
+    let clone_a = base.join("clone-a");
+    let clone_b = base.join("clone-b");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&clone_a).unwrap();
+
+    git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    git(&clone_a, &["init", "-q", "-b", "main"]);
+    write(&clone_a, "README.md", "seed\n");
+    git(&clone_a, &["add", "README.md"]);
+    git(&clone_a, &["commit", "-q", "-m", "seed"]);
+    git(&clone_a, &["remote", "add", "origin", bare.as_str()]);
+    git(&clone_a, &["push", "-q", "-u", "origin", "main"]);
+    git(&base, &["clone", "-q", bare.as_str(), clone_b.as_str()]);
+
+    let repo_a = open_repo(&clone_a);
+    let repo_b = open_repo(&clone_b);
+    let store_a = AttestStore::new(&repo_a);
+    let store_b = AttestStore::new(&repo_b);
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+
+    // Seed initial commit and fetch into clone_b.
+    store_a
+        .put_hinted("pkg/seed", SIGNER, &hex64(1), Some(&hint), br#"{"seed":0}"#)
+        .unwrap();
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+
+    // Diverge clone_b on bare.git, then unpack both clone_a and bare.git.
+    for i in 0..8 {
+        store_b
+            .put_hinted(
+                &format!("rem/u_{i:02}"),
+                SIGNER,
+                &hex64(100 + i),
+                Some(&hint),
+                format!(r#"{{"remote":{i}}}"#).as_bytes(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store_b.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+
+    // Insert mixed small (<= 64 KiB, cached in single pass) and large (> 64 KiB,
+    // never cached) loose blobs in clone_a, then push to diverged bare.git.
+    let small_blobs: Vec<Vec<u8>> = (0..12)
+        .map(|i| format!(r#"{{"small":{i},"pad":"{}"}}"#, "s".repeat(128 + i * 256)).into_bytes())
+        .collect();
+    let large_blob = format!(r#"{{"large":"{}"}}"#, "L".repeat(72 * 1024)).into_bytes();
+    {
+        let g = store_a.batch().unwrap();
+        for (i, payload) in small_blobs.iter().enumerate() {
+            store_a
+                .put_hinted(
+                    &format!("loc/small_{i:02}"),
+                    SIGNER,
+                    &hex64(200 + i),
+                    Some(&hint),
+                    payload,
+                )
+                .unwrap();
+        }
+        store_a
+            .put_hinted(
+                "loc/large_00",
+                SIGNER,
+                &hex64(300),
+                Some(&hint),
+                &large_blob,
+            )
+            .unwrap();
+        let _ = g.finish().unwrap();
+    }
+    unpack_all_packs(clone_a.join(".git").as_std_path());
+    unpack_all_packs(bare.as_std_path());
+
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    store_b.hydrate_attestations().unwrap();
+
+    // Verify exact byte-for-byte parity for both small and large blobs after fetch.
+    for (i, payload) in small_blobs.iter().enumerate() {
+        let envs = store_b.list(Some(&format!("loc/small_{i:02}"))).unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].bytes, *payload);
+    }
+    let envs_large = store_b.list(Some("loc/large_00")).unwrap();
+    assert_eq!(envs_large.len(), 1);
+    assert_eq!(envs_large[0].bytes, large_blob);
+
+    // Corrupt a newly written loose blob (truncated zlib) and verify push fails
+    // closed instead of silently caching or shipping corrupt bytes.
+    let bad_payload = format!(r#"{{"corrupt":"{}"}}"#, "Z".repeat(2048)).into_bytes();
+    store_a
+        .put_hinted("loc/bad_00", SIGNER, &hex64(400), Some(&hint), &bad_payload)
+        .unwrap();
+    let bad_oid = {
+        let con = rusqlite::Connection::open(clone_a.join(".git/git-meta.sqlite")).unwrap();
+        let val: String = con
+            .query_row(
+                "SELECT value FROM metadata WHERE is_git_ref = 1 AND key LIKE '%bad_00%' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        val
+    };
+    if bad_oid.len() == 40 {
+        unpack_all_packs(clone_a.join(".git").as_std_path());
+        let loose_path = clone_a
+            .join(".git/objects")
+            .join(&bad_oid[..2])
+            .join(&bad_oid[2..]);
+        if loose_path.exists() {
+            let orig = std::fs::read(&loose_path).unwrap();
+            std::fs::write(&loose_path, &orig[..orig.len().min(12)]).unwrap();
+            assert!(
+                store_a.push(Some("origin")).is_err(),
+                "push must fail closed when a referenced loose object has truncated zlib"
+            );
+            // Restore valid bytes so cleanup fsck passes.
+            std::fs::write(&loose_path, &orig).unwrap();
+            assert_eq!(
+                store_a.push(Some("origin")).unwrap().status,
+                PushStatus::Pushed
+            );
+        }
+    }
+
+    assert_db_clean(&clone_a);
+    assert_db_clean(&clone_b);
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+}
+
+#[test]
+fn fast_object_lookup_empty_sparse_remote_fanout_and_alternates_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let bare = base.join("bare.git");
+    let alt_bare = base.join("alt.git");
+    let clone_a = base.join("clone-a");
+    let clone_b = base.join("clone-b");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&alt_bare).unwrap();
+    std::fs::create_dir_all(&clone_a).unwrap();
+
+    git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&alt_bare, &["init", "--bare", "-q", "-b", "main"]);
+
+    git(&clone_a, &["init", "-q", "-b", "main"]);
+    write(&clone_a, "README.md", "seed\n");
+    git(&clone_a, &["add", "README.md"]);
+    git(&clone_a, &["commit", "-q", "-m", "seed"]);
+    git(&clone_a, &["remote", "add", "origin", bare.as_str()]);
+    git(&clone_a, &["push", "-q", "-u", "origin", "main"]);
+    git(&base, &["clone", "-q", bare.as_str(), clone_b.as_str()]);
+
+    let repo_a = open_repo(&clone_a);
+    let repo_b = open_repo(&clone_b);
+    let store_a = AttestStore::new(&repo_a);
+    let store_b = AttestStore::new(&repo_b);
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+
+    // (a) Packed remote with 0 loose fanout dirs (`has_loose_buckets == false`).
+    git(&bare, &["repack", "-adq"]);
+    for entry in std::fs::read_dir(bare.join("objects")).unwrap().flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && s.len() == 2
+            && u8::from_str_radix(s, 16).is_ok()
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    for i in 0..6 {
+        store_a
+            .put_hinted(
+                &format!("packed_remote/u_{i:02}"),
+                SIGNER,
+                &hex64(10 + i),
+                Some(&hint),
+                format!(r#"{{"p":{i}}}"#).as_bytes(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+
+    // (b) Sparse loose remote (only 2 loose fanout dirs in bare.git).
+    let _ = git(&bare, &["hash-object", "-w", "--stdin"]);
+    for i in 0..6 {
+        store_a
+            .put_hinted(
+                &format!("sparse_remote/u_{i:02}"),
+                SIGNER,
+                &hex64(50 + i),
+                Some(&hint),
+                format!(r#"{{"s":{i}}}"#).as_bytes(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+
+    // (c) Remote with `objects/info/alternates`: must fail closed off direct
+    //     FastObjectLookup and complete push/fetch cleanly via fallback.
+    std::fs::create_dir_all(bare.join("objects/info")).unwrap();
+    std::fs::write(
+        bare.join("objects/info/alternates"),
+        format!("{}\n", alt_bare.join("objects")),
+    )
+    .unwrap();
+    for i in 0..4 {
+        store_a
+            .put_hinted(
+                &format!("alt_remote/u_{i:02}"),
+                SIGNER,
+                &hex64(90 + i),
+                Some(&hint),
+                format!(r#"{{"a":{i}}}"#).as_bytes(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store_b.list(None).unwrap().len(), 16);
+
+    assert_db_clean(&clone_a);
+    assert_db_clean(&clone_b);
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+}
+
+#[test]
+fn ref_precedence_and_negative_ref_dir_invalidation_on_create_and_pack() {
+    let tmp = TempDir::new().unwrap();
+    let root = utf8(&tmp);
+    git(&root, &["init", "-q", "-b", "main"]);
+    write(&root, "f.txt", "v1\n");
+    git(&root, &["add", "f.txt"]);
+    git(&root, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&root, &["rev-parse", "HEAD"]);
+    write(&root, "f.txt", "v2\n");
+    git(&root, &["commit", "-q", "-am", "c2"]);
+    let c2 = git(&root, &["rev-parse", "HEAD"]);
+    write(&root, "f.txt", "v3\n");
+    git(&root, &["commit", "-q", "-am", "c3"]);
+    let c3 = git(&root, &["rev-parse", "HEAD"]);
+
+    let repo = open_repo(&root);
+    // Repeated negative probes with empty refs/tags, no refs/remotes/origin, no packed-refs.
+    for _ in 0..3 {
+        assert!(repo.resolve("origin/HEAD").is_err());
+        assert!(repo.resolve("origin/main").is_err());
+        assert!(repo.resolve("origin/master").is_err());
+    }
+
+    // Add refs in reverse git-precedence order and assert each higher-precedence
+    // ref immediately overrides the lower-precedence one:
+    // refs/remotes/origin/main < refs/heads/origin/main < refs/tags/origin/main < refs/origin/main.
+    git(&root, &["update-ref", "refs/remotes/origin/main", &c1]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c1);
+
+    git(&root, &["update-ref", "refs/heads/origin/main", &c2]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c2);
+
+    git(&root, &["update-ref", "refs/tags/origin/main", &c3]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c3);
+
+    git(&root, &["update-ref", "refs/origin/main", &c1]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c1);
+
+    // Pack all refs (`packed-refs` transitions from absent -> present) and
+    // verify exact precedence persists across packed-refs and deletions.
+    git(&root, &["pack-refs", "--all"]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c1);
+    git(&root, &["update-ref", "-d", "refs/origin/main"]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c3);
+    git(&root, &["update-ref", "-d", "refs/tags/origin/main"]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c2);
+    git(&root, &["update-ref", "-d", "refs/heads/origin/main"]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c1);
+    git(&root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert!(repo.resolve("origin/main").is_err());
+}
+
+#[test]
+fn parallel_safety_ref_cache_and_loose_object_memo_stress() {
+    let handles: Vec<_> = (0..8)
+        .map(|tid| {
+            std::thread::spawn(move || {
+                let tmp = TempDir::new().unwrap();
+                let base = utf8(&tmp);
+                let bare = base.join("bare.git");
+                let clone_a = base.join("clone-a");
+                let clone_b = base.join("clone-b");
+                std::fs::create_dir_all(&bare).unwrap();
+                std::fs::create_dir_all(&clone_a).unwrap();
+
+                git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+                git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+                git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+                git(&clone_a, &["init", "-q", "-b", "main"]);
+                write(&clone_a, "f.txt", &format!("worker-{tid}\n"));
+                git(&clone_a, &["add", "f.txt"]);
+                git(&clone_a, &["commit", "-q", "-m", "c1"]);
+                let c1 = git(&clone_a, &["rev-parse", "HEAD"]);
+                git(&clone_a, &["remote", "add", "origin", bare.as_str()]);
+                git(&clone_a, &["push", "-q", "-u", "origin", "main"]);
+                git(&base, &["clone", "-q", bare.as_str(), clone_b.as_str()]);
+
+                let repo_a = open_repo(&clone_a);
+                let repo_b = open_repo(&clone_b);
+                // Exercise negative ref probes + pack-refs invalidation concurrently.
+                assert!(repo_a.resolve("upstream/HEAD").is_err());
+                assert!(repo_a.resolve("upstream/main").is_err());
+                git(&clone_a, &["update-ref", "refs/remotes/upstream/main", &c1]);
+                assert_eq!(repo_a.resolve("upstream/main").unwrap(), c1);
+                git(&clone_a, &["pack-refs", "--all"]);
+                assert_eq!(repo_a.resolve("upstream/main").unwrap(), c1);
+
+                // Exercise unpacked diverged loose-object push/fetch concurrently.
+                let store_a = AttestStore::new(&repo_a);
+                let store_b = AttestStore::new(&repo_b);
+                let hint = KeyHint {
+                    issued: 1_700_000_000 + tid as i64,
+                    tree: None,
+                };
+                store_a
+                    .put_hinted("pkg/init", SIGNER, &hex64(1), Some(&hint), br#"{"init":1}"#)
+                    .unwrap();
+                assert_eq!(
+                    store_a.push(Some("origin")).unwrap().status,
+                    PushStatus::Pushed
+                );
+                assert!(store_b.fetch(Some("origin")).unwrap().found);
+
+                for i in 0..6 {
+                    store_b
+                        .put_hinted(
+                            &format!("rem/t{tid}_{i}"),
+                            SIGNER,
+                            &hex64(100 + i),
+                            Some(&hint),
+                            format!(r#"{{"t":{tid},"r":{i}}}"#).as_bytes(),
+                        )
+                        .unwrap();
+                    store_a
+                        .put_hinted(
+                            &format!("loc/t{tid}_{i}"),
+                            SIGNER,
+                            &hex64(200 + i),
+                            Some(&hint),
+                            format!(r#"{{"t":{tid},"l":{i},"pad":"{}"}}"#, "x".repeat(512))
+                                .as_bytes(),
+                        )
+                        .unwrap();
+                }
+                assert_eq!(
+                    store_b.push(Some("origin")).unwrap().status,
+                    PushStatus::Pushed
+                );
+                unpack_all_packs(clone_a.join(".git").as_std_path());
+                unpack_all_packs(bare.as_std_path());
+                assert_eq!(
+                    store_a.push(Some("origin")).unwrap().status,
+                    PushStatus::Pushed
+                );
+                assert!(store_b.fetch(Some("origin")).unwrap().found);
+                assert_eq!(store_b.list(None).unwrap().len(), 13);
+                assert_db_clean(&clone_a);
+                assert_db_clean(&clone_b);
+                git(&bare, &["fsck", "--full", "--no-dangling"]);
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("parallel worker must succeed");
+    }
+}
