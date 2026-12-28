@@ -479,6 +479,9 @@ fn validate_and_seed_root_snapshot(
     if cur_root != snap.root_stat || !stat_is_stable_for_cache(&cur_root, now) {
         return None;
     }
+    if use_shared {
+        record_wave_verified_dir_fp(root.as_std_path(), &cur_root);
+    }
 
     if snap.dot_cargo_absent {
         ctx.seed_root_dot_cargo_absent();
@@ -508,20 +511,24 @@ fn validate_and_seed_root_snapshot(
                 });
             }
             CachedRootFile::Present { stat, text } => {
-                path_buf.push("rust-toolchain.toml");
-                if stat_is_stable_for_cache(stat, recorded_at)
-                    && let WaveStampLstat::RegularFile(cur) = stat_path(&path_buf)
-                    && &cur == stat
-                    && stat_is_stable_for_cache(&cur, now)
-                {
-                    ctx.seed_root_toolchain_files(SharedToolchainDirFiles {
-                        toml_bytes: Some(text.as_bytes().to_vec()),
-                        toml_stat: Some(cur),
-                        plain_bytes: None,
-                        portable: true,
-                    });
+                if !cargo_wave_recheck_active() && stat_is_stable_for_cache(stat, recorded_at) {
+                    ctx.seed_root_toolchain_toml_lazy(stat.clone(), text.clone(), recorded_at, now);
+                } else {
+                    path_buf.push("rust-toolchain.toml");
+                    if stat_is_stable_for_cache(stat, recorded_at)
+                        && let WaveStampLstat::RegularFile(cur) = stat_path(&path_buf)
+                        && &cur == stat
+                        && stat_is_stable_for_cache(&cur, now)
+                    {
+                        ctx.seed_root_toolchain_files(SharedToolchainDirFiles {
+                            toml_bytes: Some(text.as_bytes().to_vec()),
+                            toml_stat: Some(cur),
+                            plain_bytes: None,
+                            portable: true,
+                        });
+                    }
+                    path_buf.pop();
                 }
-                path_buf.pop();
             }
         }
     }
@@ -685,6 +692,20 @@ fn validate_direct_workspace_cache_entry(
 
     let mut verified_strict_dirs: BTreeSet<&str> = BTreeSet::new();
     let mut verified_absent_rels: BTreeSet<&str> = BTreeSet::new();
+    let expected_strict_dirs: BTreeMap<&str, &StatFingerprint> = if !recheck && use_shared {
+        entry
+            .stamps
+            .iter()
+            .filter_map(|(rel, kind)| match kind {
+                DirectStampKind::DirStrict(fp) if stat_is_stable_for_cache(fp, recorded_at) => {
+                    Some((rel.as_str(), fp))
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
 
     for (rel, kind) in &entry.stamps {
         if !is_clean_cache_rel_path(rel) {
@@ -776,10 +797,18 @@ fn validate_direct_workspace_cache_entry(
                 }
             }
             DirectStampKind::RegularFile => {
+                let expected_parent = if !recheck && use_shared && !rel.is_empty() {
+                    let parent_rel = rel.rsplit_once('/').map_or("", |(par, _)| par);
+                    expected_strict_dirs
+                        .get(parent_rel)
+                        .and_then(|fp| p.parent().map(|par_path| (par_path, *fp)))
+                } else {
+                    None
+                };
                 if !validate_child_stamp_with_parent_fp(
                     p,
                     WaveChildStampKind::RegularFile,
-                    None,
+                    expected_parent,
                     use_shared,
                 ) {
                     return false;
@@ -803,20 +832,36 @@ fn validate_direct_workspace_cache_entry(
                 }
             }
             DirectStampKind::DirNonSymlink => {
+                let expected_parent = if !recheck && use_shared && !rel.is_empty() {
+                    let parent_rel = rel.rsplit_once('/').map_or("", |(par, _)| par);
+                    expected_strict_dirs
+                        .get(parent_rel)
+                        .and_then(|fp| p.parent().map(|par_path| (par_path, *fp)))
+                } else {
+                    None
+                };
                 if !validate_child_stamp_with_parent_fp(
                     p,
                     WaveChildStampKind::DirNonSymlink,
-                    None,
+                    expected_parent,
                     use_shared,
                 ) {
                     return false;
                 }
             }
             DirectStampKind::Absent => {
+                let expected_parent = if !recheck && use_shared && !rel.is_empty() {
+                    let parent_rel = rel.rsplit_once('/').map_or("", |(par, _)| par);
+                    expected_strict_dirs
+                        .get(parent_rel)
+                        .and_then(|fp| p.parent().map(|par_path| (par_path, *fp)))
+                } else {
+                    None
+                };
                 if !validate_child_stamp_with_parent_fp(
                     p,
                     WaveChildStampKind::Absent,
-                    None,
+                    expected_parent,
                     use_shared,
                 ) {
                     return false;
@@ -5006,6 +5051,128 @@ name = "integ"
                 now2,
                 Some(&root_fp)
             ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lazy_root_toolchain_snapshot_and_overlapping_parent_folding_invalidate_soundly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::try_from(tmp.path().canonicalize().unwrap()).unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "pub fn f() {}\n").unwrap();
+        let orig_tc = "[toolchain]\nchannel = \"1.95.0\"\n";
+        std::fs::write(ws.join("rust-toolchain.toml"), orig_tc).unwrap();
+        wait_past_racy_window();
+
+        let now = now_unix_timespec().unwrap();
+        let root_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(ws.as_std_path()).unwrap());
+        let tc_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("rust-toolchain.toml").as_std_path()).unwrap(),
+        );
+        let src_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("a/src").as_std_path()).unwrap(),
+        );
+        let snap = RootDirSnapshot {
+            root_stat: root_fp.clone(),
+            dot_cargo_absent: true,
+            dot_git: Some(CachedRootDotGit::Absent),
+            target_absent: true,
+            rust_toolchain_plain_absent: true,
+            rust_toolchain_toml: Some(CachedRootFile::Present {
+                stat: tc_fp,
+                text: orig_tc.to_owned(),
+            }),
+            cargo_lock: None,
+        };
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            root.join("xdg").as_str().into(),
+        )]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        // 1. Warm snapshot seeds rust-toolchain.toml lazily without eager statx,
+        //    and returns exact bytes when toolchain_files_at(0, &ws) is queried.
+        {
+            let _g1 = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+            let _g2 = super::super::CargoWaveGuard::enter(&ws.join("a"), OsStr::new("cargo"), &env);
+            let adapter = CargoAdapter::new(&ws);
+            let ctx = adapter.shared_ctx(&env);
+            let verified = validate_and_seed_root_snapshot(&ws, &snap, now, now, &adapter, &ctx);
+            assert_eq!(verified.as_ref(), Some(&root_fp));
+            assert!(ctx.root_toolchain_is_loaded());
+            let files = ctx.root_toolchain_files_for_snapshot().unwrap();
+            assert!(files.portable);
+            assert_eq!(files.toml_bytes.as_deref(), Some(orig_tc.as_bytes()));
+
+            // Pre-seeded wave DirStrict allows sibling/overlapping workspace entry
+            // with child stamp listed before DirStrict to fold via verified_dir_fps.
+            record_wave_verified_dir_fp(ws.join("a/src").as_std_path(), &src_fp);
+            let entry = DirectWorkspaceCacheEntry {
+                recorded_at_sec: now.0,
+                recorded_at_nsec: now.1,
+                workspace_root: ws.to_string(),
+                is_standalone: true,
+                meta: Metadata {
+                    packages: vec![],
+                    workspace_members: vec![],
+                    workspace_root: ws.to_string(),
+                    target_directory: ws.join("target").to_string(),
+                },
+                stamps: vec![
+                    (String::new(), DirectStampKind::DirStrict(root_fp.clone())),
+                    ("a/src/lib.rs".to_owned(), DirectStampKind::RegularFile),
+                    ("a/src/main.rs".to_owned(), DirectStampKind::Absent),
+                    ("a/src".to_owned(), DirectStampKind::DirStrict(src_fp)),
+                ],
+                root_snapshot: Some(snap.clone()),
+            };
+            assert!(validate_direct_workspace_cache_entry(
+                &ws,
+                &entry,
+                now,
+                Some(&root_fp)
+            ));
+        }
+
+        // 2. Replacing a/src/lib.rs with a symlink invalidates cleanly (both normal & recheck).
+        let ext_lib = root.join("ext-lib.rs");
+        std::fs::write(&ext_lib, "pub fn ext() {}\n").unwrap();
+        std::fs::remove_file(ws.join("a/src/lib.rs")).unwrap();
+        std::os::unix::fs::symlink(ext_lib.as_std_path(), ws.join("a/src/lib.rs").as_std_path())
+            .unwrap();
+        // Also edit rust-toolchain.toml in-place.
+        let edited_tc = "[toolchain]\nchannel = \"1.101.0\"\n";
+        std::fs::write(ws.join("rust-toolchain.toml"), edited_tc).unwrap();
+        wait_past_racy_window();
+        let now2 = now_unix_timespec().unwrap();
+
+        {
+            let _g = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &recheck_env);
+            let adapter = CargoAdapter::new(&ws);
+            let ctx = adapter.shared_ctx(&recheck_env);
+            let _ = validate_and_seed_root_snapshot(&ws, &snap, now, now2, &adapter, &ctx);
+            let files = ctx.root_toolchain_files_for_snapshot().unwrap();
+            assert_eq!(
+                files.toml_bytes.as_deref(),
+                Some(edited_tc.as_bytes()),
+                "in-place rust-toolchain.toml edit must be observed live"
+            );
         }
     }
 }

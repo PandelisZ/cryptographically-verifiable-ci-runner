@@ -1629,12 +1629,11 @@ impl CargoAdapter {
         self.warmed
             .get_or_init(|| {
                 let _s = vci_core::span!(info, "vci.adapter.cargo_warm");
-                let native = self
-                    .shared_ctx(env)
-                    .cargo_id()
-                    .filter(|id| !is_rustup_proxy(id))
-                    .map(|id| OsString::from(&id.canonical_path));
-                self.cargo_vv(&self.cargo, native.as_deref(), env).ok()
+                let ctx = self.shared_ctx(env);
+                let native = ctx.cargo_id().filter(|id| !is_rustup_proxy(id)).cloned();
+                let native_bin = native.as_ref().map(|id| OsString::from(&id.canonical_path));
+                self.cargo_vv_with_id(&self.cargo, native_bin.as_deref(), native.as_ref(), env)
+                    .ok()
             })
             .as_deref()
     }
@@ -1648,19 +1647,48 @@ impl CargoAdapter {
     /// while `/dev/null` is a character device on every POSIX system). Falls
     /// back fail-closed to `cargo_bin` with the full `env` if the stripped
     /// invocation fails or omits `release` / `commit-hash`.
+    #[cfg(test)]
     fn cargo_vv(
         &self,
         cargo_bin: &OsStr,
         direct_native_bin: Option<&OsStr>,
         env: &ChildEnv,
     ) -> Result<String, AdapterError> {
+        let direct_id = direct_native_bin.and_then(|bin| {
+            let p = Path::new(bin);
+            p.is_absolute()
+                .then(|| native_binary_identity_from_canonical(p, p))
+                .flatten()
+                .filter(|id| !is_rustup_proxy(id))
+        });
+        self.cargo_vv_with_id(cargo_bin, direct_native_bin, direct_id.as_ref(), env)
+    }
+
+    fn cargo_vv_with_id(
+        &self,
+        cargo_bin: &OsStr,
+        direct_native_bin: Option<&OsStr>,
+        direct_native_id: Option<&NativeBinaryIdentity>,
+        env: &ChildEnv,
+    ) -> Result<String, AdapterError> {
+        let bin_key = WaveBinKey::new(&self.cargo, env);
+        let args = [OsString::from("-vV")];
         #[cfg(unix)]
         if let Some(abs_bin) = direct_native_bin
             && Path::new(abs_bin).is_absolute()
         {
+            let verified_id = direct_native_id
+                .filter(|id| !is_rustup_proxy(id) && OsStr::new(&id.canonical_path) == abs_bin);
+            let wave_key = self.wave_tool_probe_key(
+                verified_id,
+                "cargo",
+                &args,
+                env,
+                &[("PATH", Some("/dev/null"))],
+            );
             let mut c = self.direct_cmd(abs_bin, env);
             c.arg("-vV").env("PATH", "/dev/null");
-            if let Ok(out) = self.output(&mut c, "cargo") {
+            if let Ok(out) = self.output_wave_probe(&mut c, "cargo", wave_key, &bin_key, env) {
                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
                 if cargo_vv_has_identity(&text) {
                     return Ok(text);
@@ -1670,9 +1698,12 @@ impl CargoAdapter {
         #[cfg(not(unix))]
         let _ = direct_native_bin;
 
+        let fallback_key = direct_native_id
+            .filter(|id| !is_rustup_proxy(id))
+            .and_then(|id| self.wave_tool_probe_key(Some(id), "cargo", &args, env, &[]));
         let mut c = self.cmd(cargo_bin, env);
         c.arg("-vV");
-        self.output(&mut c, "cargo")
+        self.output_wave_probe(&mut c, "cargo", fallback_key, &bin_key, env)
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
     }
 
@@ -1762,6 +1793,43 @@ impl CargoAdapter {
             });
         }
         Ok(out)
+    }
+
+    fn wave_tool_probe_key(
+        &self,
+        bin_id: Option<&NativeBinaryIdentity>,
+        what: &str,
+        args: &[OsString],
+        env: &ChildEnv,
+        env_overrides: &[(&str, Option<&str>)],
+    ) -> Option<WaveToolProbeKey> {
+        if workspace::plan_recheck_enabled(env) || cargo_wave_recheck_active() {
+            return None;
+        }
+        let id = bin_id?;
+        if is_rustup_proxy(id) {
+            return None;
+        }
+        if !tool_probe_args_cwd_independent(what, args) {
+            return None;
+        }
+        Some(WaveToolProbeKey {
+            canonical_bin: PathBuf::from(&id.canonical_path),
+            bin_stat: WaveStatKey::from(&id.stat),
+            args: args.to_vec(),
+            env_digest: tool_probe_env_digest(env, env_overrides),
+        })
+    }
+
+    fn output_wave_probe(
+        &self,
+        cmd: &mut Command,
+        what: &str,
+        wave_key: Option<WaveToolProbeKey>,
+        bin_key: &WaveBinKey,
+        env: &ChildEnv,
+    ) -> Result<std::process::Output, AdapterError> {
+        run_wave_tool_probe_with(wave_key, bin_key, env, || self.output(cmd, what))
     }
 
     /// The rustc cargo will use: `$RUSTC` when set, else the `rustc` next to
@@ -2055,19 +2123,62 @@ impl CargoAdapter {
                 };
             }
         }
+        let bin_key = WaveBinKey::new(&self.cargo, env);
+        let probe_covered_in_wave =
+            |bin: &OsStr, what: &str, args: &[&str], overrides: &[(&str, Option<&str>)]| -> bool {
+                if workspace::plan_recheck_enabled(env) || cargo_wave_recheck_active() {
+                    return false;
+                }
+                let Some(Some(id)) = cargo_probe_wave().get_native_binary_id(Path::new(bin)) else {
+                    return false;
+                };
+                let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+                let Some(key) = self.wave_tool_probe_key(Some(&id), what, &os_args, env, overrides)
+                else {
+                    return false;
+                };
+                cargo_probe_wave().get_tool_probe_output(&key).is_some()
+                    || tool_probe_single_flight().is_inflight(&key)
+            };
+        let _ = &bin_key;
         let mut cvv_cmd = self.direct_cmd(&direct.cargo_bin, env);
         cvv_cmd.arg("-vV");
         #[cfg(unix)]
-        if Path::new(&direct.cargo_bin).is_absolute() {
+        let cvv_overrides: &[(&str, Option<&str>)] = if Path::new(&direct.cargo_bin).is_absolute() {
             cvv_cmd.env("PATH", "/dev/null");
-        }
+            &[("PATH", Some("/dev/null"))]
+        } else {
+            &[]
+        };
+        #[cfg(not(unix))]
+        let cvv_overrides: &[(&str, Option<&str>)] = &[];
         let mut rvv_cmd = self.direct_cmd(&direct.rustc_bin, env);
         rvv_cmd.arg("-vV");
         // Spawn slowest child (`cargo -vV`) first so all three execute in
         // parallel immediately via `posix_spawn` before any thread creation.
-        let cargo_vv = spawn_one(cvv_cmd);
-        let rustc_vv = spawn_one(rvv_cmd);
-        let sysroot_cfg = spawn_one(make_sys_cmd());
+        // Skip spawning duplicates when a sibling in the active wave has
+        // already cached or started the exact same probe.
+        let cargo_vv = if probe_covered_in_wave(&direct.cargo_bin, "cargo", &["-vV"], cvv_overrides)
+        {
+            None
+        } else {
+            spawn_one(cvv_cmd)
+        };
+        let rustc_vv = if probe_covered_in_wave(&direct.rustc_bin, "rustc", &["-vV"], &[]) {
+            None
+        } else {
+            spawn_one(rvv_cmd)
+        };
+        let sysroot_cfg = if probe_covered_in_wave(
+            &direct.rustc_bin,
+            "rustc",
+            &["--print", "sysroot", "--print", "cfg"],
+            &[],
+        ) {
+            None
+        } else {
+            spawn_one(make_sys_cmd())
+        };
         SpawnedDirectProbe {
             sysroot_cfg,
             rustc_vv,
@@ -2305,45 +2416,103 @@ impl CargoAdapter {
                 (&self.cargo, ctx.rustc())
             }
         };
+        let bin_key = WaveBinKey::new(&self.cargo, env);
+        let verified_rustc_id = || -> Option<&NativeBinaryIdentity> {
+            match direct {
+                Some(d) => d.rustc_id().filter(|id| !is_rustup_proxy(id)),
+                None => ctx.rustc_id().filter(|id| !is_rustup_proxy(id)),
+            }
+        };
+        let verified_cargo_id = || -> Option<&NativeBinaryIdentity> {
+            match direct {
+                Some(d) => d.cargo_id().filter(|id| !is_rustup_proxy(id)),
+                None => ctx.cargo_id().filter(|id| !is_rustup_proxy(id)),
+            }
+        };
         let print_cfg = |flags: &[String]| -> Result<Vec<String>, AdapterError> {
-            let mut c = if direct.is_some() {
+            let mut args = Vec::with_capacity(2 + flags.len());
+            args.push(OsString::from("--print"));
+            args.push(OsString::from("cfg"));
+            args.extend(flags.iter().map(OsString::from));
+            let rustc_id = verified_rustc_id();
+            let wave_key = self.wave_tool_probe_key(rustc_id, "rustc", &args, env, &[]);
+            let mut c = if let Some(id) = rustc_id
+                && wave_key.is_some()
+            {
+                self.direct_cmd(OsStr::new(&id.canonical_path), env)
+            } else if direct.is_some() {
                 self.direct_cmd(rustc_bin, env)
             } else {
                 self.cmd(rustc_bin, env)
             };
             c.args(["--print", "cfg"]).args(flags);
-            let mut v: Vec<String> = String::from_utf8_lossy(&self.output(&mut c, "rustc")?.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect();
+            let mut v: Vec<String> = String::from_utf8_lossy(
+                &self
+                    .output_wave_probe(&mut c, "rustc", wave_key, &bin_key, env)?
+                    .stdout,
+            )
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
             v.sort();
             Ok(v)
         };
         let probe_sysroot_and_cfg = |early: Option<(Child, String)>,
                                      on_spawned: &mut dyn FnMut()|
          -> Result<(Utf8PathBuf, Vec<String>), AdapterError> {
+            let syscfg_args = [
+                OsString::from("--print"),
+                OsString::from("sysroot"),
+                OsString::from("--print"),
+                OsString::from("cfg"),
+            ];
             let first = match early {
                 Some((child, desc)) => {
                     on_spawned();
-                    self.wait_child_output(child, desc, "rustc")
+                    let res = self.wait_child_output(child, desc, "rustc");
+                    if let Ok(ref out) = res
+                        && let Some(key) = self.wave_tool_probe_key(
+                            verified_rustc_id(),
+                            "rustc",
+                            &syscfg_args,
+                            env,
+                            &[],
+                        )
+                    {
+                        cargo_probe_wave().insert_tool_probe_output(key, out, &bin_key);
+                    }
+                    res
                 }
                 None => {
-                    let mut combined = if direct.is_some() {
-                        self.direct_cmd(rustc_bin, env)
-                    } else {
-                        self.cmd(rustc_bin, env)
-                    };
-                    combined.args(["--print", "sysroot", "--print", "cfg"]);
-                    let desc = describe(&combined);
-                    combined.stdout(Stdio::piped()).stderr(Stdio::piped());
-                    let spawned = combined.spawn().map_err(|e| self.not_installed("rustc", e));
-                    on_spawned();
-                    match spawned {
-                        Ok(child) => self.wait_child_output(child, desc, "rustc"),
-                        Err(e) => Err(e),
+                    let rustc_id = verified_rustc_id();
+                    let wave_key =
+                        self.wave_tool_probe_key(rustc_id, "rustc", &syscfg_args, env, &[]);
+                    let mut prep_called = false;
+                    let res = run_wave_tool_probe_with(wave_key, &bin_key, env, || {
+                        let mut combined = if let Some(id) = rustc_id {
+                            self.direct_cmd(OsStr::new(&id.canonical_path), env)
+                        } else if direct.is_some() {
+                            self.direct_cmd(rustc_bin, env)
+                        } else {
+                            self.cmd(rustc_bin, env)
+                        };
+                        combined.args(["--print", "sysroot", "--print", "cfg"]);
+                        let desc = describe(&combined);
+                        combined.stdout(Stdio::piped()).stderr(Stdio::piped());
+                        let spawned = combined.spawn().map_err(|e| self.not_installed("rustc", e));
+                        on_spawned();
+                        prep_called = true;
+                        match spawned {
+                            Ok(child) => self.wait_child_output(child, desc, "rustc"),
+                            Err(e) => Err(e),
+                        }
+                    });
+                    if !prep_called {
+                        on_spawned();
                     }
+                    res
                 }
             };
             match first {
@@ -2358,13 +2527,18 @@ impl CargoAdapter {
             }
             std::thread::scope(|sc| {
                 let sys = sc.spawn(|| {
-                    let mut c = if direct.is_some() {
+                    let sys_args = [OsString::from("--print"), OsString::from("sysroot")];
+                    let rustc_id = verified_rustc_id();
+                    let wave_key = self.wave_tool_probe_key(rustc_id, "rustc", &sys_args, env, &[]);
+                    let mut c = if let Some(id) = rustc_id {
+                        self.direct_cmd(OsStr::new(&id.canonical_path), env)
+                    } else if direct.is_some() {
                         self.direct_cmd(rustc_bin, env)
                     } else {
                         self.cmd(rustc_bin, env)
                     };
                     c.args(["--print", "sysroot"]);
-                    self.output(&mut c, "rustc")
+                    self.output_wave_probe(&mut c, "rustc", wave_key, &bin_key, env)
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 });
                 let plain = print_cfg(&[]);
@@ -2479,13 +2653,30 @@ impl CargoAdapter {
                         } else {
                             // Fail closed: fall back to live `cargo -vV` and `rustc -vV`.
                             let direct_cargo_bin = Some(d.cargo_bin.as_os_str());
+                            let direct_cargo_id = verified_cargo_id();
+                            let direct_rustc_id = verified_rustc_id();
+                            let rvv_args = [OsString::from("-vV")];
+                            let rvv_key = self.wave_tool_probe_key(
+                                direct_rustc_id,
+                                "rustc",
+                                &rvv_args,
+                                env,
+                                &[],
+                            );
                             let (cargo_text, vv) = std::thread::scope(|sc| {
-                                let cargo_spawn =
-                                    sc.spawn(|| self.cargo_vv(cargo_bin, direct_cargo_bin, env));
+                                let bin_key_ref = &bin_key;
+                                let cargo_spawn = sc.spawn(|| {
+                                    self.cargo_vv_with_id(
+                                        cargo_bin,
+                                        direct_cargo_bin,
+                                        direct_cargo_id,
+                                        env,
+                                    )
+                                });
                                 let mut c = self.direct_cmd(rustc_bin, env);
                                 c.arg("-vV");
                                 let vv = self
-                                    .output(&mut c, "rustc")
+                                    .output_wave_probe(&mut c, "rustc", rvv_key, bin_key_ref, env)
                                     .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
                                 let cargo_text = cargo_spawn
                                     .join()
@@ -2506,8 +2697,22 @@ impl CargoAdapter {
                         None
                     };
                     let direct_cargo_bin = direct.map(|d| d.cargo_bin.as_os_str());
+                    let direct_cargo_id = verified_cargo_id();
+                    let direct_rustc_id = verified_rustc_id();
+                    let rvv_args = [OsString::from("-vV")];
+                    let rvv_key =
+                        self.wave_tool_probe_key(direct_rustc_id, "rustc", &rvv_args, env, &[]);
+                    let cached_vv = if early_rustc.is_none() {
+                        rvv_key
+                            .as_ref()
+                            .and_then(|k| cargo_probe_wave().get_tool_probe_output(k))
+                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    } else {
+                        None
+                    };
                     std::thread::scope(|sc| {
                         let ctx_ref = &ctx;
+                        let bin_key_ref = &bin_key;
                         let cargo_spawn = warm_cargo.is_none().then(|| {
                             sc.spawn(move || {
                                 if let Some((child, desc)) = early_cargo
@@ -2515,35 +2720,72 @@ impl CargoAdapter {
                                 {
                                     let text = String::from_utf8_lossy(&out.stdout).into_owned();
                                     if cargo_vv_has_identity(&text) {
+                                        #[cfg(unix)]
+                                        let cvv_overrides: &[(&str, Option<&str>)] =
+                                            if direct_cargo_bin
+                                                .is_some_and(|p| Path::new(p).is_absolute())
+                                            {
+                                                &[("PATH", Some("/dev/null"))]
+                                            } else {
+                                                &[]
+                                            };
+                                        #[cfg(not(unix))]
+                                        let cvv_overrides: &[(&str, Option<&str>)] = &[];
+                                        if let Some(key) = self.wave_tool_probe_key(
+                                            direct_cargo_id,
+                                            "cargo",
+                                            &[OsString::from("-vV")],
+                                            env,
+                                            cvv_overrides,
+                                        ) {
+                                            cargo_probe_wave().insert_tool_probe_output(
+                                                key,
+                                                &out,
+                                                bin_key_ref,
+                                            );
+                                        }
                                         return Ok(text);
                                     }
                                 }
+                                let fallback_id = direct_cargo_id.or_else(|| {
+                                    ctx_ref.cargo_id().filter(|id| !is_rustup_proxy(id))
+                                });
                                 let fallback_native = direct_cargo_bin.is_none().then(|| {
-                                    ctx_ref
-                                        .cargo_id()
-                                        .filter(|id| !is_rustup_proxy(id))
-                                        .map(|id| OsString::from(&id.canonical_path))
+                                    fallback_id.map(|id| OsString::from(&id.canonical_path))
                                 });
                                 let native_ref = direct_cargo_bin.or_else(|| {
                                     fallback_native.as_ref().and_then(|o| o.as_deref())
                                 });
-                                self.cargo_vv(cargo_bin, native_ref, env)
+                                self.cargo_vv_with_id(cargo_bin, native_ref, fallback_id, env)
                             })
                         });
-                        let vv = sc.spawn(move || {
-                            if let Some((child, desc)) = early_rustc {
-                                return self
-                                    .wait_child_output(child, desc, "rustc")
-                                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-                            }
-                            let mut c = if direct.is_some() {
-                                self.direct_cmd(rustc_bin, env)
-                            } else {
-                                self.cmd(rustc_bin, env)
-                            };
-                            c.arg("-vV");
-                            self.output(&mut c, "rustc")
-                                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        let vv_spawn = cached_vv.is_none().then(|| {
+                            sc.spawn(move || {
+                                if let Some((child, desc)) = early_rustc {
+                                    let res = self.wait_child_output(child, desc, "rustc");
+                                    if let Ok(ref out) = res
+                                        && let Some(key) = rvv_key
+                                    {
+                                        cargo_probe_wave().insert_tool_probe_output(
+                                            key,
+                                            out,
+                                            bin_key_ref,
+                                        );
+                                    }
+                                    return res
+                                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+                                }
+                                let mut c = if let Some(id) = direct_rustc_id {
+                                    self.direct_cmd(OsStr::new(&id.canonical_path), env)
+                                } else if direct.is_some() {
+                                    self.direct_cmd(rustc_bin, env)
+                                } else {
+                                    self.cmd(rustc_bin, env)
+                                };
+                                c.arg("-vV");
+                                self.output_wave_probe(&mut c, "rustc", rvv_key, bin_key_ref, env)
+                                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                            })
                         });
                         let mut overlap_prep = || {
                             // While `cargo -vV`, `rustc -vV`, and `rustc --print sysroot --print cfg`
@@ -2565,7 +2807,13 @@ impl CargoAdapter {
                             }
                             (None, None) => unreachable!(),
                         };
-                        let vv = vv.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                        let vv = match (cached_vv, vv_spawn) {
+                            (Some(t), _) => t,
+                            (None, Some(h)) => {
+                                h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?
+                            }
+                            (None, None) => unreachable!(),
+                        };
                         Ok::<_, AdapterError>((cargo_text, vv, sys_cfg?))
                     })?
                 };
@@ -4627,15 +4875,7 @@ pub(super) fn fstat_file_with_kind(file: &std::fs::File) -> Option<(StatFingerpr
     }
 }
 
-/// Compute `NativeBinaryIdentity` using an already-canonicalized path so
-/// callers that already resolved symlinks skip redundant `canonicalize()` calls.
-fn native_binary_identity_from_canonical(
-    original: &Path,
-    canonical: &Path,
-) -> Option<NativeBinaryIdentity> {
-    if looks_like_shim_path(original, canonical) {
-        return None;
-    }
+fn native_binary_identity_from_canonical_live(canonical: &Path) -> Option<NativeBinaryIdentity> {
     let mut f = std::fs::File::open(canonical).ok()?;
     #[cfg(unix)]
     let (stat, file_len) = {
@@ -4681,6 +4921,24 @@ fn native_binary_identity_from_canonical(
         stat,
         edge_sha256: hex::encode(h.finalize()),
     })
+}
+
+/// Compute `NativeBinaryIdentity` using an already-canonicalized path so
+/// callers that already resolved symlinks skip redundant `canonicalize()` calls.
+/// Shares verified identities across the active probe wave keyed by canonical
+/// ELF path (strictly bypassed under `VCI_PLAN_RECHECK=1`).
+fn native_binary_identity_from_canonical(
+    original: &Path,
+    canonical: &Path,
+) -> Option<NativeBinaryIdentity> {
+    if looks_like_shim_path(original, canonical) {
+        return None;
+    }
+    native_binary_identity_from_canonical_shared_with(
+        original,
+        canonical,
+        native_binary_identity_from_canonical_live,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5649,10 +5907,19 @@ struct AncestorToolchainEntry {
     portable: bool,
 }
 
+#[derive(Debug, Clone)]
+struct LazyRootToolchainToml {
+    stat: StatFingerprint,
+    text: String,
+    recorded_at: (i64, u32),
+    now: (i64, u32),
+}
+
 #[derive(Debug, Default)]
 struct ToolchainFileScan {
     entries: Vec<AncestorToolchainEntry>,
     error: bool,
+    lazy_root_toml: Option<LazyRootToolchainToml>,
 }
 
 #[derive(Debug)]
@@ -6036,6 +6303,13 @@ impl<K: Ord + Clone, V: Clone> ValueSingleFlight<K, V> {
         Self {
             inflight: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn is_inflight(&self, key: &K) -> bool {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
     }
 
     #[cfg(test)]
@@ -6702,6 +6976,69 @@ struct WaveBinKey {
     rustc_env: Option<String>,
 }
 
+impl WaveBinKey {
+    fn new(cargo: &OsStr, env: &ChildEnv) -> Self {
+        Self {
+            cargo: cargo.to_os_string(),
+            path_env: CargoAdapter::child_var(env, "PATH"),
+            rustc_env: CargoAdapter::child_var(env, "RUSTC"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct WaveStatKey {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    mode: u32,
+}
+
+impl From<&StatFingerprint> for WaveStatKey {
+    fn from(s: &StatFingerprint) -> Self {
+        Self {
+            dev: s.dev,
+            ino: s.ino,
+            size: s.size,
+            mtime_sec: s.mtime_sec,
+            mtime_nsec: s.mtime_nsec,
+            ctime_sec: s.ctime_sec,
+            ctime_nsec: s.ctime_nsec,
+            mode: s.mode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct WaveToolProbeKey {
+    canonical_bin: PathBuf,
+    bin_stat: WaveStatKey,
+    args: Vec<OsString>,
+    env_digest: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+struct WaveToolProbeEntry {
+    output: Arc<std::process::Output>,
+    owner_bin_keys: Vec<WaveBinKey>,
+}
+
+#[derive(Debug, Clone)]
+struct WaveNativeBinaryEntry {
+    id: Option<NativeBinaryIdentity>,
+    owners: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct WaveSysrootStatEntry {
+    stat: Option<StatFingerprint>,
+    owner_bin_keys: Vec<WaveBinKey>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct WaveDirectVersionsKey {
     bucket_dir: Utf8PathBuf,
@@ -6743,6 +7080,54 @@ impl WaveScope {
         })
     }
 
+    fn owns_binary_path(&self, path: &Path) -> bool {
+        if self.owns_stamp_path(path) {
+            return true;
+        }
+        if self
+            .rustup_home
+            .as_deref()
+            .is_some_and(|rh| path.starts_with(rh))
+        {
+            return true;
+        }
+        if self
+            .cargo_home
+            .as_deref()
+            .is_some_and(|ch| path.starts_with(ch))
+        {
+            return true;
+        }
+        let cargo_p = Path::new(&self.bin_key.cargo);
+        if cargo_p.is_absolute()
+            && (path == cargo_p
+                || cargo_p
+                    .parent()
+                    .is_some_and(|d| path.starts_with(d) || d.parent() == Some(path)))
+        {
+            return true;
+        }
+        if let Some(ref rustc) = self.bin_key.rustc_env {
+            let rustc_p = Path::new(rustc);
+            if rustc_p.is_absolute()
+                && (path == rustc_p
+                    || rustc_p
+                        .parent()
+                        .is_some_and(|d| path.starts_with(d) || d.parent() == Some(path)))
+            {
+                return true;
+            }
+        }
+        if let Some(ref path_env) = self.bin_key.path_env {
+            for dir in std::env::split_paths(path_env) {
+                if dir.is_absolute() && (path.starts_with(&dir) || dir.parent() == Some(path)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn overlaps_roots(&self, other: &WaveScope) -> bool {
         let self_roots = std::iter::once(self.project_dir.as_path())
             .chain(self.workspace_roots.iter().map(Utf8PathBuf::as_path));
@@ -6760,6 +7145,9 @@ impl WaveScope {
 }
 
 const MAX_WAVE_STAMP_LSTATS: usize = 4096;
+const MAX_WAVE_NATIVE_BINARY_IDS: usize = 128;
+const MAX_WAVE_TOOL_PROBES: usize = 64;
+const MAX_WAVE_PROBE_CACHE_READS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum WaveStampLstat {
@@ -6830,6 +7218,18 @@ struct CargoProbeWaveState {
     /// probes fold without extra `statx` syscalls (strictly bypassed under
     /// `VCI_PLAN_RECHECK=1`).
     verified_dir_fps: BTreeMap<PathBuf, StatFingerprint>,
+    /// Wave-shared verified native binary identities keyed by canonical ELF
+    /// path (`native_binary_identity_from_canonical`).
+    native_binary_ids: BTreeMap<PathBuf, WaveNativeBinaryEntry>,
+    /// Wave-shared immutable toolchain probe outputs (`cargo -vV`,
+    /// `rustc -vV`, `rustc --print sysroot --print cfg`, etc.).
+    tool_probe_outputs: BTreeMap<WaveToolProbeKey, WaveToolProbeEntry>,
+    /// Wave-shared `sysroot` directory stat fingerprints.
+    sysroot_stats: BTreeMap<Utf8PathBuf, WaveSysrootStatEntry>,
+    /// Wave-shared `cargo-probe-v2` cache reads keyed by `(bucket_dir, key)`.
+    probe_cache_reads: BTreeMap<(Utf8PathBuf, String), Option<Probe>>,
+    /// Portable `cargo-probe-v2` cache keys already written in this wave.
+    probe_cache_written: BTreeSet<(Utf8PathBuf, String)>,
 }
 
 impl CargoProbeWaveState {
@@ -6851,6 +7251,11 @@ impl CargoProbeWaveState {
         self.direct_versions_written.clear();
         self.stamp_lstats.clear();
         self.verified_dir_fps.clear();
+        self.native_binary_ids.clear();
+        self.tool_probe_outputs.clear();
+        self.sysroot_stats.clear();
+        self.probe_cache_reads.clear();
+        self.probe_cache_written.clear();
     }
 
     fn evict_unowned(&mut self) {
@@ -6907,6 +7312,31 @@ impl CargoProbeWaveState {
             .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
         self.verified_dir_fps
             .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
+        self.native_binary_ids.retain(|canon, entry| {
+            scopes.iter().any(|s| {
+                s.owns_binary_path(canon) || entry.owners.iter().any(|o| s.owns_binary_path(o))
+            })
+        });
+        self.tool_probe_outputs.retain(|k, entry| {
+            scopes.iter().any(|s| {
+                entry.owner_bin_keys.contains(&s.bin_key) || s.owns_binary_path(&k.canonical_bin)
+            })
+        });
+        self.sysroot_stats.retain(|sr, entry| {
+            scopes.iter().any(|s| {
+                s.owns_binary_path(sr.as_std_path()) || entry.owner_bin_keys.contains(&s.bin_key)
+            })
+        });
+        self.probe_cache_reads.retain(|(bucket_dir, _), _| {
+            bucket_dir
+                .parent()
+                .is_some_and(|root| scopes.iter().any(|s| s.matches_cache_root(root)))
+        });
+        self.probe_cache_written.retain(|(bucket_dir, _)| {
+            bucket_dir
+                .parent()
+                .is_some_and(|root| scopes.iter().any(|s| s.matches_cache_root(root)))
+        });
     }
 }
 
@@ -7493,6 +7923,10 @@ impl CargoProbeWave {
             st.direct_versions_read
                 .retain(|k, _| k.bucket_dir.parent() != Some(root));
         }
+        if bucket == CARGO_PROBE_CACHE_BUCKET {
+            st.probe_cache_reads
+                .retain(|(bucket_dir, _), _| bucket_dir.parent() != Some(root));
+        }
         if st.cache_root_exists.get(root) != Some(&true) {
             st.cache_root_exists.remove(root);
         }
@@ -7539,6 +7973,235 @@ impl CargoProbeWave {
                 st.vci_cache_dir_canon.remove(root);
             }
         }
+    }
+
+    fn has_active_scope(&self) -> bool {
+        !self.read().active_scopes.is_empty()
+    }
+
+    fn get_native_binary_id(&self, canon: &Path) -> Option<Option<NativeBinaryIdentity>> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
+        let st = self.read();
+        if st.active_scopes.is_empty() {
+            return None;
+        }
+        st.native_binary_ids.get(canon).map(|e| e.id.clone())
+    }
+
+    fn insert_native_binary_id(
+        &self,
+        original: &Path,
+        canon: &Path,
+        id: Option<NativeBinaryIdentity>,
+    ) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
+        let mut st = self.write();
+        if st.active_scopes.is_empty() {
+            return;
+        }
+        let owned = st
+            .active_scopes
+            .iter()
+            .any(|s| s.owns_binary_path(canon) || s.owns_binary_path(original));
+        if !owned {
+            return;
+        }
+        if let Some(entry) = st.native_binary_ids.get_mut(canon) {
+            entry.id = id;
+            if original != canon && !entry.owners.iter().any(|p| p == original) {
+                entry.owners.push(original.to_path_buf());
+            }
+            return;
+        }
+        if st.native_binary_ids.len() < MAX_WAVE_NATIVE_BINARY_IDS {
+            let owners = if original != canon {
+                vec![original.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+            st.native_binary_ids
+                .insert(canon.to_path_buf(), WaveNativeBinaryEntry { id, owners });
+        }
+    }
+
+    fn get_tool_probe_output(&self, key: &WaveToolProbeKey) -> Option<Arc<std::process::Output>> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
+        let st = self.read();
+        if st.active_scopes.is_empty() {
+            return None;
+        }
+        st.tool_probe_outputs
+            .get(key)
+            .map(|e| Arc::clone(&e.output))
+    }
+
+    fn insert_tool_probe_output(
+        &self,
+        key: WaveToolProbeKey,
+        output: &std::process::Output,
+        bin_key: &WaveBinKey,
+    ) {
+        if cargo_wave_recheck_active() || !output.status.success() {
+            return;
+        }
+        let mut st = self.write();
+        if st.active_scopes.is_empty() {
+            return;
+        }
+        let owned = st
+            .active_scopes
+            .iter()
+            .any(|s| s.owns_binary_path(&key.canonical_bin) || &s.bin_key == bin_key);
+        if !owned {
+            return;
+        }
+        let arc = Arc::new(output.clone());
+        if let Some(entry) = st.tool_probe_outputs.get_mut(&key) {
+            entry.output = arc;
+            if !entry.owner_bin_keys.contains(bin_key) {
+                entry.owner_bin_keys.push(bin_key.clone());
+            }
+            return;
+        }
+        if st.tool_probe_outputs.len() < MAX_WAVE_TOOL_PROBES {
+            st.tool_probe_outputs.insert(
+                key,
+                WaveToolProbeEntry {
+                    output: arc,
+                    owner_bin_keys: vec![bin_key.clone()],
+                },
+            );
+        }
+    }
+
+    fn get_sysroot_stat(&self, sysroot: &Utf8Path) -> Option<Option<StatFingerprint>> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
+        let st = self.read();
+        if st.active_scopes.is_empty() {
+            return None;
+        }
+        st.sysroot_stats.get(sysroot).map(|e| e.stat.clone())
+    }
+
+    fn insert_sysroot_stat(
+        &self,
+        sysroot: &Utf8Path,
+        stat: Option<StatFingerprint>,
+        bin_key: &WaveBinKey,
+    ) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
+        let mut st = self.write();
+        if st.active_scopes.is_empty() {
+            return;
+        }
+        let owned = st
+            .active_scopes
+            .iter()
+            .any(|s| s.owns_binary_path(sysroot.as_std_path()) || &s.bin_key == bin_key);
+        if !owned {
+            return;
+        }
+        if let Some(entry) = st.sysroot_stats.get_mut(sysroot) {
+            entry.stat = stat;
+            if !entry.owner_bin_keys.contains(bin_key) {
+                entry.owner_bin_keys.push(bin_key.clone());
+            }
+            return;
+        }
+        if st.sysroot_stats.len() < MAX_WAVE_NATIVE_BINARY_IDS {
+            st.sysroot_stats.insert(
+                sysroot.to_owned(),
+                WaveSysrootStatEntry {
+                    stat,
+                    owner_bin_keys: vec![bin_key.clone()],
+                },
+            );
+        }
+    }
+
+    fn get_probe_cache_read(&self, bucket_dir: &Utf8Path, key: &str) -> Option<Option<Probe>> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
+        let st = self.read();
+        if st.active_scopes.is_empty() {
+            return None;
+        }
+        st.probe_cache_reads
+            .get(&(bucket_dir.to_owned(), key.to_owned()))
+            .cloned()
+    }
+
+    fn insert_probe_cache_read(&self, bucket_dir: &Utf8Path, key: &str, probe: Option<Probe>) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
+        let mut st = self.write();
+        if !bucket_dir
+            .parent()
+            .is_some_and(|root| st.active_scopes.iter().any(|s| s.matches_cache_root(root)))
+        {
+            return;
+        }
+        if st.probe_cache_reads.len() < MAX_WAVE_PROBE_CACHE_READS {
+            st.probe_cache_reads
+                .insert((bucket_dir.to_owned(), key.to_owned()), probe);
+        }
+    }
+
+    fn has_probe_cache_written(&self, dirs: &[Utf8PathBuf], key: &str) -> bool {
+        if cargo_wave_recheck_active() {
+            return false;
+        }
+        let st = self.read();
+        !st.active_scopes.is_empty()
+            && dirs.iter().any(|d| {
+                st.probe_cache_written
+                    .contains(&(d.clone(), key.to_owned()))
+            })
+    }
+
+    fn record_probe_cache_written(&self, bucket_dir: &Utf8Path, key: &str) {
+        let mut st = self.write();
+        st.probe_cache_reads.retain(|(dir, _), _| dir != bucket_dir);
+        if let Some(root) = bucket_dir.parent() {
+            if st.active_scopes.iter().any(|s| s.matches_cache_root(root)) {
+                st.probe_cache_written
+                    .insert((bucket_dir.to_owned(), key.to_owned()));
+            }
+            st.cache_bucket
+                .retain(|(r, b), _| !(r == root && *b == CARGO_PROBE_CACHE_BUCKET));
+            if st.cache_root_exists.get(root) != Some(&true) {
+                st.cache_root_exists.remove(root);
+            }
+            if st
+                .vci_cache_dir_canon
+                .get(root)
+                .is_none_or(|c| c.exists != Some(true))
+            {
+                st.vci_cache_dir_canon.remove(root);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_native_binary_id(&self, canon: &Path) -> bool {
+        self.read().native_binary_ids.contains_key(canon)
+    }
+
+    #[cfg(test)]
+    fn contains_tool_probe_output(&self, key: &WaveToolProbeKey) -> bool {
+        self.read().tool_probe_outputs.contains_key(key)
     }
 
     #[cfg(test)]
@@ -7671,6 +8334,317 @@ where
 
 pub(super) fn stat_stamp_path_shared(path: &Path) -> WaveStampLstat {
     stat_stamp_path_shared_with(path, WaveStampLstat::probe_live)
+}
+
+fn native_binary_id_single_flight()
+-> &'static ValueSingleFlight<PathBuf, Option<NativeBinaryIdentity>> {
+    static SF: OnceLock<ValueSingleFlight<PathBuf, Option<NativeBinaryIdentity>>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn native_binary_identity_from_canonical_shared_with<F>(
+    original: &Path,
+    canon: &Path,
+    probe: F,
+) -> Option<NativeBinaryIdentity>
+where
+    F: FnOnce(&Path) -> Option<NativeBinaryIdentity>,
+{
+    if cargo_wave_recheck_active() {
+        return probe(canon);
+    }
+    if let Some(hit) = cargo_probe_wave().get_native_binary_id(canon) {
+        return hit;
+    }
+    if !cargo_probe_wave().has_active_scope() {
+        return probe(canon);
+    }
+    native_binary_id_single_flight().run_or_wait(canon.to_path_buf(), || {
+        if let Some(hit) = cargo_probe_wave().get_native_binary_id(canon) {
+            return hit;
+        }
+        let val = probe(canon);
+        cargo_probe_wave().insert_native_binary_id(original, canon, val.clone());
+        val
+    })
+}
+
+fn tool_probe_env_relevant(key: &OsStr) -> bool {
+    let Some(s) = key.to_str() else {
+        return false;
+    };
+    matches!(
+        s,
+        "RUSTUP_TOOLCHAIN"
+            | "RUSTUP_HOME"
+            | "RUSTC"
+            | "CARGO"
+            | "CARGO_HOME"
+            | "RUSTFLAGS"
+            | "CARGO_ENCODED_RUSTFLAGS"
+            | "RUSTDOCFLAGS"
+            | "CARGO_ENCODED_RUSTDOCFLAGS"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "RUSTC_BOOTSTRAP"
+            | "CARGO_BUILD_TARGET"
+            | "CARGO_TARGET_DIR"
+            | "PATH"
+            | "LD_LIBRARY_PATH"
+            | "DYLD_LIBRARY_PATH"
+            | "DYLD_FALLBACK_LIBRARY_PATH"
+            | "RUST_BACKTRACE"
+            | "CARGO_TERM_COLOR"
+            | "NO_COLOR"
+            | "TERM"
+            | "LANG"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "TZ"
+    ) || s.starts_with("RUSTC_")
+        || s.starts_with("RUSTUP_")
+        || s.starts_with("CARGO_TARGET_")
+        || s.starts_with("CARGO_BUILD_")
+}
+
+fn tool_probe_env_digest_from<I>(vars: I, env_overrides: &[(&str, Option<&str>)]) -> [u8; 32]
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut relevant: BTreeMap<OsString, OsString> = vars
+        .into_iter()
+        .filter(|(k, _)| tool_probe_env_relevant(k.as_os_str()))
+        .collect();
+    for &(k, v) in env_overrides {
+        let key = OsString::from(k);
+        if !tool_probe_env_relevant(key.as_os_str()) {
+            continue;
+        }
+        match v {
+            Some(val) => {
+                relevant.insert(key, OsString::from(val));
+            }
+            None => {
+                relevant.remove(&key);
+            }
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"vci.cargo.wave_tool_probe_env.v1\0");
+    for (k, v) in relevant {
+        let kb = k.as_encoded_bytes();
+        let vb = v.as_encoded_bytes();
+        hasher.update((kb.len() as u64).to_le_bytes());
+        hasher.update(kb);
+        hasher.update((vb.len() as u64).to_le_bytes());
+        hasher.update(vb);
+    }
+    let out: [u8; 32] = hasher.finalize().into();
+    out
+}
+
+fn tool_probe_env_digest(env: &ChildEnv, env_overrides: &[(&str, Option<&str>)]) -> [u8; 32] {
+    match env {
+        Some(vars) => tool_probe_env_digest_from(vars.iter().cloned(), env_overrides),
+        None => tool_probe_env_digest_from(std::env::vars_os(), env_overrides),
+    }
+}
+
+fn tool_probe_codegen_arg_pure(val: &str) -> bool {
+    let key = val.split('=').next().unwrap_or("");
+    matches!(
+        key,
+        "target-cpu"
+            | "target-feature"
+            | "opt-level"
+            | "panic"
+            | "debuginfo"
+            | "lto"
+            | "relocation-model"
+            | "code-model"
+            | "crt-static"
+            | "overflow-checks"
+            | "debug-assertions"
+            | "embed-bitcode"
+            | "strip"
+            | "control-flow-guard"
+            | "force-frame-pointers"
+            | "prefer-dynamic"
+            | "soft-float"
+    )
+}
+
+fn tool_probe_args_cwd_independent(what: &str, args: &[OsString]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    let strs: Option<Vec<&str>> = args.iter().map(|a| a.to_str()).collect();
+    let Some(strs) = strs else {
+        return false;
+    };
+    if matches!(what, "cargo" | "rustc") && (strs == ["-vV"] || strs == ["--version"]) {
+        return true;
+    }
+    if what != "rustc" {
+        return false;
+    }
+    let mut saw_print = false;
+    let mut i = 0;
+    while i < strs.len() {
+        let arg = strs[i];
+        if arg.starts_with('@') {
+            return false;
+        }
+        match arg {
+            "--print" => {
+                let Some(&what_print) = strs.get(i + 1) else {
+                    return false;
+                };
+                if !matches!(
+                    what_print,
+                    "sysroot" | "cfg" | "target-libdir" | "host-tuple"
+                ) {
+                    return false;
+                }
+                saw_print = true;
+                i += 2;
+            }
+            "--target" => {
+                let Some(&triple) = strs.get(i + 1) else {
+                    return false;
+                };
+                if triple.is_empty()
+                    || triple.starts_with('@')
+                    || triple.ends_with(".json")
+                    || triple.contains('/')
+                    || triple.contains('\\')
+                {
+                    return false;
+                }
+                i += 2;
+            }
+            "--cfg" => {
+                let Some(&cfg_val) = strs.get(i + 1) else {
+                    return false;
+                };
+                if cfg_val.starts_with('@') {
+                    return false;
+                }
+                i += 2;
+            }
+            "-C" | "--codegen" => {
+                let Some(&cg_val) = strs.get(i + 1) else {
+                    return false;
+                };
+                if !tool_probe_codegen_arg_pure(cg_val) {
+                    return false;
+                }
+                i += 2;
+            }
+            _ if arg.starts_with("-C") && arg.len() > 2 => {
+                if !tool_probe_codegen_arg_pure(&arg[2..]) {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    saw_print
+}
+
+fn tool_probe_single_flight()
+-> &'static ValueSingleFlight<WaveToolProbeKey, Option<Arc<std::process::Output>>> {
+    static SF: OnceLock<ValueSingleFlight<WaveToolProbeKey, Option<Arc<std::process::Output>>>> =
+        OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn run_wave_tool_probe_with<F>(
+    wave_key: Option<WaveToolProbeKey>,
+    bin_key: &WaveBinKey,
+    env: &ChildEnv,
+    probe: F,
+) -> Result<std::process::Output, AdapterError>
+where
+    F: FnOnce() -> Result<std::process::Output, AdapterError>,
+{
+    let Some(key) = wave_key else {
+        return probe();
+    };
+    if workspace::plan_recheck_enabled(env)
+        || cargo_wave_recheck_active()
+        || !cargo_probe_wave().has_active_scope()
+    {
+        return probe();
+    }
+    if let Some(hit) = cargo_probe_wave().get_tool_probe_output(&key) {
+        return Ok((*hit).clone());
+    }
+    let mut probe_opt = Some(probe);
+    let mut leader_err: Option<AdapterError> = None;
+    let shared = tool_probe_single_flight().run_or_wait(key.clone(), || {
+        if let Some(hit) = cargo_probe_wave().get_tool_probe_output(&key) {
+            return Some(hit);
+        }
+        let run = probe_opt
+            .take()
+            .expect("singleflight leader closure runs once");
+        match run() {
+            Ok(out) => {
+                if out.status.success() {
+                    cargo_probe_wave().insert_tool_probe_output(key.clone(), &out, bin_key);
+                }
+                Some(Arc::new(out))
+            }
+            Err(e) => {
+                leader_err = Some(e);
+                None
+            }
+        }
+    });
+    if let Some(out) = shared {
+        return Ok((*out).clone());
+    }
+    if let Some(err) = leader_err {
+        return Err(err);
+    }
+    probe_opt
+        .take()
+        .expect("waiter did not consume probe closure")()
+}
+
+fn sysroot_stat_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, Option<StatFingerprint>>
+{
+    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, Option<StatFingerprint>>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn probe_sysroot_stat_shared(sysroot: &Utf8Path, bin_key: &WaveBinKey) -> Option<StatFingerprint> {
+    let live = |sr: &Utf8Path| stat_fingerprint(sr.as_std_path());
+    if cargo_wave_recheck_active() {
+        return live(sysroot);
+    }
+    if let Some(hit) = cargo_probe_wave().get_sysroot_stat(sysroot) {
+        return hit;
+    }
+    if !cargo_probe_wave().has_active_scope() {
+        return live(sysroot);
+    }
+    sysroot_stat_single_flight().run_or_wait(sysroot.to_owned(), || {
+        if let Some(hit) = cargo_probe_wave().get_sysroot_stat(sysroot) {
+            return hit;
+        }
+        let val = live(sysroot);
+        cargo_probe_wave().insert_sysroot_stat(sysroot, val.clone(), bin_key);
+        val
+    })
+}
+
+fn probe_cache_read_single_flight()
+-> &'static ValueSingleFlight<(Utf8PathBuf, String), Option<Probe>> {
+    static SF: OnceLock<ValueSingleFlight<(Utf8PathBuf, String), Option<Probe>>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
 }
 
 pub(super) fn record_wave_verified_dir_fp(dir: &Path, fp: &StatFingerprint) {
@@ -8127,12 +9101,36 @@ impl AncestorProbeCache {
         cargo_probe_wave().insert_toolchain_dir_files(&self.project_dir, &Some(files.clone()));
         let mut scan = lock(&self.toolchain_scan);
         if !scan.error && scan.entries.is_empty() {
+            scan.lazy_root_toml = None;
             scan.entries.push(AncestorToolchainEntry {
                 dir: self.project_dir.clone(),
                 toml_bytes: files.toml_bytes,
                 toml_stat: files.toml_stat,
                 plain_bytes: files.plain_bytes,
                 portable: files.portable,
+            });
+        }
+    }
+
+    /// Defer `statx(<project_dir>/rust-toolchain.toml)` until a caller actually
+    /// queries `toolchain_files_at(0, &project_dir)` (e.g. rustup proxy
+    /// resolution or receipt hashing), saving one lstat per workspace on
+    /// non-rustup warm `vci plan` while preserving exact stat-mismatch and
+    /// symlink invalidation on first access.
+    fn seed_root_toolchain_toml_lazy(
+        &self,
+        stat: StatFingerprint,
+        text: String,
+        recorded_at: (i64, u32),
+        now: (i64, u32),
+    ) {
+        let mut scan = lock(&self.toolchain_scan);
+        if !scan.error && scan.entries.is_empty() {
+            scan.lazy_root_toml = Some(LazyRootToolchainToml {
+                stat,
+                text,
+                recorded_at,
+                now,
             });
         }
     }
@@ -8268,6 +9266,33 @@ impl AncestorProbeCache {
         let mut scan = lock(&self.toolchain_scan);
         if scan.error {
             return None;
+        }
+        if scan.entries.is_empty()
+            && let Some(lazy) = scan.lazy_root_toml.take()
+        {
+            let toml_path = self.project_dir.join("rust-toolchain.toml");
+            if stat_is_stable_for_cache(&lazy.stat, lazy.recorded_at)
+                && let WaveStampLstat::RegularFile(cur) =
+                    stat_stamp_path_shared(toml_path.as_std_path())
+                && cur == lazy.stat
+                && stat_is_stable_for_cache(&cur, lazy.now)
+            {
+                let files = SharedToolchainDirFiles {
+                    toml_bytes: Some(lazy.text.into_bytes()),
+                    toml_stat: Some(cur),
+                    plain_bytes: None,
+                    portable: true,
+                };
+                cargo_probe_wave()
+                    .insert_toolchain_dir_files(&self.project_dir, &Some(files.clone()));
+                scan.entries.push(AncestorToolchainEntry {
+                    dir: self.project_dir.clone(),
+                    toml_bytes: files.toml_bytes,
+                    toml_stat: files.toml_stat,
+                    plain_bytes: files.plain_bytes,
+                    portable: files.portable,
+                });
+            }
         }
         if let Some(entry) = scan.entries.get(depth)
             && entry.dir == dir
@@ -8590,9 +9615,20 @@ impl SharedEnvCtx {
         self.ancestors.seed_root_toolchain_files(files);
     }
 
+    pub(super) fn seed_root_toolchain_toml_lazy(
+        &self,
+        stat: StatFingerprint,
+        text: String,
+        recorded_at: (i64, u32),
+        now: (i64, u32),
+    ) {
+        self.ancestors
+            .seed_root_toolchain_toml_lazy(stat, text, recorded_at, now);
+    }
+
     pub(super) fn root_toolchain_is_loaded(&self) -> bool {
         let scan = lock(&self.ancestors.toolchain_scan);
-        scan.error || !scan.entries.is_empty()
+        scan.error || !scan.entries.is_empty() || scan.lazy_root_toml.is_some()
     }
 
     pub(super) fn observed_root_dot_cargo_absent(&self) -> bool {
@@ -9095,14 +10131,53 @@ impl SharedEnvCtx {
             return Some(stats.sysroot_stat.clone());
         }
         let cached = self.sysroot_stat.get_or_init(|| {
-            stat_fingerprint(sysroot.as_std_path()).map(|fp| (sysroot.to_owned(), fp))
+            let bin_key = WaveBinKey::new(&self.cargo, &self.env);
+            probe_sysroot_stat_shared(sysroot, &bin_key).map(|fp| (sysroot.to_owned(), fp))
         });
         if let Some((path, fp)) = cached
             && path == sysroot
         {
             return Some(fp.clone());
         }
-        stat_fingerprint(sysroot.as_std_path())
+        let bin_key = WaveBinKey::new(&self.cargo, &self.env);
+        probe_sysroot_stat_shared(sysroot, &bin_key)
+    }
+
+    fn sysroot_binary_id(
+        &self,
+        sysroot: &str,
+        name: &str,
+        direct: Option<&DirectToolchain>,
+    ) -> Option<NativeBinaryIdentity> {
+        if let Some(d) = direct.filter(|d| d.sysroot.as_str() == sysroot) {
+            let from_direct = match name {
+                "rustc" => d.rustc_id(),
+                "cargo" => d.cargo_id(),
+                _ => None,
+            };
+            if let Some(id) = from_direct {
+                return Some(id.clone());
+            }
+        }
+        let bin = sysroot_bin(sysroot, name);
+        if let Some(bins) = self.bin_info.get() {
+            let (raw_opt, canon_opt) = match name {
+                "rustc" => (bins.rustc_path.as_deref(), bins.rustc_canon.as_deref()),
+                "cargo" => (bins.cargo_path.as_deref(), bins.cargo_canon.as_deref()),
+                _ => (None, None),
+            };
+            if raw_opt == Some(bin.as_path()) || canon_opt == Some(bin.as_path()) {
+                let id = match name {
+                    "rustc" => self.rustc_id(),
+                    "cargo" => self.cargo_id(),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    return Some(id.clone());
+                }
+            }
+        }
+        native_binary_identity_at(&bin)
     }
 
     fn cargo_id(&self) -> Option<&NativeBinaryIdentity> {
@@ -11189,46 +12264,71 @@ impl CargoAdapter {
         env: &ChildEnv,
         ctx: &SharedEnvCtx,
     ) -> Option<Probe> {
-        let dirs = ctx.cache_dirs(env, CARGO_PROBE_CACHE_BUCKET, key.portable);
-        let entry = read_checked_cache::<CargoProbeCacheEntry>(&dirs, &key.key)?;
-        if ctx.sysroot_stat(Utf8Path::new(&entry.sysroot))? != entry.sysroot_stat {
+        let dirs = ctx.cache_dirs_existing(env, CARGO_PROBE_CACHE_BUCKET, key.portable);
+        if dirs.is_empty() {
             return None;
         }
-        let direct = ctx
-            .direct_toolchain(env)
-            .filter(|d| d.sysroot.as_str() == entry.sysroot);
-        let rustc_ok = match direct.and_then(DirectToolchain::rustc_id) {
-            Some(id) => id == &entry.sysroot_rustc,
-            None => {
-                native_binary_identity_at(&sysroot_bin(&entry.sysroot, "rustc"))?
-                    == entry.sysroot_rustc
+        let load_from_dir = |bucket_dir: &Utf8PathBuf| -> Option<Probe> {
+            let entry = read_checked_cache::<CargoProbeCacheEntry>(
+                std::slice::from_ref(bucket_dir),
+                &key.key,
+            )?;
+            if ctx.sysroot_stat(Utf8Path::new(&entry.sysroot))? != entry.sysroot_stat {
+                return None;
             }
+            let direct = ctx
+                .direct_toolchain(env)
+                .filter(|d| d.sysroot.as_str() == entry.sysroot);
+            let rustc_ok =
+                ctx.sysroot_binary_id(&entry.sysroot, "rustc", direct) == Some(entry.sysroot_rustc);
+            if !rustc_ok {
+                return None;
+            }
+            let cargo_ok = match &entry.sysroot_cargo {
+                Some(expected) => {
+                    ctx.sysroot_binary_id(&entry.sysroot, "cargo", direct)
+                        .as_ref()
+                        == Some(expected)
+                }
+                None => !sysroot_bin(&entry.sysroot, "cargo").exists(),
+            };
+            if !cargo_ok {
+                return None;
+            }
+            Some(Probe {
+                versions: ToolVersions {
+                    runner: entry.runner,
+                    cargo: entry.cargo,
+                    rust_host: entry.rust_host,
+                    rust_cfg: entry.rust_cfg,
+                    ..Default::default()
+                },
+                sysroot: Utf8PathBuf::from(entry.sysroot),
+                rustflags: entry.rustflags,
+            })
         };
-        if !rustc_ok {
-            return None;
+
+        let active_wave = !cargo_wave_recheck_active() && cargo_probe_wave().has_active_scope();
+        for dir in &dirs {
+            let probe = if !active_wave {
+                load_from_dir(dir)
+            } else if let Some(hit) = cargo_probe_wave().get_probe_cache_read(dir, &key.key) {
+                hit
+            } else {
+                probe_cache_read_single_flight().run_or_wait((dir.clone(), key.key.clone()), || {
+                    if let Some(hit) = cargo_probe_wave().get_probe_cache_read(dir, &key.key) {
+                        return hit;
+                    }
+                    let val = load_from_dir(dir);
+                    cargo_probe_wave().insert_probe_cache_read(dir, &key.key, val.clone());
+                    val
+                })
+            };
+            if let Some(hit) = probe {
+                return Some(hit);
+            }
         }
-        let cargo_bin = sysroot_bin(&entry.sysroot, "cargo");
-        let cargo_ok = match &entry.sysroot_cargo {
-            Some(expected) => match direct.and_then(DirectToolchain::cargo_id) {
-                Some(id) => id == expected,
-                None => native_binary_identity_at(&cargo_bin).as_ref() == Some(expected),
-            },
-            None => !cargo_bin.exists(),
-        };
-        if !cargo_ok {
-            return None;
-        }
-        Some(Probe {
-            versions: ToolVersions {
-                runner: entry.runner,
-                cargo: entry.cargo,
-                rust_host: entry.rust_host,
-                rust_cfg: entry.rust_cfg,
-                ..Default::default()
-            },
-            sysroot: Utf8PathBuf::from(entry.sysroot),
-            rustflags: entry.rustflags,
-        })
+        None
     }
 
     #[cfg(test)]
@@ -11245,6 +12345,14 @@ impl CargoAdapter {
         ctx: &SharedEnvCtx,
         direct: Option<&DirectToolchain>,
     ) {
+        let expected_dirs: Vec<Utf8PathBuf> = ctx
+            .cache_roots_for(env, key.portable)
+            .iter()
+            .map(|r| r.join(CARGO_PROBE_CACHE_BUCKET))
+            .collect();
+        if cargo_probe_wave().has_probe_cache_written(&expected_dirs, &key.key) {
+            return;
+        }
         if key.portable {
             let repo_root = ctx.repo_root();
             let sysroot_inside = if direct.is_some_and(|d| d.sysroot == probe.sysroot) {
@@ -11290,31 +12398,18 @@ impl CargoAdapter {
         let Some(sysroot_stat) = ctx.sysroot_stat(&probe.sysroot) else {
             return;
         };
-        let (sysroot_rustc, sysroot_cargo) = match direct {
-            Some(d) if d.sysroot == probe.sysroot => {
-                let (Some(rid), Some(cid)) = (d.rustc_id(), d.cargo_id()) else {
-                    return;
-                };
-                (rid.clone(), Some(cid.clone()))
-            }
-            _ => {
-                let Some(rustc_id) =
-                    native_binary_identity_at(&sysroot_bin(probe.sysroot.as_str(), "rustc"))
-                else {
-                    return;
-                };
-                let cargo_bin = sysroot_bin(probe.sysroot.as_str(), "cargo");
-                let cargo_id = if cargo_bin.exists() {
-                    match native_binary_identity_at(&cargo_bin) {
-                        Some(id) => Some(id),
-                        None => return,
-                    }
-                } else {
-                    None
-                };
-                (rustc_id, cargo_id)
-            }
+        let Some(sysroot_rustc) = ctx.sysroot_binary_id(probe.sysroot.as_str(), "rustc", direct)
+        else {
+            return;
         };
+        let sysroot_cargo =
+            if let Some(id) = ctx.sysroot_binary_id(probe.sysroot.as_str(), "cargo", direct) {
+                Some(id)
+            } else if sysroot_bin(probe.sysroot.as_str(), "cargo").exists() {
+                return;
+            } else {
+                None
+            };
         let entry = CargoProbeCacheEntry {
             runner: probe.versions.runner.clone(),
             cargo: probe.versions.cargo.clone(),
@@ -11328,6 +12423,9 @@ impl CargoAdapter {
         };
         let dirs = ctx.cache_dirs(env, CARGO_PROBE_CACHE_BUCKET, key.portable);
         write_checked_cache(&dirs, &key.key, &entry);
+        for dir in &dirs {
+            cargo_probe_wave().record_probe_cache_written(dir, &key.key);
+        }
     }
 
     fn direct_tc_cache_key(
@@ -11756,10 +12854,11 @@ impl CargoAdapter {
     ) -> Vec<(String, String)> {
         let key = self.proxy_env_cache_key_with_ctx(env, sysroot, ctx);
         if let Some(ref k) = key {
-            let dirs = ctx.cache_dirs(env, CARGO_PROXY_ENV_CACHE_BUCKET, k.portable);
+            let dirs = ctx.cache_dirs_existing(env, CARGO_PROXY_ENV_CACHE_BUCKET, k.portable);
             if let Some(entry) = read_checked_cache::<CargoProxyEnvCacheEntry>(&dirs, &k.key)
                 && entry.sysroot == sysroot.as_str()
-                && stat_fingerprint(Path::new(&entry.sysroot)).as_ref() == Some(&entry.sysroot_stat)
+                && ctx.sysroot_stat(Utf8Path::new(&entry.sysroot)).as_ref()
+                    == Some(&entry.sysroot_stat)
             {
                 return entry.proxy_env;
             }
@@ -16905,5 +18004,318 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         // Scope drop evicts both verified_dir_fps and stamp_lstats immediately.
         assert!(!cargo_probe_wave().contains_verified_dir_fp(src_dir.as_std_path()));
         assert!(!cargo_probe_wave().contains_stamp_lstat(absent_bin.as_std_path()));
+    }
+
+    #[test]
+    fn wave_tool_probe_singleflight_coalesces_isolates_and_tears_down() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::try_from(tmp.path().canonicalize().unwrap()).unwrap();
+        let tc_bin = root.join("toolchain/bin");
+        std::fs::create_dir_all(&tc_bin).unwrap();
+        let fake_rustc = tc_bin.join("rustc");
+        std::fs::write(&fake_rustc, b"fake-rustc-binary").unwrap();
+        let bin_stat = stat_fingerprint(fake_rustc.as_std_path()).unwrap();
+
+        let base_env: ChildEnv = Some(vec![
+            ("PATH".into(), tc_bin.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+        ]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("PATH".into(), tc_bin.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        // 1. Key isolation across relevant env vars & args.
+        let base_digest = tool_probe_env_digest(&base_env, &[]);
+        for (k, v) in [
+            ("RUSTUP_TOOLCHAIN", "nightly"),
+            ("RUSTC", "/opt/other/rustc"),
+            ("CARGO", "/opt/other/cargo"),
+            ("RUSTFLAGS", "-C target-cpu=native"),
+            ("CARGO_ENCODED_RUSTFLAGS", "-C\x1ftarget-cpu=native"),
+            ("PATH", "/opt/alt/bin"),
+        ] {
+            let other_digest = tool_probe_env_digest(&base_env, &[(k, Some(v))]);
+            assert_ne!(
+                base_digest, other_digest,
+                "changing {k} must isolate WaveToolProbeKey env_digest"
+            );
+        }
+        // Unrelated env var must not split the key.
+        let unrelated_env: ChildEnv = Some(vec![
+            ("PATH".into(), tc_bin.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+            ("VCI_UNRELATED_TEST_VAR".into(), "xyz".into()),
+        ]);
+        assert_eq!(base_digest, tool_probe_env_digest(&unrelated_env, &[]));
+
+        // 2. CWD-independent arg allowlist rejects cwd-sensitive / unsafe commands.
+        assert!(tool_probe_args_cwd_independent(
+            "cargo",
+            &[OsString::from("-vV")]
+        ));
+        assert!(tool_probe_args_cwd_independent(
+            "rustc",
+            &[
+                OsString::from("--print"),
+                OsString::from("sysroot"),
+                OsString::from("--print"),
+                OsString::from("cfg"),
+            ]
+        ));
+        assert!(tool_probe_args_cwd_independent(
+            "rustc",
+            &[
+                OsString::from("--print"),
+                OsString::from("cfg"),
+                OsString::from("--target"),
+                OsString::from("x86_64-unknown-linux-gnu"),
+                OsString::from("-C"),
+                OsString::from("target-feature=+avx2"),
+            ]
+        ));
+        assert!(!tool_probe_args_cwd_independent(
+            "cargo",
+            &[OsString::from("metadata")]
+        ));
+        assert!(!tool_probe_args_cwd_independent(
+            "rustc",
+            &[
+                OsString::from("--print"),
+                OsString::from("cfg"),
+                OsString::from("@flags.rsp"),
+            ]
+        ));
+        assert!(!tool_probe_args_cwd_independent(
+            "rustc",
+            &[
+                OsString::from("--print"),
+                OsString::from("cfg"),
+                OsString::from("--target"),
+                OsString::from("./custom.json"),
+            ]
+        ));
+        assert!(!tool_probe_args_cwd_independent(
+            "rustc",
+            &[
+                OsString::from("--print"),
+                OsString::from("cfg"),
+                OsString::from("-C"),
+                OsString::from("link-arg=@rel.rsp"),
+            ]
+        ));
+
+        // 3. Concurrent + sequential coalescing inside an active wave.
+        let key = WaveToolProbeKey {
+            canonical_bin: fake_rustc.as_std_path().to_path_buf(),
+            bin_stat: WaveStatKey::from(&bin_stat),
+            args: vec![OsString::from("-vV")],
+            env_digest: base_digest,
+        };
+        let bin_key = WaveBinKey::new(OsStr::new("cargo"), &base_env);
+        let spawns = AtomicUsize::new(0);
+        let make_ok = || std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"rustc 1.95.0 (test)\nhost: x86_64-unknown-linux-gnu\n".to_vec(),
+            stderr: Vec::new(),
+        };
+
+        {
+            let _g1 = CargoWaveGuard::enter(&root.join("ws1"), OsStr::new("cargo"), &base_env);
+            let _g2 = CargoWaveGuard::enter(&root.join("ws2"), OsStr::new("cargo"), &base_env);
+            let barrier = Barrier::new(4);
+            std::thread::scope(|sc| {
+                let mut handles = Vec::new();
+                for _ in 0..4 {
+                    handles.push(sc.spawn(|| {
+                        barrier.wait();
+                        run_wave_tool_probe_with(Some(key.clone()), &bin_key, &base_env, || {
+                            spawns.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            Ok(make_ok())
+                        })
+                        .unwrap()
+                    }));
+                }
+                for h in handles {
+                    let out = h.join().unwrap();
+                    assert_eq!(
+                        out.stdout,
+                        b"rustc 1.95.0 (test)\nhost: x86_64-unknown-linux-gnu\n"
+                    );
+                }
+            });
+            assert_eq!(
+                spawns.load(Ordering::SeqCst),
+                1,
+                "4 concurrent workspaces in one wave must spawn identical probe exactly once"
+            );
+            assert!(cargo_probe_wave().contains_tool_probe_output(&key));
+
+            // Sequential call in the same wave hits cache with 0 spawns.
+            let seq_out = run_wave_tool_probe_with(Some(key.clone()), &bin_key, &base_env, || {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                Ok(make_ok())
+            })
+            .unwrap();
+            assert_eq!(seq_out.stdout, make_ok().stdout);
+            assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+            // Different env digest key is strictly isolated and spawns live.
+            let alt_key = WaveToolProbeKey {
+                env_digest: tool_probe_env_digest(
+                    &base_env,
+                    &[("RUSTFLAGS", Some("-C opt-level=3"))],
+                ),
+                ..key.clone()
+            };
+            let _ = run_wave_tool_probe_with(Some(alt_key), &bin_key, &base_env, || {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                Ok(make_ok())
+            })
+            .unwrap();
+            assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+            // VCI_PLAN_RECHECK=1 bypasses wave cache and executes live.
+            let _ = run_wave_tool_probe_with(Some(key.clone()), &bin_key, &recheck_env, || {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                Ok(make_ok())
+            })
+            .unwrap();
+            assert_eq!(spawns.load(Ordering::SeqCst), 3);
+
+            // Transient errors are never cached in the wave.
+            let fail_key = WaveToolProbeKey {
+                args: vec![OsString::from("--version")],
+                ..key.clone()
+            };
+            let err_res =
+                run_wave_tool_probe_with(Some(fail_key.clone()), &bin_key, &base_env, || {
+                    spawns.fetch_add(1, Ordering::SeqCst);
+                    Err(AdapterError::Command {
+                        cmd: "rustc --version".into(),
+                        status: "exit status: 1".into(),
+                        stderr: "transient".into(),
+                    })
+                });
+            assert!(err_res.is_err());
+            assert!(!cargo_probe_wave().contains_tool_probe_output(&fail_key));
+            let ok_after_err =
+                run_wave_tool_probe_with(Some(fail_key), &bin_key, &base_env, || {
+                    spawns.fetch_add(1, Ordering::SeqCst);
+                    Ok(make_ok())
+                });
+            assert!(ok_after_err.is_ok());
+            assert_eq!(spawns.load(Ordering::SeqCst), 5);
+        }
+
+        // 4. Wave teardown immediately evicts all cached tool probe outputs.
+        assert!(
+            !cargo_probe_wave().contains_tool_probe_output(&key),
+            "wave drop must evict cached tool probe output"
+        );
+        let outside = run_wave_tool_probe_with(Some(key), &bin_key, &base_env, || {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            Ok(make_ok())
+        })
+        .unwrap();
+        assert_eq!(outside.stdout, make_ok().stdout);
+        assert_eq!(spawns.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn wave_native_binary_identity_singleflight_coalesces_and_evicts() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::try_from(tmp.path().canonicalize().unwrap()).unwrap();
+        let tc_bin = root.join("toolchain/bin");
+        std::fs::create_dir_all(&tc_bin).unwrap();
+        let fake_elf = tc_bin.join("cargo");
+        std::fs::write(&fake_elf, b"\x7fELFfake-cargo-binary").unwrap();
+        let fake_stat = stat_fingerprint(fake_elf.as_std_path()).unwrap();
+        let expected_id = NativeBinaryIdentity {
+            canonical_path: fake_elf.to_string(),
+            stat: fake_stat,
+            edge_sha256: "00".repeat(32),
+        };
+
+        let env: ChildEnv = Some(vec![
+            ("PATH".into(), tc_bin.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+        ]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("PATH".into(), tc_bin.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        let probes = AtomicUsize::new(0);
+        {
+            let _g1 = CargoWaveGuard::enter(&root.join("ws1"), OsStr::new("cargo"), &env);
+            let _g2 = CargoWaveGuard::enter(&root.join("ws2"), OsStr::new("cargo"), &env);
+            let barrier = Barrier::new(4);
+            std::thread::scope(|sc| {
+                let mut handles = Vec::new();
+                for _ in 0..4 {
+                    handles.push(sc.spawn(|| {
+                        barrier.wait();
+                        native_binary_identity_from_canonical_shared_with(
+                            fake_elf.as_std_path(),
+                            fake_elf.as_std_path(),
+                            |_| {
+                                probes.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                                Some(expected_id.clone())
+                            },
+                        )
+                    }));
+                }
+                for h in handles {
+                    assert_eq!(h.join().unwrap(), Some(expected_id.clone()));
+                }
+            });
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                1,
+                "4 concurrent callers must probe canonical native binary identity once"
+            );
+            assert!(cargo_probe_wave().contains_native_binary_id(fake_elf.as_std_path()));
+
+            // VCI_PLAN_RECHECK=1 bypasses wave cache.
+            {
+                let _gr =
+                    CargoWaveGuard::enter(&root.join("ws3"), OsStr::new("cargo"), &recheck_env);
+                let live = native_binary_identity_from_canonical_shared_with(
+                    fake_elf.as_std_path(),
+                    fake_elf.as_std_path(),
+                    |_| {
+                        probes.fetch_add(1, Ordering::SeqCst);
+                        Some(expected_id.clone())
+                    },
+                );
+                assert_eq!(live, Some(expected_id.clone()));
+            }
+            assert_eq!(probes.load(Ordering::SeqCst), 2);
+        }
+
+        // Wave teardown evicts canonical binary identity immediately.
+        assert!(!cargo_probe_wave().contains_native_binary_id(fake_elf.as_std_path()));
+        let after = native_binary_identity_from_canonical_shared_with(
+            fake_elf.as_std_path(),
+            fake_elf.as_std_path(),
+            |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(expected_id.clone())
+            },
+        );
+        assert_eq!(after, Some(expected_id));
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
     }
 }
