@@ -260,7 +260,13 @@ impl Repo {
                 .canonicalize_utf8()
                 .unwrap_or_else(|_| Utf8PathBuf::from(p))
         };
-        let linked = (canon(git_dir) != canon(common)).then(|| canon(common));
+        let linked = if git_dir == common {
+            None
+        } else {
+            let gd = canon(git_dir);
+            let cd = canon(common);
+            (gd != cd).then_some(cd)
+        };
         let root = Utf8PathBuf::from(root);
         let gix_cache = GixCacheToken::new(&root);
         let repo = Repo {
@@ -297,6 +303,9 @@ impl Repo {
     pub fn git_dir(&self) -> Result<Utf8PathBuf, GitError> {
         if let Some(d) = self.git_dir.get() {
             return Ok(d.clone());
+        }
+        if let Some((gd, _)) = gix_read::lookup_known_git_dirs_for_root(self.root.as_std_path()) {
+            return Ok(self.git_dir.get_or_init(|| gd).clone());
         }
         if let Some((gd, _)) = self.gix_repo().and_then(|r| gix_read::git_dirs_in_repo(&r)) {
             let gd = gd.canonicalize_utf8().unwrap_or(gd);
@@ -336,6 +345,9 @@ impl Repo {
     }
 
     fn resolve_linked_worktree_common_dir(&self) -> Option<Utf8PathBuf> {
+        if let Some((gd, cd)) = gix_read::lookup_known_git_dirs_for_root(self.root.as_std_path()) {
+            return (gd != cd).then_some(cd);
+        }
         let canon = |p: &str| {
             Utf8Path::new(p)
                 .canonicalize_utf8()
@@ -344,6 +356,9 @@ impl Repo {
         if let Some((git_dir, common)) =
             self.gix_repo().and_then(|r| gix_read::git_dirs_in_repo(&r))
         {
+            if git_dir == common {
+                return None;
+            }
             let gd = canon(git_dir.as_str());
             let cd = canon(common.as_str());
             return (gd != cd).then_some(cd);
@@ -360,8 +375,12 @@ impl Repo {
             .ok()?;
         let mut lines = out.lines();
         let (git_dir, common) = (lines.next()?.trim(), lines.next()?.trim());
-        (!git_dir.is_empty() && !common.is_empty() && canon(git_dir) != canon(common))
-            .then(|| canon(common))
+        if git_dir.is_empty() || common.is_empty() || git_dir == common {
+            return None;
+        }
+        let gd = canon(git_dir);
+        let cd = canon(common);
+        (gd != cd).then_some(cd)
     }
 
     /// The work tree root, or `None` for a bare repository.

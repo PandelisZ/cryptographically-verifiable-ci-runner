@@ -2209,3 +2209,313 @@ fn single_pass_discover_and_linked_worktree_head_config_memo_invalidation() {
         Some("https://example.invalid/r.git")
     );
 }
+
+#[test]
+fn remote_first_ref_subdir_absence_precedence_shadowed_packed_and_invalidation() {
+    let tmp = TempDir::new().unwrap();
+    let root = utf8(&tmp);
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(
+        &root,
+        &["remote", "add", "origin", "https://example.invalid/o.git"],
+    );
+    write(&root, "f.txt", "v1\n");
+    git(&root, &["add", "f.txt"]);
+    git(&root, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&root, &["rev-parse", "HEAD"]);
+    write(&root, "f.txt", "v2\n");
+    git(&root, &["commit", "-q", "-am", "c2"]);
+    let c2 = git(&root, &["rev-parse", "HEAD"]);
+    write(&root, "f.txt", "v3\n");
+    git(&root, &["commit", "-q", "-am", "c3"]);
+    let c3 = git(&root, &["rev-parse", "HEAD"]);
+    assert_ne!(c1, c2);
+    assert_ne!(c2, c3);
+
+    git(&root, &["update-ref", "refs/remotes/origin/main", &c1]);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let repo = open_repo(&root);
+
+    // Outside `RepoScope`: exact `vci plan` `resolve_base` sequence populates
+    // settled `refs/`, `refs/tags/`, `refs/heads/` caches on probe #1.
+    for _ in 0..2 {
+        assert!(repo.resolve("origin/HEAD").is_err());
+        assert_eq!(repo.resolve("origin/main").unwrap(), c1);
+    }
+
+    // Exact git ref precedence + immediate invalidation on external ref mutations:
+    // `refs/remotes/origin/main` < `refs/heads/origin/main` < `refs/tags/origin/main` < `refs/origin/main`.
+    git(&root, &["update-ref", "refs/heads/origin/main", &c2]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c2);
+
+    git(&root, &["update-ref", "refs/tags/origin/main", &c3]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c3);
+
+    git(&root, &["update-ref", "refs/origin/main", &c1]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c1);
+
+    // Pack all refs and delete shadowed refs in reverse order -> packed precedence holds.
+    git(&root, &["pack-refs", "--all"]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c1);
+
+    git(&root, &["update-ref", "-d", "refs/origin/main"]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c3);
+
+    git(&root, &["update-ref", "-d", "refs/tags/origin/main"]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c2);
+
+    git(&root, &["update-ref", "-d", "refs/heads/origin/main"]);
+    assert_eq!(repo.resolve("origin/main").unwrap(), c1);
+
+    // Symlinked `refs/heads/origin` directory must never be falsely ruled out.
+    #[cfg(unix)]
+    {
+        let sym_target = tmp.path().join("external-origin-refs");
+        std::fs::create_dir_all(&sym_target).unwrap();
+        std::fs::write(sym_target.join("main"), format!("{c3}\n")).unwrap();
+        let heads_origin = root.join(".git/refs/heads/origin");
+        std::os::unix::fs::symlink(&sym_target, &heads_origin).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(repo.resolve("origin/main").unwrap(), c3);
+        std::fs::remove_file(&heads_origin).unwrap();
+        assert_eq!(repo.resolve("origin/main").unwrap(), c1);
+    }
+}
+
+#[test]
+fn cold_init_push_brand_new_ref_fast_path_race_df_and_reflog() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let remote = base.join("remote.git");
+    let w1 = base.join("w1");
+    let w2 = base.join("w2");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::create_dir_all(&w1).unwrap();
+
+    git(&remote, &["init", "--bare", "-q", "-b", "main"]);
+    git(&w1, &["init", "-q", "-b", "main"]);
+    write(&w1, "a.txt", "v1\n");
+    git(&w1, &["add", "a.txt"]);
+    git(&w1, &["commit", "-q", "-m", "c1"]);
+    git(&w1, &["remote", "add", "origin", remote.as_str()]);
+    git(&w1, &["push", "-q", "-u", "origin", "main"]);
+
+    // Clone w2 before `refs/meta/main` exists on remote.
+    let status = Command::new("git")
+        .args(["clone", "-q", remote.as_str(), w2.as_str()])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    git(&w2, &["config", "user.name", "Test"]);
+    git(&w2, &["config", "user.email", "test@example.com"]);
+    for d in [&w1, &w2] {
+        git(d, &["config", "remote.origin.meta", "true"]);
+        git(
+            d,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/meta/main:refs/meta/remotes/main",
+            ],
+        );
+    }
+
+    let hint = KeyHint {
+        issued: 1_700_000_000,
+        tree: None,
+    };
+    let r1 = open_repo(&w1);
+    let s1 = AttestStore::new(&r1);
+    s1.put_hinted("unit-a", SIGNER, &hex64(1), Some(&hint), br#"{"k":"w1"}"#)
+        .unwrap();
+
+    // 1. Cold-init push creates brand-new `refs/meta/main` on bare remote via DotLockFile fast path.
+    assert_eq!(s1.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    assert_db_clean(&w1);
+    git(&remote, &["fsck", "--full", "--no-dangling"]);
+    let tree1 = git(&remote, &["rev-parse", "refs/meta/main^{tree}"]);
+    assert_eq!(tree1.len(), 40);
+
+    // 2. Concurrent cold writer w2 (which never fetched `refs/meta/main`) pushes
+    //    without overwriting w1's record; merge preserves both records.
+    let r2 = open_repo(&w2);
+    let s2 = AttestStore::new(&r2);
+    s2.put_hinted("unit-b", SIGNER, &hex64(2), Some(&hint), br#"{"k":"w2"}"#)
+        .unwrap();
+    assert_eq!(s2.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    assert_db_clean(&w2);
+    git(&remote, &["fsck", "--full", "--no-dangling"]);
+
+    // Verify both records exist after w1 fetches.
+    assert!(s1.fetch(Some("origin")).unwrap().found);
+    assert_eq!(s1.list(Some("unit-a")).unwrap().len(), 1);
+    assert_eq!(s1.list(Some("unit-b")).unwrap().len(), 1);
+
+    // 3. Remote with `core.logAllRefUpdates = always` must fall back cleanly and write reflog.
+    let remote_log = base.join("remote-log.git");
+    std::fs::create_dir_all(&remote_log).unwrap();
+    git(&remote_log, &["init", "--bare", "-q", "-b", "main"]);
+    git(&remote_log, &["config", "core.logAllRefUpdates", "always"]);
+    git(&w1, &["remote", "set-url", "origin", remote_log.as_str()]);
+    assert_eq!(s1.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    assert!(
+        remote_log.join("logs/refs/meta/main").is_file(),
+        "expected reflog entry when core.logAllRefUpdates=always"
+    );
+    git(&remote_log, &["fsck", "--full", "--no-dangling"]);
+
+    // 4. Remote with D/F conflict (`refs/meta/main/sub` in packed-refs) must fail closed.
+    let remote_df = base.join("remote-df.git");
+    std::fs::create_dir_all(&remote_df).unwrap();
+    git(&remote_df, &["init", "--bare", "-q", "-b", "main"]);
+    git(
+        &w1,
+        &["push", "-q", remote_df.as_str(), "HEAD:refs/meta/main/sub"],
+    );
+    git(&remote_df, &["pack-refs", "--all"]);
+    git(&w1, &["remote", "set-url", "origin", remote_df.as_str()]);
+    assert!(
+        s1.push(Some("origin")).is_err(),
+        "D/F conflict against packed refs/meta/main/sub must fail closed"
+    );
+}
+
+#[test]
+fn dirty_worktree_racy_blob_hash_single_read_and_symlink_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let root = utf8(&tmp);
+    git(&root, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(root.join("files")).unwrap();
+    let specs = [
+        ("files/empty.bin", 0usize),
+        ("files/small.bin", 17usize),
+        ("files/below64k.bin", 65_535usize),
+        ("files/exact64k.bin", 65_536usize),
+        ("files/above64k.bin", 65_537usize),
+    ];
+    for &(rel, sz) in &specs {
+        let bytes: Vec<u8> = (0..sz).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+        std::fs::write(root.join(rel), &bytes).unwrap();
+    }
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+
+    // Shift mtime forward without changing content so `is_dirty` hashes all 5 files
+    // via `openat(worktree_root_fd, rel_path)` + single-read `sha1_blob_from_file`.
+    let bump_mtimes = || {
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+        for &(rel, _) in &specs {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(rel))
+                .unwrap();
+            f.set_modified(future).unwrap();
+        }
+    };
+    bump_mtimes();
+
+    let repo = open_repo(&root);
+    assert!(
+        !repo.is_dirty().unwrap(),
+        "racy-mtime clean files must be clean"
+    );
+
+    // Same-size content mutation -> dirty.
+    let mut modified: Vec<u8> = (0..65_535usize)
+        .map(|i| ((i * 13 + 3) & 0xff) as u8)
+        .collect();
+    modified[100] ^= 0xff;
+    std::fs::write(root.join("files/below64k.bin"), &modified).unwrap();
+    assert!(repo.is_dirty().unwrap(), "same-size edit must be dirty");
+
+    // Restore clean.
+    git(&root, &["checkout", "-q", "--", "files/below64k.bin"]);
+    bump_mtimes();
+    assert!(!repo.is_dirty().unwrap());
+
+    // Grown file -> dirty.
+    std::fs::write(root.join("files/empty.bin"), b"x").unwrap();
+    assert!(repo.is_dirty().unwrap(), "grown empty file must be dirty");
+    std::fs::write(root.join("files/empty.bin"), b"").unwrap();
+    bump_mtimes();
+    assert!(!repo.is_dirty().unwrap());
+
+    // Replaced with symlink -> dirty (fail closed).
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(root.join("files/small.bin")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("files/below64k.bin"),
+            root.join("files/small.bin"),
+        )
+        .unwrap();
+        assert!(
+            repo.is_dirty().unwrap(),
+            "symlink replacement must be dirty"
+        );
+    }
+}
+
+#[test]
+fn concurrent_discover_canonicalize_dedup_and_linked_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let main_wt = base.join("main-wt");
+    let linked_wt = base.join("linked-wt");
+    std::fs::create_dir_all(&main_wt).unwrap();
+
+    git(&main_wt, &["init", "-q", "-b", "main"]);
+    git(
+        &main_wt,
+        &["remote", "add", "origin", "https://example.invalid/r.git"],
+    );
+    write(&main_wt, "a.txt", "v1\n");
+    git(&main_wt, &["add", "a.txt"]);
+    git(&main_wt, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&main_wt, &["rev-parse", "HEAD"]);
+    git(&main_wt, &["update-ref", "refs/remotes/origin/main", &c1]);
+    git(
+        &main_wt,
+        &["worktree", "add", "-q", "-b", "side", linked_wt.as_str()],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let canon_main = main_wt.canonicalize_utf8().unwrap();
+    let canon_linked = linked_wt.canonicalize_utf8().unwrap();
+    let expected_common = canon_main.join(".git");
+    let expected_linked_gd = expected_common.join("worktrees/linked-wt");
+
+    // Prime `LIVE_SHARED_REPOS` on the main thread, then hammer from 8 worker threads.
+    let _ = open_repo(&canon_main);
+    let _ = open_repo(&canon_linked);
+
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let cm = &canon_main;
+            let cl = &canon_linked;
+            let ec = &expected_common;
+            let elg = &expected_linked_gd;
+            let c1_ref = &c1;
+            s.spawn(move || {
+                for _ in 0..10 {
+                    let rm = open_repo(cm);
+                    assert_eq!(rm.git_dir().unwrap(), *ec);
+                    assert_eq!(rm.common_git_dir().unwrap(), *ec);
+                    assert_eq!(rm.linked_worktree_common_dir(), None);
+                    assert_eq!(rm.resolve("origin/main").unwrap(), *c1_ref);
+                    assert!(!rm.is_dirty().unwrap());
+
+                    let rl = open_repo(cl);
+                    assert_eq!(rl.git_dir().unwrap(), *elg);
+                    assert_eq!(rl.common_git_dir().unwrap(), *ec);
+                    assert_eq!(rl.linked_worktree_common_dir().as_ref(), Some(ec));
+                    assert_eq!(rl.resolve("origin/main").unwrap(), *c1_ref);
+                    assert!(!rl.is_dirty().unwrap());
+                }
+            });
+        }
+    });
+}
