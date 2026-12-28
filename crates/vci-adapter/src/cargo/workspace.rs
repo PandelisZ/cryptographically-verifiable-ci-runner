@@ -18,12 +18,17 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+#[cfg(target_os = "linux")]
+use super::fstat_fd_with_mode;
+#[cfg(unix)]
+use super::fstat_file_with_kind;
 use super::{
     CARGO_DIRECT_WORKSPACE_CACHE_BUCKET, CARGO_PROBE_CACHE_ENV, CargoAdapter, Dependency, Metadata,
-    Package, SharedEnvCtx, SharedToolchainDirFiles, Target, WaveStampLstat, Workspace, canonical,
-    child_vars, config, is_clean_portable_ws_root, now_unix_timespec,
-    probe_enclosing_cargo_toml_absent_shared, register_wave_workspace_root,
-    stat_is_stable_for_cache, stat_stamp_path_shared, wave_has_overlapping_roots,
+    Package, SharedEnvCtx, SharedToolchainDirFiles, Target, WaveChildStampKind, WaveStampLstat,
+    Workspace, canonical, cargo_wave_recheck_active, child_vars, config, is_clean_portable_ws_root,
+    now_unix_timespec, probe_enclosing_cargo_toml_absent_shared, record_wave_verified_dir_fp,
+    register_wave_workspace_root, stat_is_stable_for_cache, stat_stamp_path_shared,
+    validate_child_stamp_with_parent_fp, wave_has_overlapping_roots,
 };
 use crate::ChildEnv;
 use crate::cache_util::{
@@ -460,7 +465,7 @@ fn validate_and_seed_root_snapshot(
         return None;
     }
     register_wave_workspace_root(&adapter.project_dir, root);
-    let use_shared = wave_has_overlapping_roots();
+    let use_shared = !cargo_wave_recheck_active() && wave_has_overlapping_roots();
     let stat_path = |p: &Path| {
         if use_shared {
             stat_stamp_path_shared(p)
@@ -652,7 +657,8 @@ fn validate_direct_workspace_cache_entry(
             }
         }
     }
-    let use_shared = wave_has_overlapping_roots();
+    let recheck = cargo_wave_recheck_active();
+    let use_shared = !recheck && wave_has_overlapping_roots();
     let stat_path = |p: &Path| {
         if use_shared {
             stat_stamp_path_shared(p)
@@ -677,6 +683,9 @@ fn validate_direct_workspace_cache_entry(
     #[cfg(not(unix))]
     let mut path_buf = root_std.to_path_buf();
 
+    let mut verified_strict_dirs: BTreeSet<&str> = BTreeSet::new();
+    let mut verified_absent_rels: BTreeSet<&str> = BTreeSet::new();
+
     for (rel, kind) in &entry.stamps {
         if !is_clean_cache_rel_path(rel) {
             return false;
@@ -692,10 +701,48 @@ fn validate_direct_workspace_cache_entry(
                     {
                         return false;
                     }
+                    if !recheck {
+                        verified_strict_dirs.insert("");
+                        if use_shared {
+                            record_wave_verified_dir_fp(root_std, cur_root);
+                        }
+                    }
                     continue;
                 }
                 DirectStampKind::DirNonSymlink => continue,
                 _ => return false,
+            }
+        }
+        if !recheck
+            && !rel.is_empty()
+            && matches!(
+                kind,
+                DirectStampKind::RegularFile
+                    | DirectStampKind::DirNonSymlink
+                    | DirectStampKind::Absent
+            )
+        {
+            let parent_rel = rel.rsplit_once('/').map_or("", |(p, _)| p);
+            if verified_strict_dirs.contains(parent_rel) {
+                if matches!(kind, DirectStampKind::Absent) {
+                    verified_absent_rels.insert(rel.as_str());
+                }
+                continue;
+            }
+            if matches!(kind, DirectStampKind::Absent) {
+                let mut anc = parent_rel;
+                let mut folded_by_absent = false;
+                while !anc.is_empty() {
+                    if verified_absent_rels.contains(anc) {
+                        folded_by_absent = true;
+                        break;
+                    }
+                    anc = anc.rsplit_once('/').map_or("", |(p, _)| p);
+                }
+                if folded_by_absent {
+                    verified_absent_rels.insert(rel.as_str());
+                    continue;
+                }
             }
         }
         #[cfg(unix)]
@@ -729,7 +776,12 @@ fn validate_direct_workspace_cache_entry(
                 }
             }
             DirectStampKind::RegularFile => {
-                if !matches!(stat_path(p), WaveStampLstat::RegularFile(_)) {
+                if !validate_child_stamp_with_parent_fp(
+                    p,
+                    WaveChildStampKind::RegularFile,
+                    None,
+                    use_shared,
+                ) {
                     return false;
                 }
             }
@@ -743,15 +795,34 @@ fn validate_direct_workspace_cache_entry(
                 {
                     return false;
                 }
+                if !recheck {
+                    verified_strict_dirs.insert(rel.as_str());
+                    if use_shared {
+                        record_wave_verified_dir_fp(p, &cur);
+                    }
+                }
             }
             DirectStampKind::DirNonSymlink => {
-                if !matches!(stat_path(p), WaveStampLstat::Dir(_)) {
+                if !validate_child_stamp_with_parent_fp(
+                    p,
+                    WaveChildStampKind::DirNonSymlink,
+                    None,
+                    use_shared,
+                ) {
                     return false;
                 }
             }
             DirectStampKind::Absent => {
-                if !matches!(stat_path(p), WaveStampLstat::NotFound) {
+                if !validate_child_stamp_with_parent_fp(
+                    p,
+                    WaveChildStampKind::Absent,
+                    None,
+                    use_shared,
+                ) {
                     return false;
+                }
+                if !recheck {
+                    verified_absent_rels.insert(rel.as_str());
                 }
             }
         }
@@ -1065,20 +1136,15 @@ fn try_load_direct_workspace_with_source(
 }
 
 #[cfg(unix)]
-fn read_regular_file_no_symlink_to_string_with_stat(p: &Path) -> Option<(String, StatFingerprint)> {
+fn read_opened_regular_file_to_string_with_stat(
+    mut file: std::fs::File,
+) -> Option<(String, StatFingerprint)> {
     use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
 
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(p)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() {
+    let (fp, is_file, _) = fstat_file_with_kind(&file)?;
+    if !is_file {
         return None;
     }
-    let fp = stat_fingerprint_from_meta(&meta);
     let mut stack_buf = [0u8; 8192];
     let n = loop {
         match file.read(&mut stack_buf) {
@@ -1090,13 +1156,58 @@ fn read_regular_file_no_symlink_to_string_with_stat(p: &Path) -> Option<(String,
     let bytes = if n < stack_buf.len() {
         stack_buf[..n].to_vec()
     } else {
-        let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+        let cap = usize::try_from(fp.size).unwrap_or(16384).max(16384);
         let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&stack_buf[..n]);
         file.read_to_end(&mut out).ok()?;
         out
     };
     Some((String::from_utf8(bytes).ok()?, fp))
+}
+
+#[cfg(unix)]
+fn read_regular_file_no_symlink_to_string_with_stat(p: &Path) -> Option<(String, StatFingerprint)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+        .ok()?;
+    read_opened_regular_file_to_string_with_stat(file)
+}
+
+/// Open a direct regular non-symlink child `name` relative to an already-open
+/// directory descriptor `dir_fd` using `openat(O_NOFOLLOW | O_NONBLOCK |
+/// O_CLOEXEC)` and stat via `fstat(fd)`, eliminating full-path VFS walks and
+/// `statx`.
+#[cfg(unix)]
+fn read_regular_file_at_no_symlink_to_string_with_stat(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+) -> Option<(String, StatFingerprint)> {
+    use std::os::unix::io::FromRawFd as _;
+
+    let fd = loop {
+        // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
+        let r = unsafe {
+            libc::openat(
+                dir_fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if r >= 0 {
+            break r;
+        }
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return None;
+    };
+    // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    read_opened_regular_file_to_string_with_stat(file)
 }
 
 #[cfg(not(unix))]
@@ -1129,13 +1240,38 @@ struct PkgDirEntries {
     build_rs: Option<EntryKind>,
 }
 
-/// Open `pkg_dir` once with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (verifying
-/// that `pkg_dir` itself is a non-symlink directory) and scan its top-level
-/// entries via `SYS_getdents64` (zero `fcntl`s, zero heap allocations for
-/// irrelevant names) to eliminate per-crate `statx` ENOENT probes for
-/// `README*`, `examples`, `tests`, `benches`, `build.rs`, and `src`.
+#[derive(Debug, Default, Clone, Copy)]
+struct SrcDirEntries {
+    lib_rs: Option<EntryKind>,
+    main_rs: Option<EntryKind>,
+    bin: Option<EntryKind>,
+}
+
+struct SrcDirScan {
+    entries: SrcDirEntries,
+    #[cfg(target_os = "linux")]
+    dir_file: Option<std::fs::File>,
+}
+
 #[cfg(target_os = "linux")]
-fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<(PkgDirEntries, StatFingerprint)> {
+enum SrcDirOpenResult {
+    Present {
+        entries: SrcDirEntries,
+        dir_fp: StatFingerprint,
+        dir_file: std::fs::File,
+    },
+    Absent,
+    FailClosed,
+}
+
+/// Open `pkg_dir` once with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (verifying
+/// that `pkg_dir` itself is a non-symlink directory), stat via `libc::fstat(fd)`,
+/// scan its top-level entries via `SYS_getdents64`, and retain the open `File`
+/// fd so `Cargo.toml` and `src/` can be opened directly via `openat(pkg_dir_fd)`.
+#[cfg(target_os = "linux")]
+fn scan_pkg_dir_no_symlink(
+    pkg_dir: &Path,
+) -> Option<(PkgDirEntries, StatFingerprint, Option<std::fs::File>)> {
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::io::AsRawFd as _;
 
@@ -1144,12 +1280,11 @@ fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<(PkgDirEntries, StatFingerp
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(pkg_dir)
         .ok()?;
-    let dir_meta = dir_file.metadata().ok()?;
-    if !dir_meta.file_type().is_dir() {
+    let fd = dir_file.as_raw_fd();
+    let (dir_fp, ftype) = fstat_fd_with_mode(fd)?;
+    if ftype != libc::S_IFDIR {
         return None;
     }
-    let dir_fp = stat_fingerprint_from_meta(&dir_meta);
-    let fd = dir_file.as_raw_fd();
     let mut entries = PkgDirEntries::default();
     let mut buf = [0u8; 4096];
     loop {
@@ -1197,11 +1332,133 @@ fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<(PkgDirEntries, StatFingerp
             pos += reclen;
         }
     }
-    Some((entries, dir_fp))
+    Some((entries, dir_fp, Some(dir_file)))
+}
+
+#[cfg(target_os = "linux")]
+fn scan_src_dir_at_no_symlink(
+    pkg_dir_fd: std::os::unix::io::RawFd,
+    src_hint: EntryKind,
+) -> SrcDirOpenResult {
+    use std::os::unix::io::FromRawFd as _;
+
+    let fd = loop {
+        // SAFETY: `pkg_dir_fd` is a valid open directory fd and `"src\0"` is NUL-terminated.
+        let r = unsafe {
+            libc::openat(
+                pkg_dir_fd,
+                c"src".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if r >= 0 {
+            break r;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::NotFound && src_hint == EntryKind::Unknown {
+            return SrcDirOpenResult::Absent;
+        }
+        return SrcDirOpenResult::FailClosed;
+    };
+    // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
+    let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let Some((dir_fp, ftype)) = fstat_fd_with_mode(fd) else {
+        return SrcDirOpenResult::FailClosed;
+    };
+    if ftype != libc::S_IFDIR {
+        return SrcDirOpenResult::FailClosed;
+    }
+    let mut entries = SrcDirEntries::default();
+    let mut buf = [0u8; 4096];
+    loop {
+        // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
+        // `buf` is a valid writable stack buffer of length `buf.len()`.
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return SrcDirOpenResult::FailClosed;
+        }
+        if n == 0 {
+            break;
+        }
+        let Ok(nread) = usize::try_from(n) else {
+            return SrcDirOpenResult::FailClosed;
+        };
+        let mut pos = 0usize;
+        while pos + 19 <= nread {
+            let reclen = usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
+            if reclen < 19 || pos + reclen > nread {
+                return SrcDirOpenResult::FailClosed;
+            }
+            let d_type = buf[pos + 18];
+            let raw_name = &buf[pos + 19..pos + reclen];
+            let Some(nul) = raw_name.iter().position(|&b| b == 0) else {
+                return SrcDirOpenResult::FailClosed;
+            };
+            let name = &raw_name[..nul];
+            let kind = match d_type {
+                libc::DT_REG => EntryKind::Regular,
+                libc::DT_DIR => EntryKind::Dir,
+                libc::DT_UNKNOWN => EntryKind::Unknown,
+                _ => EntryKind::OtherOrSymlink,
+            };
+            match name {
+                b"lib.rs" => entries.lib_rs = Some(kind),
+                b"main.rs" => entries.main_rs = Some(kind),
+                b"bin" => entries.bin = Some(kind),
+                _ => {}
+            }
+            pos += reclen;
+        }
+    }
+    SrcDirOpenResult::Present {
+        entries,
+        dir_fp,
+        dir_file,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fstatat_entry_kind_no_symlink(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+) -> Option<Option<EntryKind>> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is open, `name` is NUL-terminated, `st` is writable.
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Some(None);
+        }
+        return None;
+    }
+    // SAFETY: `fstatat` succeeded so `st` is initialized.
+    let mode = unsafe { st.assume_init() }.st_mode & libc::S_IFMT;
+    Some(Some(match mode {
+        libc::S_IFREG => EntryKind::Regular,
+        libc::S_IFDIR => EntryKind::Dir,
+        _ => EntryKind::OtherOrSymlink,
+    }))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<(PkgDirEntries, StatFingerprint)> {
+fn scan_pkg_dir_no_symlink(
+    pkg_dir: &Path,
+) -> Option<(PkgDirEntries, StatFingerprint, Option<std::fs::File>)> {
     let dir_meta = std::fs::symlink_metadata(pkg_dir).ok()?;
     if !dir_meta.file_type().is_dir() {
         return None;
@@ -1219,6 +1476,7 @@ fn scan_pkg_dir_no_symlink(pkg_dir: &Path) -> Option<(PkgDirEntries, StatFingerp
             build_rs: Some(EntryKind::Unknown),
         },
         dir_fp,
+        None,
     ))
 }
 
@@ -1422,9 +1680,11 @@ fn parse_member_package(
     tracker: &mut DirectStampTracker,
 ) -> Option<(Package, Option<Vec<u8>>)> {
     // Open `pkg_dir` once with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (proving
-    // `pkg_dir` is a non-symlink directory) and scan top-level entries for
-    // `README*`, `src`, `examples`, `tests`, `benches`, and `build.rs`.
-    let (dir_entries, dir_fp) = scan_pkg_dir_no_symlink(pkg_dir.as_std_path())?;
+    // `pkg_dir` is a non-symlink directory), stat via `fstat(fd)`, scan
+    // top-level entries for `README*`, `src`, `examples`, `tests`, `benches`,
+    // and `build.rs`, and retain `pkg_dir_file` so `Cargo.toml` and `src/`
+    // open via `openat(pkg_dir_fd)`.
+    let (dir_entries, dir_fp, pkg_dir_file) = scan_pkg_dir_no_symlink(pkg_dir.as_std_path())?;
     tracker.record_dir_strict(pkg_dir, dir_fp);
     let manifest_path = pkg_dir.join("Cargo.toml");
     let owned_table: toml::Table;
@@ -1435,6 +1695,17 @@ fn parse_member_package(
             t
         }
         None => {
+            #[cfg(unix)]
+            let (text, fp) = if let Some(ref dir_f) = pkg_dir_file {
+                use std::os::unix::io::AsRawFd as _;
+                read_regular_file_at_no_symlink_to_string_with_stat(
+                    dir_f.as_raw_fd(),
+                    c"Cargo.toml",
+                )?
+            } else {
+                read_regular_file_no_symlink_to_string_with_stat(manifest_path.as_std_path())?
+            };
+            #[cfg(not(unix))]
             let (text, fp) =
                 read_regular_file_no_symlink_to_string_with_stat(manifest_path.as_std_path())?;
             tracker.record_file(&manifest_path, fp);
@@ -1486,7 +1757,15 @@ fn parse_member_package(
     let dependencies =
         parse_all_dependencies(ws_root, pkg_dir, tbl, ws_deps, member_dirs, is_standalone)?;
     let features = parse_features(tbl, &dependencies)?;
-    let targets = discover_targets(pkg_dir, &name, pkg, tbl, &dir_entries, tracker)?;
+    let targets = discover_targets(
+        pkg_dir,
+        &name,
+        pkg,
+        tbl,
+        &dir_entries,
+        pkg_dir_file.as_ref(),
+        tracker,
+    )?;
     if targets.is_empty() {
         return None;
     }
@@ -1989,12 +2268,14 @@ fn opt_bool(tbl: &toml::Table, key: &str, default: bool) -> Option<bool> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_targets(
     pkg_dir: &Utf8Path,
     pkg_name: &str,
     pkg: &toml::Table,
     tbl: &toml::Table,
     dir_entries: &PkgDirEntries,
+    pkg_dir_file: Option<&std::fs::File>,
     tracker: &mut DirectStampTracker,
 ) -> Option<Vec<Target>> {
     let mut targets = Vec::new();
@@ -2005,25 +2286,71 @@ fn discover_targets(
     let autobenches = opt_bool(pkg, "autobenches", true)?;
 
     let need_auto_src = (tbl.get("lib").is_none() && autolib) || autobins;
-    let auto_src_present = if need_auto_src {
+    let src_scan: Option<SrcDirScan> = if need_auto_src {
         match dir_entries.src {
-            None => false,
+            None => None,
             Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => return None,
-            Some(EntryKind::Dir | EntryKind::Unknown) => {
+            Some(src_hint @ (EntryKind::Dir | EntryKind::Unknown)) => {
                 let src_dir = pkg_dir.join("src");
-                match std::fs::symlink_metadata(src_dir.as_std_path()) {
-                    Ok(m) if m.file_type().is_dir() => {
-                        tracker.record_dir_strict(&src_dir, stat_fingerprint_from_meta(&m));
-                        true
+                #[cfg(target_os = "linux")]
+                if let Some(dir_f) = pkg_dir_file {
+                    use std::os::unix::io::AsRawFd as _;
+                    match scan_src_dir_at_no_symlink(dir_f.as_raw_fd(), src_hint) {
+                        SrcDirOpenResult::Present {
+                            entries,
+                            dir_fp,
+                            dir_file,
+                        } => {
+                            tracker.record_dir_strict(&src_dir, dir_fp);
+                            Some(SrcDirScan {
+                                entries,
+                                dir_file: Some(dir_file),
+                            })
+                        }
+                        SrcDirOpenResult::Absent => None,
+                        SrcDirOpenResult::FailClosed => return None,
                     }
-                    Ok(_) => return None,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(_) => return None,
+                } else {
+                    match std::fs::symlink_metadata(src_dir.as_std_path()) {
+                        Ok(m) if m.file_type().is_dir() => {
+                            tracker.record_dir_strict(&src_dir, stat_fingerprint_from_meta(&m));
+                            Some(SrcDirScan {
+                                entries: SrcDirEntries {
+                                    lib_rs: Some(EntryKind::Unknown),
+                                    main_rs: Some(EntryKind::Unknown),
+                                    bin: Some(EntryKind::Unknown),
+                                },
+                                dir_file: None,
+                            })
+                        }
+                        Ok(_) => return None,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => return None,
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (pkg_dir_file, src_hint);
+                    match std::fs::symlink_metadata(src_dir.as_std_path()) {
+                        Ok(m) if m.file_type().is_dir() => {
+                            tracker.record_dir_strict(&src_dir, stat_fingerprint_from_meta(&m));
+                            Some(SrcDirScan {
+                                entries: SrcDirEntries {
+                                    lib_rs: Some(EntryKind::Unknown),
+                                    main_rs: Some(EntryKind::Unknown),
+                                    bin: Some(EntryKind::Unknown),
+                                },
+                            })
+                        }
+                        Ok(_) => return None,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => return None,
+                    }
                 }
             }
         }
     } else {
-        false
+        None
     };
 
     // 1) Library target.
@@ -2036,11 +2363,35 @@ fn discover_targets(
             Some(v) => v.as_str()?,
             None => "src/lib.rs",
         };
-        let src = resolve_target_src_with_entries(pkg_dir, rel_path, Some(dir_entries), tracker)?;
-        if !is_regular_file_no_symlink(src.as_std_path()) {
-            return None;
+        if rel_path == "src/lib.rs"
+            && let Some(ref scan) = src_scan
+        {
+            let default_lib = pkg_dir.join("src/lib.rs");
+            match scan.entries.lib_rs {
+                Some(EntryKind::Regular) => {
+                    tracker.record_regular_file(&default_lib);
+                }
+                None | Some(EntryKind::Dir | EntryKind::OtherOrSymlink) => return None,
+                Some(EntryKind::Unknown) => {
+                    let s = resolve_target_src_with_entries(
+                        pkg_dir,
+                        rel_path,
+                        Some(dir_entries),
+                        tracker,
+                    )?;
+                    if !is_regular_file_no_symlink(s.as_std_path()) {
+                        return None;
+                    }
+                    tracker.record_regular_file(&s);
+                }
+            }
+        } else {
+            let s = resolve_target_src_with_entries(pkg_dir, rel_path, Some(dir_entries), tracker)?;
+            if !is_regular_file_no_symlink(s.as_std_path()) {
+                return None;
+            }
+            tracker.record_regular_file(&s);
         }
-        tracker.record_regular_file(&src);
         let name = match lt.get("name") {
             Some(v) => v.as_str()?.to_owned(),
             None => pkg_name.replace('-', "_"),
@@ -2070,24 +2421,50 @@ fn discover_targets(
             doctest,
             required_features,
         });
-    } else if autolib && auto_src_present {
+    } else if autolib && let Some(ref scan) = src_scan {
         let default_lib = pkg_dir.join("src/lib.rs");
-        match std::fs::symlink_metadata(default_lib.as_std_path()) {
-            Ok(m) if m.file_type().is_file() => {
-                tracker.record_regular_file(&default_lib);
-                targets.push(Target {
-                    name: pkg_name.replace('-', "_"),
-                    kind: vec!["lib".to_owned()],
-                    test: true,
-                    doctest: true,
-                    required_features: Vec::new(),
-                });
+        let resolved_lib = match scan.entries.lib_rs {
+            None => None,
+            Some(EntryKind::Regular) => Some(true),
+            Some(EntryKind::Dir | EntryKind::OtherOrSymlink) => return None,
+            Some(EntryKind::Unknown) => {
+                #[cfg(target_os = "linux")]
+                let probed = if let Some(ref sf) = scan.dir_file {
+                    use std::os::unix::io::AsRawFd as _;
+                    fstatat_entry_kind_no_symlink(sf.as_raw_fd(), c"lib.rs")?
+                } else {
+                    match std::fs::symlink_metadata(default_lib.as_std_path()) {
+                        Ok(m) if m.file_type().is_file() => Some(EntryKind::Regular),
+                        Ok(_) => return None,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => return None,
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let probed = match std::fs::symlink_metadata(default_lib.as_std_path()) {
+                    Ok(m) if m.file_type().is_file() => Some(EntryKind::Regular),
+                    Ok(_) => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => return None,
+                };
+                match probed {
+                    None => None,
+                    Some(EntryKind::Regular) => Some(true),
+                    Some(_) => return None,
+                }
             }
-            Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracker.record_absent(&default_lib);
-            }
-            Err(_) => return None,
+        };
+        if resolved_lib == Some(true) {
+            tracker.record_regular_file(&default_lib);
+            targets.push(Target {
+                name: pkg_name.replace('-', "_"),
+                kind: vec!["lib".to_owned()],
+                test: true,
+                doctest: true,
+                required_features: Vec::new(),
+            });
+        } else {
+            tracker.record_absent(&default_lib);
         }
     }
 
@@ -2097,7 +2474,7 @@ fn discover_targets(
         pkg_name,
         tbl.get("bin"),
         autobins,
-        auto_src_present,
+        src_scan.as_ref(),
         dir_entries,
         tracker,
         &mut targets,
@@ -2109,9 +2486,11 @@ fn discover_targets(
         tbl.get("example"),
         autoexamples,
         "examples",
+        c"examples",
         "example",
         false,
         dir_entries.examples,
+        pkg_dir_file,
         tracker,
         &mut targets,
     )?;
@@ -2122,9 +2501,11 @@ fn discover_targets(
         tbl.get("test"),
         autotests,
         "tests",
+        c"tests",
         "test",
         true,
         dir_entries.tests,
+        pkg_dir_file,
         tracker,
         &mut targets,
     )?;
@@ -2135,9 +2516,11 @@ fn discover_targets(
         tbl.get("bench"),
         autobenches,
         "benches",
+        c"benches",
         "bench",
         false,
         dir_entries.benches,
+        pkg_dir_file,
         tracker,
         &mut targets,
     )?;
@@ -2245,7 +2628,7 @@ fn discover_bin_targets(
     pkg_name: &str,
     explicit: Option<&toml::Value>,
     autobins: bool,
-    auto_src_present: bool,
+    src_scan: Option<&SrcDirScan>,
     dir_entries: &PkgDirEntries,
     tracker: &mut DirectStampTracker,
     out: &mut Vec<Target>,
@@ -2274,7 +2657,7 @@ fn discover_bin_targets(
                 tracker.record_regular_file(&p);
                 p
             } else {
-                infer_bin_path(pkg_dir, pkg_name, &name, tracker)?
+                infer_bin_path(pkg_dir, pkg_name, &name, src_scan, tracker)?
             };
             let test = opt_bool(t, "test", true)?;
             let doctest = opt_bool(t, "doctest", false)?;
@@ -2291,51 +2674,97 @@ fn discover_bin_targets(
         }
     }
 
-    if !autobins || !auto_src_present {
+    if !autobins {
         return Some(());
     }
+    let Some(scan) = src_scan else {
+        return Some(());
+    };
 
     let main_rs = pkg_dir.join("src/main.rs");
-    match std::fs::symlink_metadata(main_rs.as_std_path()) {
-        Ok(m) if m.file_type().is_file() => {
-            tracker.record_regular_file(&main_rs);
-            if !claimed_paths.contains(&main_rs) && !claimed_names.contains(pkg_name) {
-                claimed_paths.insert(main_rs);
-                claimed_names.insert(pkg_name.to_owned());
+    let resolved_main = match scan.entries.main_rs {
+        None => None,
+        Some(EntryKind::Regular) => Some(true),
+        Some(EntryKind::Dir | EntryKind::OtherOrSymlink) => return None,
+        Some(EntryKind::Unknown) => {
+            #[cfg(target_os = "linux")]
+            let probed = if let Some(ref sf) = scan.dir_file {
+                use std::os::unix::io::AsRawFd as _;
+                fstatat_entry_kind_no_symlink(sf.as_raw_fd(), c"main.rs")?
+            } else {
+                match std::fs::symlink_metadata(main_rs.as_std_path()) {
+                    Ok(m) if m.file_type().is_file() => Some(EntryKind::Regular),
+                    Ok(_) => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => return None,
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let probed = match std::fs::symlink_metadata(main_rs.as_std_path()) {
+                Ok(m) if m.file_type().is_file() => Some(EntryKind::Regular),
+                Ok(_) => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return None,
+            };
+            match probed {
+                None => None,
+                Some(EntryKind::Regular) => Some(true),
+                Some(_) => return None,
+            }
+        }
+    };
+    if resolved_main == Some(true) {
+        tracker.record_regular_file(&main_rs);
+        if !claimed_paths.contains(&main_rs) && !claimed_names.contains(pkg_name) {
+            claimed_paths.insert(main_rs);
+            claimed_names.insert(pkg_name.to_owned());
+            out.push(Target {
+                name: pkg_name.to_owned(),
+                kind: vec!["bin".to_owned()],
+                test: true,
+                doctest: false,
+                required_features: Vec::new(),
+            });
+        }
+    } else {
+        tracker.record_absent(&main_rs);
+    }
+
+    match scan.entries.bin {
+        None => {
+            tracker.record_absent(&pkg_dir.join("src/bin"));
+            Some(())
+        }
+        Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => None,
+        Some(EntryKind::Dir | EntryKind::Unknown) => {
+            #[cfg(target_os = "linux")]
+            let parent_fd = scan.dir_file.as_ref().map(|f| {
+                use std::os::unix::io::AsRawFd as _;
+                (f.as_raw_fd(), c"bin")
+            });
+            #[cfg(not(target_os = "linux"))]
+            let parent_fd = None;
+            let auto = scan_auto_target_dir(
+                pkg_dir,
+                "src/bin",
+                parent_fd,
+                &claimed_paths,
+                &claimed_names,
+                true,
+                tracker,
+            )?;
+            for name in auto {
                 out.push(Target {
-                    name: pkg_name.to_owned(),
+                    name,
                     kind: vec!["bin".to_owned()],
                     test: true,
                     doctest: false,
                     required_features: Vec::new(),
                 });
             }
+            Some(())
         }
-        Ok(_) => return None,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracker.record_absent(&main_rs);
-        }
-        Err(_) => return None,
     }
-
-    let auto = scan_auto_target_dir(
-        pkg_dir,
-        "src/bin",
-        &claimed_paths,
-        &claimed_names,
-        false,
-        tracker,
-    )?;
-    for name in auto {
-        out.push(Target {
-            name,
-            kind: vec!["bin".to_owned()],
-            test: true,
-            doctest: false,
-            required_features: Vec::new(),
-        });
-    }
-    Some(())
 }
 
 /// Record the shallowest absent ancestor under `pkg_dir` (exclusive) for a
@@ -2366,8 +2795,34 @@ fn infer_bin_path(
     pkg_dir: &Utf8Path,
     pkg_name: &str,
     bin_name: &str,
+    src_scan: Option<&SrcDirScan>,
     tracker: &mut DirectStampTracker,
 ) -> Option<Utf8PathBuf> {
+    if let Some(scan) = src_scan
+        && scan.entries.bin.is_none()
+    {
+        tracker.record_absent(&pkg_dir.join("src/bin"));
+        if bin_name != pkg_name {
+            return None;
+        }
+        let main_rs = pkg_dir.join("src/main.rs");
+        return match scan.entries.main_rs {
+            Some(EntryKind::Regular) => {
+                tracker.record_regular_file(&main_rs);
+                Some(main_rs)
+            }
+            None | Some(EntryKind::Dir | EntryKind::OtherOrSymlink) => None,
+            Some(EntryKind::Unknown) => {
+                if is_regular_file_no_symlink(main_rs.as_std_path()) {
+                    tracker.record_regular_file(&main_rs);
+                    Some(main_rs)
+                } else {
+                    None
+                }
+            }
+        };
+    }
+
     let mut candidates = vec![
         pkg_dir.join(format!("src/bin/{bin_name}.rs")),
         pkg_dir.join(format!("src/bin/{bin_name}/main.rs")),
@@ -2406,9 +2861,11 @@ fn discover_dir_targets(
     explicit: Option<&toml::Value>,
     auto_enabled: bool,
     dir_rel: &str,
+    dir_cstr: &std::ffi::CStr,
     kind_name: &str,
     default_test: bool,
     dir_hint: Option<EntryKind>,
+    pkg_dir_file: Option<&std::fs::File>,
     tracker: &mut DirectStampTracker,
     out: &mut Vec<Target>,
 ) -> Option<()> {
@@ -2462,9 +2919,21 @@ fn discover_dir_targets(
         Some(EntryKind::Unknown) => false,
     };
 
+    #[cfg(target_os = "linux")]
+    let parent_fd = pkg_dir_file.map(|f| {
+        use std::os::unix::io::AsRawFd as _;
+        (f.as_raw_fd(), dir_cstr)
+    });
+    #[cfg(not(target_os = "linux"))]
+    let parent_fd = {
+        let _ = (pkg_dir_file, dir_cstr);
+        None
+    };
+
     let auto = scan_auto_target_dir(
         pkg_dir,
         dir_rel,
+        parent_fd,
         &claimed_paths,
         &claimed_names,
         dir_verified,
@@ -2517,9 +2986,15 @@ fn infer_dir_target_path(
     }
 }
 
+#[cfg(target_os = "linux")]
+type ParentDirFd<'a> = Option<(std::os::unix::io::RawFd, &'a std::ffi::CStr)>;
+#[cfg(not(target_os = "linux"))]
+type ParentDirFd<'a> = Option<std::marker::PhantomData<&'a ()>>;
+
 fn scan_auto_target_dir(
     pkg_dir: &Utf8Path,
     dir_rel: &str,
+    parent_fd: ParentDirFd<'_>,
     claimed_paths: &BTreeSet<Utf8PathBuf>,
     claimed_names: &BTreeSet<String>,
     dir_verified: bool,
@@ -2529,32 +3004,53 @@ fn scan_auto_target_dir(
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        use std::os::unix::io::AsRawFd as _;
+        use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
 
-        let dir_file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(dir.as_std_path())
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracker.record_absent(&dir);
-                return Some(Vec::new());
+        let dir_file = if let Some((pfd, child_cstr)) = parent_fd {
+            let opened = loop {
+                // SAFETY: `pfd` is an open directory fd and `child_cstr` is NUL-terminated.
+                let r = unsafe {
+                    libc::openat(
+                        pfd,
+                        child_cstr.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if r >= 0 {
+                    break Ok(r);
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break Err(err);
+            };
+            match opened {
+                // SAFETY: `raw` was just returned by `openat` and is uniquely owned here.
+                Ok(raw) => unsafe { std::fs::File::from_raw_fd(raw) },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracker.record_absent(&dir);
+                    return Some(Vec::new());
+                }
+                Err(_) => return None,
             }
-            Err(_) => return None,
+        } else {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(dir.as_std_path())
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracker.record_absent(&dir);
+                    return Some(Vec::new());
+                }
+                Err(_) => return None,
+            }
         };
         let fd = dir_file.as_raw_fd();
-        let dir_st = {
-            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: `fd` is a valid open directory fd owned by `dir_file`
-            // opened with `O_DIRECTORY | O_NOFOLLOW`, and `st` is writable.
-            if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
-                return None;
-            }
-            // SAFETY: `fstat` succeeded so `st` is initialized.
-            unsafe { st.assume_init() }
-        };
-        if (dir_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        let (dir_fp, ftype) = fstat_fd_with_mode(fd)?;
+        if ftype != libc::S_IFDIR {
             return None;
         }
         if !dir_verified
@@ -2563,20 +3059,7 @@ fn scan_auto_target_dir(
         {
             return None;
         }
-        #[allow(clippy::unnecessary_cast)]
-        tracker.record_dir_strict(
-            &dir,
-            StatFingerprint {
-                dev: dir_st.st_dev as u64,
-                ino: dir_st.st_ino as u64,
-                size: u64::try_from(dir_st.st_size).unwrap_or(0),
-                mtime_sec: dir_st.st_mtime as i64,
-                mtime_nsec: u32::try_from(dir_st.st_mtime_nsec).unwrap_or(0),
-                ctime_sec: dir_st.st_ctime as i64,
-                ctime_nsec: u32::try_from(dir_st.st_ctime_nsec).unwrap_or(0),
-                mode: dir_st.st_mode as u32,
-            },
-        );
+        tracker.record_dir_strict(&dir, dir_fp);
 
         let mut names: BTreeSet<String> = BTreeSet::new();
         let mut buf = [0u8; 4096];
@@ -2659,8 +3142,10 @@ fn scan_auto_target_dir(
                     }
                     EntryKind::Dir => {
                         let main = dir.join(fname).join("main.rs");
-                        match std::fs::symlink_metadata(main.as_std_path()) {
-                            Ok(m) if m.file_type().is_file() => {
+                        let rel_main = format!("{fname}/main.rs");
+                        let c_rel = std::ffi::CString::new(rel_main).ok()?;
+                        match fstatat_entry_kind_no_symlink(fd, &c_rel)? {
+                            Some(EntryKind::Regular) => {
                                 tracker.record_regular_file(&main);
                                 if !claimed_paths.contains(&main)
                                     && !claimed_names.contains(fname)
@@ -2669,11 +3154,10 @@ fn scan_auto_target_dir(
                                     return None;
                                 }
                             }
-                            Ok(_) => return None,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Some(_) => return None,
+                            None => {
                                 tracker.record_absent(&main);
                             }
-                            Err(_) => return None,
                         }
                     }
                     EntryKind::OtherOrSymlink | EntryKind::Unknown => {}
@@ -2685,6 +3169,7 @@ fn scan_auto_target_dir(
 
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = parent_fd;
         let dir_meta = match std::fs::symlink_metadata(dir.as_std_path()) {
             Ok(m) if m.file_type().is_dir() => m,
             Ok(_) => return None,
@@ -4242,5 +4727,285 @@ name = "integ"
             "appearing a/src/bin/extra/main.rs must invalidate warm cache"
         );
         assert!(target_names(&ws2, "a").contains(&(vec!["bin".into()], "extra".into())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openat_fstat_member_manifest_reads_regular_and_rejects_symlinks() {
+        use std::os::unix::io::AsRawFd as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let pkg_dir = root.join("pkg");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let real_manifest = root.join("real-Cargo.toml");
+        let content = "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        std::fs::write(&real_manifest, content).unwrap();
+
+        // Regular Cargo.toml: openat(pkg_dir_fd) + fstat(fd) matches full-path read + stat.
+        std::fs::write(pkg_dir.join("Cargo.toml"), content).unwrap();
+        let (_, dir_fp, dir_file) = scan_pkg_dir_no_symlink(pkg_dir.as_std_path()).unwrap();
+        let expected_dir_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(pkg_dir.as_std_path()).unwrap());
+        assert_eq!(dir_fp, expected_dir_fp);
+
+        let dir_file = dir_file.expect("Linux scan_pkg_dir_no_symlink must retain pkg_dir fd");
+        let (text_at, fp_at) = read_regular_file_at_no_symlink_to_string_with_stat(
+            dir_file.as_raw_fd(),
+            c"Cargo.toml",
+        )
+        .expect("regular Cargo.toml must read via openat(pkg_dir_fd)");
+        let (text_path, fp_path) = read_regular_file_no_symlink_to_string_with_stat(
+            pkg_dir.join("Cargo.toml").as_std_path(),
+        )
+        .unwrap();
+        assert_eq!(text_at, content);
+        assert_eq!(text_at, text_path);
+        assert_eq!(fp_at, fp_path);
+
+        // Symlinked Cargo.toml: rejected atomically by O_NOFOLLOW (ELOOP).
+        std::fs::remove_file(pkg_dir.join("Cargo.toml")).unwrap();
+        std::os::unix::fs::symlink(
+            real_manifest.as_std_path(),
+            pkg_dir.join("Cargo.toml").as_std_path(),
+        )
+        .unwrap();
+        assert!(
+            read_regular_file_at_no_symlink_to_string_with_stat(
+                dir_file.as_raw_fd(),
+                c"Cargo.toml"
+            )
+            .is_none(),
+            "symlinked Cargo.toml must fail closed under openat(O_NOFOLLOW)"
+        );
+
+        // Directory named Cargo.toml: rejected by fstat S_IFREG check.
+        std::fs::remove_file(pkg_dir.join("Cargo.toml")).unwrap();
+        std::fs::create_dir(pkg_dir.join("Cargo.toml")).unwrap();
+        assert!(
+            read_regular_file_at_no_symlink_to_string_with_stat(
+                dir_file.as_raw_fd(),
+                c"Cargo.toml"
+            )
+            .is_none(),
+            "directory named Cargo.toml must fail closed under fstat(fd)"
+        );
+
+        // Symlinked pkg_dir: rejected atomically by O_DIRECTORY | O_NOFOLLOW.
+        let sym_pkg = root.join("sym-pkg");
+        std::os::unix::fs::symlink(pkg_dir.as_std_path(), sym_pkg.as_std_path()).unwrap();
+        assert!(
+            scan_pkg_dir_no_symlink(sym_pkg.as_std_path()).is_none(),
+            "symlinked pkg_dir must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_pass_src_getdents64_target_discovery_parity_and_symlink_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        let cargo_home = root.join("cargo-home");
+        let rustup_home = root.join("rustup-home");
+        for d in [&xdg, &home, &cargo_home, &rustup_home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let env = isolated_cache_env(
+            &xdg,
+            &home,
+            &[
+                ("CARGO_HOME", cargo_home.as_str()),
+                ("RUSTUP_HOME", rustup_home.as_str()),
+            ],
+        );
+
+        // 1. Full src/ discovery parity: lib.rs + main.rs + src/bin/cli.rs + src/bin/sub/main.rs.
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("a/src/bin/sub")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("Cargo.lock"),
+            "version = 3\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "pub fn lib() {}\n").unwrap();
+        std::fs::write(ws.join("a/src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("a/src/bin/cli.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("a/src/bin/sub/main.rs"), "fn main() {}\n").unwrap();
+        wait_past_racy_window();
+
+        let (loaded, hit_cold) = load_and_flush(&ws, &env).unwrap();
+        assert!(!hit_cold);
+        let got = target_names(&loaded, "a");
+        assert!(got.contains(&(vec!["lib".into()], "a".into())), "{got:?}");
+        assert!(got.contains(&(vec!["bin".into()], "a".into())), "{got:?}");
+        assert!(got.contains(&(vec!["bin".into()], "cli".into())), "{got:?}");
+        assert!(got.contains(&(vec!["bin".into()], "sub".into())), "{got:?}");
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert!(load_and_flush(&ws, &env).unwrap().1, "warm cache must hit");
+
+        // 2. Symlinked src/lib.rs -> fail closed.
+        let ext_file = root.join("ext.rs");
+        std::fs::write(&ext_file, "pub fn ext() {}\n").unwrap();
+        std::fs::remove_file(ws.join("a/src/lib.rs")).unwrap();
+        std::os::unix::fs::symlink(
+            ext_file.as_std_path(),
+            ws.join("a/src/lib.rs").as_std_path(),
+        )
+        .unwrap();
+        wait_past_racy_window();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "symlinked src/lib.rs must fail closed"
+        );
+        std::fs::remove_file(ws.join("a/src/lib.rs")).unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "pub fn lib() {}\n").unwrap();
+
+        // 3. Symlinked src/main.rs -> fail closed.
+        std::fs::remove_file(ws.join("a/src/main.rs")).unwrap();
+        std::os::unix::fs::symlink(
+            ext_file.as_std_path(),
+            ws.join("a/src/main.rs").as_std_path(),
+        )
+        .unwrap();
+        wait_past_racy_window();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "symlinked src/main.rs must fail closed"
+        );
+        std::fs::remove_file(ws.join("a/src/main.rs")).unwrap();
+
+        // 4. Symlinked src/bin -> fail closed; non-dir regular file src/bin -> fail closed.
+        let moved_bin = root.join("moved-bin");
+        std::fs::rename(ws.join("a/src/bin"), &moved_bin).unwrap();
+        std::os::unix::fs::symlink(moved_bin.as_std_path(), ws.join("a/src/bin").as_std_path())
+            .unwrap();
+        wait_past_racy_window();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "symlinked src/bin must fail closed"
+        );
+        std::fs::remove_file(ws.join("a/src/bin")).unwrap();
+        std::fs::write(ws.join("a/src/bin"), "not a dir\n").unwrap();
+        wait_past_racy_window();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "regular file src/bin must fail closed"
+        );
+        std::fs::remove_file(ws.join("a/src/bin")).unwrap();
+
+        // 5. Symlinked src/ directory itself -> fail closed.
+        let moved_src = root.join("moved-src");
+        std::fs::rename(ws.join("a/src"), &moved_src).unwrap();
+        std::os::unix::fs::symlink(moved_src.as_std_path(), ws.join("a/src").as_std_path())
+            .unwrap();
+        wait_past_racy_window();
+        assert!(
+            load_and_flush(&ws, &env).is_none(),
+            "symlinked src/ directory must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_direct_workspace_cache_folds_child_stamps_and_bypasses_under_recheck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "pub fn f() {}\n").unwrap();
+        wait_past_racy_window();
+
+        let src_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("a/src").as_std_path()).unwrap(),
+        );
+        let root_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(ws.as_std_path()).unwrap());
+        let now = now_unix_timespec().unwrap();
+
+        // Construct an entry containing explicit child stamps (`Absent`, `RegularFile`,
+        // nested `Absent`) beneath `DirStrict("a/src")` to verify parent DirFingerprint
+        // folding during validation and strict VCI_PLAN_RECHECK=1 bypass.
+        let entry = DirectWorkspaceCacheEntry {
+            workspace_root: ws.to_string(),
+            is_standalone: false,
+            recorded_at_sec: now.0,
+            recorded_at_nsec: now.1,
+            meta: Metadata {
+                packages: Vec::new(),
+                workspace_members: Vec::new(),
+                workspace_root: ws.to_string(),
+                target_directory: ws.join("target").to_string(),
+            },
+            stamps: vec![
+                (String::new(), DirectStampKind::DirStrict(root_fp.clone())),
+                ("a/src".to_owned(), DirectStampKind::DirStrict(src_fp)),
+                ("a/src/bin".to_owned(), DirectStampKind::Absent),
+                ("a/src/bin/tool.rs".to_owned(), DirectStampKind::Absent),
+                ("a/src/lib.rs".to_owned(), DirectStampKind::RegularFile),
+                ("a/src/main.rs".to_owned(), DirectStampKind::Absent),
+            ],
+            root_snapshot: None,
+        };
+
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            root.join("xdg").as_str().into(),
+        )]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        // Normal wave: validates cleanly and folds child stamps under verified DirStrict.
+        {
+            let _g = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+            assert!(validate_direct_workspace_cache_entry(
+                &ws,
+                &entry,
+                now,
+                Some(&root_fp)
+            ));
+        }
+
+        // Mutating a/src (adding main.rs) changes a/src's DirStrict mtime, so BOTH
+        // normal validation and VCI_PLAN_RECHECK=1 invalidate fail-closed.
+        std::fs::write(ws.join("a/src/main.rs"), "fn main() {}\n").unwrap();
+        wait_past_racy_window();
+        let now2 = now_unix_timespec().unwrap();
+        {
+            let _g = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+            assert!(!validate_direct_workspace_cache_entry(
+                &ws,
+                &entry,
+                now2,
+                Some(&root_fp)
+            ));
+        }
+        {
+            let _gr = super::super::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &recheck_env);
+            assert!(!validate_direct_workspace_cache_entry(
+                &ws,
+                &entry,
+                now2,
+                Some(&root_fp)
+            ));
+        }
     }
 }

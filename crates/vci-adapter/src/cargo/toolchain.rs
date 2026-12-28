@@ -464,12 +464,12 @@ mod linux_x86_64 {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .ok()?;
-        let fmeta = file.metadata().ok()?;
-        if !fmeta.file_type().is_file() {
+        let (stat, ftype) = super::super::fstat_fd_with_mode(file.as_raw_fd())?;
+        if ftype != libc::S_IFREG {
             return None;
         }
         fadvise_random(&file);
-        Some((file, stat_from_meta(&fmeta)))
+        Some((file, stat))
     }
 
     fn fadvise_random(file: &File) {
@@ -2702,16 +2702,15 @@ mod linux_x86_64 {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(lib_dir)
             .ok()?;
-        let fmeta = dir_file.metadata().ok()?;
-        if !fmeta.file_type().is_dir() {
+        let fd = dir_file.as_raw_fd();
+        let (lib_dir_stat, ftype) = super::super::fstat_fd_with_mode(fd)?;
+        if ftype != libc::S_IFDIR {
             return None;
         }
-        let lib_dir_stat = stat_from_meta(&fmeta);
 
         let mut llvm_cand: Option<(u32, u32, String)> = None;
         let mut multiple = false;
         let mut buf = [0u8; 4096];
-        let fd = dir_file.as_raw_fd();
         loop {
             // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
             // `buf` is a valid writable stack buffer of length `buf.len()`.
@@ -3581,13 +3580,12 @@ mod linux_x86_64 {
                 }
                 Err(_) => continue,
             };
-            let Ok(meta) = file.metadata() else {
+            let Some((stat, ftype)) = super::super::fstat_fd_with_mode(file.as_raw_fd()) else {
                 continue;
             };
-            if !meta.file_type().is_file() {
+            if ftype != libc::S_IFREG {
                 continue;
             }
-            let stat = stat_from_meta(&meta);
             let mut stack_buf = [0u8; 8192];
             let n = loop {
                 match file.read(&mut stack_buf) {
@@ -3603,7 +3601,7 @@ mod linux_x86_64 {
             let bytes: &[u8] = if n < stack_buf.len() {
                 &stack_buf[..n]
             } else {
-                let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+                let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
                 let mut v = Vec::with_capacity(cap);
                 v.extend_from_slice(&stack_buf[..n]);
                 if file.read_to_end(&mut v).is_err() {

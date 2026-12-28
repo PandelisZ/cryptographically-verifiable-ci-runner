@@ -50,9 +50,45 @@ use crate::vitest::{apply_env, describe};
 /// CPUs).
 pub const JOBS_ENV: &str = "VCI_CARGO_JOBS";
 
+fn resolve_available_parallelism(
+    affinity_cpus: Option<usize>,
+    fallback: impl FnOnce() -> usize,
+) -> usize {
+    match affinity_cpus {
+        Some(n) if n > 0 => n,
+        _ => fallback().max(1),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_sched_getaffinity_cpus() -> Option<usize> {
+    // Fast single-syscall CPU affinity check avoids `available_parallelism()`'s
+    // `/proc/self/cgroup` + `/sys/fs/cgroup/.../cpu.max` open/read storm on
+    // every cold process startup (~27 syscalls).
+    // SAFETY: zero-initialized `cpu_set_t` passed to `sched_getaffinity(0, ...)`.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+            let count = usize::try_from(libc::CPU_COUNT(&set)).ok()?;
+            (count > 0).then_some(count)
+        } else {
+            None
+        }
+    }
+}
+
 fn cached_available_parallelism() -> usize {
     static PARALLELISM: OnceLock<usize> = OnceLock::new();
-    *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    *PARALLELISM.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        let affinity = linux_sched_getaffinity_cpus();
+        #[cfg(not(target_os = "linux"))]
+        let affinity = None;
+
+        resolve_available_parallelism(affinity, || {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        })
+    })
 }
 
 fn pool_size_from_override(override_val: Option<&str>) -> usize {
@@ -1290,6 +1326,20 @@ mod tests {
         assert_eq!(cached_available_parallelism(), expected);
         assert_eq!(cached_available_parallelism(), expected);
         assert!(cached_available_parallelism() >= 1);
+
+        // Concurrent threads observe identical memoized parallelism.
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(cached_available_parallelism))
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), expected);
+        }
+
+        // Fallback helper honors positive affinity fast-path and falls back cleanly on None/0.
+        assert_eq!(resolve_available_parallelism(Some(6), || 2), 6);
+        assert_eq!(resolve_available_parallelism(Some(0), || 3), 3);
+        assert_eq!(resolve_available_parallelism(None, || 5), 5);
+        assert_eq!(resolve_available_parallelism(None, || 0), 1);
 
         // Dynamic VCI_CARGO_JOBS override parsing still takes precedence over memoized fallback.
         assert_eq!(pool_size_from_override(Some("4")), 4);

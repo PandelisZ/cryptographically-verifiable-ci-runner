@@ -4583,6 +4583,50 @@ fn is_native_binary_magic(head: &[u8]) -> bool {
     head.len() >= 2 && &head[..2] == b"MZ"
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn fstat_fd_with_mode(
+    fd: std::os::unix::io::RawFd,
+) -> Option<(StatFingerprint, libc::mode_t)> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a valid open file descriptor and `st` is writable.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstat` succeeded so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let fp = StatFingerprint {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        size: u64::try_from(st.st_size).unwrap_or(0),
+        mtime_sec: st.st_mtime as i64,
+        mtime_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+        ctime_sec: st.st_ctime as i64,
+        ctime_nsec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
+        mode: st.st_mode as u32,
+    };
+    Some((fp, st.st_mode & libc::S_IFMT))
+}
+
+/// Stat an already-open [`std::fs::File`] via `libc::fstat(fd)` on Linux
+/// (avoiding Rust std's `statx(fd, "", AT_EMPTY_PATH)`), returning
+/// `(StatFingerprint, is_regular_file, is_dir)`.
+#[cfg(unix)]
+pub(super) fn fstat_file_with_kind(file: &std::fs::File) -> Option<(StatFingerprint, bool, bool)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let (fp, ftype) = fstat_fd_with_mode(file.as_raw_fd())?;
+        Some((fp, ftype == libc::S_IFREG, ftype == libc::S_IFDIR))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let meta = file.metadata().ok()?;
+        let ft = meta.file_type();
+        Some((stat_fingerprint_from_meta(&meta), ft.is_file(), ft.is_dir()))
+    }
+}
+
 /// Compute `NativeBinaryIdentity` using an already-canonicalized path so
 /// callers that already resolved symlinks skip redundant `canonicalize()` calls.
 fn native_binary_identity_from_canonical(
@@ -4593,10 +4637,23 @@ fn native_binary_identity_from_canonical(
         return None;
     }
     let mut f = std::fs::File::open(canonical).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
+    #[cfg(unix)]
+    let (stat, file_len) = {
+        let (fp, is_file, _) = fstat_file_with_kind(&f)?;
+        if !is_file {
+            return None;
+        }
+        let len = fp.size;
+        (fp, len)
+    };
+    #[cfg(not(unix))]
+    let (stat, file_len) = {
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        (stat_fingerprint_from_meta(&meta), meta.len())
+    };
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd as _;
@@ -4605,16 +4662,15 @@ fn native_binary_identity_from_canonical(
             let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
         }
     }
-    let stat = stat_fingerprint_from_meta(&meta);
     const EDGE: usize = 4096;
-    let mut head = vec![0u8; EDGE.min(meta.len() as usize)];
+    let mut head = vec![0u8; EDGE.min(file_len as usize)];
     f.read_exact(&mut head).ok()?;
     if !is_native_binary_magic(&head) {
         return None;
     }
     let mut h = Sha256::new();
     h.update(&head);
-    if meta.len() > EDGE as u64 {
+    if file_len > EDGE as u64 {
         let mut tail = vec![0u8; EDGE];
         f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
         f.read_exact(&mut tail).ok()?;
@@ -6732,6 +6788,23 @@ impl WaveStampLstat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaveChildStampKind {
+    Absent,
+    RegularFile,
+    DirNonSymlink,
+}
+
+impl WaveChildStampKind {
+    fn matches(self, lstat: &WaveStampLstat) -> bool {
+        match self {
+            Self::Absent => matches!(lstat, WaveStampLstat::NotFound),
+            Self::RegularFile => matches!(lstat, WaveStampLstat::RegularFile(_)),
+            Self::DirNonSymlink => matches!(lstat, WaveStampLstat::Dir(_)),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct CargoProbeWaveState {
     next_id: u64,
@@ -6752,6 +6825,11 @@ struct CargoProbeWaveState {
     direct_versions_read: BTreeMap<WaveDirectVersionsKey, WaveDirectVersionsEntry>,
     direct_versions_written: BTreeSet<(Utf8PathBuf, String)>,
     stamp_lstats: BTreeMap<PathBuf, WaveStampLstat>,
+    /// Verified non-racy parent directory `DirFingerprint`s recorded within the
+    /// active wave so direct child `Absent`/`RegularFile`/`DirNonSymlink`
+    /// probes fold without extra `statx` syscalls (strictly bypassed under
+    /// `VCI_PLAN_RECHECK=1`).
+    verified_dir_fps: BTreeMap<PathBuf, StatFingerprint>,
 }
 
 impl CargoProbeWaveState {
@@ -6772,6 +6850,7 @@ impl CargoProbeWaveState {
         self.direct_versions_read.clear();
         self.direct_versions_written.clear();
         self.stamp_lstats.clear();
+        self.verified_dir_fps.clear();
     }
 
     fn evict_unowned(&mut self) {
@@ -6825,6 +6904,8 @@ impl CargoProbeWaveState {
                 .is_some_and(|root| scopes.iter().any(|s| s.matches_cache_root(root)))
         });
         self.stamp_lstats
+            .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
+        self.verified_dir_fps
             .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
     }
 }
@@ -6981,7 +7062,22 @@ impl CargoProbeWave {
         if !st.active_scopes.iter().any(|s| s.owns_stamp_path(path)) {
             return None;
         }
-        st.stamp_lstats.get(path).cloned()
+        if let Some(exact) = st.stamp_lstats.get(path) {
+            return Some(exact.clone());
+        }
+        // Fold descendants of any wave-owned ancestor already known absent
+        // (`NotFound`) without issuing redundant `ENOENT` `statx` probes.
+        for anc in path.ancestors().skip(1) {
+            if !st.active_scopes.iter().any(|s| s.owns_stamp_path(anc)) {
+                break;
+            }
+            match st.stamp_lstats.get(anc) {
+                Some(WaveStampLstat::NotFound) => return Some(WaveStampLstat::NotFound),
+                Some(WaveStampLstat::Dir(_)) => break,
+                _ => {}
+            }
+        }
+        None
     }
 
     fn insert_stamp_lstat(&self, path: &Path, val: &WaveStampLstat) {
@@ -6998,9 +7094,46 @@ impl CargoProbeWave {
         st.stamp_lstats.insert(path.to_path_buf(), val.clone());
     }
 
+    fn record_verified_dir_fp(&self, dir: &Path, fp: &StatFingerprint) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
+        let mut st = self.write();
+        if !st.active_scopes.iter().any(|s| s.owns_stamp_path(dir)) {
+            return;
+        }
+        if st.verified_dir_fps.len() >= MAX_WAVE_STAMP_LSTATS
+            && !st.verified_dir_fps.contains_key(dir)
+        {
+            st.verified_dir_fps.clear();
+        }
+        st.verified_dir_fps.insert(dir.to_path_buf(), fp.clone());
+        if st.stamp_lstats.len() >= MAX_WAVE_STAMP_LSTATS && !st.stamp_lstats.contains_key(dir) {
+            st.stamp_lstats.clear();
+        }
+        st.stamp_lstats
+            .insert(dir.to_path_buf(), WaveStampLstat::Dir(fp.clone()));
+    }
+
+    fn is_verified_dir_fp(&self, dir: &Path, expected: &StatFingerprint) -> bool {
+        if cargo_wave_recheck_active() {
+            return false;
+        }
+        let st = self.read();
+        if !st.active_scopes.iter().any(|s| s.owns_stamp_path(dir)) {
+            return false;
+        }
+        st.verified_dir_fps.get(dir) == Some(expected)
+    }
+
     #[cfg(test)]
     fn contains_stamp_lstat(&self, path: &Path) -> bool {
         self.read().stamp_lstats.contains_key(path)
+    }
+
+    #[cfg(test)]
+    fn contains_verified_dir_fp(&self, dir: &Path) -> bool {
+        self.read().verified_dir_fps.contains_key(dir)
     }
 
     fn get_dot_cargo(&self, dir: &Utf8Path) -> Option<DotCargoDirProbe> {
@@ -7471,7 +7604,7 @@ thread_local! {
     static CARGO_WAVE_RECHECK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn cargo_wave_recheck_active() -> bool {
+pub(super) fn cargo_wave_recheck_active() -> bool {
     CARGO_WAVE_RECHECK_DEPTH.with(|c| c.get() > 0)
 }
 
@@ -7538,6 +7671,52 @@ where
 
 pub(super) fn stat_stamp_path_shared(path: &Path) -> WaveStampLstat {
     stat_stamp_path_shared_with(path, WaveStampLstat::probe_live)
+}
+
+pub(super) fn record_wave_verified_dir_fp(dir: &Path, fp: &StatFingerprint) {
+    cargo_probe_wave().record_verified_dir_fp(dir, fp);
+}
+
+fn validate_child_stamp_with_parent_fp_with<F>(
+    path: &Path,
+    kind: WaveChildStampKind,
+    expected_parent: Option<(&Path, &StatFingerprint)>,
+    use_shared_wave: bool,
+    probe: F,
+) -> bool
+where
+    F: FnOnce(&Path) -> WaveStampLstat,
+{
+    if cargo_wave_recheck_active() {
+        return kind.matches(&probe(path));
+    }
+    if let Some((parent_dir, expected_fp)) = expected_parent
+        && path.parent() == Some(parent_dir)
+        && cargo_probe_wave().is_verified_dir_fp(parent_dir, expected_fp)
+    {
+        return true;
+    }
+    let lstat = if use_shared_wave {
+        stat_stamp_path_shared_with(path, probe)
+    } else {
+        probe(path)
+    };
+    kind.matches(&lstat)
+}
+
+pub(super) fn validate_child_stamp_with_parent_fp(
+    path: &Path,
+    kind: WaveChildStampKind,
+    expected_parent: Option<(&Path, &StatFingerprint)>,
+    use_shared_wave: bool,
+) -> bool {
+    validate_child_stamp_with_parent_fp_with(
+        path,
+        kind,
+        expected_parent,
+        use_shared_wave,
+        WaveStampLstat::probe_live,
+    )
 }
 
 struct CargoWaveGuard {
@@ -9589,8 +9768,9 @@ fn read_file_fast(path: &Path) -> std::io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
         let mut file = std::fs::File::open(path)?;
-        let meta = file.metadata()?;
-        if meta.file_type().is_file() {
+        if let Some((stat, is_file, _)) = fstat_file_with_kind(&file)
+            && is_file
+        {
             let mut stack_buf = [0u8; 8192];
             let n = loop {
                 match file.read(&mut stack_buf) {
@@ -9602,7 +9782,7 @@ fn read_file_fast(path: &Path) -> std::io::Result<Vec<u8>> {
             if n < stack_buf.len() {
                 return Ok(stack_buf[..n].to_vec());
             }
-            let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+            let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
             let mut out = Vec::with_capacity(cap);
             out.extend_from_slice(&stack_buf[..n]);
             file.read_to_end(&mut out)?;
@@ -9632,9 +9812,9 @@ fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<Sta
             .open(path)
         {
             Ok(mut file) => {
-                let meta = file.metadata()?;
-                if meta.file_type().is_file() {
-                    let stat = stat_fingerprint_from_meta(&meta);
+                if let Some((stat, is_file, _)) = fstat_file_with_kind(&file)
+                    && is_file
+                {
                     let mut stack_buf = [0u8; 8192];
                     let n = loop {
                         match file.read(&mut stack_buf) {
@@ -9646,7 +9826,7 @@ fn read_file_fast_with_stat(path: &Path) -> std::io::Result<(Vec<u8>, Option<Sta
                     if n < stack_buf.len() {
                         return Ok((stack_buf[..n].to_vec(), Some(stat)));
                     }
-                    let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+                    let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
                     let mut out = Vec::with_capacity(cap);
                     out.extend_from_slice(&stack_buf[..n]);
                     file.read_to_end(&mut out)?;
@@ -9687,11 +9867,10 @@ fn read_optional_for_cache_with_stat(
             .open(path)
         {
             Ok(mut file) => {
-                let meta = file.metadata().ok()?;
-                if !meta.file_type().is_file() {
+                let (stat, is_file, _) = fstat_file_with_kind(&file)?;
+                if !is_file {
                     return None;
                 }
-                let stat = stat_fingerprint_from_meta(&meta);
                 let mut stack_buf = [0u8; 8192];
                 let n = loop {
                     match file.read(&mut stack_buf) {
@@ -9703,7 +9882,7 @@ fn read_optional_for_cache_with_stat(
                 if n < stack_buf.len() {
                     return Some((Some(stack_buf[..n].to_vec()), Some(stat)));
                 }
-                let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+                let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
                 let mut bytes = Vec::with_capacity(cap);
                 bytes.extend_from_slice(&stack_buf[..n]);
                 file.read_to_end(&mut bytes).ok()?;
@@ -10036,8 +10215,8 @@ fn read_rustup_settings_cached(
                     .open(settings_path)
                 {
                     Ok(mut file) => {
-                        let meta = file.metadata().ok()?;
-                        if !meta.file_type().is_file() {
+                        let (stat, is_file, _) = fstat_file_with_kind(&file)?;
+                        if !is_file {
                             return None;
                         }
                         let mut stack_buf = [0u8; 8192];
@@ -10051,13 +10230,13 @@ fn read_rustup_settings_cached(
                         let bytes = if n < stack_buf.len() {
                             stack_buf[..n].to_vec()
                         } else {
-                            let cap = usize::try_from(meta.len()).unwrap_or(16384).max(16384);
+                            let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
                             let mut out = Vec::with_capacity(cap);
                             out.extend_from_slice(&stack_buf[..n]);
                             file.read_to_end(&mut out).ok()?;
                             out
                         };
-                        (Some(bytes), Some(stat_fingerprint_from_meta(&meta)))
+                        (Some(bytes), Some(stat))
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
                     Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
@@ -16595,5 +16774,136 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
         // Dropping all guards evicts ws_manifest from the wave immediately.
         assert!(!cargo_probe_wave().contains_stamp_lstat(ws_manifest.as_std_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_wave_stamp_lstat_folds_absent_ancestors_and_parent_dir_fps_with_recheck_bypass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let src_dir = root.join("crates/a/src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let lib_rs = src_dir.join("lib.rs");
+        std::fs::write(&lib_rs, "pub fn x() {}\n").unwrap();
+        let absent_bin = src_dir.join("bin");
+        let absent_nested = absent_bin.join("tool/main.rs");
+        let absent_main = src_dir.join("main.rs");
+
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            root.join("xdg").as_str().into(),
+        )]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        let src_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(src_dir.as_std_path()).unwrap());
+
+        {
+            let _g = CargoWaveGuard::enter(&root, OsStr::new("cargo"), &env);
+
+            // 1. Recording a verified non-racy parent DirFingerprint folds direct
+            //    child Absent and RegularFile checks with zero live probes.
+            record_wave_verified_dir_fp(src_dir.as_std_path(), &src_fp);
+            assert!(cargo_probe_wave().contains_verified_dir_fp(src_dir.as_std_path()));
+
+            let probes = AtomicUsize::new(0);
+            assert!(validate_child_stamp_with_parent_fp_with(
+                absent_main.as_std_path(),
+                WaveChildStampKind::Absent,
+                Some((src_dir.as_std_path(), &src_fp)),
+                true,
+                |p| {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    WaveStampLstat::probe_live(p)
+                },
+            ));
+            assert!(validate_child_stamp_with_parent_fp_with(
+                lib_rs.as_std_path(),
+                WaveChildStampKind::RegularFile,
+                Some((src_dir.as_std_path(), &src_fp)),
+                true,
+                |p| {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    WaveStampLstat::probe_live(p)
+                },
+            ));
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                0,
+                "direct child stamps under verified parent DirFingerprint must fold with 0 probes"
+            );
+
+            // 2. Probing an absent ancestor (`src/bin`) once folds all nested
+            //    descendant probes (`src/bin/tool/main.rs`) to NotFound with 0 probes.
+            let anc_probes = AtomicUsize::new(0);
+            assert_eq!(
+                stat_stamp_path_shared_with(absent_bin.as_std_path(), |p| {
+                    anc_probes.fetch_add(1, Ordering::SeqCst);
+                    WaveStampLstat::probe_live(p)
+                }),
+                WaveStampLstat::NotFound
+            );
+            assert_eq!(anc_probes.load(Ordering::SeqCst), 1);
+
+            let nested_probes = AtomicUsize::new(0);
+            assert_eq!(
+                stat_stamp_path_shared_with(absent_nested.as_std_path(), |p| {
+                    nested_probes.fetch_add(1, Ordering::SeqCst);
+                    WaveStampLstat::probe_live(p)
+                }),
+                WaveStampLstat::NotFound
+            );
+            assert_eq!(
+                nested_probes.load(Ordering::SeqCst),
+                0,
+                "descendant under cached NotFound ancestor must fold with 0 live probes"
+            );
+
+            // 3. Under VCI_PLAN_RECHECK=1, both parent DirFingerprint folding and
+            //    absent-ancestor folding are strictly bypassed (live probe observes
+            //    newly created `src/main.rs` and `src/bin/tool/main.rs`).
+            std::fs::write(&absent_main, "fn main() {}\n").unwrap();
+            std::fs::create_dir_all(absent_nested.parent().unwrap()).unwrap();
+            std::fs::write(&absent_nested, "fn main() {}\n").unwrap();
+
+            let _gr = CargoWaveGuard::enter(&root, OsStr::new("cargo"), &recheck_env);
+            let recheck_probes = AtomicUsize::new(0);
+            assert!(
+                !validate_child_stamp_with_parent_fp_with(
+                    absent_main.as_std_path(),
+                    WaveChildStampKind::Absent,
+                    Some((src_dir.as_std_path(), &src_fp)),
+                    true,
+                    |p| {
+                        recheck_probes.fetch_add(1, Ordering::SeqCst);
+                        WaveStampLstat::probe_live(p)
+                    },
+                ),
+                "VCI_PLAN_RECHECK=1 must bypass parent DirFingerprint folding and observe created file"
+            );
+            assert_eq!(recheck_probes.load(Ordering::SeqCst), 1);
+
+            let nested_recheck_probes = AtomicUsize::new(0);
+            assert!(
+                matches!(
+                    stat_stamp_path_shared_with(absent_nested.as_std_path(), |p| {
+                        nested_recheck_probes.fetch_add(1, Ordering::SeqCst);
+                        WaveStampLstat::probe_live(p)
+                    }),
+                    WaveStampLstat::RegularFile(_)
+                ),
+                "VCI_PLAN_RECHECK=1 must bypass absent-ancestor folding and observe created nested file"
+            );
+            assert_eq!(nested_recheck_probes.load(Ordering::SeqCst), 1);
+        }
+
+        // Scope drop evicts both verified_dir_fps and stamp_lstats immediately.
+        assert!(!cargo_probe_wave().contains_verified_dir_fp(src_dir.as_std_path()));
+        assert!(!cargo_probe_wave().contains_stamp_lstat(absent_bin.as_std_path()));
     }
 }
