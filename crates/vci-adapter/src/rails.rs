@@ -62,15 +62,15 @@ use crate::rails_probe::{
     DirectProbeData, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
     RAILS_BASE_RUBY_CACHE_BUCKET, RailsExternalCacheRoots, RailsWarmStatWave, RelocatablePath,
     RelocatableRoots, RelocatableTrackedFile, RubyExecWarmWitness, SqliteTrackedWitness,
-    WarmLstatResult, any_base_ruby_flight_in_flight, cached_available_parallelism,
-    collect_relocatable_tracked_file_at,
+    WarmLstatResult, active_rails_warm_stat_wave, any_base_ruby_flight_in_flight,
+    cached_available_parallelism, collect_relocatable_tracked_file_at,
     collect_relocatable_tracked_files_blake3_with_roots_and_nonsymlink,
     collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses,
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
-    fast_rails_xdg_bucket_dir, hash_dir_immediate_entries, inode_sha256_cache_dirs,
-    is_readonly_external_sys_prefix, is_stat_racy, lookup_inproc_probe_script_stat,
-    lookup_ruby_exec_warm_witness, probe_script_meta_is_in_flight,
+    enter_rails_warm_stat_wave, fast_rails_xdg_bucket_dir, hash_dir_immediate_entries,
+    inode_sha256_cache_dirs, is_readonly_external_sys_prefix, is_stat_racy,
+    lookup_inproc_probe_script_stat, lookup_ruby_exec_warm_witness, probe_script_meta_is_in_flight,
     rails_readonly_plan_snapshot_mode, rails_xdg_cache_dirs, rails_xdg_cache_roots_for_git_repo,
     read_probe_script_meta_cached, read_probe_script_meta_cached_with_roots_for_ruby,
     read_rails_checked_cache_no_stat, read_regular_file_bytes_follow_no_stat,
@@ -2442,6 +2442,7 @@ impl RailsAdapter {
     /// A project without Rails is probed this way already (`require
     /// "bundler/setup"`).
     fn light_probe(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
+        let _warm_wave = enter_rails_warm_stat_wave(env);
         self.light
             .get_or_init(|| self.run_light(env).map_err(|e| e.to_string()))
             .clone()
@@ -5865,9 +5866,8 @@ fn lstat_readonly_external_dir_live(dir: &Path) -> Option<(StatFingerprint, bool
         if let Some(root) = readonly_toolchain_fold_root(dir) {
             register_warm_parent_root_if_plan_wave(&root);
         }
-        if rails_readonly_plan_snapshot_mode()
-            && let Some(cached_st) =
-                RailsWarmStatWave::global_plan_wave().and_then(|wave| wave.get_verified_dir_fp(dir))
+        if let Some(cached_st) =
+            active_rails_warm_stat_wave().and_then(|wave| wave.get_verified_dir_fp(dir))
             && let Some(hit) = lookup_readonly_external_dir_owner(dir, &cached_st)
         {
             return Some((cached_st, hit));
@@ -6487,19 +6487,35 @@ fn verify_rails_light_warm_envelope(
     project_dir: &Utf8Path,
     now: i64,
 ) -> Option<(Probe, StatFingerprint, Arc<BTreeSet<OsString>>)> {
-    verify_rails_light_warm_envelope_with_wave(
+    let active_wave = active_rails_warm_stat_wave();
+    let allow_dir_fold = rails_readonly_plan_snapshot_mode()
+        && active_wave.as_deref().is_some_and(|w| !w.is_bypass());
+    verify_rails_light_warm_envelope_inner(
         entry,
         project_dir,
         now,
-        RailsWarmStatWave::global_plan_wave(),
+        active_wave.as_deref(),
+        allow_dir_fold,
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn verify_rails_light_warm_envelope_with_wave(
     entry: &RailsLightWarmEnvelope,
     project_dir: &Utf8Path,
     now: i64,
     wave: Option<&RailsWarmStatWave>,
+) -> Option<(Probe, StatFingerprint, Arc<BTreeSet<OsString>>)> {
+    let allow_dir_fold = wave.is_some_and(|w| !w.is_bypass());
+    verify_rails_light_warm_envelope_inner(entry, project_dir, now, wave, allow_dir_fold)
+}
+
+fn verify_rails_light_warm_envelope_inner(
+    entry: &RailsLightWarmEnvelope,
+    project_dir: &Utf8Path,
+    now: i64,
+    wave: Option<&RailsWarmStatWave>,
+    allow_dir_fold: bool,
 ) -> Option<(Probe, StatFingerprint, Arc<BTreeSet<OsString>>)> {
     if entry.schema != RAILS_LIGHT_WARM_SCHEMA
         || entry.project_dir != project_dir.as_str()
@@ -6562,12 +6578,13 @@ fn verify_rails_light_warm_envelope_with_wave(
     }
 
     // Parent-dir folding is active only in read-only plan snapshot mode when
-    // `VCI_PLAN_RECHECK` is unset (`wave` present and not bypassed). Under
+    // `VCI_PLAN_RECHECK` is unset (`allow_dir_fold == true`). Under
     // `VCI_PLAN_RECHECK=1` (or outside snapshot mode), every folded check and
-    // member is re-verified individually. Even when no global snapshot wave is
-    // active, route all checks through a call-scoped `RailsWarmStatWave` so
-    // duplicate paths within the same envelope stat at most once.
-    let allow_dir_fold = wave.is_some_and(|w| !w.is_bypass());
+    // member is re-verified individually while still sharing verified live
+    // `lstat` proofs across sibling `rails` + `rspec` projects within the
+    // active wave (`wave`). Even when no shared wave is active, route all
+    // checks through a call-scoped `RailsWarmStatWave` so duplicate paths
+    // within the same envelope stat at most once.
     let fallback_wave;
     let active_wave: &RailsWarmStatWave = match wave {
         Some(w) => w,
@@ -6576,7 +6593,7 @@ fn verify_rails_light_warm_envelope_with_wave(
             &fallback_wave
         }
     };
-    if allow_dir_fold {
+    if !active_wave.is_bypass() {
         // Register the shared parent strictly above `project_dir` (e.g. `demo/`
         // for sibling `rails-app` and `rspec-app`) and any folded toolchain root
         // so all warm `lstat`s use relative `newfstatat` against wave-shared
@@ -6585,8 +6602,10 @@ fn verify_rails_light_warm_envelope_with_wave(
         if let Some(project_parent) = project_dir.as_std_path().parent() {
             active_wave.register_parent_root(project_parent);
         }
-        for fd in &entry.folded_external_dirs {
-            active_wave.register_parent_root(Path::new(&fd.d));
+        if allow_dir_fold {
+            for fd in &entry.folded_external_dirs {
+                active_wave.register_parent_root(Path::new(&fd.d));
+            }
         }
     }
 
@@ -9058,8 +9077,9 @@ fn read_rspec_walk_xdg_cache(
 }
 
 fn verify_walk_dir_stats(dir_stats: &[(Utf8PathBuf, StatFingerprint)], now: i64) -> bool {
+    let active_ref = active_rails_warm_stat_wave();
     let fallback_wave;
-    let active_wave: &RailsWarmStatWave = match RailsWarmStatWave::global_plan_wave() {
+    let active_wave: &RailsWarmStatWave = match active_ref.as_deref() {
         Some(w) => w,
         None => {
             fallback_wave = RailsWarmStatWave::new(false);
@@ -9493,8 +9513,9 @@ fn verify_cached_rspec_walk(
     for (d, _) in &hit.dir_stats {
         paths.push(d.as_std_path().to_path_buf());
     }
+    let active_ref = active_rails_warm_stat_wave();
     let fallback_wave;
-    let active_wave: &RailsWarmStatWave = match RailsWarmStatWave::global_plan_wave() {
+    let active_wave: &RailsWarmStatWave = match active_ref.as_deref() {
         Some(w) => w,
         None => {
             fallback_wave = RailsWarmStatWave::new(false);
@@ -10315,6 +10336,7 @@ impl Adapter for RailsAdapter {
     }
 
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        let _warm_wave = enter_rails_warm_stat_wave(env);
         if let Some(project_parent) = self.project_dir.as_std_path().parent() {
             register_warm_parent_root_if_plan_wave(project_parent);
         }
@@ -10413,6 +10435,7 @@ impl Adapter for RailsAdapter {
     }
 
     fn warnings(&self, env: &ChildEnv) -> Vec<String> {
+        let _warm_wave = enter_rails_warm_stat_wave(env);
         let (entries, project_dir_fd) = self.project_dir_entries_with_fd();
         match self.mode_with_entries(env, entries.as_deref()) {
             Ok(Mode::Minitest) => {
