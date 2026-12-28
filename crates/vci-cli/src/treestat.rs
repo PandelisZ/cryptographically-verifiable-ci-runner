@@ -297,16 +297,15 @@ mod linux_io {
     const STATX_CTIME: u32 = 0x0080;
     const STATX_INO: u32 = 0x0100;
     const STATX_SIZE: u32 = 0x0200;
-    const STATX_BASIC_STATS: u32 = 0x07ff;
     const STATX_REQUIRED: u32 =
         STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_MTIME | STATX_CTIME | STATX_INO | STATX_SIZE;
 
-    const DT_UNKNOWN: u8 = 0;
+    pub(super) const DT_UNKNOWN: u8 = 0;
     const DT_FIFO: u8 = 1;
     const DT_CHR: u8 = 2;
     const DT_DIR: u8 = 4;
     const DT_BLK: u8 = 6;
-    const DT_REG: u8 = 8;
+    pub(super) const DT_REG: u8 = 8;
     const DT_LNK: u8 = 10;
     const DT_SOCK: u8 = 12;
     const DT_WHT: u8 = 14;
@@ -526,7 +525,7 @@ mod linux_io {
                         c_long::from(dirfd),
                         ptr,
                         c_long::from(AT_SYMLINK_NOFOLLOW),
-                        c_long::from(STATX_BASIC_STATS),
+                        c_long::from(STATX_REQUIRED),
                         stx.as_mut_ptr(),
                     )
                 };
@@ -605,36 +604,6 @@ mod linux_io {
         let mut out = BTreeSet::new();
         let mut invalid_utf8 = false;
         read_dir_entries_fd(fd.as_raw_fd(), |raw, _| {
-            let Ok(s) = std::str::from_utf8(raw) else {
-                invalid_utf8 = true;
-                return false;
-            };
-            out.insert(s.to_lowercase());
-            true
-        })
-        .ok()?;
-        if invalid_utf8 { None } else { Some(out) }
-    }
-
-    /// Open `dir` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, confirm via
-    /// `fstat` on the open fd that its live metadata matches `expected`
-    /// byte-for-byte and is non-racy at `now_sec`, and return its lowercased
-    /// direct child names read from the same descriptor (zero TOCTOU).
-    pub(super) fn open_verify_and_list_dir(
-        dir: &Utf8Path,
-        expected: &StatKey,
-        now_sec: i64,
-    ) -> Option<BTreeSet<String>> {
-        let owned = open_dir_at(AT_FDCWD, dir.as_str(), true).ok()?;
-        let file = std::fs::File::from(owned);
-        let live_meta = file.metadata().ok()?;
-        let live_key = key(&live_meta);
-        if live_key != *expected || live_key.is_racy(now_sec) {
-            return None;
-        }
-        let mut out = BTreeSet::new();
-        let mut invalid_utf8 = false;
-        read_dir_entries_fd(file.as_raw_fd(), |raw, _| {
             let Ok(s) = std::str::from_utf8(raw) else {
                 invalid_utf8 = true;
                 return false;
@@ -793,34 +762,21 @@ fn lowercase_names(dir: &Utf8Path) -> Option<BTreeSet<String>> {
     Some(out)
 }
 
-fn open_verify_and_list_dir(
-    dir: &Utf8Path,
-    expected: &StatKey,
-    now_sec: i64,
-) -> Option<BTreeSet<String>> {
+/// Verify with a single `nofollow` stat (`statx` on Linux, `lstat` elsewhere)
+/// that `dir` still matches its non-racy snapshot `expected` metadata
+/// byte-for-byte and is non-racy at `now_sec`.
+fn verify_unchanged_dir(dir: &Utf8Path, expected: &StatKey, now_sec: i64) -> bool {
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    {
-        linux_io::open_verify_and_list_dir(dir, expected, now_sec)
-    }
+    let live = linux_io::stat_at_nofollow(linux_io::AT_FDCWD, dir.as_str(), dir).ok();
     #[cfg(not(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
-    {
-        let k1 = key(&std::fs::symlink_metadata(dir).ok()?);
-        if k1 != *expected || k1.is_racy(now_sec) {
-            return None;
-        }
-        let names = lowercase_names(dir)?;
-        let k2 = key(&std::fs::symlink_metadata(dir).ok()?);
-        if k2 != *expected || k2.is_racy(now_sec) {
-            return None;
-        }
-        Some(names)
-    }
+    let live = std::fs::symlink_metadata(dir).ok().map(|m| key(&m));
+    live.is_some_and(|k| k.kind == 1 && k == *expected && !k.is_racy(now_sec))
 }
 
 /// Shared read-only configuration for the parallel walk of
@@ -876,14 +832,19 @@ impl Walk<'_> {
         let mut names = Vec::new();
         let mut has_git = false;
         let mut has_cachedir_tag = false;
-        let read_res = linux_io::read_dir_entries_fd(raw_fd, |raw_name, _| {
+        let mut incomplete = false;
+        let read_res = linux_io::read_dir_entries_fd(raw_fd, |raw_name, d_type| {
             if raw_name == GIT_ENTRY.as_bytes() {
                 has_git = true;
-            } else if raw_name == CACHEDIR_TAG.as_bytes() {
+            } else if raw_name == CACHEDIR_TAG.as_bytes()
+                && matches!(d_type, linux_io::DT_REG | linux_io::DT_UNKNOWN)
+            {
                 has_cachedir_tag = true;
             }
             if let Ok(s) = std::str::from_utf8(raw_name) {
                 names.push(s.to_owned());
+            } else {
+                incomplete = true;
             }
             true
         });
@@ -907,9 +868,11 @@ impl Walk<'_> {
         for name in names {
             let p = join_child(&dir, &name);
             if !self.skip.is_empty() && self.skip.contains(&p) {
+                incomplete = true;
                 continue;
             }
             let Ok(k) = linux_io::stat_at_nofollow(raw_fd, &name, &p) else {
+                incomplete = true;
                 continue;
             };
             if k.kind == 1 && !is_skipped_dir(parent_name, &name) {
@@ -921,6 +884,9 @@ impl Walk<'_> {
                 }
                 acc.push_entry(p, k);
             }
+        }
+        if incomplete {
+            acc.unwalked_dirs.push(dir);
         }
         if subdirs.is_empty() {
             return;
@@ -973,7 +939,12 @@ impl Walk<'_> {
         let mut names = Vec::new();
         let mut has_git = false;
         let mut has_cachedir_tag = false;
-        for ent in rd.flatten() {
+        let mut incomplete = false;
+        for ent in rd {
+            let Ok(ent) = ent else {
+                incomplete = true;
+                continue;
+            };
             let name = ent.file_name();
             if name == GIT_ENTRY {
                 has_git = true;
@@ -982,6 +953,8 @@ impl Walk<'_> {
             }
             if let Ok(s) = name.into_string() {
                 names.push(s);
+            } else {
+                incomplete = true;
             }
         }
         if dir != self.root && (has_git || has_cachedir_tag) && !self.submodules.contains(&dir) {
@@ -1000,9 +973,11 @@ impl Walk<'_> {
         for name in names {
             let p = join_child(&dir, &name);
             if !self.skip.is_empty() && self.skip.contains(&p) {
+                incomplete = true;
                 continue;
             }
             let Ok(m) = std::fs::symlink_metadata(&p) else {
+                incomplete = true;
                 continue;
             };
             let k = key(&m);
@@ -1014,6 +989,9 @@ impl Walk<'_> {
                 }
                 acc.push_entry(p, k);
             }
+        }
+        if incomplete {
+            acc.unwalked_dirs.push(dir);
         }
         let next_depth = depth + 1;
         if subdirs.len() < 2
@@ -1331,6 +1309,32 @@ impl TreeStat {
         }
         Some(before)
     }
+
+    /// Lowercased direct child names of `dir` recorded in `self.map`.
+    /// Sound only when `self.foldable_parent_key(dir).is_some()` (complete walk,
+    /// no non-UTF-8/skipped/unstat-able children).
+    fn direct_children_lower(&self, dir: &Utf8Path) -> BTreeSet<String> {
+        let dir_s = dir.as_str();
+        let mut out = BTreeSet::new();
+        for p in self.map.keys() {
+            let p_s = p.as_str();
+            let rel = if dir_s == "/" {
+                if p_s == "/" {
+                    continue;
+                }
+                p_s.strip_prefix('/')
+            } else {
+                p_s.strip_prefix(dir_s).and_then(|r| r.strip_prefix('/'))
+            };
+            if let Some(name) = rel
+                && !name.is_empty()
+                && !name.contains('/')
+            {
+                out.insert(name.to_lowercase());
+            }
+        }
+        out
+    }
 }
 
 enum ParentFoldState {
@@ -1357,8 +1361,9 @@ impl UnchangedScopeInner {
     }
 
     /// Attempt to prove `abs` is still absent using a verified-unchanged,
-    /// non-racy ancestor directory in `stat.map`. Fails closed (`false`) on
-    /// any doubt so the caller falls back to live `symlink_metadata(&abs)`.
+    /// non-racy ancestor directory in `stat.map` (1 `statx` + 0-syscall
+    /// `stat.map` child lookup). Fails closed (`false`) on any doubt so the
+    /// caller falls back to live `symlink_metadata(&abs)`.
     fn try_fold_absent(&mut self, stat: &TreeStat, abs: &Utf8Path) -> bool {
         let mut cur = abs;
         let mut ancestor_and_child: Option<(&Utf8Path, &str)> = None;
@@ -1397,7 +1402,8 @@ impl UnchangedScopeInner {
                         .insert(dir.to_owned(), ParentFoldState::Unfoldable);
                     return false;
                 };
-                if let Some(lower_names) = open_verify_and_list_dir(dir, expected, self.now_sec) {
+                if verify_unchanged_dir(dir, expected, self.now_sec) {
+                    let lower_names = stat.direct_children_lower(dir);
                     let hit = !lower_names.contains(&child_name.to_lowercase());
                     self.parents.insert(
                         dir.to_owned(),
@@ -1630,13 +1636,14 @@ fn children_now(
 /// snapshot like other nested repositories, and their files are refused as
 /// inputs: fail closed).
 fn submodules_of(root: &Utf8Path) -> Vec<Utf8PathBuf> {
-    let canon = |p: &Utf8Path| p.canonicalize_utf8().unwrap_or_else(|_| p.to_owned());
     let Ok(repo) = vci_git::Repo::discover(root) else {
         return vec![];
     };
-    let top = canon(repo.root());
-    if top != canon(root) {
-        return vec![];
+    if repo.root() != root {
+        let canon = |p: &Utf8Path| p.canonicalize_utf8().unwrap_or_else(|_| p.to_owned());
+        if canon(repo.root()) != canon(root) {
+            return vec![];
+        }
     }
     repo.submodules()
         .unwrap_or_default()
@@ -2967,6 +2974,130 @@ mod tests {
         let before_children = snap.children_before(&root, &skip_names);
         let now_children = children_now(&root, &skip_names).unwrap();
         assert_eq!(now_children, before_children);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cachedir_tag_symlink_and_dir_are_not_skipped_as_cachedirs() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        std::fs::write(root.join("real_tag"), CACHEDIR_TAG_SIGNATURE).unwrap();
+
+        // Directory named `CACHEDIR.TAG` must NOT suppress walking `dir_tag/`.
+        std::fs::create_dir_all(root.join("dir_tag").join(CACHEDIR_TAG)).unwrap();
+        std::fs::write(root.join("dir_tag/keep.txt"), "kept").unwrap();
+
+        // Symlink named `CACHEDIR.TAG` pointing to a valid tag must NOT suppress walking `sym_tag/`.
+        std::fs::create_dir_all(root.join("sym_tag")).unwrap();
+        symlink(
+            root.join("real_tag"),
+            root.join("sym_tag").join(CACHEDIR_TAG),
+        )
+        .unwrap();
+        std::fs::write(root.join("sym_tag/keep.txt"), "kept").unwrap();
+
+        // Regular file `CACHEDIR.TAG` MUST suppress walking `real_cache/`.
+        std::fs::create_dir_all(root.join("real_cache")).unwrap();
+        std::fs::write(
+            root.join("real_cache").join(CACHEDIR_TAG),
+            CACHEDIR_TAG_SIGNATURE,
+        )
+        .unwrap();
+        std::fs::write(root.join("real_cache/ignored.o"), "obj").unwrap();
+
+        let snap = TreeStat::snapshot(&root).unwrap();
+        assert_eq!(snap.cachedirs, vec![root.join("real_cache")]);
+        assert!(snap.map.contains_key(&root.join("dir_tag/keep.txt")));
+        assert!(snap.map.contains_key(&root.join("sym_tag/keep.txt")));
+        assert!(!snap.map.contains_key(&root.join("real_cache/ignored.o")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_entry_folding_fails_closed_on_non_utf8_and_skipped_siblings_and_symlink_swap() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let bad_utf8_dir = root.join("has_non_utf8");
+        let skip_parent = root.join("has_skip");
+        let swap_dir = root.join("swap_me");
+        let swap_target = root.join("swap_target");
+        std::fs::create_dir_all(&bad_utf8_dir).unwrap();
+        std::fs::create_dir_all(skip_parent.join("out")).unwrap();
+        std::fs::create_dir_all(&swap_dir).unwrap();
+        std::fs::create_dir_all(&swap_target).unwrap();
+        std::fs::write(
+            bad_utf8_dir
+                .as_std_path()
+                .join(OsStr::from_bytes(b"bad_\xff")),
+            "x",
+        )
+        .unwrap();
+        std::fs::write(swap_target.join("created.txt"), "hi").unwrap();
+
+        let skip = vec![skip_parent.join("out")];
+        let mut snap = TreeStat::snapshot_skipping(&root, &skip).unwrap();
+        snap.snapshot_sec += 5;
+        let future_now = snap.snapshot_sec + 5;
+
+        // Both `has_non_utf8` and `has_skip` must be marked incomplete and never fold.
+        assert!(snap.foldable_parent_key(&bad_utf8_dir).is_none());
+        assert!(snap.foldable_parent_key(&skip_parent).is_none());
+        {
+            let mut scope = UnchangedScope {
+                stat: &snap,
+                inner: UnchangedScopeInner::new(future_now),
+            };
+            assert_eq!(scope.unchanged(&absent("has_non_utf8/m1")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("has_non_utf8/m2")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("has_skip/m1")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("has_skip/m2")), Ok(()));
+            assert_eq!(scope.inner.folded_hits, 0);
+        }
+
+        // Replacing a real directory with a symlink must fail closed and detect files via symlink.
+        std::fs::remove_dir(&swap_dir).unwrap();
+        symlink(&swap_target, &swap_dir).unwrap();
+        {
+            let mut scope = UnchangedScope {
+                stat: &snap,
+                inner: UnchangedScopeInner::new(future_now),
+            };
+            assert_eq!(scope.unchanged(&absent("swap_me/m1")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("swap_me/m2")), Ok(()));
+            assert_eq!(scope.inner.folded_hits, 0);
+            assert!(matches!(
+                scope.unchanged(&absent("swap_me/created.txt")),
+                Err(Unverified::Changed(_))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn submodules_of_canonical_and_symlink_alias_roots_match() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let alias = base.join("repo_alias");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        symlink(&repo, &alias).unwrap();
+
+        assert_eq!(submodules_of(&repo), Vec::<Utf8PathBuf>::new());
+        assert_eq!(submodules_of(&alias), Vec::<Utf8PathBuf>::new());
     }
 
     /// Timing probe (not a check): snapshots the directory named by

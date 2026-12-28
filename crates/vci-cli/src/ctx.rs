@@ -242,6 +242,11 @@ pub(crate) fn canonicalize_under_known_root(
 }
 
 #[cfg(target_os = "linux")]
+fn is_clean_ancestor_of_linux_getcwd(cwd: &Utf8Path, candidate: &Utf8Path) -> bool {
+    !cwd.as_str().contains(" (deleted)") && clean_relative_under_root(candidate, cwd).is_some()
+}
+
+#[cfg(target_os = "linux")]
 enum ProjectDirFast {
     Dir(Utf8PathBuf),
     Missing,
@@ -253,6 +258,7 @@ fn verify_project_dir_under_known_root(
     repo_root: &Utf8Path,
     path: &Utf8Path,
     verified_dirs: &mut BTreeSet<Utf8PathBuf>,
+    preload_parents: &BTreeSet<Utf8PathBuf>,
 ) -> ProjectDirFast {
     let Some(rel) = clean_relative_under_root(repo_root, path) else {
         return ProjectDirFast::Fallback;
@@ -272,6 +278,7 @@ fn verify_project_dir_under_known_root(
     let mut cur = repo_root.to_owned();
     let mut parts = rel.split('/').peekable();
     while let Some(seg) = parts.next() {
+        let parent = cur.clone();
         cur.push(seg);
         let is_last = parts.peek().is_none();
         if verified_dirs.contains(&cur) {
@@ -279,6 +286,28 @@ fn verify_project_dir_under_known_root(
                 return ProjectDirFast::Dir(cur);
             }
             continue;
+        }
+        if let Some(entry) = crate::global::cached_dir_entry_if_loaded(parent.as_std_path(), seg) {
+            if entry == Some(crate::global::EntryKind::Directory) {
+                verified_dirs.insert(cur.clone());
+                if is_last {
+                    return ProjectDirFast::Dir(cur);
+                }
+                continue;
+            }
+            return ProjectDirFast::Fallback;
+        }
+        if preload_parents.contains(&parent)
+            && let Some(snap) = crate::global::cached_dir_snapshot(parent.as_std_path())
+        {
+            if snap.get(std::ffi::OsStr::new(seg)) == Some(&crate::global::EntryKind::Directory) {
+                verified_dirs.insert(cur.clone());
+                if is_last {
+                    return ProjectDirFast::Dir(cur);
+                }
+                continue;
+            }
+            return ProjectDirFast::Fallback;
         }
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_dir() => {
@@ -298,8 +327,15 @@ fn verify_project_dir_under_known_root(
 
 /// Discover the repository containing the current directory.
 pub fn open_repo() -> Result<(Repo, Utf8PathBuf)> {
-    let repo = Repo::discover(&cwd()?).context("finding the git repository")?;
+    let cur = cwd()?;
+    let repo = Repo::discover(&cur).context("finding the git repository")?;
     let raw_root = repo.root();
+    #[cfg(target_os = "linux")]
+    if is_clean_ancestor_of_linux_getcwd(&cur, raw_root) {
+        let root = raw_root.to_owned();
+        record_known_canonical_root(&root);
+        return Ok((repo, root));
+    }
     #[cfg(unix)]
     if crate::global::readonly_plan_snapshot_mode() && is_known_canonical_root(raw_root) {
         let root = raw_root.to_owned();
@@ -315,7 +351,16 @@ pub fn open_repo() -> Result<(Repo, Utf8PathBuf)> {
 /// Read `vci.toml` from the working tree (defaults if missing).
 pub fn working_tree_config(root: &Utf8Path) -> Result<Config> {
     let p = root.join(CONFIG_FILE);
-    let text = match std::fs::read_to_string(&p) {
+    #[cfg(unix)]
+    let read_res = match crate::externals::file_cache::read_regular_file_direct_fp(p.as_std_path())
+    {
+        Ok((_, text)) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
+        Err(_) => std::fs::read_to_string(&p),
+    };
+    #[cfg(not(unix))]
+    let read_res = std::fs::read_to_string(&p);
+    let text = match read_res {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("vci: no {CONFIG_FILE} in {root}; using defaults");
@@ -588,12 +633,45 @@ pub struct Ctx {
 impl Ctx {
     pub fn new(repo: Repo, root: Utf8PathBuf, config: Config) -> Result<Self> {
         let mut projects = Vec::new();
+        let specs = config.project_specs();
         #[cfg(target_os = "linux")]
         let root_is_canonical = is_known_canonical_root(&root)
             || root.canonicalize_utf8().ok().as_deref() == Some(root.as_path());
         #[cfg(target_os = "linux")]
         let mut verified_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
-        for spec in config.project_specs() {
+        #[cfg(target_os = "linux")]
+        let preload_parents: BTreeSet<Utf8PathBuf> = if root_is_canonical && specs.len() >= 2 {
+            let mut children_by_parent: BTreeMap<Utf8PathBuf, BTreeSet<String>> = BTreeMap::new();
+            for spec in &specs {
+                if spec.rel == "." {
+                    continue;
+                }
+                let dir = root.join(&spec.rel);
+                if let Some(rel) = clean_relative_under_root(&root, &dir)
+                    && !rel.is_empty()
+                {
+                    let mut cur = root.clone();
+                    for seg in rel.split('/') {
+                        children_by_parent
+                            .entry(cur.clone())
+                            .or_default()
+                            .insert(seg.to_owned());
+                        cur.push(seg);
+                    }
+                }
+            }
+            let mut out: BTreeSet<Utf8PathBuf> = children_by_parent
+                .into_iter()
+                .filter_map(|(parent, kids)| (kids.len() >= 2).then_some(parent))
+                .collect();
+            if crate::global::readonly_plan_snapshot_mode() {
+                out.insert(root.clone());
+            }
+            out
+        } else {
+            BTreeSet::new()
+        };
+        for spec in specs {
             let dir = if spec.rel == "." {
                 root.clone()
             } else {
@@ -610,7 +688,12 @@ impl Ctx {
             // project when one directory was missing.
             #[cfg(target_os = "linux")]
             let resolved_fast = if root_is_canonical {
-                verify_project_dir_under_known_root(&root, &dir, &mut verified_dirs)
+                verify_project_dir_under_known_root(
+                    &root,
+                    &dir,
+                    &mut verified_dirs,
+                    &preload_parents,
+                )
             } else {
                 ProjectDirFast::Fallback
             };
@@ -1159,5 +1242,69 @@ adapter = "pytest"
             err.to_string().contains("not a directory"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn is_clean_ancestor_of_linux_getcwd_accepts_ancestors_and_rejects_unsafe_paths() {
+        let cwd = Utf8Path::new("/tmp/work/repo/sub/dir");
+        assert!(is_clean_ancestor_of_linux_getcwd(cwd, cwd));
+        assert!(is_clean_ancestor_of_linux_getcwd(
+            cwd,
+            Utf8Path::new("/tmp/work/repo")
+        ));
+        assert!(is_clean_ancestor_of_linux_getcwd(cwd, Utf8Path::new("/")));
+
+        // Sibling, child, non-clean, relative, or deleted cwd must fail closed.
+        assert!(!is_clean_ancestor_of_linux_getcwd(
+            cwd,
+            Utf8Path::new("/tmp/work/repo2")
+        ));
+        assert!(!is_clean_ancestor_of_linux_getcwd(
+            cwd,
+            Utf8Path::new("/tmp/work/repo/sub/dir/deeper")
+        ));
+        assert!(!is_clean_ancestor_of_linux_getcwd(
+            cwd,
+            Utf8Path::new("relative/repo")
+        ));
+        assert!(!is_clean_ancestor_of_linux_getcwd(
+            Utf8Path::new("/tmp/work/repo (deleted)"),
+            Utf8Path::new("/tmp/work")
+        ));
+        assert!(!is_clean_ancestor_of_linux_getcwd(
+            Utf8Path::new("/tmp/work/repo/../repo"),
+            Utf8Path::new("/tmp/work")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_config_reads_regular_file_symlink_and_missing() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+
+        // Missing vci.toml returns defaults.
+        let def = working_tree_config(&root).unwrap();
+        assert_eq!(def.project_specs().len(), 1);
+
+        // Regular vci.toml file.
+        let target = root.join("real_vci.toml");
+        std::fs::write(
+            &target,
+            "[[projects]]\nname = \"a\"\npath = \"a\"\nadapter = \"pytest\"\n",
+        )
+        .unwrap();
+        std::fs::copy(&target, root.join(CONFIG_FILE)).unwrap();
+        let reg = working_tree_config(&root).unwrap();
+        assert_eq!(reg.project_specs()[0].name, "a");
+
+        // Symlinked vci.toml falls back cleanly and parses identically.
+        std::fs::remove_file(root.join(CONFIG_FILE)).unwrap();
+        symlink(&target, root.join(CONFIG_FILE)).unwrap();
+        let sym = working_tree_config(&root).unwrap();
+        assert_eq!(sym.project_specs()[0].name, "a");
     }
 }
