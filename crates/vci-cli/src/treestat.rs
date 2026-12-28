@@ -2,7 +2,7 @@
 //! attesting inputs that changed while the tests were running (including a
 //! file modified and then restored: its ctime still moves).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::Metadata;
 
 use anyhow::Result;
@@ -81,10 +81,23 @@ const CACHEDIR_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886
 const PARALLEL_MAX_DEPTH: usize = 3;
 const PARALLEL_WIDE_SUBDIRS: usize = 4;
 
+/// Maximum depth at which the Linux walk keeps ancestor directory fds open
+/// across recursive descent (bounding open fds well below `RLIMIT_NOFILE` even
+/// on pathological deeply nested trees).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const MAX_OPEN_DIR_FD_DEPTH: usize = 48;
+
 /// Returns `true` only when `dir/CACHEDIR.TAG` is a regular file (never a
 /// symlink, directory, FIFO, or other special file) whose first 43 bytes match
 /// [`CACHEDIR_TAG_SIGNATURE`]. Fails closed (`false`) on any error, mismatch,
 /// or concurrent replacement.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn has_valid_cachedir_tag(dir: &Utf8Path) -> bool {
     use std::io::Read;
 
@@ -115,6 +128,24 @@ fn has_valid_cachedir_tag(dir: &Utf8Path) -> bool {
     file.read_exact(&mut buf).is_ok() && buf == *CACHEDIR_TAG_SIGNATURE
 }
 
+/// Current wall clock in seconds, conservatively adjusted for Linux coarse
+/// filesystem timestamps (`CLOCK_REALTIME_COARSE`, ~4 ms jiffy granularity)
+/// lagging behind `CLOCK_REALTIME` right after a second boundary.
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| {
+            let secs = if d.subsec_nanos() < 50_000_000 {
+                d.as_secs().saturating_sub(1)
+            } else {
+                d.as_secs()
+            };
+            i64::try_from(secs).ok()
+        })
+        .unwrap_or(0)
+}
+
 /// Why [`TreeStat::unchanged`] cannot vouch for an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unverified {
@@ -141,9 +172,31 @@ struct StatKey {
     len: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
+    dev: u64,
     ino: u64,
     mode: u32,
     nlink: u64,
+}
+
+impl StatKey {
+    /// Whether this metadata timestamp falls inside the racy 1-second window
+    /// (or 2-second window on coarse `nsec == 0` filesystems) relative to
+    /// `now_sec`. Fails closed (`true`) on non-Unix where `ctime`/`dev`/`ino`
+    /// are unavailable.
+    fn is_racy(&self, now_sec: i64) -> bool {
+        #[cfg(unix)]
+        {
+            self.mtime.0 >= now_sec
+                || self.ctime.0 >= now_sec
+                || (self.mtime.1 == 0 && self.mtime.0.saturating_add(1) >= now_sec)
+                || (self.ctime.1 == 0 && self.ctime.0.saturating_add(1) >= now_sec)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = now_sec;
+            true
+        }
+    }
 }
 
 fn key(m: &Metadata) -> StatKey {
@@ -165,6 +218,7 @@ fn key(m: &Metadata) -> StatKey {
             len: m.len(),
             mtime: (m.mtime(), m.mtime_nsec()),
             ctime: (m.ctime(), m.ctime_nsec()),
+            dev: m.dev(),
             ino: m.ino(),
             mode: m.mode(),
             nlink: m.nlink(),
@@ -183,6 +237,7 @@ fn key(m: &Metadata) -> StatKey {
             len: m.len(),
             mtime: t,
             ctime: (0, 0),
+            dev: 0,
             ino: 0,
             mode: m.permissions().readonly() as u32,
             nlink: 0,
@@ -190,8 +245,458 @@ fn key(m: &Metadata) -> StatKey {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux_io {
+    use std::collections::BTreeSet;
+    use std::ffi::{CString, c_char, c_int, c_long};
+    use std::io::Read as _;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+
+    use camino::Utf8Path;
+
+    use super::{CACHEDIR_TAG, CACHEDIR_TAG_SIGNATURE, StatKey, key};
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_OPENAT: c_long = 257;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_OPENAT: c_long = 56;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_GETDENTS64: c_long = 217;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_GETDENTS64: c_long = 61;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_STATX: c_long = 332;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_STATX: c_long = 291;
+
+    pub(super) const AT_FDCWD: RawFd = -100;
+    const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+
+    const O_RDONLY: c_int = 0;
+    const O_NONBLOCK: c_int = 0x0000_0800;
+    const O_CLOEXEC: c_int = 0x0008_0000;
+    #[cfg(target_arch = "x86_64")]
+    const O_DIRECTORY: c_int = 0x0001_0000;
+    #[cfg(target_arch = "x86_64")]
+    const O_NOFOLLOW: c_int = 0x0002_0000;
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECTORY: c_int = 0x0000_4000;
+    #[cfg(target_arch = "aarch64")]
+    const O_NOFOLLOW: c_int = 0x0001_0000;
+
+    const STATX_TYPE: u32 = 0x0001;
+    const STATX_MODE: u32 = 0x0002;
+    const STATX_NLINK: u32 = 0x0004;
+    const STATX_MTIME: u32 = 0x0040;
+    const STATX_CTIME: u32 = 0x0080;
+    const STATX_INO: u32 = 0x0100;
+    const STATX_SIZE: u32 = 0x0200;
+    const STATX_BASIC_STATS: u32 = 0x07ff;
+    const STATX_REQUIRED: u32 =
+        STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_MTIME | STATX_CTIME | STATX_INO | STATX_SIZE;
+
+    const DT_UNKNOWN: u8 = 0;
+    const DT_FIFO: u8 = 1;
+    const DT_CHR: u8 = 2;
+    const DT_DIR: u8 = 4;
+    const DT_BLK: u8 = 6;
+    const DT_REG: u8 = 8;
+    const DT_LNK: u8 = 10;
+    const DT_SOCK: u8 = 12;
+    const DT_WHT: u8 = 14;
+
+    const ENOSYS: i32 = 38;
+
+    #[repr(C)]
+    struct StatxTimestamp {
+        tv_sec: i64,
+        tv_nsec: u32,
+        _reserved: i32,
+    }
+
+    #[repr(C)]
+    struct Statx {
+        stx_mask: u32,
+        stx_blksize: u32,
+        stx_attributes: u64,
+        stx_nlink: u32,
+        stx_uid: u32,
+        stx_gid: u32,
+        stx_mode: u16,
+        _spare0: [u16; 1],
+        stx_ino: u64,
+        stx_size: u64,
+        stx_blocks: u64,
+        stx_attributes_mask: u64,
+        stx_atime: StatxTimestamp,
+        stx_btime: StatxTimestamp,
+        stx_ctime: StatxTimestamp,
+        stx_mtime: StatxTimestamp,
+        stx_rdev_major: u32,
+        stx_rdev_minor: u32,
+        stx_dev_major: u32,
+        stx_dev_minor: u32,
+        _spare_tail: [u64; 14],
+    }
+
+    const _: () = assert!(std::mem::size_of::<Statx>() == 256);
+
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+
+    #[inline]
+    fn makedev(major: u32, minor: u32) -> u64 {
+        let major = u64::from(major);
+        let minor = u64::from(minor);
+        ((major & 0x0000_0fff) << 8)
+            | ((major & 0xffff_f000) << 32)
+            | (minor & 0x0000_00ff)
+            | ((minor & 0xffff_ff00) << 12)
+    }
+
+    #[inline]
+    fn key_from_statx(stx: &Statx) -> StatKey {
+        let mode = u32::from(stx.stx_mode);
+        let kind = match mode & 0o170000 {
+            0o120000 => 2,
+            0o040000 => 1,
+            0o100000 => 0,
+            _ => 3,
+        };
+        StatKey {
+            kind,
+            len: stx.stx_size,
+            mtime: (stx.stx_mtime.tv_sec, i64::from(stx.stx_mtime.tv_nsec)),
+            ctime: (stx.stx_ctime.tv_sec, i64::from(stx.stx_ctime.tv_nsec)),
+            dev: makedev(stx.stx_dev_major, stx.stx_dev_minor),
+            ino: stx.stx_ino,
+            mode,
+            nlink: u64::from(stx.stx_nlink),
+        }
+    }
+
+    /// Pass `s` as a NUL-terminated `*const c_char` using a 256-byte stack
+    /// buffer for normal filenames (all Linux `NAME_MAX <= 255` entries fit
+    /// with zero heap allocation), falling back to `CString` for longer paths.
+    #[inline]
+    fn with_cstr<R>(
+        s: &str,
+        f: impl FnOnce(*const c_char) -> std::io::Result<R>,
+    ) -> std::io::Result<R> {
+        let bytes = s.as_bytes();
+        if bytes.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            ));
+        }
+        if bytes.len() < 256 {
+            let mut stack = [0u8; 256];
+            stack[..bytes.len()].copy_from_slice(bytes);
+            f(stack.as_ptr().cast::<c_char>())
+        } else {
+            let cs = CString::new(bytes).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path contains interior NUL byte",
+                )
+            })?;
+            f(cs.as_ptr())
+        }
+    }
+
+    pub(super) fn open_dir_at(
+        dirfd: RawFd,
+        name: &str,
+        nofollow: bool,
+    ) -> std::io::Result<OwnedFd> {
+        let mut flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+        if nofollow {
+            flags |= O_NOFOLLOW;
+        }
+        with_cstr(name, |ptr| {
+            loop {
+                // SAFETY: `dirfd` is either `AT_FDCWD` or a live open directory fd,
+                // and `ptr` is a valid NUL-terminated string.
+                let fd = unsafe {
+                    syscall(
+                        SYS_OPENAT,
+                        c_long::from(dirfd),
+                        ptr,
+                        c_long::from(flags),
+                        0 as c_long,
+                    )
+                };
+                if fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                let raw = RawFd::try_from(fd)
+                    .map_err(|_| std::io::Error::other("openat returned out-of-range fd"))?;
+                // SAFETY: `raw` is a newly opened file descriptor owned exclusively here.
+                return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+            }
+        })
+    }
+
+    /// Stream raw directory entries from an open directory descriptor via
+    /// `SYS_getdents64` into a 16 KiB aligned uninitialized stack buffer,
+    /// skipping `.` and `..`. Returning `false` from `on_entry` stops early.
+    pub(super) fn read_dir_entries_fd(
+        fd: RawFd,
+        mut on_entry: impl FnMut(&[u8], u8) -> bool,
+    ) -> std::io::Result<()> {
+        let mut aligned_buf = MaybeUninit::<[u64; 2048]>::uninit();
+        let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+        let buf_len = std::mem::size_of::<[u64; 2048]>();
+
+        loop {
+            // SAFETY: `fd` is an open directory fd and `[buf_ptr, buf_ptr + buf_len)`
+            // is valid writable stack memory.
+            let nread = unsafe { syscall(SYS_GETDENTS64, c_long::from(fd), buf_ptr, buf_len) };
+            if nread < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if nread == 0 {
+                return Ok(());
+            }
+            let total = usize::try_from(nread)
+                .map_err(|_| std::io::Error::other("getdents64 returned negative length"))?;
+            if total > buf_len {
+                return Err(std::io::Error::other("getdents64 exceeded buffer length"));
+            }
+            // SAFETY: the kernel initialized `total` bytes into `aligned_buf`.
+            let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
+            let mut pos = 0usize;
+            while pos < total {
+                if pos + 19 > total {
+                    return Err(std::io::Error::other("truncated linux_dirent64 header"));
+                }
+                let reclen = usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
+                if reclen < 19 || pos + reclen > total {
+                    return Err(std::io::Error::other("invalid linux_dirent64 d_reclen"));
+                }
+                let d_type = bytes[pos + 18];
+                let raw_name = &bytes[pos + 19..pos + reclen];
+                let name_end = raw_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(raw_name.len());
+                let name = &raw_name[..name_end];
+                pos += reclen;
+
+                if name.is_empty() || name == b"." || name == b".." {
+                    continue;
+                }
+                if !on_entry(name, d_type) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    pub(super) fn stat_at_nofollow(
+        dirfd: RawFd,
+        name: &str,
+        fallback_path: &Utf8Path,
+    ) -> std::io::Result<StatKey> {
+        let mut stx = MaybeUninit::<Statx>::zeroed();
+        let res = with_cstr(name, |ptr| {
+            loop {
+                // SAFETY: `dirfd` is a valid open directory fd (or `AT_FDCWD`),
+                // `ptr` is a NUL-terminated name, and `stx` points to 256 bytes of
+                // writable stack memory.
+                let rc = unsafe {
+                    syscall(
+                        SYS_STATX,
+                        c_long::from(dirfd),
+                        ptr,
+                        c_long::from(AT_SYMLINK_NOFOLLOW),
+                        c_long::from(STATX_BASIC_STATS),
+                        stx.as_mut_ptr(),
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        });
+        match res {
+            Ok(()) => {
+                // SAFETY: `statx` succeeded and initialized `stx`.
+                let stx = unsafe { stx.assume_init() };
+                if (stx.stx_mask & STATX_REQUIRED) == STATX_REQUIRED {
+                    Ok(key_from_statx(&stx))
+                } else {
+                    std::fs::symlink_metadata(fallback_path).map(|m| key(&m))
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(ENOSYS) => {
+                std::fs::symlink_metadata(fallback_path).map(|m| key(&m))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Open `CACHEDIR.TAG` directly inside `dirfd` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
+    /// verify it is a regular file of at least 43 bytes via `fstat` on the open fd
+    /// (zero TOCTOU, zero extra `statx`), and check [`CACHEDIR_TAG_SIGNATURE`].
+    pub(super) fn has_valid_cachedir_tag_at(dirfd: RawFd) -> bool {
+        let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        let fd = with_cstr(CACHEDIR_TAG, |ptr| {
+            loop {
+                // SAFETY: `dirfd` is a live open directory fd and `ptr` is valid C string.
+                let rc = unsafe {
+                    syscall(
+                        SYS_OPENAT,
+                        c_long::from(dirfd),
+                        ptr,
+                        c_long::from(flags),
+                        0 as c_long,
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return RawFd::try_from(rc)
+                    .map_err(|_| std::io::Error::other("openat returned out-of-range fd"));
+            }
+        });
+        let Ok(raw) = fd else {
+            return false;
+        };
+        // SAFETY: `raw` is a freshly opened fd owned exclusively by `file`.
+        let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+        let Ok(fmeta) = file.metadata() else {
+            return false;
+        };
+        if !fmeta.file_type().is_file() || fmeta.len() < CACHEDIR_TAG_SIGNATURE.len() as u64 {
+            return false;
+        }
+        let mut buf = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
+        file.read_exact(&mut buf).is_ok() && buf == *CACHEDIR_TAG_SIGNATURE
+    }
+
+    pub(super) fn lowercase_names_at(dirfd: RawFd, name: &str) -> Option<BTreeSet<String>> {
+        let fd = open_dir_at(dirfd, name, true).ok()?;
+        let mut out = BTreeSet::new();
+        let mut invalid_utf8 = false;
+        read_dir_entries_fd(fd.as_raw_fd(), |raw, _| {
+            let Ok(s) = std::str::from_utf8(raw) else {
+                invalid_utf8 = true;
+                return false;
+            };
+            out.insert(s.to_lowercase());
+            true
+        })
+        .ok()?;
+        if invalid_utf8 { None } else { Some(out) }
+    }
+
+    /// Open `dir` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, confirm via
+    /// `fstat` on the open fd that its live metadata matches `expected`
+    /// byte-for-byte and is non-racy at `now_sec`, and return its lowercased
+    /// direct child names read from the same descriptor (zero TOCTOU).
+    pub(super) fn open_verify_and_list_dir(
+        dir: &Utf8Path,
+        expected: &StatKey,
+        now_sec: i64,
+    ) -> Option<BTreeSet<String>> {
+        let owned = open_dir_at(AT_FDCWD, dir.as_str(), true).ok()?;
+        let file = std::fs::File::from(owned);
+        let live_meta = file.metadata().ok()?;
+        let live_key = key(&live_meta);
+        if live_key != *expected || live_key.is_racy(now_sec) {
+            return None;
+        }
+        let mut out = BTreeSet::new();
+        let mut invalid_utf8 = false;
+        read_dir_entries_fd(file.as_raw_fd(), |raw, _| {
+            let Ok(s) = std::str::from_utf8(raw) else {
+                invalid_utf8 = true;
+                return false;
+            };
+            out.insert(s.to_lowercase());
+            true
+        })
+        .ok()?;
+        if invalid_utf8 { None } else { Some(out) }
+    }
+
+    pub(super) fn children_now(
+        dir: &Utf8Path,
+        skip: &BTreeSet<String>,
+    ) -> std::io::Result<BTreeSet<(String, u8)>> {
+        let fd = open_dir_at(AT_FDCWD, dir.as_str(), false)?;
+        let mut out = BTreeSet::new();
+        let mut first_err: Option<std::io::Error> = None;
+        read_dir_entries_fd(fd.as_raw_fd(), |raw, d_type| {
+            let Ok(name) = std::str::from_utf8(raw) else {
+                first_err = Some(std::io::Error::other("non-UTF-8 name"));
+                return false;
+            };
+            if skip.contains(name) {
+                return true;
+            }
+            let kind = match d_type {
+                DT_REG => 0,
+                DT_DIR => 1,
+                DT_LNK => 2,
+                DT_FIFO | DT_CHR | DT_BLK | DT_SOCK | DT_WHT => 3,
+                DT_UNKNOWN => match stat_at_nofollow(fd.as_raw_fd(), name, &dir.join(name)) {
+                    Ok(k) => k.kind,
+                    Err(err) => {
+                        first_err = Some(err);
+                        return false;
+                    }
+                },
+                _ => match stat_at_nofollow(fd.as_raw_fd(), name, &dir.join(name)) {
+                    Ok(k) => k.kind,
+                    Err(err) => {
+                        first_err = Some(err);
+                        return false;
+                    }
+                },
+            };
+            out.insert((name.to_owned(), kind));
+            true
+        })?;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(out)
+    }
+}
+
 pub struct TreeStat {
     root: Utf8PathBuf,
+    /// Conservative Unix-second timestamp captured when the snapshot started,
+    /// used to decide whether a directory's recorded metadata is strictly
+    /// non-racy for absent-entry folding.
+    snapshot_sec: i64,
     /// Absolute directories not walked (build output, e.g. Cargo's target
     /// dir), in addition to [`SKIP_DIRS`].
     skip: Vec<Utf8PathBuf>,
@@ -205,12 +710,16 @@ pub struct TreeStat {
     /// Directories below the root that hold a valid [`CACHEDIR_TAG`] regular
     /// file (sorted): their own metadata is recorded, they are not walked.
     cachedirs: Vec<Utf8PathBuf>,
+    /// Tracked directories that could not be opened or completely listed
+    /// during the snapshot walk (sorted): never eligible for absent-entry
+    /// folding.
+    unwalked_dirs: Vec<Utf8PathBuf>,
     map: HashMap<Utf8PathBuf, StatKey>,
     /// The names in every `node_modules` directory the walk met (a real
     /// directory, not walked), lowercased; `None` when it could not be
     /// listed. What a run's absent probes directly below one are checked
     /// against ([`TreeStat::absent_below_node_modules`]).
-    node_modules: HashMap<Utf8PathBuf, Option<std::collections::BTreeSet<String>>>,
+    node_modules: BTreeMap<Utf8PathBuf, Option<BTreeSet<String>>>,
 }
 
 /// Thread-local subtree accumulator merged without locks or element copies
@@ -222,7 +731,8 @@ struct Subtree {
     entry_count: usize,
     nested: Vec<Utf8PathBuf>,
     cachedirs: Vec<Utf8PathBuf>,
-    node_modules: Vec<(Utf8PathBuf, Option<std::collections::BTreeSet<String>>)>,
+    unwalked_dirs: Vec<Utf8PathBuf>,
+    node_modules: Vec<(Utf8PathBuf, Option<BTreeSet<String>>)>,
 }
 
 impl Subtree {
@@ -244,6 +754,7 @@ impl Subtree {
         self.chunks.extend(other.chunks);
         self.nested.extend(other.nested);
         self.cachedirs.extend(other.cachedirs);
+        self.unwalked_dirs.extend(other.unwalked_dirs);
         self.node_modules.extend(other.node_modules);
     }
 }
@@ -269,13 +780,47 @@ fn join_child(dir: &Utf8Path, name: &str) -> Utf8PathBuf {
 
 /// The names in `dir`, lowercased (a name that differs only in letter case
 /// counts as the same: on a case-insensitive file system it is).
-fn lowercase_names(dir: &Utf8Path) -> Option<std::collections::BTreeSet<String>> {
-    let mut out = std::collections::BTreeSet::new();
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn lowercase_names(dir: &Utf8Path) -> Option<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
     for ent in std::fs::read_dir(dir).ok()? {
         let name = ent.ok()?.file_name().into_string().ok()?;
         out.insert(name.to_lowercase());
     }
     Some(out)
+}
+
+fn open_verify_and_list_dir(
+    dir: &Utf8Path,
+    expected: &StatKey,
+    now_sec: i64,
+) -> Option<BTreeSet<String>> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        linux_io::open_verify_and_list_dir(dir, expected, now_sec)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let k1 = key(&std::fs::symlink_metadata(dir).ok()?);
+        if k1 != *expected || k1.is_racy(now_sec) {
+            return None;
+        }
+        let names = lowercase_names(dir)?;
+        let k2 = key(&std::fs::symlink_metadata(dir).ok()?);
+        if k2 != *expected || k2.is_racy(now_sec) {
+            return None;
+        }
+        Some(names)
+    }
 }
 
 /// Shared read-only configuration for the parallel walk of
@@ -293,11 +838,136 @@ impl Walk<'_> {
     /// checked-out submodule) holding a [`GIT_ENTRY`] or a valid
     /// [`CACHEDIR_TAG`] contributes its own entry only. An unreadable directory
     /// is recorded but not walked.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn dir(&self, dir: Utf8PathBuf, own: Option<StatKey>, depth: usize, acc: &mut Subtree) {
+        self.dir_at(None, dir, own, depth, acc);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn dir_at(
+        &self,
+        parent_open: Option<(std::os::fd::RawFd, &str)>,
+        dir: Utf8PathBuf,
+        own: Option<StatKey>,
+        depth: usize,
+        acc: &mut Subtree,
+    ) {
+        use std::os::fd::AsRawFd as _;
+
+        if let Some(k) = own {
+            acc.push_entry(dir.clone(), k);
+        }
+        let is_root = dir == self.root;
+        let open_res = match parent_open {
+            Some((pfd, child_name)) => linux_io::open_dir_at(pfd, child_name, true),
+            None => linux_io::open_dir_at(linux_io::AT_FDCWD, dir.as_str(), !is_root),
+        };
+        let Ok(dir_fd) = open_res else {
+            acc.unwalked_dirs.push(dir);
+            return;
+        };
+        let raw_fd = dir_fd.as_raw_fd();
+        let mut names = Vec::new();
+        let mut has_git = false;
+        let mut has_cachedir_tag = false;
+        let read_res = linux_io::read_dir_entries_fd(raw_fd, |raw_name, _| {
+            if raw_name == GIT_ENTRY.as_bytes() {
+                has_git = true;
+            } else if raw_name == CACHEDIR_TAG.as_bytes() {
+                has_cachedir_tag = true;
+            }
+            if let Ok(s) = std::str::from_utf8(raw_name) {
+                names.push(s.to_owned());
+            }
+            true
+        });
+        if read_res.is_err() {
+            acc.unwalked_dirs.push(dir);
+            return;
+        }
+        if !is_root && (has_git || has_cachedir_tag) && !self.submodules.contains(&dir) {
+            if has_git {
+                acc.nested.push(dir);
+                return;
+            }
+            if has_cachedir_tag && linux_io::has_valid_cachedir_tag_at(raw_fd) {
+                acc.cachedirs.push(dir);
+                return;
+            }
+        }
+        let parent_name = (!is_root).then(|| dir.file_name()).flatten();
+        let mut subdirs = Vec::new();
+        acc.cur.reserve(names.len());
+        for name in names {
+            let p = join_child(&dir, &name);
+            if !self.skip.is_empty() && self.skip.contains(&p) {
+                continue;
+            }
+            let Ok(k) = linux_io::stat_at_nofollow(raw_fd, &name, &p) else {
+                continue;
+            };
+            if k.kind == 1 && !is_skipped_dir(parent_name, &name) {
+                subdirs.push((name, p, k));
+            } else {
+                if k.kind == 1 && name == "node_modules" {
+                    acc.node_modules
+                        .push((p.clone(), linux_io::lowercase_names_at(raw_fd, &name)));
+                }
+                acc.push_entry(p, k);
+            }
+        }
+        if subdirs.is_empty() {
+            return;
+        }
+        let next_depth = depth + 1;
+        let keep_fd = depth < MAX_OPEN_DIR_FD_DEPTH;
+        let maybe_dir_fd = if keep_fd {
+            Some(dir_fd)
+        } else {
+            drop(dir_fd);
+            None
+        };
+        let parent_fd = maybe_dir_fd.as_ref().map(|f| f.as_raw_fd());
+        if subdirs.len() < 2
+            || (depth >= PARALLEL_MAX_DEPTH && subdirs.len() < PARALLEL_WIDE_SUBDIRS)
+        {
+            for (name, p, k) in subdirs {
+                let open_arg = parent_fd.map(|pfd| (pfd, name.as_str()));
+                self.dir_at(open_arg, p, Some(k), next_depth, acc);
+            }
+        } else {
+            let sub = subdirs
+                .into_par_iter()
+                .fold(Subtree::default, |mut local, (name, p, k)| {
+                    let open_arg = parent_fd.map(|pfd| (pfd, name.as_str()));
+                    self.dir_at(open_arg, p, Some(k), next_depth, &mut local);
+                    local
+                })
+                .reduce(Subtree::default, |mut a, b| {
+                    a.extend(b);
+                    a
+                });
+            acc.extend(sub);
+        }
+        drop(maybe_dir_fd);
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     fn dir(&self, dir: Utf8PathBuf, own: Option<StatKey>, depth: usize, acc: &mut Subtree) {
         if let Some(k) = own {
             acc.push_entry(dir.clone(), k);
         }
         let Ok(rd) = std::fs::read_dir(&dir) else {
+            acc.unwalked_dirs.push(dir);
             return;
         };
         let mut names = Vec::new();
@@ -391,6 +1061,7 @@ impl TreeStat {
         skip: &[Utf8PathBuf],
         submodules: Vec<Utf8PathBuf>,
     ) -> Result<Self> {
+        let snapshot_sec = now_unix_secs();
         let root_key = key(&std::fs::symlink_metadata(root)?);
         let walk = Walk {
             root,
@@ -405,17 +1076,22 @@ impl TreeStat {
         for chunk in sub.chunks {
             map.extend(chunk);
         }
-        let node_modules = sub.node_modules.into_iter().collect();
+        let node_modules: BTreeMap<_, _> = sub.node_modules.into_iter().collect();
         let mut nested = sub.nested;
         nested.sort();
         let mut cachedirs = sub.cachedirs;
         cachedirs.sort();
+        let mut unwalked_dirs = sub.unwalked_dirs;
+        unwalked_dirs.sort();
+        unwalked_dirs.dedup();
         Ok(Self {
             root: root.to_owned(),
+            snapshot_sec,
             skip: skip.to_vec(),
             submodules,
             nested,
             cachedirs,
+            unwalked_dirs,
             map,
             node_modules,
         })
@@ -477,6 +1153,19 @@ impl TreeStat {
         self.unchanged_excluding(e, None)
     }
 
+    /// Start a scoped batch verifier for checking a unit's manifest entries
+    /// while the checkout is quiescent (e.g. inside `check_one` after the test
+    /// runner exits). Repeated `EntryKind::Absent` probes under an unchanged,
+    /// non-racy parent directory fold in 0 syscalls within the scope without
+    /// caching stale directory state across independent callers or mutations.
+    #[allow(dead_code)]
+    pub fn check_scope(&self) -> UnchangedScope<'_> {
+        UnchangedScope {
+            stat: self,
+            inner: UnchangedScopeInner::new(now_unix_secs()),
+        }
+    }
+
     /// [`Self::unchanged`] for a manifest whose directory listings leave out
     /// `excluded` child names (`EntryKind::Excluded` entries, such as Cargo's
     /// target directory, which the first build creates during the run, or a
@@ -489,7 +1178,16 @@ impl TreeStat {
     pub fn unchanged_excluding(
         &self,
         e: &InputEntry,
-        excluded: Option<&std::collections::BTreeSet<String>>,
+        excluded: Option<&BTreeSet<String>>,
+    ) -> Result<(), Unverified> {
+        self.unchanged_excluding_in_scope(e, excluded, None)
+    }
+
+    fn unchanged_excluding_in_scope(
+        &self,
+        e: &InputEntry,
+        excluded: Option<&BTreeSet<String>>,
+        scope: Option<&mut UnchangedScopeInner>,
     ) -> Result<(), Unverified> {
         if e.kind == EntryKind::Excluded {
             return Ok(());
@@ -561,8 +1259,18 @@ impl TreeStat {
             )));
         }
         let changed = |r: String| Err(Unverified::Changed(r));
-        let now = std::fs::symlink_metadata(&abs).ok().map(|m| key(&m));
         let before = self.map.get(&abs);
+        if e.kind == EntryKind::Absent {
+            if before.is_some() {
+                return changed(format!("{rel}: existed during the run"));
+            }
+            if let Some(scope) = scope
+                && scope.try_fold_absent(self, &abs)
+            {
+                return Ok(());
+            }
+        }
+        let now = std::fs::symlink_metadata(&abs).ok().map(|m| key(&m));
         match (e.kind, before, now) {
             (EntryKind::Absent, None, None) => Ok(()),
             (EntryKind::Absent, _, _) => changed(format!("{rel}: existed during the run")),
@@ -596,6 +1304,148 @@ impl TreeStat {
             (_, None, None) => changed(format!("{rel}: did not exist before the run")),
             _ => changed(format!("{rel}: modified during the run")),
         }
+    }
+
+    /// Whether `dir` is a walked, real, non-racy directory in the snapshot that
+    /// is eligible for parent-dir absent-entry folding.
+    fn foldable_parent_key(&self, dir: &Utf8Path) -> Option<&StatKey> {
+        let before = self.map.get(dir)?;
+        if before.kind != 1 || before.is_racy(self.snapshot_sec) {
+            return None;
+        }
+        if dir != self.root {
+            let rel = dir.strip_prefix(&self.root).ok()?;
+            if is_in_skipped_dir(rel.as_str()) {
+                return None;
+            }
+        }
+        if self.skip.iter().any(|s| dir.starts_with(s)) {
+            return None;
+        }
+        let dir_buf = dir.to_owned();
+        if self.nested.binary_search(&dir_buf).is_ok()
+            || self.cachedirs.binary_search(&dir_buf).is_ok()
+            || self.unwalked_dirs.binary_search(&dir_buf).is_ok()
+        {
+            return None;
+        }
+        Some(before)
+    }
+}
+
+enum ParentFoldState {
+    SeenOnce,
+    VerifiedUnchanged(BTreeSet<String>),
+    Unfoldable,
+}
+
+struct UnchangedScopeInner {
+    now_sec: i64,
+    parents: BTreeMap<Utf8PathBuf, ParentFoldState>,
+    #[cfg(test)]
+    folded_hits: usize,
+}
+
+impl UnchangedScopeInner {
+    fn new(now_sec: i64) -> Self {
+        Self {
+            now_sec,
+            parents: BTreeMap::new(),
+            #[cfg(test)]
+            folded_hits: 0,
+        }
+    }
+
+    /// Attempt to prove `abs` is still absent using a verified-unchanged,
+    /// non-racy ancestor directory in `stat.map`. Fails closed (`false`) on
+    /// any doubt so the caller falls back to live `symlink_metadata(&abs)`.
+    fn try_fold_absent(&mut self, stat: &TreeStat, abs: &Utf8Path) -> bool {
+        let mut cur = abs;
+        let mut ancestor_and_child: Option<(&Utf8Path, &str)> = None;
+        while let Some(parent) = cur.parent() {
+            if !parent.starts_with(&stat.root) {
+                break;
+            }
+            if stat.map.contains_key(parent) {
+                if let Some(child_name) = cur.file_name() {
+                    ancestor_and_child = Some((parent, child_name));
+                }
+                break;
+            }
+            if parent == stat.root {
+                break;
+            }
+            cur = parent;
+        }
+        let Some((dir, child_name)) = ancestor_and_child else {
+            return false;
+        };
+
+        match self.parents.get(dir) {
+            Some(ParentFoldState::Unfoldable) => false,
+            Some(ParentFoldState::VerifiedUnchanged(lower_names)) => {
+                let hit = !lower_names.contains(&child_name.to_lowercase());
+                #[cfg(test)]
+                if hit {
+                    self.folded_hits += 1;
+                }
+                hit
+            }
+            Some(ParentFoldState::SeenOnce) => {
+                let Some(expected) = stat.foldable_parent_key(dir) else {
+                    self.parents
+                        .insert(dir.to_owned(), ParentFoldState::Unfoldable);
+                    return false;
+                };
+                if let Some(lower_names) = open_verify_and_list_dir(dir, expected, self.now_sec) {
+                    let hit = !lower_names.contains(&child_name.to_lowercase());
+                    self.parents.insert(
+                        dir.to_owned(),
+                        ParentFoldState::VerifiedUnchanged(lower_names),
+                    );
+                    #[cfg(test)]
+                    if hit {
+                        self.folded_hits += 1;
+                    }
+                    return hit;
+                }
+                self.parents
+                    .insert(dir.to_owned(), ParentFoldState::Unfoldable);
+                false
+            }
+            None => {
+                let state = if stat.foldable_parent_key(dir).is_some() {
+                    ParentFoldState::SeenOnce
+                } else {
+                    ParentFoldState::Unfoldable
+                };
+                self.parents.insert(dir.to_owned(), state);
+                false
+            }
+        }
+    }
+}
+
+/// Scoped verifier returned by [`TreeStat::check_scope`].
+#[allow(dead_code)]
+pub struct UnchangedScope<'a> {
+    stat: &'a TreeStat,
+    inner: UnchangedScopeInner,
+}
+
+#[allow(dead_code)]
+impl UnchangedScope<'_> {
+    pub fn unchanged(&mut self, e: &InputEntry) -> Result<(), Unverified> {
+        self.unchanged_excluding(e, None)
+    }
+
+    pub fn unchanged_excluding(
+        &mut self,
+        e: &InputEntry,
+        excluded: Option<&BTreeSet<String>>,
+    ) -> Result<(), Unverified> {
+        self.stat
+            .unchanged_excluding_in_scope(e, excluded, Some(&mut self.inner))
     }
 }
 
@@ -744,21 +1594,34 @@ impl TreeStat {
 /// repositories and worktrees included: the snapshot records them too).
 fn children_now(
     dir: &Utf8Path,
-    skip: &std::collections::BTreeSet<String>,
-) -> std::io::Result<std::collections::BTreeSet<(String, u8)>> {
-    let mut out = std::collections::BTreeSet::new();
-    for ent in std::fs::read_dir(dir)? {
-        let ent = ent?;
-        let Ok(name) = ent.file_name().into_string() else {
-            return Err(std::io::Error::other("non-UTF-8 name"));
-        };
-        if skip.contains(&name) {
-            continue;
-        }
-        let m = std::fs::symlink_metadata(dir.join(&name))?;
-        out.insert((name, key(&m).kind));
+    skip: &BTreeSet<String>,
+) -> std::io::Result<BTreeSet<(String, u8)>> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        linux_io::children_now(dir, skip)
     }
-    Ok(out)
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let mut out = BTreeSet::new();
+        for ent in std::fs::read_dir(dir)? {
+            let ent = ent?;
+            let Ok(name) = ent.file_name().into_string() else {
+                return Err(std::io::Error::other("non-UTF-8 name"));
+            };
+            if skip.contains(&name) {
+                continue;
+            }
+            let m = std::fs::symlink_metadata(dir.join(&name))?;
+            out.insert((name, key(&m).kind));
+        }
+        Ok(out)
+    }
 }
 
 /// The checked-out submodules of the repository whose work tree is `root`
@@ -1817,6 +2680,293 @@ mod tests {
         std::fs::write(inner_skip.join("out.bin"), "y2").unwrap();
         std::fs::write(other_cache.join("v/lastfailed"), "{\"a\":true}").unwrap();
         assert_eq!(before.changes().unwrap(), Vec::<String>::new());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn linux_statx_key_matches_symlink_metadata_byte_for_byte() {
+        use std::os::fd::AsRawFd as _;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("empty.txt"), b"").unwrap();
+        std::fs::write(root.join("file.txt"), b"hello world\n").unwrap();
+        std::os::unix::fs::symlink(root.join("file.txt"), root.join("link_file")).unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), root.join("link_dir")).unwrap();
+        std::os::unix::fs::symlink(root.join("no-such-target"), root.join("broken_link")).unwrap();
+
+        let dir_fd = linux_io::open_dir_at(linux_io::AT_FDCWD, root.as_str(), false).unwrap();
+        for name in [
+            "sub",
+            "empty.txt",
+            "file.txt",
+            "link_file",
+            "link_dir",
+            "broken_link",
+        ] {
+            let p = root.join(name);
+            let via_std = key(&std::fs::symlink_metadata(&p).unwrap());
+            let via_statx = linux_io::stat_at_nofollow(dir_fd.as_raw_fd(), name, &p).unwrap();
+            assert_eq!(via_statx, via_std, "mismatch for {name}");
+        }
+    }
+
+    /// Soundness of parent-dir absent-entry folding in `UnchangedScope` and
+    /// cross-call mutation soundness on `TreeStat::unchanged_excluding`:
+    /// - Racy (same-second) directories never fold and catch immediate child creation.
+    /// - Non-racy unchanged directories fold repeated direct and nested absent probes.
+    /// - Creating a direct child in a previously non-racy directory invalidates folding.
+    /// - Reusing `TreeStat::unchanged` across mutations always catches new files.
+    #[test]
+    fn absent_entry_folding_non_racy_racy_and_mutation_soundness() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/existing.py"), "x = 1\n").unwrap();
+
+        // 1. Freshly created directory is racy (same second as snapshot): must NOT fold,
+        //    and immediate same-second child creation must be caught.
+        let racy_snap = TreeStat::snapshot(&root).unwrap();
+        {
+            let mut scope = racy_snap.check_scope();
+            assert_eq!(scope.unchanged(&absent("src/_a")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("src/_b")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("src/_c")), Ok(()));
+            assert_eq!(scope.inner.folded_hits, 0, "racy dir must never fold");
+            std::fs::write(root.join("src/_created_racy"), "new").unwrap();
+            assert!(matches!(
+                scope.unchanged(&absent("src/_created_racy")),
+                Err(Unverified::Changed(_))
+            ));
+        }
+        std::fs::remove_file(root.join("src/_created_racy")).unwrap();
+
+        // 2. Non-racy snapshot (simulate directory older than snapshot_sec by +5s):
+        //    first probe sees `src`, second verifies+lists `src` and folds,
+        //    subsequent direct and nested absent probes fold with 0 syscalls.
+        let mut non_racy_snap = TreeStat::snapshot(&root).unwrap();
+        non_racy_snap.snapshot_sec += 5;
+        let future_now = non_racy_snap.snapshot_sec + 5;
+        #[cfg(unix)]
+        {
+            let mut scope = UnchangedScope {
+                stat: &non_racy_snap,
+                inner: UnchangedScopeInner::new(future_now),
+            };
+            assert_eq!(scope.unchanged(&absent("src/m1")), Ok(()));
+            assert_eq!(scope.inner.folded_hits, 0, "first probe defers listing");
+            assert_eq!(scope.unchanged(&absent("src/m2")), Ok(()));
+            assert_eq!(
+                scope.inner.folded_hits, 1,
+                "second probe verifies and folds"
+            );
+            assert_eq!(scope.unchanged(&absent("src/m3")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("src/no_such_dir/deep.py")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("src/no_such_dir/other.py")), Ok(()));
+            assert_eq!(scope.inner.folded_hits, 4);
+            // Case-variant of an existing file (`EXISTING.PY` vs `existing.py`)
+            // never folds: falls back to live `symlink_metadata`.
+            let hits_before = scope.inner.folded_hits;
+            let _ = scope.unchanged(&absent("src/EXISTING.PY"));
+            assert_eq!(
+                scope.inner.folded_hits, hits_before,
+                "case-variant of existing child must never fold"
+            );
+            // An entry that existed before the run is always refused.
+            assert!(matches!(
+                scope.unchanged(&absent("src/existing.py")),
+                Err(Unverified::Changed(_))
+            ));
+        }
+
+        // 3. Mutating `src/` after snapshot invalidates folding in a fresh scope
+        //    AND is caught across consecutive `TreeStat::unchanged` calls.
+        assert_eq!(non_racy_snap.unchanged(&absent("src/p1")), Ok(()));
+        wait_fs_tick();
+        std::fs::write(root.join("src/p2"), "created").unwrap();
+        assert!(matches!(
+            non_racy_snap.unchanged(&absent("src/p2")),
+            Err(Unverified::Changed(_))
+        ));
+        {
+            let mut scope = UnchangedScope {
+                stat: &non_racy_snap,
+                inner: UnchangedScopeInner::new(future_now),
+            };
+            assert_eq!(scope.unchanged(&absent("src/still_missing_1")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("src/still_missing_2")), Ok(()));
+            assert_eq!(
+                scope.inner.folded_hits, 0,
+                "modified parent dir must fail closed and never fold"
+            );
+            assert!(matches!(
+                scope.unchanged(&absent("src/p2")),
+                Err(Unverified::Changed(_))
+            ));
+        }
+    }
+
+    /// Absent-entry folding must fail closed on symlinked parent directories,
+    /// skipped/nested/CACHEDIR.TAG parents, and unreadable directories.
+    #[test]
+    fn absent_entry_folding_fails_closed_on_symlinks_excluded_and_unwalked_parents() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("real_dir")).unwrap();
+        std::fs::write(root.join("real_dir/a.txt"), "a").unwrap();
+        std::fs::create_dir_all(root.join("skip_dir")).unwrap();
+        std::fs::create_dir_all(root.join("nested_git/.git")).unwrap();
+        std::fs::create_dir_all(root.join("cache_dir")).unwrap();
+        std::fs::write(
+            root.join("cache_dir").join(CACHEDIR_TAG),
+            CACHEDIR_TAG_SIGNATURE,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("vendor/bundle")).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("real_dir"), root.join("link_dir")).unwrap();
+
+        let skip = vec![root.join("skip_dir")];
+        let mut snap = TreeStat::snapshot_skipping(&root, &skip).unwrap();
+        snap.snapshot_sec += 5;
+        let future_now = snap.snapshot_sec + 5;
+
+        let mut scope = UnchangedScope {
+            stat: &snap,
+            inner: UnchangedScopeInner::new(future_now),
+        };
+
+        // Skipped, nested `.git`, `CACHEDIR.TAG`, and `vendor/bundle` children stay Untracked.
+        for rel in [
+            "skip_dir/m1",
+            "nested_git/m1",
+            "cache_dir/m1",
+            "vendor/bundle/m1",
+        ] {
+            assert!(
+                matches!(scope.unchanged(&absent(rel)), Err(Unverified::Untracked(_))),
+                "{rel}"
+            );
+        }
+
+        // Symlinked parent directory must never fold, and creating a file through
+        // the symlink target must be caught immediately.
+        #[cfg(unix)]
+        {
+            assert_eq!(scope.unchanged(&absent("link_dir/m1")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("link_dir/m2")), Ok(()));
+            assert_eq!(scope.unchanged(&absent("link_dir/deep/m3")), Ok(()));
+            assert_eq!(scope.inner.folded_hits, 0, "symlinked parent must not fold");
+            std::fs::write(root.join("real_dir/appeared"), "x").unwrap();
+            assert!(matches!(
+                scope.unchanged(&absent("link_dir/appeared")),
+                Err(Unverified::Changed(_))
+            ));
+        }
+
+        // Unwalked directory recorded in `unwalked_dirs` must never fold.
+        let mut unwalked_snap = TreeStat::snapshot(&root).unwrap();
+        unwalked_snap.snapshot_sec += 5;
+        unwalked_snap.unwalked_dirs.push(root.join("real_dir"));
+        unwalked_snap.unwalked_dirs.sort();
+        let mut unwalked_scope = UnchangedScope {
+            stat: &unwalked_snap,
+            inner: UnchangedScopeInner::new(unwalked_snap.snapshot_sec + 5),
+        };
+        assert_eq!(unwalked_scope.unchanged(&absent("real_dir/u1")), Ok(()));
+        assert_eq!(unwalked_scope.unchanged(&absent("real_dir/u2")), Ok(()));
+        assert_eq!(unwalked_scope.unchanged(&absent("real_dir/u3")), Ok(()));
+        assert_eq!(
+            unwalked_scope.inner.folded_hits, 0,
+            "unwalked dir must never fold"
+        );
+    }
+
+    /// `Walk::dir` and `children_now` parity across empty directories, large
+    /// directories (>400 entries forcing multiple 16 KiB `SYS_getdents64` buffer
+    /// refills), symlinks (including symlinked dirs that must not be traversed),
+    /// deep >50-level nesting (exceeding `MAX_OPEN_DIR_FD_DEPTH`), nested `.git`,
+    /// and `CACHEDIR.TAG`.
+    #[test]
+    fn walk_dir_parity_large_empty_deep_and_symlink_trees() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+
+        // Empty dir.
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+
+        // Large dir (>400 long-named files -> >20 KiB dirents -> multiple 16 KiB refills).
+        let large = root.join("large");
+        std::fs::create_dir_all(&large).unwrap();
+        for i in 0..420 {
+            let name = format!("entry_{i:04}_padding_to_force_multiple_getdents64_refills.txt");
+            std::fs::write(large.join(name), "x").unwrap();
+        }
+
+        // Deep tree (>52 levels) to exercise fd-depth cap fallback cleanly.
+        let mut deep = root.join("deep");
+        for level in 0..54 {
+            deep = deep.join(format!("d{level:02}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_leaf = deep.join("leaf.txt");
+        std::fs::write(&deep_leaf, "deep").unwrap();
+
+        // Symlinked directory (must be recorded as symlink, NOT walked).
+        let target_dir = root.join("target_dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("inside.txt"), "in").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_dir, root.join("dir_link")).unwrap();
+            std::os::unix::fs::symlink(root.join("missing_target"), root.join("dangling_link"))
+                .unwrap();
+        }
+
+        // Nested `.git` and `CACHEDIR.TAG`.
+        let nested_repo = root.join("nested_repo");
+        std::fs::create_dir_all(nested_repo.join(".git")).unwrap();
+        std::fs::write(nested_repo.join("ignored.txt"), "1").unwrap();
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        std::fs::write(cache.join("art.o"), "2").unwrap();
+
+        let snap = TreeStat::snapshot(&root).unwrap();
+        assert!(snap.map.contains_key(&empty));
+        assert_eq!(snap.map[&empty].kind, 1);
+        for i in 0..420 {
+            let p = large.join(format!(
+                "entry_{i:04}_padding_to_force_multiple_getdents64_refills.txt"
+            ));
+            assert!(snap.map.contains_key(&p), "missing large entry {p}");
+            assert_eq!(snap.map[&p].kind, 0);
+        }
+        assert!(snap.map.contains_key(&deep_leaf));
+        assert_eq!(snap.map[&deep_leaf].kind, 0);
+        assert_eq!(snap.nested, vec![nested_repo.clone()]);
+        assert_eq!(snap.cachedirs, vec![cache.clone()]);
+        assert!(!snap.map.contains_key(&nested_repo.join("ignored.txt")));
+        assert!(!snap.map.contains_key(&cache.join("art.o")));
+
+        #[cfg(unix)]
+        {
+            assert_eq!(snap.map[&root.join("dir_link")].kind, 2);
+            assert!(!snap.map.contains_key(&root.join("dir_link/inside.txt")));
+            assert_eq!(snap.map[&root.join("dangling_link")].kind, 2);
+        }
+
+        // Verify `children_now` matches `children_before` on `root` (with exclusions).
+        let skip_names: BTreeSet<String> = ["empty".to_owned()].into();
+        let before_children = snap.children_before(&root, &skip_names);
+        let now_children = children_now(&root, &skip_names).unwrap();
+        assert_eq!(now_children, before_children);
     }
 
     /// Timing probe (not a check): snapshots the directory named by
