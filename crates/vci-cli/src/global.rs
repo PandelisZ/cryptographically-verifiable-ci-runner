@@ -138,6 +138,11 @@ impl<'a> Collector<'a> {
                         self.dir_cache.lookup_loaded_parent_exists(std_path)
                     {
                         cached_exists
+                    } else if self.dir_cache.snapshot_mode()
+                        && let Some(cached_exists) =
+                            dir_stat_cache::lookup_direct_exists_snapshot(std_path)
+                    {
+                        cached_exists
                     } else {
                         match std::fs::symlink_metadata(std_path) {
                             Ok(lmeta) if lmeta.file_type().is_file() => {
@@ -147,10 +152,16 @@ impl<'a> Collector<'a> {
                                 } else {
                                     self.record_direct_file_dep(std_path.to_path_buf(), fp);
                                 }
+                                if self.dir_cache.snapshot_mode() {
+                                    dir_stat_cache::store_direct_exists_snapshot(std_path, true);
+                                }
                                 true
                             }
                             Ok(lmeta) if !lmeta.file_type().is_symlink() => {
                                 self.obs_cacheable = false;
+                                if self.dir_cache.snapshot_mode() {
+                                    dir_stat_cache::store_direct_exists_snapshot(std_path, true);
+                                }
                                 true
                             }
                             Ok(_) => {
@@ -160,6 +171,9 @@ impl<'a> Collector<'a> {
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                                 self.obs_cacheable = false;
+                                if self.dir_cache.snapshot_mode() {
+                                    dir_stat_cache::store_direct_exists_snapshot(std_path, false);
+                                }
                                 false
                             }
                             Err(_) => {
@@ -561,7 +575,8 @@ impl<'a> Collector<'a> {
                 tries.push(base.join("tsconfig.json"));
             }
             if let Some(found) = tries.into_iter().find(|p| p.is_file()) {
-                let real = found.canonicalize_utf8().ok()?;
+                let real =
+                    crate::ctx::canonicalize_under_known_root(self.repo_root, &found).ok()?;
                 let inside = real.starts_with(self.repo_root)
                     && !real
                         .strip_prefix(self.repo_root)
@@ -1187,6 +1202,27 @@ mod dir_stat_cache {
         &CACHE
     }
 
+    fn direct_exists_cache() -> &'static RwLock<BTreeMap<PathBuf, bool>> {
+        static CACHE: RwLock<BTreeMap<PathBuf, bool>> = RwLock::new(BTreeMap::new());
+        &CACHE
+    }
+
+    pub(super) fn lookup_direct_exists_snapshot(path: &Path) -> Option<bool> {
+        direct_exists_cache()
+            .read()
+            .ok()
+            .and_then(|g| g.get(path).copied())
+    }
+
+    pub(super) fn store_direct_exists_snapshot(path: &Path, exists: bool) {
+        if let Ok(mut g) = direct_exists_cache().write() {
+            if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(path) {
+                g.clear();
+            }
+            g.insert(path.to_path_buf(), exists);
+        }
+    }
+
     fn dir_sf() -> &'static DirSingleflight {
         static SF: DirSingleflight = LocalSingleflight::new();
         &SF
@@ -1520,7 +1556,7 @@ mod dir_stat_cache {
     }
 
     /// Stream entries from an already-open directory fd via `SYS_getdents64`
-    /// into a 4 KiB aligned uninitialized stack buffer (zero glibc `fdopendir`
+    /// into a 16 KiB aligned uninitialized stack buffer (zero glibc `fdopendir`
     /// 32 KiB heap allocation).
     #[cfg(all(
         target_os = "linux",
@@ -1546,9 +1582,9 @@ mod dir_stat_cache {
         }
 
         let mut entries = Vec::new();
-        let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
+        let mut aligned_buf = MaybeUninit::<[u64; 2048]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-        let buf_len = std::mem::size_of::<[u64; 512]>();
+        let buf_len = std::mem::size_of::<[u64; 2048]>();
 
         loop {
             // SAFETY: `fd` is an open directory fd and
@@ -1658,7 +1694,7 @@ mod dir_stat_cache {
 
     /// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`
     /// (`OpenOptions` adds `O_CLOEXEC`), `fstat` its descriptor for
-    /// `DirFingerprint`, and stream entries via `SYS_getdents64` into a 4 KiB
+    /// `DirFingerprint`, and stream entries via `SYS_getdents64` into a 16 KiB
     /// aligned uninitialized stack buffer (zero pre-`statx`, zero TOCTOU, zero
     /// glibc `fdopendir` 32 KiB heap allocation, fail-closed on symlinks).
     #[cfg(all(
@@ -1831,6 +1867,18 @@ mod dir_stat_cache {
             };
             if let Some((fp, snap)) = lookup_plan() {
                 return Some((fp, fp.is_none_or(|f| f.is_racy(now_sec)), snap));
+            }
+            // If `dir`'s parent is already loaded in snapshot mode and proves
+            // `dir` is absent or a regular file, short-circuit without `openat`.
+            if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name())
+                && !name.is_empty()
+                && name != OsStr::new(".")
+                && name != OsStr::new("..")
+                && let Ok(guard) = cache().read()
+                && let Some((_, parent_snap)) = guard.get(parent)
+                && matches!(parent_snap.get(name), None | Some(EntryKind::RegularFile))
+            {
+                return None;
             }
             let (fp, snap) = plan_dir_sf().run_or_wait(dir.to_path_buf(), lookup_plan, || {
                 if check_vitest_bridge {
@@ -2208,10 +2256,11 @@ mod dir_stat_cache {
         }
 
         /// Look up `path`'s entry kind from an already-loaded parent directory
-        /// snapshot (in this `LocalDirCache` or, in read-only `snapshot_mode`,
-        /// imported from the process-wide `dir_stat_cache`) with zero filesystem
-        /// syscalls. Returns `None` if the parent is not loaded or `path` has no
-        /// valid basename.
+        /// snapshot (in this `LocalDirCache`, imported directly from the
+        /// process-wide `dir_stat_cache` in read-only `snapshot_mode`, or
+        /// live-stat-validated against a non-racy `DirFingerprint` in live mode).
+        /// Returns `None` if the parent is not loaded, stale, racy, or `path`
+        /// has no valid basename.
         pub(super) fn lookup_loaded_parent_kind(
             &mut self,
             path: &Path,
@@ -2239,7 +2288,45 @@ mod dir_stat_cache {
                 self.entries.push((parent.to_path_buf(), Some(cached)));
                 return Some(kind);
             }
-            None
+            // Live mode (`VCI_PLAN_RECHECK=1`, `vci run`, tests): seed from an
+            // already-captured non-racy parent snapshot only after validating
+            // `parent`'s live `DirFingerprint` via `symlink_metadata`.
+            let (cached_fp, snap) = cache().read().ok().and_then(|g| {
+                g.get(parent)
+                    .and_then(|(fp, snap)| (*fp).map(|f| (f, Arc::clone(snap))))
+            })?;
+            if cached_fp.is_racy(self.now_sec) {
+                return None;
+            }
+            let Ok(lmeta) = std::fs::symlink_metadata(parent) else {
+                if let Ok(mut g) = cache().write()
+                    && g.get(parent).is_some_and(|(fp, _)| *fp == Some(cached_fp))
+                {
+                    g.remove(parent);
+                }
+                return None;
+            };
+            if !lmeta.file_type().is_dir() {
+                if let Ok(mut g) = cache().write()
+                    && g.get(parent).is_some_and(|(fp, _)| *fp == Some(cached_fp))
+                {
+                    g.remove(parent);
+                }
+                return None;
+            }
+            let live_fp = DirFingerprint::from_meta(&lmeta);
+            if live_fp != cached_fp || live_fp.is_racy(self.now_sec) {
+                if let Ok(mut g) = cache().write()
+                    && g.get(parent).is_some_and(|(fp, _)| *fp == Some(cached_fp))
+                {
+                    g.remove(parent);
+                }
+                return None;
+            }
+            let kind = snap.get(name).copied();
+            self.entries
+                .push((parent.to_path_buf(), Some((Some(live_fp), false, snap))));
+            Some(kind)
         }
 
         /// Resolve whether `path` exists from an already-loaded parent directory
@@ -4874,5 +4961,112 @@ mod tests {
                 assert_eq!(**a, **b);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_stat_cache_16k_refill_and_live_parent_seeding_respects_racy_and_recheck() {
+        let (_t, root) = tmp_repo();
+
+        // 1. > 520 entries forces multiple `SYS_getdents64` 16 KiB buffer refills.
+        let large_dir = root.join("large_16k");
+        std::fs::create_dir_all(&large_dir).unwrap();
+        for i in 0..540 {
+            write(
+                &large_dir,
+                &format!("entry_{i:04}_padded_for_16k_getdents64_refill.txt"),
+                "x",
+            );
+        }
+        let (large_fp, large_snap) =
+            dir_stat_cache::read_dir_with_fp_direct(large_dir.as_std_path()).unwrap();
+        assert_eq!(large_snap.len(), 540);
+        assert_eq!(
+            large_snap.get(std::ffi::OsStr::new(
+                "entry_0539_padded_for_16k_getdents64_refill.txt"
+            )),
+            Some(&EntryKind::RegularFile)
+        );
+        assert_eq!(
+            large_fp,
+            dir_stat_cache::DirFingerprint::from_meta(
+                &std::fs::symlink_metadata(large_dir.as_std_path()).unwrap()
+            )
+        );
+
+        // 2. Live mode (`snapshot_mode = false`, i.e. `VCI_PLAN_RECHECK=1`)
+        //    seeds `Collector::observe_with_exists` from an already-captured
+        //    non-racy parent snapshot, keeping `obs_cacheable = true` even for
+        //    absent files and invalidating immediately on mutation or racy mtime.
+        let seeded_dir = root.join("seeded_parent");
+        std::fs::create_dir_all(&seeded_dir).unwrap();
+        write(&seeded_dir, "present.txt", "v1");
+        std::os::unix::fs::symlink(seeded_dir.join("present.txt"), seeded_dir.join("sym_link"))
+            .unwrap();
+
+        let now = dir_stat_cache::now_unix_secs();
+        let future = now.saturating_add(3600);
+
+        // Populate global `dir_stat_cache` with a non-racy `DirFingerprint`.
+        let (fp_opt, racy, _) = dir_stat_cache::listing_meta_at_opts_mode(
+            seeded_dir.as_std_path(),
+            future,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(fp_opt.is_some());
+        assert!(!racy);
+
+        // Fresh live-mode `Collector` validates parent once, imports its
+        // snapshot into `dir_cache`, and resolves both present and absent
+        // entries without `direct_file_deps` or losing `obs_cacheable`.
+        let mut c_live = Collector::new_at_mode(&root, future, false, false);
+        assert!(c_live.observe(&seeded_dir.join("present.txt")).unwrap());
+        assert!(!c_live.observe(&seeded_dir.join("missing.txt")).unwrap());
+        assert!(c_live.has_local_dir(&seeded_dir));
+        assert!(c_live.direct_file_deps.is_empty());
+        assert!(c_live.obs_cacheable);
+        assert!(c_live.dir_cache.all_non_racy_dir_fps().is_some());
+
+        // Symlink inside seeded parent STILL fails closed and flips `obs_cacheable`.
+        assert!(c_live.observe(&seeded_dir.join("sym_link")).unwrap());
+        assert!(!c_live.obs_cacheable);
+
+        // Racy-mtime boundary (`now` == mtime): fresh live Collector MUST NOT
+        // trust the cached non-racy entry when `cached_fp.is_racy(now)` is true.
+        let mut c_racy = Collector::new_at_mode(&root, now, false, false);
+        assert!(c_racy.observe(&seeded_dir.join("present.txt")).unwrap());
+        assert!(!c_racy.has_local_dir(&seeded_dir));
+        assert!(!c_racy.obs_cacheable);
+
+        // Mutating disk (`missing.txt` created) invalidates the cached parent
+        // immediately in live mode (`VCI_PLAN_RECHECK=1`) and evicts stale cache.
+        // Sleep past one coarse-clock kernel jiffy so the synthetic `future`
+        // test observes a real `mtime`/`ctime` change (in production, same-second
+        // mutations are guarded by `is_racy(now)`).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&seeded_dir, "missing.txt", "created");
+        let mut c_after_mut = Collector::new_at_mode(&root, future, false, false);
+        assert!(
+            c_after_mut
+                .observe(&seeded_dir.join("missing.txt"))
+                .unwrap()
+        );
+        assert!(!dir_stat_cache::is_cached(seeded_dir.as_std_path()));
+
+        // 3. Snapshot-mode `direct_exists_cache` never leaks into live mode (`VCI_PLAN_RECHECK=1`).
+        let direct_dir = root.join("direct_only");
+        std::fs::create_dir_all(&direct_dir).unwrap();
+        let target = direct_dir.join("Cargo.toml");
+        let mut c_snap = Collector::new_at_mode(&root, future, false, true);
+        assert!(!c_snap.observe(&target).unwrap());
+        write(&direct_dir, "Cargo.toml", "[package]\nname = \"x\"\n");
+        // Snapshot mode hits `direct_exists_cache` (0 FS probes), live mode sees creation immediately.
+        let mut c_snap2 = Collector::new_at_mode(&root, future, false, true);
+        assert!(!c_snap2.observe(&target).unwrap());
+        let mut c_recheck = Collector::new_at_mode(&root, future, false, false);
+        assert!(c_recheck.observe(&target).unwrap());
     }
 }

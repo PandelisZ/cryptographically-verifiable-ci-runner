@@ -2,6 +2,7 @@
 //! predicate and its storage key.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::RwLock;
 
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -131,24 +132,198 @@ pub fn cwd() -> Result<Utf8PathBuf> {
         .map_err(|p| anyhow::anyhow!("current directory is not UTF-8: {p:?}"))
 }
 
+const MAX_KNOWN_CANONICAL_ROOTS: usize = 64;
+
+fn known_canonical_roots() -> &'static RwLock<Vec<Utf8PathBuf>> {
+    static ROOTS: RwLock<Vec<Utf8PathBuf>> = RwLock::new(Vec::new());
+    &ROOTS
+}
+
+fn record_known_canonical_root(root: &Utf8Path) {
+    if let Ok(roots) = known_canonical_roots().read()
+        && roots.iter().any(|r| r == root)
+    {
+        return;
+    }
+    if let Ok(mut roots) = known_canonical_roots().write() {
+        if roots.iter().any(|r| r == root) {
+            return;
+        }
+        if roots.len() >= MAX_KNOWN_CANONICAL_ROOTS {
+            roots.clear();
+        }
+        roots.push(root.to_owned());
+    }
+}
+
+fn is_known_canonical_root(root: &Utf8Path) -> bool {
+    known_canonical_roots()
+        .read()
+        .is_ok_and(|roots| roots.iter().any(|r| r == root))
+}
+
+/// Extract a clean slash-separated relative suffix when `path` lies strictly
+/// under `repo_root` with no empty, `.`, or `..` segments. Returns `Some("")`
+/// when `path == repo_root`, or `None` if the caller must fall back to full
+/// `canonicalize_utf8()`.
+#[cfg(target_os = "linux")]
+fn clean_relative_under_root<'a>(repo_root: &Utf8Path, path: &'a Utf8Path) -> Option<&'a str> {
+    if !repo_root.is_absolute() || !path.is_absolute() {
+        return None;
+    }
+    let root_s = repo_root.as_str();
+    let path_s = path.as_str();
+    if path_s == root_s {
+        return Some("");
+    }
+    let rel = if root_s == "/" {
+        path_s.strip_prefix('/')?
+    } else {
+        let rest = path_s.strip_prefix(root_s)?;
+        rest.strip_prefix('/')?
+    };
+    if rel.is_empty() {
+        return None;
+    }
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Canonicalize `path` given an already-canonical `repo_root`.
+///
+/// On Linux, verifies only the relative segments beneath `repo_root` via
+/// `lstat` (`symlink_metadata`) instead of walking `readlink` across every
+/// ancestor above `repo_root`. Immediately falls back fail-closed to full
+/// `path.canonicalize_utf8()` on any symlink component, `.` / `..` / empty
+/// segment, `ENOENT`, non-directory intermediate, or path outside `repo_root`.
+pub(crate) fn canonicalize_under_known_root(
+    repo_root: &Utf8Path,
+    path: &Utf8Path,
+) -> std::io::Result<Utf8PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(rel) = clean_relative_under_root(repo_root, path) else {
+            return path.canonicalize_utf8();
+        };
+        if rel.is_empty() {
+            return match std::fs::symlink_metadata(repo_root) {
+                Ok(meta) if !meta.file_type().is_symlink() => Ok(repo_root.to_owned()),
+                _ => path.canonicalize_utf8(),
+            };
+        }
+        let mut cur = repo_root.to_owned();
+        let mut parts = rel.split('/').peekable();
+        while let Some(seg) = parts.next() {
+            cur.push(seg);
+            let is_last = parts.peek().is_none();
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return path.canonicalize_utf8();
+                }
+                Ok(meta) if !is_last && !meta.file_type().is_dir() => {
+                    return path.canonicalize_utf8();
+                }
+                Ok(_) => {}
+                Err(_) => return path.canonicalize_utf8(),
+            }
+        }
+        Ok(cur)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = repo_root;
+        path.canonicalize_utf8()
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum ProjectDirFast {
+    Dir(Utf8PathBuf),
+    Missing,
+    Fallback,
+}
+
+#[cfg(target_os = "linux")]
+fn verify_project_dir_under_known_root(
+    repo_root: &Utf8Path,
+    path: &Utf8Path,
+    verified_dirs: &mut BTreeSet<Utf8PathBuf>,
+) -> ProjectDirFast {
+    let Some(rel) = clean_relative_under_root(repo_root, path) else {
+        return ProjectDirFast::Fallback;
+    };
+    if rel.is_empty() {
+        if verified_dirs.contains(repo_root) {
+            return ProjectDirFast::Dir(repo_root.to_owned());
+        }
+        return match std::fs::symlink_metadata(repo_root) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                verified_dirs.insert(repo_root.to_owned());
+                ProjectDirFast::Dir(repo_root.to_owned())
+            }
+            _ => ProjectDirFast::Fallback,
+        };
+    }
+    let mut cur = repo_root.to_owned();
+    let mut parts = rel.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        cur.push(seg);
+        let is_last = parts.peek().is_none();
+        if verified_dirs.contains(&cur) {
+            if is_last {
+                return ProjectDirFast::Dir(cur);
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                verified_dirs.insert(cur.clone());
+                if is_last {
+                    return ProjectDirFast::Dir(cur);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return ProjectDirFast::Missing;
+            }
+            _ => return ProjectDirFast::Fallback,
+        }
+    }
+    ProjectDirFast::Fallback
+}
+
 /// Discover the repository containing the current directory.
 pub fn open_repo() -> Result<(Repo, Utf8PathBuf)> {
     let repo = Repo::discover(&cwd()?).context("finding the git repository")?;
-    let root = repo
-        .root()
+    let raw_root = repo.root();
+    #[cfg(unix)]
+    if crate::global::readonly_plan_snapshot_mode() && is_known_canonical_root(raw_root) {
+        let root = raw_root.to_owned();
+        return Ok((repo, root));
+    }
+    let root = raw_root
         .canonicalize_utf8()
-        .with_context(|| format!("canonicalising {}", repo.root()))?;
+        .with_context(|| format!("canonicalising {raw_root}"))?;
+    record_known_canonical_root(&root);
     Ok((repo, root))
 }
 
 /// Read `vci.toml` from the working tree (defaults if missing).
 pub fn working_tree_config(root: &Utf8Path) -> Result<Config> {
     let p = root.join(CONFIG_FILE);
-    if !p.exists() {
-        eprintln!("vci: no {CONFIG_FILE} in {root}; using defaults");
-        return Ok(Config::default());
-    }
-    Config::parse(&std::fs::read_to_string(&p)?).with_context(|| format!("in {p}"))
+    let text = match std::fs::read_to_string(&p) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("vci: no {CONFIG_FILE} in {root}; using defaults");
+            return Ok(Config::default());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Config::parse(&text).with_context(|| format!("in {p}"))
 }
 
 /// A listed test file.
@@ -413,6 +588,11 @@ pub struct Ctx {
 impl Ctx {
     pub fn new(repo: Repo, root: Utf8PathBuf, config: Config) -> Result<Self> {
         let mut projects = Vec::new();
+        #[cfg(target_os = "linux")]
+        let root_is_canonical = is_known_canonical_root(&root)
+            || root.canonicalize_utf8().ok().as_deref() == Some(root.as_path());
+        #[cfg(target_os = "linux")]
+        let mut verified_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
         for spec in config.project_specs() {
             let dir = if spec.rel == "." {
                 root.clone()
@@ -428,19 +608,59 @@ impl Ctx {
             // the base's config added it) has no test files to run or skip:
             // the others are planned as usual. 2.6.5 ran everything of every
             // project when one directory was missing.
-            if !dir.exists() {
-                eprintln!(
-                    "vci: warning: {what} {dir} is not in this checkout; its tests are not listed"
-                );
-                continue;
-            }
-            if !dir.is_dir() {
-                bail!("{what} {dir} is not a directory");
-            }
-            let dir = dir.canonicalize_utf8()?;
-            if !dir.starts_with(&root) {
-                bail!("{what} {dir} is outside the repository {root}");
-            }
+            #[cfg(target_os = "linux")]
+            let resolved_fast = if root_is_canonical {
+                verify_project_dir_under_known_root(&root, &dir, &mut verified_dirs)
+            } else {
+                ProjectDirFast::Fallback
+            };
+            #[cfg(target_os = "linux")]
+            let dir = match resolved_fast {
+                ProjectDirFast::Dir(d) => d,
+                ProjectDirFast::Missing => {
+                    eprintln!(
+                        "vci: warning: {what} {dir} is not in this checkout; its tests are not listed"
+                    );
+                    continue;
+                }
+                ProjectDirFast::Fallback => {
+                    if !dir.exists() {
+                        eprintln!(
+                            "vci: warning: {what} {dir} is not in this checkout; its tests are not listed"
+                        );
+                        continue;
+                    }
+                    if !dir.is_dir() {
+                        bail!("{what} {dir} is not a directory");
+                    }
+                    let dir = if root_is_canonical {
+                        canonicalize_under_known_root(&root, &dir)?
+                    } else {
+                        dir.canonicalize_utf8()?
+                    };
+                    if !dir.starts_with(&root) {
+                        bail!("{what} {dir} is outside the repository {root}");
+                    }
+                    dir
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let dir = {
+                if !dir.exists() {
+                    eprintln!(
+                        "vci: warning: {what} {dir} is not in this checkout; its tests are not listed"
+                    );
+                    continue;
+                }
+                if !dir.is_dir() {
+                    bail!("{what} {dir} is not a directory");
+                }
+                let dir = dir.canonicalize_utf8()?;
+                if !dir.starts_with(&root) {
+                    bail!("{what} {dir} is outside the repository {root}");
+                }
+                dir
+            };
             let options = spec.adapter_options();
             let adapter = vci_adapter::adapter_for_with(&spec.adapter, &dir, &options)?;
             let config_hash = Project::config_hash_of(
@@ -782,5 +1002,162 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_under_known_root_matches_canonicalize_and_fails_closed() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let root = base.join("repo");
+        let outside = base.join("repo2");
+        std::fs::create_dir_all(root.join("demo/app/sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("demo/app/file.txt"), "hello").unwrap();
+        std::fs::write(outside.join("ext.txt"), "outside").unwrap();
+
+        // Symlinks: leaf inside, intermediate dir inside, escaping outside, dangling.
+        symlink(root.join("demo/app/file.txt"), root.join("demo/leaf_link")).unwrap();
+        symlink(root.join("demo/app"), root.join("demo/dir_link")).unwrap();
+        symlink(&outside, root.join("demo/escape_link")).unwrap();
+        symlink(root.join("does_not_exist"), root.join("demo/dangling_link")).unwrap();
+
+        let cases = [
+            root.clone(),
+            root.join("demo"),
+            root.join("demo/app"),
+            root.join("demo/app/file.txt"),
+            root.join("demo/leaf_link"),
+            root.join("demo/dir_link"),
+            root.join("demo/dir_link/file.txt"),
+            root.join("demo/escape_link"),
+            root.join("demo/escape_link/ext.txt"),
+            root.join("demo/app/../app/file.txt"),
+            root.join("demo/../../repo2/ext.txt"),
+            root.join("demo/./app/file.txt"),
+            Utf8PathBuf::from(format!("{}/demo//app/", root)),
+            outside.join("ext.txt"),
+        ];
+        for p in &cases {
+            let expected = p.canonicalize_utf8().unwrap();
+            let got = canonicalize_under_known_root(&root, p).unwrap();
+            assert_eq!(got, expected, "mismatch for {p}");
+        }
+
+        // Error cases (`ENOENT`, dangling symlink, trailing slash on file, missing/..).
+        let err_cases = [
+            root.join("demo/missing"),
+            root.join("demo/missing/sub"),
+            root.join("demo/dangling_link"),
+            root.join("demo/missing/../app"),
+            Utf8PathBuf::from(format!("{}/demo/app/file.txt/", root)),
+            Utf8PathBuf::from(format!("{}/demo/app/file.txt/child", root)),
+            outside.join("no_such_file"),
+        ];
+        for p in &err_cases {
+            let exp_err = p.canonicalize_utf8().unwrap_err();
+            let got_err = canonicalize_under_known_root(&root, p).unwrap_err();
+            assert_eq!(
+                got_err.kind(),
+                exp_err.kind(),
+                "error kind mismatch for {p}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctx_new_resolves_sibling_projects_missing_dirs_and_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let root = base.join("repo");
+        let outside = base.join("outside_proj");
+        std::fs::create_dir_all(root.join("demo/p1")).unwrap();
+        std::fs::create_dir_all(root.join("demo/p2")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("demo/not_a_dir"), "plain file").unwrap();
+        symlink(root.join("demo/p1"), root.join("demo/p1_link")).unwrap();
+        symlink(&outside, root.join("demo/escape_proj")).unwrap();
+
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Sibling projects + missing dir (skipped with warning) + in-repo symlink.
+        let cfg = Config::parse(
+            r#"
+[[projects]]
+name = "p1"
+path = "demo/p1"
+adapter = "pytest"
+
+[[projects]]
+name = "p2"
+path = "demo/p2"
+adapter = "pytest"
+
+[[projects]]
+name = "missing"
+path = "demo/absent"
+adapter = "pytest"
+
+[[projects]]
+name = "sym_in"
+path = "demo/p1_link"
+adapter = "pytest"
+"#,
+        )
+        .unwrap();
+        let repo = Repo::discover(&root).unwrap();
+        let ctx = Ctx::new(repo, root.clone(), cfg).unwrap();
+        assert_eq!(ctx.projects.len(), 3);
+        assert_eq!(ctx.projects[0].dir, root.join("demo/p1"));
+        assert_eq!(ctx.projects[1].dir, root.join("demo/p2"));
+        assert_eq!(ctx.projects[2].dir, root.join("demo/p1"));
+
+        // Escaping symlink must fail closed.
+        let escape_cfg = Config::parse(
+            r#"
+[[projects]]
+name = "esc"
+path = "demo/escape_proj"
+adapter = "pytest"
+"#,
+        )
+        .unwrap();
+        let repo = Repo::discover(&root).unwrap();
+        let err = Ctx::new(repo, root.clone(), escape_cfg)
+            .err()
+            .expect("escaping symlink must fail");
+        assert!(
+            err.to_string().contains("outside the repository"),
+            "unexpected error: {err}"
+        );
+
+        // Regular file as project dir must fail closed.
+        let file_cfg = Config::parse(
+            r#"
+[[projects]]
+name = "f"
+path = "demo/not_a_dir"
+adapter = "pytest"
+"#,
+        )
+        .unwrap();
+        let repo = Repo::discover(&root).unwrap();
+        let err = Ctx::new(repo, root.clone(), file_cfg)
+            .err()
+            .expect("non-dir project path must fail");
+        assert!(
+            err.to_string().contains("not a directory"),
+            "unexpected error: {err}"
+        );
     }
 }
