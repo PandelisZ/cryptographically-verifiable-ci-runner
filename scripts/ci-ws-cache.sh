@@ -6,6 +6,7 @@
 # Usage:
 #   scripts/ci-ws-cache.sh rustup-check-prefetch
 #   scripts/ci-ws-cache.sh rustup-minimal
+#   scripts/ci-ws-cache.sh go-env [--overlay-hash <hash>] [--export-gocache]
 #   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]
 #   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]
 #   scripts/ci-ws-cache.sh clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
@@ -24,6 +25,7 @@ cmd=${1:-}
 MANIFEST="target/debug/.vci-ci-src-manifest.tsv"
 PRESERVED_NON_GO="target/.vci-preserved-non-go"
 RUSTUP_CHECK_BASE="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+GO_ENV_BASE="${RUNNER_TEMP:-/tmp}/vci-go-env"
 
 rustup_check_prefetch() {
   if ! command -v rustup >/dev/null 2>&1; then
@@ -115,6 +117,85 @@ rustup_minimal() {
   echo "triple=$triple"
   echo "target=$target"
   echo "rustup_cache_key="
+}
+
+go_env() {
+  local orig_args=("$@")
+  local export_gocache=0
+  local overlay_hash=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --export-gocache)
+        export_gocache=1
+        shift
+        ;;
+      --overlay-hash)
+        overlay_hash=${2:-}
+        if [ -z "$overlay_hash" ]; then
+          echo "ci-ws-cache: go-env --overlay-hash requires a value" >&2
+          exit 2
+        fi
+        shift 2
+        ;;
+      *)
+        echo "usage: scripts/ci-ws-cache.sh go-env [--overlay-hash <hash>] [--export-gocache]" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  if [ -f "${GO_ENV_BASE}.pending" ] && [ ! -f "${GO_ENV_BASE}.done" ]; then
+    local i
+    for i in $(seq 1 250); do
+      if [ -f "${GO_ENV_BASE}.done" ] || [ ! -f "${GO_ENV_BASE}.pending" ]; then
+        break
+      fi
+      sleep 0.02
+    done
+  fi
+
+  local go_bin="" go_ver="" gocache="" gomodcache=""
+  if [ -f "${GO_ENV_BASE}.done" ] && [ -f "${GO_ENV_BASE}.out" ]; then
+    go_bin=$(sed -n 's/^go_bin=//p' "${GO_ENV_BASE}.out" | head -n1)
+    go_ver=$(sed -n 's/^go_ver=//p' "${GO_ENV_BASE}.out" | head -n1)
+    gocache=$(sed -n 's/^gocache=//p' "${GO_ENV_BASE}.out" | head -n1)
+    gomodcache=$(sed -n 's/^gomodcache=//p' "${GO_ENV_BASE}.out" | head -n1)
+    rm -f "${GO_ENV_BASE}.out" "${GO_ENV_BASE}.done" "${GO_ENV_BASE}.pending"
+  fi
+
+  if [ -z "$go_bin" ] || [ ! -x "$go_bin" ] || [ -z "$go_ver" ] || [ -z "$gocache" ] || [ -z "$gomodcache" ]; then
+    exec scripts/ci-setup-go.sh "${orig_args[@]}"
+  fi
+
+  local go_bin_dir
+  go_bin_dir=$(dirname "$go_bin")
+  export PATH="$go_bin_dir:$PATH"
+  if [ -n "${GITHUB_PATH:-}" ]; then
+    echo "$go_bin_dir" >> "$GITHUB_PATH"
+  fi
+
+  local runner_os="${RUNNER_OS:-Linux}"
+  echo "ci-setup-go: using $go_bin ($go_ver) (prefetched)" >&2
+
+  emit_go_outputs() {
+    echo "go_ver=$go_ver"
+    echo "gocache=$gocache"
+    echo "gomodcache=$gomodcache"
+    if [ -n "$overlay_hash" ]; then
+      echo "key=store-cli-go-overlay-v1-${runner_os}-${go_ver}-${overlay_hash}"
+      echo "restore_key=store-cli-go-overlay-v1-${runner_os}-${go_ver}-"
+    fi
+  }
+
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    emit_go_outputs >> "$GITHUB_OUTPUT"
+  else
+    emit_go_outputs
+  fi
+
+  if [ "$export_gocache" -eq 1 ] && [ -n "${GITHUB_ENV:-}" ]; then
+    echo "GOCACHE=$gocache" >> "$GITHUB_ENV"
+  fi
 }
 
 bins_key() {
@@ -656,43 +737,11 @@ if mode == "vci-git":
             cand = os.path.join("crates", crate, rel)
             if os.path.exists(cand):
                 src_paths.append(cand)
-    # store-stock-git-ws-bin coalesces prebuilt .vci-ci-git-main test binaries
-    # with vci-{core,store,git} library artifacts and vci-git's incremental
-    # cache, keyed on lib + main-test inputs (excluding the 28 split tests
-    # owned by conformance/rewrite/lazy) so non-main test edits still exact-hit.
-    split_tests = {
-        "crates/vci-git/tests/conformance.rs",
-        "crates/vci-git/tests/store_trait.rs",
-        "crates/vci-git/tests/store_gix_and_coalesce.rs",
-        "crates/vci-git/tests/ro_scope_diverged_prune_opt.rs",
-        "crates/vci-git/tests/store_opt2_regressions.rs",
-        "crates/vci-git/tests/live_row_prune_pool_and_push_opt.rs",
-        "crates/vci-git/tests/shm_pool_fetched_prune_and_direct_ops.rs",
-        "crates/vci-git/tests/single_tx_wal_skip.rs",
-        "crates/vci-git/tests/commondir_statx_push_batch.rs",
-        "crates/vci-git/tests/store_crash_safety.rs",
-        "crates/vci-git/tests/store_deletion_records.rs",
-        "crates/vci-git/tests/store_deletion_records_unpublished.rs",
-        "crates/vci-git/tests/measure_run_state.rs",
-        "crates/vci-git/tests/store_rewrite_killed.rs",
-        "crates/vci-git/tests/store_rewrite_stale_cache.rs",
-        "crates/vci-git/tests/store_ref_damage.rs",
-        "crates/vci-git/tests/store_history_rewrite.rs",
-        "crates/vci-git/tests/store_robustness.rs",
-        "crates/vci-git/tests/store.rs",
-        "crates/vci-git/tests/store_worktrees.rs",
-        "crates/vci-git/tests/hydrate_null_lm_prune_opt.rs",
-        "crates/vci-git/tests/diverged_merge_opt.rs",
-        "crates/vci-git/tests/prune_batch_and_push_io.rs",
-        "crates/vci-git/tests/store_lazy.rs",
-        "crates/vci-git/tests/store_drop_cost.rs",
-        "crates/vci-git/tests/repo.rs",
-        "crates/vci-git/tests/store_objects.rs",
-        "crates/vci-git/tests/post_prune_serialize_precheck.rs",
-    }
-    if os.path.exists("crates/vci-git/tests"):
-        src_paths.append("crates/vci-git/tests")
-    src_inputs = [f for f in git_files(src_paths) if f not in split_tests]
+    # store-stock-git-ws-v9 caches strictly the three workspace library crates
+    # (vci-core, vci-store, vci-git) shared across all four store-stock-git*
+    # jobs; prebuilt main test binaries live in the delta-packed
+    # store-stock-git-main-bins-v9 cache so tests-only edits exact-hit ws-v9.
+    src_inputs = git_files(src_paths)
 elif mode == "unit-linux":
     crates = ("vci-core", "vci-adapter")
     for crate in crates:
@@ -1131,10 +1180,8 @@ def rm_file(path):
         pass
 
 if mode == "vci-git":
-    # store-stock-git-ws-bin-v8 drops target/debug/incremental (326 MiB raw
-    # across libvci_git + vci-git --lib test crate; vci-git builds faster with
-    # CARGO_INCREMENTAL=0 at opt-level=0, debug=0, codegen-units=64 while
-    # cutting the cache shared by all four store-stock-git* jobs by >55%).
+    # store-stock-git-ws-v9 caches strictly the three workspace library crates
+    # without target/debug/incremental or .vci-ci-git-main test binaries.
     if os.path.isdir("target/debug/incremental"):
         rm_tree("target/debug/incremental")
 elif mode == "unit-linux":
@@ -1501,8 +1548,7 @@ if mode in ("unit-linux", "vci-git", "otel", "all"):
         )
     else:
         print(
-            "ci-ws-cache: vci-git raw sizes: "
-            f"main_bins={sum_glob('target/debug/.vci-ci-git-main') / 1048576:.1f} MiB, "
+            "ci-ws-cache: vci-git ws raw sizes: "
             f"build_core={sum_glob('target/debug/build/vci-core') / 1048576:.1f} MiB, "
             f"build_store={sum_glob('target/debug/build/vci-store') / 1048576:.1f} MiB, "
             f"build_git={sum_glob('target/debug/build/vci-git') / 1048576:.1f} MiB, "
@@ -2332,6 +2378,10 @@ case "$cmd" in
   rustup-minimal)
     rustup_minimal
     ;;
+  go-env)
+    shift
+    go_env "$@"
+    ;;
   bins-key)
     shift
     bins_key "$@"
@@ -2381,7 +2431,7 @@ case "$cmd" in
     unpack_bins "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux|--vci-git|--otel]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]|otel-start|otel-wait|pack-bins <src-dir> <dst-dir>|unpack-bins <src-dir> <dst-dir>" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|go-env [--overlay-hash <hash>] [--export-gocache]|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux|--vci-git|--otel]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]|otel-start|otel-wait|pack-bins <src-dir> <dst-dir>|unpack-bins <src-dir> <dst-dir>" >&2
     exit 2
     ;;
 esac
