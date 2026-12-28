@@ -44,6 +44,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+#[allow(dead_code, unused_imports)]
+pub(crate) use crate::cache_util::env_var_pub;
 use crate::cache_util::{
     ExternalCacheRoots, GitRepo, apply_env, describe, env_var, find_git_repo, is_inside_any,
     looks_like_shim_path, os_bytes, probe_cache_dirs_with_git, push_unique,
@@ -51,7 +53,7 @@ use crate::cache_util::{
     stat_fingerprint_from_meta, write_checked_cache_returning_path,
 };
 pub(crate) use crate::cache_util::{
-    NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
+    NativeBinaryIdentity, StatFingerprint, hash_env_matching, hash_optional_file,
     hash_required_file, native_binary_identity_at, probe_cache_dirs, probe_cache_disabled,
     read_checked_cache, resolve_native_executable, stat_fingerprint, write_checked_cache,
 };
@@ -1859,10 +1861,10 @@ fn open_dir_no_symlink_at(
 }
 
 #[cfg(target_os = "linux")]
-fn openat_non_symlink_regular_and_stat(
+fn openat_non_symlink_regular_and_stat_with_hardlink(
     dir_fd: std::os::fd::RawFd,
     rel: &std::ffi::CStr,
-) -> Result<Option<(std::fs::File, StatFingerprint)>, ()> {
+) -> Result<Option<(std::fs::File, StatFingerprint, bool)>, ()> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
     // SAFETY: `dir_fd` is an open directory fd and `rel` is a valid NUL-terminated
@@ -1888,7 +1890,24 @@ fn openat_non_symlink_regular_and_stat(
     if !libc_stat_is_reg(&st) {
         return Err(());
     }
-    Ok(Some((file, stat_fingerprint_from_libc_stat(&st))))
+    #[allow(clippy::unnecessary_cast)]
+    let is_hardlinked = (st.st_nlink as u64) > 1;
+    Ok(Some((
+        file,
+        stat_fingerprint_from_libc_stat(&st),
+        is_hardlinked,
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn openat_non_symlink_regular_and_stat(
+    dir_fd: std::os::fd::RawFd,
+    rel: &std::ffi::CStr,
+) -> Result<Option<(std::fs::File, StatFingerprint)>, ()> {
+    Ok(
+        openat_non_symlink_regular_and_stat_with_hardlink(dir_fd, rel)?
+            .map(|(file, fp, _)| (file, fp)),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -2630,6 +2649,7 @@ struct WaveEnvOwner {
     home_env: Option<OsString>,
     xdg_cache_home: Option<OsString>,
     xdg_config_home: Option<OsString>,
+    xdg_config_dirs: Option<OsString>,
     xdg_data_home: Option<OsString>,
 }
 
@@ -2639,6 +2659,7 @@ impl WaveEnvOwner {
             home_env: env_var(env, "HOME"),
             xdg_cache_home: env_var(env, "XDG_CACHE_HOME"),
             xdg_config_home: env_var(env, "XDG_CONFIG_HOME"),
+            xdg_config_dirs: env_var(env, "XDG_CONFIG_DIRS"),
             xdg_data_home: env_var(env, "XDG_DATA_HOME"),
         }
     }
@@ -3098,6 +3119,17 @@ type WaveVciRootEntry = (
     VciRootScanState,
 );
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+struct WaveDistMetadata {
+    dist_name: String,
+    leaf: &'static str,
+    stat: StatFingerprint,
+    pkg_name: String,
+    pkg_ver: String,
+    inline_bytes: Option<Arc<Vec<u8>>>,
+}
+
 #[derive(Default)]
 struct SharedFsWaveCache {
     shared_stats: HashMap<(PathBuf, bool), WaveOwned<WavePathStat>>,
@@ -3105,6 +3137,10 @@ struct SharedFsWaveCache {
     shared_canon_prefixes: HashMap<PathBuf, WaveOwned<()>>,
     #[cfg(unix)]
     shared_inodes: HashMap<(u64, u64), WaveOwned<StatFingerprint>>,
+    #[cfg(target_os = "linux")]
+    shared_dist_metadata: HashMap<(u64, u64), WaveOwned<WaveDistMetadata>>,
+    #[cfg(target_os = "linux")]
+    shared_dist_metadata_names: std::collections::HashSet<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -3118,7 +3154,7 @@ struct PytestProbeWaveState {
     active_scopes: Vec<PytestWaveScope>,
     write_dedups: HashMap<WaveEnvOwner, Arc<PytestWaveWriteDedup>>,
     uv_probes: HashMap<(OsString, Option<OsString>), (Option<WaveOrigin>, WaveUvProbe)>,
-    uv_system_config_clean: HashMap<String, bool>,
+    uv_system_config_clean: HashMap<String, WaveOwned<bool>>,
     uv_ancestor_configs: HashMap<Utf8PathBuf, (Option<WaveOrigin>, WaveAncestorUvConfig)>,
     uv_python_dirs: HashMap<(OsString, String, Utf8PathBuf), WaveUvPythonDir>,
     uv_repo_python_dirs: HashMap<(OsString, String, Utf8PathBuf), WaveOwned<Option<String>>>,
@@ -3155,6 +3191,11 @@ impl PytestProbeWaveState {
             fs.shared_canon_prefixes.clear();
             #[cfg(unix)]
             fs.shared_inodes.clear();
+            #[cfg(target_os = "linux")]
+            {
+                fs.shared_dist_metadata.clear();
+                fs.shared_dist_metadata_names.clear();
+            }
             return;
         }
         let scopes = &self.active_scopes;
@@ -3162,8 +3203,11 @@ impl PytestProbeWaveState {
             .retain(|owner, _| scopes.iter().any(|s| s.env_owner == *owner));
         self.uv_probes
             .retain(|(uv, path), _| scopes.iter().any(|s| s.uv == *uv && s.path_env == *path));
-        self.uv_system_config_clean
-            .retain(|fp, _| scopes.iter().any(|s| s.uv_config_env_fp == *fp));
+        self.uv_system_config_clean.retain(|fp, (_, owner, _)| {
+            scopes.iter().any(|s| {
+                s.uv_config_env_fp == *fp && owner.as_deref().is_none_or(|o| s.env_owner == *o)
+            })
+        });
         self.uv_ancestor_configs
             .retain(|dir, _| scopes.iter().any(|s| s.project_dir.starts_with(dir)));
         self.uv_python_dirs.retain(|(uv, fp, proj), _| {
@@ -3247,6 +3291,22 @@ impl PytestProbeWaveState {
                     .as_deref()
                     .is_none_or(|o| scopes.iter().any(|s| s.env_owner == *o))
             });
+        }
+        #[cfg(target_os = "linux")]
+        if !fs.shared_dist_metadata.is_empty() {
+            let fs = &mut *fs;
+            let before = fs.shared_dist_metadata.len();
+            fs.shared_dist_metadata.retain(|_, (_, owner, _)| {
+                owner
+                    .as_deref()
+                    .is_none_or(|o| scopes.iter().any(|s| s.env_owner == *o))
+            });
+            if fs.shared_dist_metadata.len() != before {
+                fs.shared_dist_metadata_names.clear();
+                for (_, _, meta) in fs.shared_dist_metadata.values() {
+                    fs.shared_dist_metadata_names.insert(meta.dist_name.clone());
+                }
+            }
         }
     }
 }
@@ -3516,20 +3576,35 @@ impl PytestProbeWave {
         if !self.is_active() || self.any_recheck.load(Ordering::Relaxed) {
             return None;
         }
-        self.read().uv_system_config_clean.get(env_fp).copied()
+        self.read()
+            .uv_system_config_clean
+            .get(env_fp)
+            .map(|(_, _, clean)| *clean)
+    }
+
+    fn get_uv_system_config_clean_trusted(&self, env_fp: &str) -> Option<bool> {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return None;
+        }
+        let st = self.read();
+        let (origin, owner, clean) = st.uv_system_config_clean.get(env_fp)?;
+        self.can_trust_sibling(*origin, owner.as_deref())
+            .then_some(*clean)
     }
 
     fn insert_uv_system_config_clean(&self, env_fp: &str, clean: bool) {
         if !self.is_active() || self.any_recheck.load(Ordering::Relaxed) {
             return;
         }
+        let (origin, owner) = WaveOrigin::current_with_owner();
         let mut st = self.write();
         if st
             .active_scopes
             .iter()
             .any(|s| s.uv_config_env_fp == env_fp)
         {
-            st.uv_system_config_clean.insert(env_fp.to_owned(), clean);
+            st.uv_system_config_clean
+                .insert(env_fp.to_owned(), (origin, owner, clean));
         }
     }
 
@@ -3923,6 +3998,56 @@ impl PytestProbeWave {
             WaveInodeStat::Unresolved => {
                 !leader_ran && stat_non_symlink(path).as_ref() == Some(expected)
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_shared_dist_metadata_name(&self, dist_name: &str) -> bool {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return false;
+        }
+        let fs = self.read_shared_fs();
+        fs.shared_dist_metadata_names.contains(dist_name)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn get_shared_dist_metadata_trusted(&self, inode_key: (u64, u64)) -> Option<WaveDistMetadata> {
+        if !self.has_concurrent_siblings() || self.any_recheck.load(Ordering::Relaxed) {
+            return None;
+        }
+        let fs = self.read_shared_fs();
+        let (origin, owner, entry) = fs.shared_dist_metadata.get(&inode_key)?;
+        self.can_trust_sibling(*origin, owner.as_deref())
+            .then(|| entry.clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn insert_shared_dist_metadata(&self, entry: WaveDistMetadata) {
+        if !self.is_active()
+            || self.any_recheck.load(Ordering::Relaxed)
+            || entry.stat.dev == 0
+            || entry.stat.ino == 0
+        {
+            return;
+        }
+        let (origin, owner) = WaveOrigin::current_with_owner();
+        let inode_key = (entry.stat.dev, entry.stat.ino);
+        let mut fs = self.write_shared_fs();
+        if fs.shared_dist_metadata.len() >= 1024 {
+            return;
+        }
+        let should_insert = match fs.shared_dist_metadata.get(&inode_key) {
+            Some((_, _, existing)) => {
+                existing.stat != entry.stat
+                    || (existing.inline_bytes.is_none() && entry.inline_bytes.is_some())
+            }
+            None => true,
+        };
+        if should_insert {
+            fs.shared_dist_metadata_names
+                .insert(entry.dist_name.clone());
+            fs.shared_dist_metadata
+                .insert(inode_key, (origin, owner, entry));
         }
     }
 
@@ -6778,9 +6903,13 @@ impl PytestAdapter {
         // above `repo_root`, and candidate `uv/python` dir) depends only on
         // `(uv, env_fp, repo_root)` and is wave-shared across sibling Python
         // projects via `uv_repo_python_dirs` + `uv_repo_python_dir_flight`,
-        // strictly bypassed under `VCI_PLAN_RECHECK=1`.
-        let resolved = if !has_custom_xdg_config_dirs && !recheck && wave.has_concurrent_siblings()
-        {
+        // strictly bypassed under `VCI_PLAN_RECHECK=1`. Running through
+        // `uv_repo_python_dir_flight` whenever `wave.is_active()` (while
+        // requiring `get_uv_repo_python_dir_trusted` for cache hits so
+        // single-scope / same-thread calls always check live) prevents
+        // staggered sibling arrivals from duplicating external probes even
+        // when custom `XDG_CONFIG_DIRS` is set.
+        let resolved = if !recheck && wave.is_active() {
             if let Some(cached_dir) =
                 wave.get_uv_repo_python_dir_trusted(&self.uv, env_fp, repo_root)
             {
@@ -6804,16 +6933,6 @@ impl PytestAdapter {
                     computed
                 })
             }
-        } else if !has_custom_xdg_config_dirs && !recheck && wave.is_active() {
-            let computed = self.fast_path_uv_python_dir_external_live(
-                env,
-                env_fp,
-                has_custom_xdg_config_dirs,
-                repo_root,
-                recheck,
-            );
-            wave.insert_uv_repo_python_dir(&self.uv, env_fp, repo_root, computed.clone());
-            computed
         } else {
             self.fast_path_uv_python_dir_external_live(
                 env,
@@ -6835,13 +6954,17 @@ impl PytestAdapter {
         repo_root: &Utf8Path,
         recheck: bool,
     ) -> Option<String> {
-        let is_absent = |p: &Path| -> bool {
-            matches!(
-                std::fs::symlink_metadata(p),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            )
-        };
         let wave = pytest_probe_wave();
+        let is_absent = |p: &Path| -> bool {
+            if !recheck {
+                wave_path_is_absent(p)
+            } else {
+                matches!(
+                    std::fs::symlink_metadata(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            }
+        };
         let compute_sys_clean = || -> bool {
             let mut clean = is_absent(Path::new("/etc/uv/uv.toml"));
             #[cfg(target_os = "macos")]
@@ -6881,24 +7004,25 @@ impl PytestAdapter {
             }
             clean
         };
-        let sys_clean = if !has_custom_xdg_config_dirs && !recheck {
-            if let Some(clean) = wave.get_uv_system_config_clean(env_fp) {
+        let lookup_sys_clean = || -> Option<bool> {
+            if has_custom_xdg_config_dirs {
+                wave.get_uv_system_config_clean_trusted(env_fp)
+            } else {
+                wave.get_uv_system_config_clean(env_fp)
+            }
+        };
+        let sys_clean = if !recheck && wave.is_active() {
+            if let Some(clean) = lookup_sys_clean() {
                 clean
-            } else if wave.has_concurrent_siblings() {
+            } else {
                 wave.uv_sys_config_flight.run(env_fp.to_owned(), || {
-                    if let Some(clean) = wave.get_uv_system_config_clean(env_fp) {
+                    if let Some(clean) = lookup_sys_clean() {
                         return clean;
                     }
                     let clean = compute_sys_clean();
                     wave.insert_uv_system_config_clean(env_fp, clean);
                     clean
                 })
-            } else {
-                let clean = compute_sys_clean();
-                if wave.is_active() {
-                    wave.insert_uv_system_config_clean(env_fp, clean);
-                }
-                clean
             }
         } else {
             compute_sys_clean()
@@ -6908,8 +7032,9 @@ impl PytestAdapter {
         }
 
         // Ancestors strictly above `repo_root` (e.g. `/tmp`, `/home`, `/`) are
-        // checked with 2 direct `symlink_metadata` calls and shared via
-        // `PytestProbeWave` ancestor records (bypassed under `VCI_PLAN_RECHECK=1`).
+        // checked and shared (both negative and positive probes) via
+        // `PytestProbeWave` ancestor records + `uv_ancestor_flight`
+        // (strictly bypassed under `VCI_PLAN_RECHECK=1`).
         for dir in repo_root.parent().into_iter().flat_map(|p| p.ancestors()) {
             if !recheck && let Some(anc_hit) = wave.get_uv_ancestor_config(dir) {
                 if !anc_hit.uv_toml_absent || !anc_hit.pyproject_clean {
@@ -6968,16 +7093,30 @@ impl PytestAdapter {
                 }
                 let pyproj = dir.join("pyproject.toml");
                 let (pyproject_clean, pyproject_stat) =
-                    match std::fs::symlink_metadata(pyproj.as_std_path()) {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, None),
-                        Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file() => {
-                            let bytes = std::fs::read(pyproj.as_std_path()).ok()?;
-                            let clean = !bytes
-                                .windows("python-install-dir".len())
-                                .any(|w| w == b"python-install-dir");
-                            (clean, Some(stat_fingerprint_from_meta(&m)))
+                    if !recheck && wave.is_shared_path(pyproj.as_std_path()) {
+                        match wave.stat_shared_path(pyproj.as_std_path(), false) {
+                            WavePathStat::NotFound => (true, None),
+                            WavePathStat::Stat(st) if is_stat_reg(&st) => {
+                                let bytes = std::fs::read(pyproj.as_std_path()).ok()?;
+                                let clean = !bytes
+                                    .windows("python-install-dir".len())
+                                    .any(|w| w == b"python-install-dir");
+                                (clean, Some(st))
+                            }
+                            _ => (false, None),
                         }
-                        _ => (false, None),
+                    } else {
+                        match std::fs::symlink_metadata(pyproj.as_std_path()) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, None),
+                            Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file() => {
+                                let bytes = std::fs::read(pyproj.as_std_path()).ok()?;
+                                let clean = !bytes
+                                    .windows("python-install-dir".len())
+                                    .any(|w| w == b"python-install-dir");
+                                (clean, Some(stat_fingerprint_from_meta(&m)))
+                            }
+                            _ => (false, None),
+                        }
                     };
                 let dir_stat = capture_stable_dir_stat();
                 let entry = WaveAncestorUvConfig {
@@ -6992,11 +7131,7 @@ impl PytestAdapter {
                 Some(entry)
             };
             if !recheck && wave.is_active() {
-                let anc = if wave.has_concurrent_siblings() {
-                    wave.uv_ancestor_flight.run(dir.to_owned(), scan_ancestor)?
-                } else {
-                    scan_ancestor()?
-                };
+                let anc = wave.uv_ancestor_flight.run(dir.to_owned(), scan_ancestor)?;
                 if !anc.uv_toml_absent || !anc.pyproject_clean {
                     return None;
                 }
@@ -14185,6 +14320,10 @@ fn read_dist_info_metadata_prefix_and_stat_with_limit(
     None
 }
 
+/// Read and parse `METADATA` (or `PKG-INFO` fallback) inside a `*.dist-info`
+/// directory relative to `sp_fd`, reusing wave-shared hardlinked `(dev, ino)`
+/// metadata across concurrent sibling `.venv`s after an atomic `AT_SYMLINK_NOFOLLOW`
+/// `fstatat` confirms exact `StatFingerprint` equality.
 #[cfg(target_os = "linux")]
 fn read_dist_info_metadata_prefix_and_stat_at(
     sp_fd: std::os::fd::RawFd,
@@ -14193,18 +14332,67 @@ fn read_dist_info_metadata_prefix_and_stat_at(
     rel_buf: &mut Vec<u8>,
     inline_max_bytes: u64,
 ) -> Option<(PathBuf, String, String, MetaDigestSource, StatFingerprint)> {
+    let wave = pytest_probe_wave();
+    if wave.has_shared_dist_metadata_name(dist_name) {
+        rel_buf.truncate(dist_name.len());
+        rel_buf.extend_from_slice(b"/METADATA\0");
+        if let Ok(rel_cstr) = std::ffi::CStr::from_bytes_with_nul(rel_buf) {
+            match fstatat_no_follow_linux(sp_fd, rel_cstr) {
+                Ok(l_st) => {
+                    if !libc_stat_is_reg(&l_st) {
+                        return None;
+                    }
+                    let mst = stat_fingerprint_from_libc_stat(&l_st);
+                    if let Some(hit) = wave.get_shared_dist_metadata_trusted((mst.dev, mst.ino))
+                        && hit.leaf == "METADATA"
+                        && hit.stat == mst
+                    {
+                        let p = dist_dir.join("METADATA");
+                        if inline_max_bytes == 0 || mst.size > inline_max_bytes {
+                            let source = MetaDigestSource::File {
+                                path: p.clone(),
+                                stat: mst.clone(),
+                            };
+                            return Some((p, hit.pkg_name, hit.pkg_ver, source, mst));
+                        }
+                        if let Some(bytes) = hit.inline_bytes {
+                            let source = MetaDigestSource::Bytes((*bytes).clone());
+                            return Some((p, hit.pkg_name, hit.pkg_ver, source, mst));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
     for leaf in ["METADATA", "PKG-INFO"] {
         rel_buf.truncate(dist_name.len());
         rel_buf.push(b'/');
         rel_buf.extend_from_slice(leaf.as_bytes());
         rel_buf.push(0);
         let rel_cstr = std::ffi::CStr::from_bytes_with_nul(rel_buf).ok()?;
-        match openat_non_symlink_regular_and_stat(sp_fd, rel_cstr) {
-            Ok(Some((file, st))) => {
+        match openat_non_symlink_regular_and_stat_with_hardlink(sp_fd, rel_cstr) {
+            Ok(Some((file, st, is_hardlinked))) => {
                 let p = dist_dir.join(leaf);
                 let (pkg_name, pkg_ver, source, st) =
                     parse_open_metadata_file_with_inline_limit(file, &p, st, inline_max_bytes)
                         .ok()?;
+                if is_hardlinked && leaf == "METADATA" && wave.is_active() {
+                    let inline_bytes = match &source {
+                        MetaDigestSource::Bytes(b) => Some(Arc::new(b.clone())),
+                        MetaDigestSource::File { .. } => None,
+                    };
+                    wave.insert_shared_dist_metadata(WaveDistMetadata {
+                        dist_name: dist_name.to_owned(),
+                        leaf,
+                        stat: st.clone(),
+                        pkg_name: pkg_name.clone(),
+                        pkg_ver: pkg_ver.clone(),
+                        inline_bytes,
+                    });
+                }
                 return Some((p, pkg_name, pkg_ver, source, st));
             }
             Ok(None) => continue,
@@ -15157,7 +15345,8 @@ fn resolve_python_binary_with_elf_cache(
 ) -> Option<ResolvedPythonBinary> {
     let cache_disabled = probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE");
     let use_elf_cache = cfg!(unix) && !cache_disabled && !existing_elf_dirs.is_empty();
-    let (canonical, leaf_stat) = canonicalize_with_leaf_stat_cached(canon_cache, original).ok()?;
+    let (canonical, leaf_stat) =
+        canonicalize_symlink_target_with_leaf_stat(canon_cache, original).ok()?;
     if looks_like_shim_path(original, &canonical) {
         return None;
     }
@@ -19117,11 +19306,21 @@ fn read_direct_venv_from_probe_stat_cache(
         .iter()
         .find(|sc| sc.path == meta.site_packages_path)?;
     let exp_sp_stat = sp_check.dir_stat.as_ref()?;
-    if stat_non_symlink(Path::new(&meta.site_packages_path)).as_ref() != Some(exp_sp_stat) {
+    let sp_path = Path::new(&meta.site_packages_path);
+    if stat_non_symlink(sp_path).as_ref() != Some(exp_sp_stat) {
         return None;
     }
+    #[cfg(unix)]
+    let fold_dist_info_dirs = !is_recheck_env(env)
+        && !pytest_probe_wave().any_recheck.load(Ordering::Relaxed)
+        && is_stat_dir(exp_sp_stat);
     for (child_path, exp_child) in &sp_check.child_stats {
-        if stat_non_symlink(Path::new(child_path)).as_ref() != Some(exp_child) {
+        let cp = Path::new(child_path);
+        #[cfg(unix)]
+        if fold_dist_info_dirs && is_foldable_dist_info_child(sp_path, cp, exp_child) {
+            continue;
+        }
+        if stat_non_symlink(cp).as_ref() != Some(exp_child) {
             return None;
         }
     }
@@ -20692,6 +20891,26 @@ fn read_pytest_probe_stat_cache_with_stop_root(
     )
 }
 
+/// Returns `true` when `child_path` is a direct `*.dist-info` directory entry
+/// inside an already non-symlink-verified `parent_dir` (e.g. `site-packages`),
+/// so warm validation (`VCI_PLAN_RECHECK` unset) can fold its directory `statx`
+/// under `parent_dir`'s verified `StatFingerprint` while still validating all
+/// regular file children (`METADATA`, `direct_url.json`, `_virtualenv.pth`).
+#[cfg(unix)]
+#[inline]
+fn is_foldable_dist_info_child(
+    parent_dir: &Path,
+    child_path: &Path,
+    exp_child_stat: &StatFingerprint,
+) -> bool {
+    is_stat_dir(exp_child_stat)
+        && child_path.parent() == Some(parent_dir)
+        && child_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| ends_with_ignore_ascii_case(n, ".dist-info"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_pytest_probe_stat_cache_entry(
     entry: &PytestStatCacheEntry,
@@ -20825,6 +21044,7 @@ fn validate_pytest_probe_stat_cache_entry(
     }
 
     let wave = pytest_probe_wave();
+    let recheck = is_recheck_env(env) || wave.any_recheck.load(Ordering::Relaxed);
     for check in &entry.sys_path_stats {
         let p = Path::new(&check.path);
         match &check.dir_stat {
@@ -20834,22 +21054,45 @@ fn validate_pytest_probe_stat_cache_entry(
                 }
             }
             Some(exp_dir_stat) => {
-                if wave_stat_fingerprint_if_shared(p).as_ref() != Some(exp_dir_stat) {
+                // Verify `p` (e.g. `site-packages`) via non-symlink stat first
+                // so we prove `p` is a real directory (not a symlink) in the
+                // same single `statx` and can safely fold direct `*.dist-info`
+                // directory entries when `VCI_PLAN_RECHECK` is unset. If `p`
+                // itself is a symlinked sys.path entry, fall back to following
+                // symlinks with folding disabled.
+                #[cfg(unix)]
+                let parent_non_symlink_verified = is_stat_dir(exp_dir_stat)
+                    && wave_stat_non_symlink_if_shared(p).as_ref() == Some(exp_dir_stat);
+                #[cfg(not(unix))]
+                let parent_non_symlink_verified = false;
+                if !parent_non_symlink_verified
+                    && wave_stat_fingerprint_if_shared(p).as_ref() != Some(exp_dir_stat)
+                {
                     return None;
                 }
+                #[cfg(unix)]
+                let fold_dist_info_dirs = !recheck && parent_non_symlink_verified;
                 #[cfg(unix)]
                 let mut verified_non_symlink_dirs: Vec<&Path> = Vec::new();
                 for (child_path, exp_child_stat) in &check.child_stats {
                     let cp = Path::new(child_path);
                     #[cfg(unix)]
-                    let parent_verified = cp.parent().is_some_and(|parent| {
-                        verified_non_symlink_dirs.iter().rev().any(|&d| d == parent)
-                    });
-                    #[cfg(unix)]
-                    let matched = if parent_verified {
-                        wave.verify_non_symlink_regular_child_in_verified_dir(cp, exp_child_stat)
+                    let matched = if fold_dist_info_dirs
+                        && is_foldable_dist_info_child(p, cp, exp_child_stat)
+                    {
+                        true
                     } else {
-                        wave_stat_non_symlink_if_shared(cp).as_ref() == Some(exp_child_stat)
+                        let parent_verified = cp.parent().is_some_and(|parent| {
+                            verified_non_symlink_dirs.iter().rev().any(|&d| d == parent)
+                        });
+                        if parent_verified {
+                            wave.verify_non_symlink_regular_child_in_verified_dir(
+                                cp,
+                                exp_child_stat,
+                            )
+                        } else {
+                            wave_stat_non_symlink_if_shared(cp).as_ref() == Some(exp_child_stat)
+                        }
                     };
                     #[cfg(not(unix))]
                     let matched =
@@ -32305,5 +32548,638 @@ dependencies = [
                 h2.join().unwrap();
             });
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dist_info_wave_hardlinked_metadata_symlink_rejection_and_direct_url_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let proj_a = root.join("py-a");
+        let proj_b = root.join("py-b");
+        let venv_a = proj_a.join(".venv");
+        let venv_b = proj_b.join(".venv");
+        let sp_a = venv_a.join("lib/python3.14/site-packages");
+        let sp_b = venv_b.join("lib/python3.14/site-packages");
+        let outside = root.join("outside");
+        for d in [&sp_a, &sp_b, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // 1. Clean `.dist-info` hardlinked across `py-a` and `py-b`, plus `PKG-INFO` + portable `direct_url.json`.
+        let dist_a = sp_a.join("cleanpkg-1.0.dist-info");
+        let dist_b = sp_b.join("cleanpkg-1.0.dist-info");
+        std::fs::create_dir_all(&dist_a).unwrap();
+        std::fs::create_dir_all(&dist_b).unwrap();
+        let meta_bytes = b"Metadata-Version: 2.1\nName: cleanpkg\nVersion: 1.0\n";
+        std::fs::write(dist_a.join("METADATA"), meta_bytes).unwrap();
+        std::fs::hard_link(dist_a.join("METADATA"), dist_b.join("METADATA")).unwrap();
+
+        let vcs_dist = sp_a.join("vcspkg-2.0.dist-info");
+        std::fs::create_dir_all(&vcs_dist).unwrap();
+        std::fs::write(
+            vcs_dist.join("PKG-INFO"),
+            "Metadata-Version: 2.1\nName: vcspkg\nVersion: 2.0\n",
+        )
+        .unwrap();
+        let portable_du =
+            br#"{"url":"https://example.com/vcspkg-2.0.whl","archive_info":{"hash":"sha256=abc"}}"#;
+        std::fs::write(vcs_dist.join("direct_url.json"), portable_du).unwrap();
+
+        let meta_stat = stat_non_symlink(dist_a.join("METADATA").as_std_path()).unwrap();
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.as_str().into()),
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+        ]);
+
+        // 2. Concurrent siblings share hardlinked `(dev, ino)` METADATA parsing and inline bytes.
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let va = venv_a.clone();
+                let ea = env.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    let scan = read_exact_venv_site_packages_detailed(&va, (3, 14, 4))
+                        .expect("leader site-packages scan must succeed");
+                    assert_eq!(
+                        scan.installed.get("cleanpkg"),
+                        Some(&vec!["1.0".to_owned()])
+                    );
+                    assert_eq!(scan.installed.get("vcspkg"), Some(&vec!["2.0".to_owned()]));
+                    assert_eq!(scan.dir_fp.direct_url_bytes, vec![portable_du.to_vec()]);
+                    b1.wait();
+                    b1.wait();
+                });
+
+                let pb = proj_b.clone();
+                let vb = venv_b.clone();
+                let eb = env.clone();
+                let ms = meta_stat.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    let hit = pytest_probe_wave()
+                        .get_shared_dist_metadata_trusted((ms.dev, ms.ino))
+                        .expect(
+                            "leader must populate shared_dist_metadata for hardlinked METADATA",
+                        );
+                    assert_eq!(hit.pkg_name, "cleanpkg");
+                    assert_eq!(hit.pkg_ver, "1.0");
+                    let scan_inline = read_exact_venv_site_packages_detailed(&vb, (3, 14, 4))
+                        .expect("sibling inline scan must hit shared_dist_metadata");
+                    assert_eq!(
+                        scan_inline.installed.get("cleanpkg"),
+                        Some(&vec!["1.0".to_owned()])
+                    );
+                    let scan_prefix_only =
+                        read_exact_venv_site_packages_detailed_with_options(&vb, (3, 14, 4), false)
+                            .expect("sibling prefix-only scan must hit shared_dist_metadata");
+                    assert_eq!(
+                        scan_prefix_only.installed.get("cleanpkg"),
+                        Some(&vec!["1.0".to_owned()])
+                    );
+                    b2.wait();
+                });
+
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+
+        // 3. Wave drop evicts `shared_dist_metadata` cleanly.
+        {
+            let fs = pytest_probe_wave().read_shared_fs();
+            assert!(
+                !fs.shared_dist_metadata
+                    .contains_key(&(meta_stat.dev, meta_stat.ino)),
+                "shared_dist_metadata must be evicted on wave drop"
+            );
+            assert!(fs.shared_dist_metadata_names.is_empty());
+        }
+
+        // 4. `VCI_PLAN_RECHECK=1` bypasses `shared_dist_metadata`.
+        {
+            let _wr = WAVE_RECHECK_TEST_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut env_recheck = env;
+            if let Some(vars) = &mut env_recheck {
+                vars.push(("VCI_PLAN_RECHECK".into(), "1".into()));
+            }
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let va = venv_a.clone();
+                let ea = env_recheck.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    assert!(read_exact_venv_site_packages_detailed(&va, (3, 14, 4)).is_some());
+                    b1.wait();
+                    b1.wait();
+                });
+                let pb = proj_b.clone();
+                let eb = env_recheck.clone();
+                let ms = meta_stat.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    assert!(
+                        pytest_probe_wave()
+                            .get_shared_dist_metadata_trusted((ms.dev, ms.ino))
+                            .is_none(),
+                        "VCI_PLAN_RECHECK=1 must bypass shared_dist_metadata"
+                    );
+                    b2.wait();
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+
+        // 5. Symlinked `.dist-info`, symlinked `METADATA`, symlinked `direct_url.json`, and
+        //    editable `direct_url.json` all fail closed.
+        let ext_dist = outside.join("sympkg-1.0.dist-info");
+        std::fs::create_dir_all(&ext_dist).unwrap();
+        std::fs::write(
+            ext_dist.join("METADATA"),
+            "Metadata-Version: 2.1\nName: sympkg\nVersion: 1.0\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&ext_dist, sp_b.join("sympkg-1.0.dist-info")).unwrap();
+        assert!(
+            read_exact_venv_site_packages_detailed(&venv_b, (3, 14, 4)).is_none(),
+            "symlinked .dist-info must fail closed"
+        );
+        std::fs::remove_file(sp_b.join("sympkg-1.0.dist-info")).unwrap();
+
+        let ext_du = outside.join("direct_url.json");
+        std::fs::write(&ext_du, portable_du).unwrap();
+        std::os::unix::fs::symlink(&ext_du, dist_b.join("direct_url.json")).unwrap();
+        assert!(
+            read_exact_venv_site_packages_detailed(&venv_b, (3, 14, 4)).is_none(),
+            "symlinked direct_url.json must fail closed"
+        );
+        std::fs::remove_file(dist_b.join("direct_url.json")).unwrap();
+
+        std::fs::remove_file(dist_b.join("METADATA")).unwrap();
+        std::os::unix::fs::symlink(ext_dist.join("METADATA"), dist_b.join("METADATA")).unwrap();
+        assert!(
+            read_exact_venv_site_packages_detailed(&venv_b, (3, 14, 4)).is_none(),
+            "symlinked METADATA must fail closed"
+        );
+        std::fs::remove_file(dist_b.join("METADATA")).unwrap();
+        std::fs::hard_link(dist_a.join("METADATA"), dist_b.join("METADATA")).unwrap();
+
+        std::fs::write(
+            dist_b.join("direct_url.json"),
+            r#"{"url":"file:///tmp/editable","dir_info":{"editable":true}}"#,
+        )
+        .unwrap();
+        assert!(
+            read_exact_venv_site_packages_detailed(&venv_b, (3, 14, 4)).is_none(),
+            "editable direct_url.json must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave_shares_negative_and_positive_ancestor_uv_probes_with_custom_xdg_config_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        let proj_a = repo_a.join("py-a");
+        let proj_b = repo_b.join("py-b");
+        let xdg_cfg_dirs = root.join("xdg-cfg-dirs");
+        let xdg_data = root.join("xdg-data");
+        for d in [
+            repo_a.join(".git"),
+            repo_b.join(".git"),
+            proj_a.clone(),
+            proj_b.clone(),
+            xdg_cfg_dirs.clone(),
+            xdg_data.join("uv/python"),
+        ] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        for p in [&proj_a, &proj_b] {
+            std::fs::write(p.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        }
+
+        let fake_uv = NativeBinaryIdentity {
+            canonical_path: "/usr/bin/uv".to_owned(),
+            stat: stat_non_symlink(proj_a.as_std_path()).unwrap(),
+            edge_sha256: "fake-uv".to_owned(),
+        };
+        let env: ChildEnv = Some(vec![
+            ("HOME".into(), root.join("home").as_str().into()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                root.join("xdg-cfg").as_str().into(),
+            ),
+            ("XDG_CONFIG_DIRS".into(), xdg_cfg_dirs.as_str().into()),
+            ("XDG_DATA_HOME".into(), xdg_data.as_str().into()),
+        ]);
+        let expected_py_dir = xdg_data.join("uv/python").to_string();
+
+        // 1. Concurrent siblings in separate repos under shared ancestor `root` with custom
+        //    `XDG_CONFIG_DIRS` share negative ancestor + system config probes across the wave.
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let ea = env.clone();
+                let fuv = fake_uv.clone();
+                let exp = expected_py_dir.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    let adapter = PytestAdapter::new(&pa);
+                    let dir = adapter.fast_path_uv_python_dir(&ea, Some(&fuv));
+                    b1.wait();
+                    b1.wait();
+                    assert_eq!(dir.as_deref(), Some(exp.as_str()));
+                });
+                let pb = proj_b.clone();
+                let rt = root.clone();
+                let eb = env.clone();
+                let fuv = fake_uv.clone();
+                let exp = expected_py_dir.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    let env_fp = uv_config_env_fingerprint(OsStr::new("uv"), &eb);
+                    let wave = pytest_probe_wave();
+                    let sys_hit = wave.get_uv_system_config_clean_trusted(&env_fp);
+                    let anc_hit = wave.get_uv_ancestor_config(&rt);
+                    let adapter = PytestAdapter::new(&pb);
+                    let dir = adapter.fast_path_uv_python_dir(&eb, Some(&fuv));
+                    b2.wait();
+                    assert_eq!(
+                        sys_hit,
+                        Some(true),
+                        "sibling must reuse wave-shared system config probe even with XDG_CONFIG_DIRS"
+                    );
+                    assert!(
+                        anc_hit
+                            .as_ref()
+                            .is_some_and(|a| a.uv_toml_absent && a.pyproject_clean),
+                        "sibling in different repo must reuse wave-shared negative ancestor probe"
+                    );
+                    assert_eq!(dir.as_deref(), Some(exp.as_str()));
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+
+        // 2. Positive ancestor `uv.toml` override is also shared across concurrent siblings,
+        //    and evicted on wave drop so removing `uv.toml` restores fast-path in the next wave.
+        std::fs::write(root.join("uv.toml"), "python-install-dir = \"/override\"\n").unwrap();
+        {
+            let _rd = WAVE_RECHECK_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                let pa = proj_a.clone();
+                let ea = env.clone();
+                let fuv = fake_uv.clone();
+                let b1 = Arc::clone(&bar);
+                let h1 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pa, &pa, OsStr::new("uv"), &ea);
+                    b1.wait();
+                    let adapter = PytestAdapter::new(&pa);
+                    let dir = adapter.fast_path_uv_python_dir(&ea, Some(&fuv));
+                    b1.wait();
+                    b1.wait();
+                    assert!(dir.is_none(), "ancestor uv.toml must fail closed");
+                });
+                let pb = proj_b.clone();
+                let rt = root.clone();
+                let eb = env.clone();
+                let fuv = fake_uv.clone();
+                let b2 = Arc::clone(&bar);
+                let h2 = s.spawn(move || {
+                    let _g = PytestWaveGuard::enter(&pb, &pb, OsStr::new("uv"), &eb);
+                    b2.wait();
+                    b2.wait();
+                    let anc_hit = pytest_probe_wave().get_uv_ancestor_config(&rt);
+                    let adapter = PytestAdapter::new(&pb);
+                    let dir = adapter.fast_path_uv_python_dir(&eb, Some(&fuv));
+                    b2.wait();
+                    assert!(
+                        anc_hit.as_ref().is_some_and(|a| !a.uv_toml_absent),
+                        "positive ancestor uv.toml hit must be shared across siblings"
+                    );
+                    assert!(dir.is_none());
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+        }
+        std::fs::remove_file(root.join("uv.toml")).unwrap();
+        let adapter_after = PytestAdapter::new(&proj_a);
+        assert_eq!(
+            adapter_after
+                .fast_path_uv_python_dir(&env, Some(&fake_uv))
+                .as_deref(),
+            Some(expected_py_dir.as_str()),
+            "wave drop must evict positive ancestor uv.toml entry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_dist_info_parent_dir_folding_preserves_recheck_wheel_and_symlink_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let proj = root.join("proj");
+        let venv = proj.join(".venv");
+        let bin_dir = venv.join("bin");
+        let site_pkgs = venv.join("lib/python3.14/site-packages");
+        let dist_dir = site_pkgs.join("pkg-1.0.dist-info");
+        let xdg = root.join("xdg");
+        let probe_dir = xdg.join("vci").join(PYTEST_PROBE_CACHE_BUCKET);
+        for d in [&bin_dir, &dist_dir, &probe_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let fake_uv = root.join("uv");
+        let fake_py = root.join("python3.14");
+        std::fs::write(&fake_uv, b"\x7fELF-uv").unwrap();
+        std::fs::write(&fake_py, b"\x7fELF-py").unwrap();
+        let py_exe = bin_dir.join("python");
+        std::os::unix::fs::symlink(&fake_py, &py_exe).unwrap();
+
+        let pyvenv_cfg = venv.join("pyvenv.cfg");
+        std::fs::write(&pyvenv_cfg, "home = /usr/bin\nversion_info = 3.14.4\n").unwrap();
+        let pyproject = proj.join("pyproject.toml");
+        std::fs::write(&pyproject, "[project]\nname = \"proj\"\n").unwrap();
+        let meta_file = dist_dir.join("METADATA");
+        std::fs::write(
+            &meta_file,
+            "Metadata-Version: 2.1\nName: pkg\nVersion: 1.0\n",
+        )
+        .unwrap();
+        let content_path = probe_dir.join("content.json");
+        std::fs::write(&content_path, "{}").unwrap();
+
+        let probe_line = serde_json::json!({
+            "python": "3.14.4",
+            "implementation": "cpython",
+            "libs": "openssl 3.0",
+            "pytest": "9.1.1",
+            "dists": { "pkg": ["1.0"] },
+            "basePrefix": root.as_str(),
+            "cacheTag": "cpython-314"
+        })
+        .to_string();
+
+        let make_entry = |sp_path: &Utf8Path| PytestStatCacheEntry {
+            stop_root: proj.as_str().to_owned(),
+            content_cache_path: content_path.as_str().to_owned(),
+            content_cache_stat: stat_fingerprint(content_path.as_std_path()).unwrap(),
+            uv_canonical_path: fake_uv.as_str().to_owned(),
+            uv_stat: stat_fingerprint(fake_uv.as_std_path()).unwrap(),
+            input_stats: vec![(
+                pyproject.as_str().to_owned(),
+                stat_non_symlink(pyproject.as_std_path()),
+            )],
+            pyvenv_cfg_path: pyvenv_cfg.as_str().to_owned(),
+            pyvenv_cfg_stat: stat_non_symlink(pyvenv_cfg.as_std_path()),
+            sys_executable: py_exe.as_str().to_owned(),
+            executable_canonical_path: fake_py.as_str().to_owned(),
+            executable_stat: stat_fingerprint(fake_py.as_std_path()).unwrap(),
+            ext_files: Vec::new(),
+            sys_path_stats: vec![PytestSysPathStatCheck {
+                path: sp_path.as_str().to_owned(),
+                dir_stat: stat_fingerprint(sp_path.as_std_path()),
+                child_stats: vec![
+                    (
+                        sp_path.join("pkg-1.0.dist-info").as_str().to_owned(),
+                        stat_non_symlink(dist_dir.as_std_path()).unwrap(),
+                    ),
+                    (
+                        sp_path
+                            .join("pkg-1.0.dist-info/METADATA")
+                            .as_str()
+                            .to_owned(),
+                        stat_non_symlink(meta_file.as_std_path()).unwrap(),
+                    ),
+                ],
+            }],
+            probe_line: probe_line.clone(),
+            uv_config_clean: true,
+            direct_venv: None,
+            ancestor_dir_stats: Vec::new(),
+            list_cache: None,
+            uv_clean_ancestor_dir_stats: Vec::new(),
+        };
+
+        let uv_res = || {
+            Some((
+                fake_uv.as_std_path().to_path_buf(),
+                fake_uv.as_std_path().to_path_buf(),
+                None,
+            ))
+        };
+        let env_warm: ChildEnv = Some(Vec::new());
+        let env_recheck: ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
+
+        let entry = make_entry(&site_pkgs);
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &entry,
+                &proj,
+                OsStr::new("uv"),
+                &env_warm,
+                None,
+                Some(&uv_res),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_some(),
+            "baseline warm validation must hit"
+        );
+
+        // 1. Adding a file inside `*.dist-info` changes `dist_dir` mtime without changing
+        //    `site-packages`: warm folded mode hits, while `VCI_PLAN_RECHECK=1` strictly invalidates!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            dist_dir.join("direct_url.json"),
+            r#"{"url":"file:///tmp/editable","dir_info":{"editable":true}}"#,
+        )
+        .unwrap();
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &entry,
+                &proj,
+                OsStr::new("uv"),
+                &env_warm,
+                None,
+                Some(&uv_res),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_some(),
+            "normal warm validation folds *.dist-info dir stat under verified non-symlink site-packages"
+        );
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &entry,
+                &proj,
+                OsStr::new("uv"),
+                &env_recheck,
+                None,
+                Some(&uv_res),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "VCI_PLAN_RECHECK=1 must disable *.dist-info folding and invalidate on dist-info mutation"
+        );
+
+        // 2. When `site-packages` itself is a symlink, folding is disabled even with
+        //    `VCI_PLAN_RECHECK` unset so the mutated `dist_dir` stat is caught live.
+        let sym_sp = venv.join("lib/python3.14/site-packages-link");
+        std::os::unix::fs::symlink(&site_pkgs, &sym_sp).unwrap();
+        let mut sym_entry = make_entry(&sym_sp);
+        // Set expected `dist_dir` stat to the pre-mutation stat from `entry`.
+        sym_entry.sys_path_stats[0].child_stats[0].1 =
+            entry.sys_path_stats[0].child_stats[0].1.clone();
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &sym_entry,
+                &proj,
+                OsStr::new("uv"),
+                &env_warm,
+                None,
+                Some(&uv_res),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "symlinked site-packages must disable *.dist-info folding and stat children live"
+        );
+        std::fs::remove_file(&sym_sp).unwrap();
+        std::fs::remove_file(dist_dir.join("direct_url.json")).unwrap();
+
+        // Refresh entry after cleanup.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let entry2 = make_entry(&site_pkgs);
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &entry2,
+                &proj,
+                OsStr::new("uv"),
+                &env_warm,
+                None,
+                Some(&uv_res),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_some()
+        );
+
+        // 3. In-place `METADATA` mutation invalidates immediately even with folding active.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &meta_file,
+            "Metadata-Version: 2.1\nName: pkg\nVersion: 1.0.1\n",
+        )
+        .unwrap();
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &entry2,
+                &proj,
+                OsStr::new("uv"),
+                &env_warm,
+                None,
+                Some(&uv_res),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "in-place METADATA edit must invalidate even with *.dist-info folding"
+        );
+
+        // 4. Wheel addition/removal or replacing `*.dist-info` with a symlink changes
+        //    `site-packages` dir_stat and invalidates immediately.
+        let entry3 = make_entry(&site_pkgs);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let extra_wheel = site_pkgs.join("newpkg-2.0.dist-info");
+        std::fs::create_dir_all(&extra_wheel).unwrap();
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &entry3,
+                &proj,
+                OsStr::new("uv"),
+                &env_warm,
+                None,
+                Some(&uv_res),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "adding a wheel in site-packages must invalidate immediately"
+        );
+        std::fs::remove_dir_all(&extra_wheel).unwrap();
+
+        let entry4 = make_entry(&site_pkgs);
+        let outside_dist = root.join("outside-pkg.dist-info");
+        std::fs::create_dir_all(&outside_dist).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_dir_all(&dist_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dist, &dist_dir).unwrap();
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &entry4,
+                &proj,
+                OsStr::new("uv"),
+                &env_warm,
+                None,
+                Some(&uv_res),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "replacing *.dist-info with a symlink must invalidate immediately"
+        );
     }
 }
