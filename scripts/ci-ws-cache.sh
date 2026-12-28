@@ -12,8 +12,12 @@
 #   scripts/ci-ws-cache.sh prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh bump-preserved
-#   scripts/ci-ws-cache.sh prune-ws [--unit-linux|--vci-git]
+#   scripts/ci-ws-cache.sh prune-ws [--unit-linux|--vci-git|--otel]
 #   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]
+#   scripts/ci-ws-cache.sh otel-start
+#   scripts/ci-ws-cache.sh otel-wait
+#   scripts/ci-ws-cache.sh pack-bins <src-dir> <dst-dir>
+#   scripts/ci-ws-cache.sh unpack-bins <src-dir> <dst-dir>
 set -euo pipefail
 
 cmd=${1:-}
@@ -696,9 +700,10 @@ elif mode == "unit-linux":
         if os.path.isfile(manifest):
             lock_inputs.append(manifest)
     # unit-linux-ws-bin coalesces prebuilt .vci-ci-unit-{adapter,core} binaries
-    # with vci-core artifacts and vci-adapter's incremental query cache
-    # (target/debug/incremental/vci_adapter-*), keyed strictly on --lib inputs
-    # (excluding crates/*/tests/**) so non-lib changes exact-hit.
+    # with vci-core workspace artifacts (no target/debug/incremental; vci-adapter
+    # builds with CARGO_INCREMENTAL=0 at debug=0, codegen-units=64), keyed
+    # strictly on --lib inputs (excluding crates/*/tests/**) so non-lib changes
+    # exact-hit.
     unit_paths = [
         "Cargo.toml",
         "Cargo.lock",
@@ -1078,6 +1083,7 @@ prune_ws() {
   case "${1:-}" in
     --unit-linux) mode="unit-linux" ;;
     --vci-git) mode="vci-git" ;;
+    --otel) mode="otel" ;;
   esac
 
   python3 - "$mode" <<'PY'
@@ -1168,20 +1174,26 @@ if mode == "vci-git":
     if os.path.isdir("target/debug/incremental"):
         rm_tree("target/debug/incremental")
 elif mode == "unit-linux":
-    inc_prefixes = ("vci_adapter",)
-    max_crate_dirs = 1
+    # unit-linux-ws-bin-v9 drops target/debug/incremental (369.5 MiB raw for
+    # vci_adapter; real adapter PR diffs rebuild in the same wall time with
+    # CARGO_INCREMENTAL=0 at debug=0, codegen-units=64 while cutting the cache
+    # from ~172 MiB to ~20 MiB).
+    inc_prefixes = ()
+    max_crate_dirs = 0
+    if os.path.isdir("target/debug/incremental"):
+        rm_tree("target/debug/incremental")
+elif mode == "otel":
+    # otel-ws-bin-v15 drops target/release/incremental (479.8 MiB raw across
+    # vci_adapter + vci_git; real adapter/git PR diffs rebuild faster with
+    # CARGO_INCREMENTAL=0 at opt-level=0, codegen-units=64 while cutting the
+    # cache from ~247 MiB to ~95 MiB).
+    inc_prefixes = ()
+    max_crate_dirs = 0
+    if os.path.isdir("target/release/incremental"):
+        rm_tree("target/release/incremental")
 else:
     inc_prefixes = ("vci_git", "vci")
     max_crate_dirs = 1
-
-if mode == "unit-linux" and os.path.isdir("target/debug/incremental"):
-    for entry in sorted(os.listdir("target/debug/incremental")):
-        if not entry.startswith("vci_adapter-"):
-            sub = os.path.join("target/debug/incremental", entry)
-            if os.path.isdir(sub):
-                rm_tree(sub)
-            else:
-                rm_file(sub)
 
 for prefix in inc_prefixes:
     crate_dirs = sorted(
@@ -1302,26 +1314,33 @@ elif mode == "unit-linux":
     if os.path.isdir(core_dir):
         lib_hashes = []
         test_hashes = []
+        other_entries = []
         for entry in sorted(os.listdir(core_dir)):
             sub = os.path.join(core_dir, entry)
             out_dir = os.path.join(sub, "out")
-            if not os.path.isdir(out_dir):
-                continue
-            if glob.glob(os.path.join(out_dir, "libvci_core-*.rlib")):
+            if os.path.isdir(out_dir) and glob.glob(os.path.join(out_dir, "libvci_core-*.rlib")):
                 lib_hashes.append(sub)
-            elif any(
+            elif os.path.isdir(out_dir) and any(
                 os.path.isfile(p) and os.access(p, os.X_OK)
                 for p in glob.glob(os.path.join(out_dir, "vci_core-*"))
             ):
                 test_hashes.append(sub)
+            else:
+                other_entries.append(sub)
         for group in (lib_hashes, test_hashes):
             if len(group) > 1:
                 ranked = sorted(group, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
                 for stale in ranked[1:]:
                     rm_tree(stale)
+        if lib_hashes:
+            for other in other_entries:
+                if os.path.isdir(other):
+                    rm_tree(other)
+                else:
+                    rm_file(other)
 
     # Also prune stale multi-generation vci_core artifacts in target/debug/deps
-    # and target/debug/.fingerprint so unit-linux-ws-bin-v8 keeps only the
+    # and target/debug/.fingerprint so unit-linux-ws-bin-v9 keeps only the
     # newest lib + unit-test hashes.
     deps_dir = "target/debug/deps"
     if os.path.isdir(deps_dir):
@@ -1377,6 +1396,72 @@ elif mode == "unit-linux":
                         sub = os.path.join(fp_dir, entry)
                         if os.path.isdir(sub):
                             rm_tree(sub)
+elif mode == "otel":
+    # Keep only the newest libvci_*.rlib build-dir hash per workspace library
+    # crate under target/release/build/vci-* (excluding vci-cli), fail-closed
+    # pruning non-library hash dirs once a live libvci_*.rlib dir is confirmed.
+    for crate_dir in sorted(glob.glob("target/release/build/vci-*")):
+        if os.path.basename(crate_dir) == "vci-cli" or not os.path.isdir(crate_dir):
+            continue
+        lib_hashes = []
+        other_entries = []
+        for entry in sorted(os.listdir(crate_dir)):
+            sub = os.path.join(crate_dir, entry)
+            out_dir = os.path.join(sub, "out")
+            if os.path.isdir(out_dir) and glob.glob(os.path.join(out_dir, "libvci_*.rlib")):
+                lib_hashes.append(sub)
+            else:
+                other_entries.append(sub)
+        if lib_hashes:
+            ranked = sorted(lib_hashes, key=lambda d: dir_size_and_mtime(d)[1], reverse=True)
+            for stale in ranked[1:]:
+                rm_tree(stale)
+            for other in other_entries:
+                if os.path.isdir(other):
+                    rm_tree(other)
+                else:
+                    rm_file(other)
+
+    deps_dir = "target/release/deps"
+    if os.path.isdir(deps_dir):
+        crate_mtimes = {}
+        for name in os.listdir(deps_dir):
+            m = re.fullmatch(r"libvci_([a-z0-9_]+)-([0-9a-f]{16})\.rlib", name)
+            if not m:
+                continue
+            p = os.path.join(deps_dir, name)
+            if not os.path.isfile(p):
+                continue
+            try:
+                mt = os.lstat(p).st_mtime_ns
+            except OSError:
+                continue
+            crate, h = m.group(1), m.group(2)
+            prev = crate_mtimes.get(crate)
+            if prev is None or mt > prev[0]:
+                crate_mtimes[crate] = (mt, h)
+        keep_hashes = {c: h for c, (_, h) in crate_mtimes.items()}
+        if keep_hashes:
+            for name in sorted(os.listdir(deps_dir)):
+                m = re.match(r"^libvci_([a-z0-9_]+)-([0-9a-f]{16})(?:\..+)?$", name)
+                if m:
+                    crate, h = m.group(1), m.group(2)
+                    if crate in keep_hashes and h != keep_hashes[crate]:
+                        rm_file(os.path.join(deps_dir, name))
+            fp_dir = "target/release/.fingerprint"
+            if os.path.isdir(fp_dir):
+                for crate, keep_h in sorted(keep_hashes.items()):
+                    fp_prefix = f"vci-{crate.replace('_', '-')}-"
+                    if not os.path.isdir(os.path.join(fp_dir, f"{fp_prefix}{keep_h}")):
+                        continue
+                    for entry in sorted(os.listdir(fp_dir)):
+                        if not entry.startswith(fp_prefix):
+                            continue
+                        suffix = entry[len(fp_prefix):]
+                        if re.fullmatch(r"[0-9a-f]{16}", suffix) and suffix != keep_h:
+                            sub = os.path.join(fp_dir, entry)
+                            if os.path.isdir(sub):
+                                rm_tree(sub)
 else:
     for crate_dir in sorted(glob.glob("target/debug/build/vci-*")):
         if os.path.basename(crate_dir) == "vci-cli" or not os.path.isdir(crate_dir):
@@ -1394,7 +1479,7 @@ else:
 
 if removed:
     print(f"ci-ws-cache: pruned {removed} stale ws entry(s) ({bytes_freed / (1024 * 1024):.1f} MiB)")
-if mode in ("unit-linux", "vci-git"):
+if mode in ("unit-linux", "vci-git", "otel"):
     def sum_glob(pat):
         total = 0
         for p in glob.glob(pat):
@@ -1411,8 +1496,21 @@ if mode in ("unit-linux", "vci-git"):
             "ci-ws-cache: unit-linux raw sizes: "
             f"adapter_bin={sum_glob('target/debug/.vci-ci-unit-adapter') / 1048576:.1f} MiB, "
             f"core_bin={sum_glob('target/debug/.vci-ci-unit-core') / 1048576:.1f} MiB, "
-            f"core_deps={sum_glob('target/debug/deps/libvci_core*') / 1048576:.1f} MiB, "
-            f"inc_adapter={sum_glob('target/debug/incremental/vci_adapter-*') / 1048576:.1f} MiB"
+            f"build_core={sum_glob('target/debug/build/vci-core') / 1048576:.1f} MiB, "
+            f"core_deps={sum_glob('target/debug/deps/libvci_core*') / 1048576:.1f} MiB"
+        )
+    elif mode == "otel":
+        build_total = sum_glob("target/release/build/vci-*")
+        build_adapter = sum_glob("target/release/build/vci-adapter")
+        build_git = sum_glob("target/release/build/vci-git")
+        build_other = max(0, build_total - build_adapter - build_git)
+        print(
+            "ci-ws-cache: otel raw sizes: "
+            f"vci={sum_glob('target/release/vci') / 1048576:.1f} MiB, "
+            f"build_adapter={build_adapter / 1048576:.1f} MiB, "
+            f"build_git={build_git / 1048576:.1f} MiB, "
+            f"build_other={build_other / 1048576:.1f} MiB, "
+            f"deps={sum_glob('target/release/deps/libvci_*') / 1048576:.1f} MiB"
         )
     else:
         print(
@@ -1785,6 +1883,461 @@ print(
 PY
 }
 
+otel_restore_mtimes() {
+  local otel_manifest="target/release/.vci-ci-src-manifest.tsv"
+  if [ ! -f "$otel_manifest" ]; then
+    echo "ci-ws-cache: no otel workspace source manifest (cold workspace build)"
+    return 0
+  fi
+
+  python3 - "$otel_manifest" <<'PY'
+import hashlib, os, subprocess, sys, time
+
+manifest = sys.argv[1]
+saved_src = {}
+saved_art = {}
+max_ns = 0
+
+with open(manifest, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.rstrip("\n")
+        if not line:
+            continue
+        kind, digest, ns_str, rel = line.split("\t", 3)
+        ns = int(ns_str)
+        if ns > max_ns:
+            max_ns = ns
+        if kind == "SRC":
+            saved_src[rel] = (digest, ns)
+        elif kind == "ART":
+            saved_art[rel] = ns
+
+art_restored = 0
+for rel, ns in saved_art.items():
+    if os.path.isfile(rel):
+        os.utime(rel, ns=(ns, ns))
+        art_restored += 1
+
+git_scope = ["Cargo.toml", "Cargo.lock", "js/vitest-plugin/src/node-test/list.js"]
+if os.path.exists("crates/vci-attest/tests/fixtures"):
+    git_scope.append("crates/vci-attest/tests/fixtures")
+for entry in sorted(os.listdir("crates")):
+    base = os.path.join("crates", entry)
+    manifest_toml = os.path.join(base, "Cargo.toml")
+    if os.path.isfile(manifest_toml):
+        git_scope.append(manifest_toml)
+    if entry == "vci-cli":
+        continue
+    for rel in ("build.rs", "src"):
+        cand = os.path.join(base, rel)
+        if os.path.exists(cand):
+            git_scope.append(cand)
+out = subprocess.check_output([
+    "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+    *git_scope,
+])
+current_files = {p.decode() for p in out.split(b"\0") if p}
+for rel in saved_src:
+    if os.path.isfile(rel):
+        current_files.add(rel)
+
+current_files = sorted(
+    rel for rel in current_files
+    if os.path.isfile(rel) and not rel.startswith("demo/") and not rel.startswith("target/")
+)
+
+bump_ns = max(time.time_ns(), max_ns + 2_000_000_000)
+restored = 0
+changed = 0
+deleted = 0
+
+file_digest = getattr(hashlib, "file_digest", None)
+for rel in current_files:
+    with open(rel, "rb") as f:
+        if file_digest is not None:
+            digest = file_digest(f, "sha256").hexdigest()
+        else:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    prev = saved_src.get(rel)
+    if prev is not None and prev[0] == digest:
+        os.utime(rel, ns=(prev[1], prev[1]))
+        restored += 1
+    else:
+        os.utime(rel, ns=(bump_ns, bump_ns))
+        changed += 1
+
+touched_manifests = set()
+for rel in saved_src:
+    if not os.path.exists(rel):
+        deleted += 1
+        parts = rel.split("/")
+        if len(parts) >= 3 and parts[0] == "crates":
+            crate_toml = os.path.join("crates", parts[1], "Cargo.toml")
+            if os.path.isfile(crate_toml) and crate_toml not in touched_manifests:
+                os.utime(crate_toml, ns=(bump_ns, bump_ns))
+                touched_manifests.add(crate_toml)
+
+print(
+    f"ci-ws-cache: restored otel mtimes for {restored}/{len(current_files)} source file(s) "
+    f"and {art_restored} artifact(s) ({changed} changed, {deleted} deleted)"
+)
+PY
+}
+
+otel_start() {
+  local dir="${RUNNER_TEMP:-/tmp}/otel-build"
+  mkdir -p "$dir"
+  local tc_bin="${VCI_RUSTUP_TOOLCHAIN_BIN:-}"
+  local rustup_pid=""
+  if [ -n "$tc_bin" ] && [ -x "$tc_bin/cargo" ] && [ -x "$tc_bin/rustc" ]; then
+    export PATH="${tc_bin}:${PATH}"
+  elif [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
+    rustup default stable --force-non-host >/dev/null &
+    rustup_pid=$!
+  fi
+  rm -rf target/release/incremental
+  otel_restore_mtimes
+  if [ -n "$rustup_pid" ]; then
+    wait "$rustup_pid"
+  fi
+  : >"$dir/build.log"
+  rm -f "$dir/build.status"
+  nohup bash -c '
+    set +e
+    sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+    ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+    export CARGO_INCREMENTAL=0
+    status_file=$1
+    log_file=$2
+    offline=$3
+    args=(
+      build --locked --release -p vci-cli --features otel
+      --config profile.release.package.vci-cli.opt-level=0
+      --config profile.release.package.vci-cli.codegen-units=64
+      --config '\''profile.release.package.vci-cli.strip="symbols"'\''
+      --config profile.release.package.vci-adapter.opt-level=0
+      --config profile.release.package.vci-adapter.codegen-units=64
+      --config profile.release.package.vci-git.opt-level=0
+      --config profile.release.package.vci-git.codegen-units=64
+    )
+    if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+      cargo "${args[@]}" --offline
+      rc=$?
+      if [ "$rc" -ne 0 ] && grep -qiE "offline|no matching package named|not cached locally" "$log_file"; then
+        echo "ci-ws-cache: otel --offline missed local registry; retrying online"
+        cargo "${args[@]}"
+        rc=$?
+      fi
+    else
+      cargo "${args[@]}"
+      rc=$?
+    fi
+    echo "$rc" >"$status_file"
+  ' _ "$dir/build.status" "$dir/build.log" "${VCI_CARGO_OFFLINE:-0}" >"$dir/build.log" 2>&1 &
+  echo $! >"$dir/build.pid"
+  echo "ci-ws-cache: started otel release build pid $(cat "$dir/build.pid") (offline=${VCI_CARGO_OFFLINE:-0}, incremental=0)"
+}
+
+otel_wait() {
+  local dir="${RUNNER_TEMP:-/tmp}/otel-build"
+  local status_file="$dir/build.status"
+  local i
+  local found=0
+  for i in $(seq 1 18000); do
+    if [ -f "$status_file" ]; then
+      found=1
+      break
+    fi
+    sleep 0.05
+  done
+  if [ "$found" -ne 1 ]; then
+    echo "ci-ws-cache: timed out waiting for otel release build" >&2
+    return 1
+  fi
+  cat "$dir/build.log"
+  local build_status
+  build_status=$(cat "$status_file")
+  if [ "$build_status" -ne 0 ]; then
+    echo "ci-ws-cache: otel release build failed ($build_status)" >&2
+    exit "$build_status"
+  fi
+  test ! -L target/release/vci
+  test -x target/release/vci
+  rm -rf \
+    target/release/build/vci-cli \
+    target/release/.fingerprint/vci-cli-* \
+    target/release/deps/vci-* \
+    target/release/incremental
+  test -x target/release/vci
+  if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
+    prune_ws --otel
+    scripts/ci-otel-build.sh save-manifest
+  fi
+}
+
+pack_bins() {
+  local src_dir=${1:-}
+  local dst_dir=${2:-}
+  if [ -z "$src_dir" ] || [ -z "$dst_dir" ]; then
+    echo "usage: scripts/ci-ws-cache.sh pack-bins <src-dir> <dst-dir>" >&2
+    exit 2
+  fi
+  python3 - "$src_dir" "$dst_dir" <<'PY'
+import ctypes, hashlib, os, shutil, sys, time
+from concurrent.futures import ThreadPoolExecutor
+
+src_dir, dst_dir = sys.argv[1], sys.argv[2]
+if not os.path.isdir(src_dir):
+    sys.exit(f"ci-ws-cache: pack-bins source dir not found: {src_dir}")
+
+entries = []
+for name in sorted(os.listdir(src_dir)):
+    full = os.path.join(src_dir, name)
+    if os.path.isfile(full) and os.access(full, os.X_OK):
+        entries.append((os.path.getsize(full), name, full))
+if not entries:
+    sys.exit(f"ci-ws-cache: pack-bins found no executable binaries in {src_dir}")
+
+# Largest binary becomes the shared zstd prefix dictionary so the remaining
+# statically-linked test harnesses deduplicate shared crate code against it.
+entries.sort(key=lambda item: (-item[0], item[1]))
+
+zstd = ctypes.CDLL("libzstd.so.1")
+zstd.ZSTD_createCCtx.restype = ctypes.c_void_p
+zstd.ZSTD_freeCCtx.argtypes = [ctypes.c_void_p]
+zstd.ZSTD_CCtx_setParameter.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+zstd.ZSTD_CCtx_setParameter.restype = ctypes.c_size_t
+zstd.ZSTD_CCtx_refPrefix.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+zstd.ZSTD_CCtx_refPrefix.restype = ctypes.c_size_t
+zstd.ZSTD_compress2.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+zstd.ZSTD_compress2.restype = ctypes.c_size_t
+zstd.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
+zstd.ZSTD_compressBound.restype = ctypes.c_size_t
+zstd.ZSTD_isError.argtypes = [ctypes.c_size_t]
+zstd.ZSTD_isError.restype = ctypes.c_uint
+zstd.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+zstd.ZSTD_getErrorName.restype = ctypes.c_char_p
+
+def check_zstd(rc, what):
+    if zstd.ZSTD_isError(rc):
+        err = zstd.ZSTD_getErrorName(rc)
+        raise RuntimeError(f"zstd {what} failed: {err.decode('utf-8', 'replace') if err else rc}")
+    return rc
+
+t0 = time.monotonic()
+shutil.rmtree(dst_dir, ignore_errors=True)
+os.makedirs(dst_dir, exist_ok=True)
+
+base_size, base_name, base_path = entries[0]
+with open(base_path, "rb") as f:
+    base_bytes = f.read()
+base_buf = ctypes.create_string_buffer(base_bytes, len(base_bytes))
+base_ptr = ctypes.addressof(base_buf)
+max_other = max((sz for sz, _, _ in entries[1:]), default=0)
+wlog = max(27, (len(base_bytes) + max_other).bit_length())
+if wlog > 30:
+    wlog = 30
+
+def pack_one(idx):
+    sz, name, path = entries[idx]
+    if idx == 0:
+        raw = base_bytes
+        raw_ptr = base_ptr
+        kind = "BASE"
+        arc_name = f"{name}.zst"
+    else:
+        with open(path, "rb") as f:
+            raw = f.read()
+        raw_buf = ctypes.create_string_buffer(raw, len(raw))
+        raw_ptr = ctypes.addressof(raw_buf)
+        kind = "DELTA"
+        arc_name = f"{name}.dzst"
+
+    digest16 = hashlib.sha256(raw).hexdigest()[:16]
+    out_cap = zstd.ZSTD_compressBound(len(raw))
+    out_buf = ctypes.create_string_buffer(out_cap)
+    cctx = zstd.ZSTD_createCCtx()
+    if not cctx:
+        raise RuntimeError("ZSTD_createCCtx returned NULL")
+    try:
+        if idx == 0:
+            check_zstd(zstd.ZSTD_CCtx_setParameter(cctx, 100, 6), "set level")
+        else:
+            for pid, val in ((100, 1), (101, wlog), (102, 23), (103, 23), (107, 1)):
+                check_zstd(zstd.ZSTD_CCtx_setParameter(cctx, pid, val), f"set param {pid}")
+            check_zstd(zstd.ZSTD_CCtx_refPrefix(cctx, base_ptr, len(base_bytes)), "refPrefix")
+        csz = check_zstd(
+            zstd.ZSTD_compress2(cctx, out_buf, out_cap, raw_ptr, len(raw)),
+            f"compress {name}",
+        )
+    finally:
+        zstd.ZSTD_freeCCtx(cctx)
+
+    dst_path = os.path.join(dst_dir, arc_name)
+    with open(dst_path, "wb") as f:
+        f.write(memoryview(out_buf)[:csz])
+    return (kind, name, len(raw), digest16, arc_name, csz)
+
+workers = min(4, os.cpu_count() or 4, len(entries))
+with ThreadPoolExecutor(max_workers=workers) as ex:
+    results = list(ex.map(pack_one, range(len(entries))))
+
+manifest_path = os.path.join(dst_dir, "manifest.tsv")
+with open(manifest_path, "w", encoding="utf-8") as f:
+    f.write(f"V1\t{wlog}\t{base_name}\n")
+    for kind, name, raw_sz, digest16, arc_name, _ in results:
+        f.write(f"{kind}\t{name}\t{raw_sz}\t{digest16}\t{arc_name}\n")
+
+raw_total = sum(r[2] for r in results)
+packed_total = sum(r[5] for r in results) + os.path.getsize(manifest_path)
+dt = time.monotonic() - t0
+print(
+    f"ci-ws-cache: packed {len(results)} binary(ies): "
+    f"{raw_total / 1048576:.1f} MiB -> {packed_total / 1048576:.1f} MiB "
+    f"({100.0 * packed_total / raw_total:.1f}%, wlog={wlog}) in {dt:.2f}s"
+)
+PY
+}
+
+unpack_bins() {
+  local src_dir=${1:-}
+  local dst_dir=${2:-}
+  if [ -z "$src_dir" ] || [ -z "$dst_dir" ]; then
+    echo "usage: scripts/ci-ws-cache.sh unpack-bins <src-dir> <dst-dir>" >&2
+    exit 2
+  fi
+  python3 - "$src_dir" "$dst_dir" <<'PY'
+import ctypes, hashlib, os, shutil, sys, time
+from concurrent.futures import ThreadPoolExecutor
+
+src_dir, dst_dir = sys.argv[1], sys.argv[2]
+manifest_path = os.path.join(src_dir, "manifest.tsv")
+if not os.path.isfile(manifest_path):
+    sys.exit(f"ci-ws-cache: unpack-bins manifest not found: {manifest_path}")
+
+with open(manifest_path, "r", encoding="utf-8") as f:
+    lines = [line.rstrip("\n") for line in f if line.strip()]
+if not lines:
+    sys.exit(f"ci-ws-cache: unpack-bins empty manifest: {manifest_path}")
+
+hdr = lines[0].split("\t")
+if len(hdr) != 3 or hdr[0] != "V1":
+    sys.exit(f"ci-ws-cache: unpack-bins invalid manifest header: {lines[0]!r}")
+wlog = int(hdr[1])
+
+base_entry = None
+delta_entries = []
+for row in lines[1:]:
+    parts = row.split("\t")
+    if len(parts) != 5:
+        sys.exit(f"ci-ws-cache: unpack-bins malformed manifest row: {row!r}")
+    kind, name, raw_sz_s, digest16, arc_name = parts
+    item = (kind, name, int(raw_sz_s), digest16, arc_name)
+    if kind == "BASE":
+        if base_entry is not None:
+            sys.exit("ci-ws-cache: unpack-bins duplicate BASE entry")
+        base_entry = item
+    elif kind == "DELTA":
+        delta_entries.append(item)
+    else:
+        sys.exit(f"ci-ws-cache: unpack-bins unknown entry kind: {kind!r}")
+if base_entry is None:
+    sys.exit("ci-ws-cache: unpack-bins missing BASE entry")
+
+zstd = ctypes.CDLL("libzstd.so.1")
+zstd.ZSTD_createDCtx.restype = ctypes.c_void_p
+zstd.ZSTD_freeDCtx.argtypes = [ctypes.c_void_p]
+zstd.ZSTD_DCtx_setParameter.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+zstd.ZSTD_DCtx_setParameter.restype = ctypes.c_size_t
+zstd.ZSTD_DCtx_refPrefix.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+zstd.ZSTD_DCtx_refPrefix.restype = ctypes.c_size_t
+zstd.ZSTD_decompressDCtx.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+zstd.ZSTD_decompressDCtx.restype = ctypes.c_size_t
+zstd.ZSTD_isError.argtypes = [ctypes.c_size_t]
+zstd.ZSTD_isError.restype = ctypes.c_uint
+zstd.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+zstd.ZSTD_getErrorName.restype = ctypes.c_char_p
+
+def check_zstd(rc, what):
+    if zstd.ZSTD_isError(rc):
+        err = zstd.ZSTD_getErrorName(rc)
+        raise RuntimeError(f"zstd {what} failed: {err.decode('utf-8', 'replace') if err else rc}")
+    return rc
+
+t0 = time.monotonic()
+shutil.rmtree(dst_dir, ignore_errors=True)
+os.makedirs(dst_dir, exist_ok=True)
+
+def write_verified(name, data_bytes, expected_len, expected_sha16):
+    if len(data_bytes) != expected_len:
+        raise RuntimeError(f"size mismatch for {name}: got {len(data_bytes)}, expected {expected_len}")
+    actual_sha16 = hashlib.sha256(data_bytes).hexdigest()[:16]
+    if actual_sha16 != expected_sha16:
+        raise RuntimeError(f"sha256 mismatch for {name}: got {actual_sha16}, expected {expected_sha16}")
+    dst_path = os.path.join(dst_dir, name)
+    tmp_path = dst_path + ".tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(data_bytes)
+    os.chmod(tmp_path, 0o755)
+    os.replace(tmp_path, dst_path)
+
+_, base_name, base_len, base_sha16, base_arc = base_entry
+with open(os.path.join(src_dir, base_arc), "rb") as f:
+    base_comp = f.read()
+base_comp_buf = ctypes.create_string_buffer(base_comp, len(base_comp))
+base_out_buf = ctypes.create_string_buffer(base_len)
+dctx = zstd.ZSTD_createDCtx()
+if not dctx:
+    raise RuntimeError("ZSTD_createDCtx returned NULL")
+try:
+    check_zstd(zstd.ZSTD_DCtx_setParameter(dctx, 100, wlog), "set windowLogMax")
+    dsz = check_zstd(
+        zstd.ZSTD_decompressDCtx(dctx, base_out_buf, base_len, ctypes.addressof(base_comp_buf), len(base_comp)),
+        f"decompress {base_name}",
+    )
+finally:
+    zstd.ZSTD_freeDCtx(dctx)
+base_bytes = base_out_buf.raw[:dsz]
+write_verified(base_name, base_bytes, base_len, base_sha16)
+base_ptr = ctypes.addressof(base_out_buf)
+
+def unpack_delta(item):
+    _, name, raw_len, sha16, arc_name = item
+    with open(os.path.join(src_dir, arc_name), "rb") as f:
+        comp = f.read()
+    comp_buf = ctypes.create_string_buffer(comp, len(comp))
+    out_buf = ctypes.create_string_buffer(raw_len)
+    dctx_local = zstd.ZSTD_createDCtx()
+    if not dctx_local:
+        raise RuntimeError("ZSTD_createDCtx returned NULL")
+    try:
+        check_zstd(zstd.ZSTD_DCtx_setParameter(dctx_local, 100, wlog), "set windowLogMax")
+        check_zstd(zstd.ZSTD_DCtx_refPrefix(dctx_local, base_ptr, base_len), "refPrefix")
+        out_sz = check_zstd(
+            zstd.ZSTD_decompressDCtx(dctx_local, out_buf, raw_len, ctypes.addressof(comp_buf), len(comp)),
+            f"decompress {name}",
+        )
+    finally:
+        zstd.ZSTD_freeDCtx(dctx_local)
+    write_verified(name, out_buf.raw[:out_sz], raw_len, sha16)
+    return out_sz
+
+if delta_entries:
+    workers = min(4, os.cpu_count() or 4, len(delta_entries))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        delta_sizes = list(ex.map(unpack_delta, delta_entries))
+else:
+    delta_sizes = []
+
+total_raw = base_len + sum(delta_sizes)
+dt = time.monotonic() - t0
+print(
+    f"ci-ws-cache: unpacked {1 + len(delta_entries)} binary(ies) "
+    f"({total_raw / 1048576:.1f} MiB raw) in {dt:.2f}s"
+)
+PY
+}
+
 case "$cmd" in
   rustup-check-prefetch)
     rustup_check_prefetch
@@ -1824,8 +2377,24 @@ case "$cmd" in
     shift
     save_manifest "$@"
     ;;
+  otel-start)
+    shift
+    otel_start "$@"
+    ;;
+  otel-wait)
+    shift
+    otel_wait "$@"
+    ;;
+  pack-bins)
+    shift
+    pack_bins "$@"
+    ;;
+  unpack-bins)
+    shift
+    unpack_bins "$@"
+    ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux|--vci-git]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux|--vci-git|--otel]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]|otel-start|otel-wait|pack-bins <src-dir> <dst-dir>|unpack-bins <src-dir> <dst-dir>" >&2
     exit 2
     ;;
 esac
