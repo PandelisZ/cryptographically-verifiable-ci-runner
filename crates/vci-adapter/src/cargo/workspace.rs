@@ -25,10 +25,10 @@ use super::fstat_file_with_kind;
 use super::{
     CARGO_DIRECT_WORKSPACE_CACHE_BUCKET, CARGO_PROBE_CACHE_ENV, CargoAdapter, Dependency, Metadata,
     Package, SharedEnvCtx, SharedToolchainDirFiles, Target, WaveChildStampKind, WaveStampLstat,
-    Workspace, canonical, cargo_wave_recheck_active, child_vars, config, is_clean_portable_ws_root,
-    now_unix_timespec, probe_enclosing_cargo_toml_absent_shared, record_wave_verified_dir_fp,
-    register_wave_workspace_root, stat_is_stable_for_cache, stat_stamp_path_shared,
-    validate_child_stamp_with_parent_fp, wave_has_overlapping_roots,
+    Workspace, canonical, cargo_wave_active, cargo_wave_recheck_active, child_vars, config,
+    is_clean_portable_ws_root, now_unix_timespec, probe_enclosing_cargo_toml_absent_shared,
+    record_wave_verified_dir_fp, register_wave_workspace_root, stat_is_stable_for_cache,
+    stat_stamp_path_shared, validate_child_stamp_with_parent_fp,
 };
 use crate::ChildEnv;
 use crate::cache_util::{
@@ -242,12 +242,21 @@ struct DirectStampTracker {
 }
 
 impl DirectStampTracker {
+    #[cfg(test)]
     fn new(root: &Utf8Path) -> Self {
+        Self::new_with_cacheable(root, true)
+    }
+
+    fn new_with_cacheable(root: &Utf8Path, cacheable: bool) -> Self {
         Self {
             root: root.to_owned(),
             stamps: BTreeMap::new(),
-            cacheable: true,
+            cacheable,
         }
+    }
+
+    fn is_cacheable(&self) -> bool {
+        self.cacheable
     }
 
     fn rel_key(&self, path: &Utf8Path) -> Option<String> {
@@ -465,7 +474,7 @@ fn validate_and_seed_root_snapshot(
         return None;
     }
     register_wave_workspace_root(&adapter.project_dir, root);
-    let use_shared = !cargo_wave_recheck_active() && wave_has_overlapping_roots();
+    let use_shared = cargo_wave_active();
     let stat_path = |p: &Path| {
         if use_shared {
             stat_stamp_path_shared(p)
@@ -665,7 +674,7 @@ fn validate_direct_workspace_cache_entry(
         }
     }
     let recheck = cargo_wave_recheck_active();
-    let use_shared = !recheck && wave_has_overlapping_roots();
+    let use_shared = !recheck && cargo_wave_active();
     let stat_path = |p: &Path| {
         if use_shared {
             stat_stamp_path_shared(p)
@@ -692,6 +701,12 @@ fn validate_direct_workspace_cache_entry(
 
     let mut verified_strict_dirs: BTreeSet<&str> = BTreeSet::new();
     let mut verified_absent_rels: BTreeSet<&str> = BTreeSet::new();
+    if !recheck
+        && verified_root_stat.is_some()
+        && !entry.stamps.first().is_some_and(|(r, _)| r.is_empty())
+    {
+        verified_strict_dirs.insert("");
+    }
     let expected_strict_dirs: BTreeMap<&str, &StatFingerprint> = if !recheck && use_shared {
         entry
             .stamps
@@ -1045,8 +1060,10 @@ fn try_load_direct_workspace_with_source(
             ));
         }
 
-        let parse_start = now_unix_timespec();
-        let mut tracker = DirectStampTracker::new(root);
+        let will_cache =
+            !probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) && !plan_recheck_enabled(env);
+        let parse_start = will_cache.then(now_unix_timespec).flatten();
+        let mut tracker = DirectStampTracker::new_with_cacheable(root, parse_start.is_some());
 
         let root_manifest_path = root.join("Cargo.toml");
         let (root_text, root_stat) =
@@ -1302,7 +1319,7 @@ struct SrcDirScan {
 enum SrcDirOpenResult {
     Present {
         entries: SrcDirEntries,
-        dir_fp: StatFingerprint,
+        dir_fp: Option<StatFingerprint>,
         dir_file: std::fs::File,
     },
     Absent,
@@ -1310,13 +1327,19 @@ enum SrcDirOpenResult {
 }
 
 /// Open `pkg_dir` once with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (verifying
-/// that `pkg_dir` itself is a non-symlink directory), stat via `libc::fstat(fd)`,
-/// scan its top-level entries via `SYS_getdents64`, and retain the open `File`
-/// fd so `Cargo.toml` and `src/` can be opened directly via `openat(pkg_dir_fd)`.
+/// that `pkg_dir` itself is a non-symlink directory), optionally stat via
+/// `libc::fstat(fd)` when caching, scan its top-level entries into a 16 KiB
+/// aligned stack buffer via `SYS_getdents64`, and retain the open `File` fd so
+/// `Cargo.toml` and `src/` can be opened directly via `openat(pkg_dir_fd)`.
 #[cfg(target_os = "linux")]
-fn scan_pkg_dir_no_symlink(
+fn scan_pkg_dir_no_symlink_with_options(
     pkg_dir: &Path,
-) -> Option<(PkgDirEntries, StatFingerprint, Option<std::fs::File>)> {
+    need_dir_fp: bool,
+) -> Option<(
+    PkgDirEntries,
+    Option<StatFingerprint>,
+    Option<std::fs::File>,
+)> {
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::io::AsRawFd as _;
 
@@ -1326,16 +1349,23 @@ fn scan_pkg_dir_no_symlink(
         .open(pkg_dir)
         .ok()?;
     let fd = dir_file.as_raw_fd();
-    let (dir_fp, ftype) = fstat_fd_with_mode(fd)?;
-    if ftype != libc::S_IFDIR {
-        return None;
-    }
+    let dir_fp = if need_dir_fp {
+        let (fp, ftype) = fstat_fd_with_mode(fd)?;
+        if ftype != libc::S_IFDIR {
+            return None;
+        }
+        Some(fp)
+    } else {
+        None
+    };
     let mut entries = PkgDirEntries::default();
-    let mut buf = [0u8; 4096];
+    let mut aligned_buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+    let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+    let buf_len = std::mem::size_of::<[u64; 2048]>();
     loop {
         // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-        // `buf` is a valid writable stack buffer of length `buf.len()`.
-        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 16 KiB buffer.
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1347,6 +1377,11 @@ fn scan_pkg_dir_no_symlink(
             break;
         }
         let nread = usize::try_from(n).ok()?;
+        if nread > buf_len {
+            return None;
+        }
+        // SAFETY: kernel initialized `nread` bytes in `aligned_buf`.
+        let buf = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), nread) };
         let mut pos = 0usize;
         while pos + 19 <= nread {
             let reclen = usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
@@ -1380,10 +1415,19 @@ fn scan_pkg_dir_no_symlink(
     Some((entries, dir_fp, Some(dir_file)))
 }
 
+#[cfg(all(target_os = "linux", test))]
+fn scan_pkg_dir_no_symlink(
+    pkg_dir: &Path,
+) -> Option<(PkgDirEntries, StatFingerprint, Option<std::fs::File>)> {
+    let (entries, dir_fp, file) = scan_pkg_dir_no_symlink_with_options(pkg_dir, true)?;
+    Some((entries, dir_fp?, file))
+}
+
 #[cfg(target_os = "linux")]
 fn scan_src_dir_at_no_symlink(
     pkg_dir_fd: std::os::unix::io::RawFd,
     src_hint: EntryKind,
+    need_dir_fp: bool,
 ) -> SrcDirOpenResult {
     use std::os::unix::io::FromRawFd as _;
 
@@ -1410,18 +1454,25 @@ fn scan_src_dir_at_no_symlink(
     };
     // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
     let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let Some((dir_fp, ftype)) = fstat_fd_with_mode(fd) else {
-        return SrcDirOpenResult::FailClosed;
+    let dir_fp = if need_dir_fp {
+        let Some((fp, ftype)) = fstat_fd_with_mode(fd) else {
+            return SrcDirOpenResult::FailClosed;
+        };
+        if ftype != libc::S_IFDIR {
+            return SrcDirOpenResult::FailClosed;
+        }
+        Some(fp)
+    } else {
+        None
     };
-    if ftype != libc::S_IFDIR {
-        return SrcDirOpenResult::FailClosed;
-    }
     let mut entries = SrcDirEntries::default();
-    let mut buf = [0u8; 4096];
+    let mut aligned_buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+    let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+    let buf_len = std::mem::size_of::<[u64; 2048]>();
     loop {
         // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-        // `buf` is a valid writable stack buffer of length `buf.len()`.
-        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 16 KiB buffer.
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1435,6 +1486,11 @@ fn scan_src_dir_at_no_symlink(
         let Ok(nread) = usize::try_from(n) else {
             return SrcDirOpenResult::FailClosed;
         };
+        if nread > buf_len {
+            return SrcDirOpenResult::FailClosed;
+        }
+        // SAFETY: kernel initialized `nread` bytes in `aligned_buf`.
+        let buf = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), nread) };
         let mut pos = 0usize;
         while pos + 19 <= nread {
             let reclen = usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
@@ -1501,14 +1557,19 @@ fn fstatat_entry_kind_no_symlink(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn scan_pkg_dir_no_symlink(
+fn scan_pkg_dir_no_symlink_with_options(
     pkg_dir: &Path,
-) -> Option<(PkgDirEntries, StatFingerprint, Option<std::fs::File>)> {
+    need_dir_fp: bool,
+) -> Option<(
+    PkgDirEntries,
+    Option<StatFingerprint>,
+    Option<std::fs::File>,
+)> {
     let dir_meta = std::fs::symlink_metadata(pkg_dir).ok()?;
     if !dir_meta.file_type().is_dir() {
         return None;
     }
-    let dir_fp = stat_fingerprint_from_meta(&dir_meta);
+    let dir_fp = need_dir_fp.then(|| stat_fingerprint_from_meta(&dir_meta));
     Some((
         PkgDirEntries {
             readme_md: Some(EntryKind::Unknown),
@@ -1523,6 +1584,14 @@ fn scan_pkg_dir_no_symlink(
         dir_fp,
         None,
     ))
+}
+
+#[cfg(all(not(target_os = "linux"), test))]
+fn scan_pkg_dir_no_symlink(
+    pkg_dir: &Path,
+) -> Option<(PkgDirEntries, StatFingerprint, Option<std::fs::File>)> {
+    let (entries, dir_fp, file) = scan_pkg_dir_no_symlink_with_options(pkg_dir, true)?;
+    Some((entries, dir_fp?, file))
 }
 
 fn is_regular_file_no_symlink(p: &Path) -> bool {
@@ -1619,45 +1688,161 @@ fn resolve_workspace_members(
                 if !base_dir.starts_with(root) {
                     return None;
                 }
-                let base_fp = match no_symlinks_under(root, &base_dir, tracker)? {
-                    Some(fp) => fp,
-                    None => {
-                        let meta = std::fs::symlink_metadata(base_dir.as_std_path()).ok()?;
-                        if !meta.file_type().is_dir() {
-                            return None;
-                        }
-                        stat_fingerprint_from_meta(&meta)
-                    }
-                };
-                tracker.record_dir_strict(&base_dir, base_fp);
-                let mut matched = 0usize;
-                for ent in base_dir.read_dir_utf8().ok()? {
-                    let ent = ent.ok()?;
-                    let ft = ent.file_type().ok()?;
-                    let name = ent.file_name();
-                    if ft.is_symlink() {
+                #[cfg(target_os = "linux")]
+                let matched = {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    use std::os::unix::io::AsRawFd as _;
+
+                    if base_dir != root && !no_intermediate_symlinks_under(root, &base_dir, tracker)
+                    {
                         return None;
                     }
-                    if !ft.is_dir() {
-                        continue;
+                    let dir_file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .open(base_dir.as_std_path())
+                        .ok()?;
+                    let fd = dir_file.as_raw_fd();
+                    if tracker.is_cacheable() {
+                        let (base_fp, ftype) = fstat_fd_with_mode(fd)?;
+                        if ftype != libc::S_IFDIR {
+                            return None;
+                        }
+                        tracker.record_dir_strict(&base_dir, base_fp);
                     }
-                    let dir = ent.path().to_owned();
-                    let manifest = dir.join("Cargo.toml");
-                    match std::fs::symlink_metadata(manifest.as_std_path()) {
-                        Ok(m) => {
-                            if name.starts_with('.') || !m.file_type().is_file() {
+                    let mut matched = 0usize;
+                    let mut aligned_buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+                    let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+                    let buf_len = std::mem::size_of::<[u64; 2048]>();
+                    let mut rel_cstr_buf: Vec<u8> = Vec::with_capacity(64);
+                    loop {
+                        // SAFETY: `fd` is a valid open directory fd owned by `dir_file`
+                        // and `[buf_ptr, buf_ptr + buf_len)` is a writable 16 KiB buffer.
+                        let n =
+                            unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
+                        if n < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return None;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        let nread = usize::try_from(n).ok()?;
+                        if nread > buf_len {
+                            return None;
+                        }
+                        // SAFETY: kernel initialized `nread` bytes in `aligned_buf`.
+                        let buf =
+                            unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), nread) };
+                        let mut pos = 0usize;
+                        while pos + 19 <= nread {
+                            let reclen =
+                                usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
+                            if reclen < 19 || pos + reclen > nread {
                                 return None;
                             }
-                            tracker.record_regular_file(&manifest);
-                            members.insert(dir);
-                            matched += 1;
+                            let d_type = buf[pos + 18];
+                            let raw_name = &buf[pos + 19..pos + reclen];
+                            let nul = raw_name.iter().position(|&b| b == 0)?;
+                            let name_bytes = &raw_name[..nul];
+                            pos += reclen;
+                            if name_bytes == b"." || name_bytes == b".." {
+                                continue;
+                            }
+                            let is_dir = match d_type {
+                                libc::DT_DIR => true,
+                                libc::DT_LNK => return None,
+                                libc::DT_UNKNOWN => {
+                                    rel_cstr_buf.clear();
+                                    rel_cstr_buf.extend_from_slice(name_bytes);
+                                    rel_cstr_buf.push(0);
+                                    let c_name =
+                                        std::ffi::CStr::from_bytes_with_nul(&rel_cstr_buf).ok()?;
+                                    match fstatat_entry_kind_no_symlink(fd, c_name)? {
+                                        Some(EntryKind::Dir) => true,
+                                        Some(EntryKind::OtherOrSymlink) => return None,
+                                        Some(EntryKind::Regular | EntryKind::Unknown) | None => {
+                                            false
+                                        }
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if !is_dir {
+                                continue;
+                            }
+                            let name = std::str::from_utf8(name_bytes).ok()?;
+                            let dir = base_dir.join(name);
+                            let manifest = dir.join("Cargo.toml");
+                            rel_cstr_buf.clear();
+                            rel_cstr_buf.extend_from_slice(name_bytes);
+                            rel_cstr_buf.extend_from_slice(b"/Cargo.toml\0");
+                            let c_manifest =
+                                std::ffi::CStr::from_bytes_with_nul(&rel_cstr_buf).ok()?;
+                            match fstatat_entry_kind_no_symlink(fd, c_manifest)? {
+                                Some(EntryKind::Regular) => {
+                                    if name.starts_with('.') {
+                                        return None;
+                                    }
+                                    tracker.record_regular_file(&manifest);
+                                    members.insert(dir);
+                                    matched += 1;
+                                }
+                                Some(_) => return None,
+                                None => {
+                                    tracker.record_absent(&manifest);
+                                }
+                            }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            tracker.record_absent(&manifest);
-                        }
-                        Err(_) => return None,
                     }
-                }
+                    matched
+                };
+                #[cfg(not(target_os = "linux"))]
+                let matched = {
+                    let base_fp = match no_symlinks_under(root, &base_dir, tracker)? {
+                        Some(fp) => fp,
+                        None => {
+                            let meta = std::fs::symlink_metadata(base_dir.as_std_path()).ok()?;
+                            if !meta.file_type().is_dir() {
+                                return None;
+                            }
+                            stat_fingerprint_from_meta(&meta)
+                        }
+                    };
+                    tracker.record_dir_strict(&base_dir, base_fp);
+                    let mut matched = 0usize;
+                    for ent in base_dir.read_dir_utf8().ok()? {
+                        let ent = ent.ok()?;
+                        let ft = ent.file_type().ok()?;
+                        let name = ent.file_name();
+                        if ft.is_symlink() {
+                            return None;
+                        }
+                        if !ft.is_dir() {
+                            continue;
+                        }
+                        let dir = ent.path().to_owned();
+                        let manifest = dir.join("Cargo.toml");
+                        match std::fs::symlink_metadata(manifest.as_std_path()) {
+                            Ok(m) => {
+                                if name.starts_with('.') || !m.file_type().is_file() {
+                                    return None;
+                                }
+                                tracker.record_regular_file(&manifest);
+                                members.insert(dir);
+                                matched += 1;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                tracker.record_absent(&manifest);
+                            }
+                            Err(_) => return None,
+                        }
+                    }
+                    matched
+                };
                 if matched == 0 {
                     return None;
                 }
@@ -1729,8 +1914,11 @@ fn parse_member_package(
     // top-level entries for `README*`, `src`, `examples`, `tests`, `benches`,
     // and `build.rs`, and retain `pkg_dir_file` so `Cargo.toml` and `src/`
     // open via `openat(pkg_dir_fd)`.
-    let (dir_entries, dir_fp, pkg_dir_file) = scan_pkg_dir_no_symlink(pkg_dir.as_std_path())?;
-    tracker.record_dir_strict(pkg_dir, dir_fp);
+    let (dir_entries, dir_fp, pkg_dir_file) =
+        scan_pkg_dir_no_symlink_with_options(pkg_dir.as_std_path(), tracker.is_cacheable())?;
+    if let Some(fp) = dir_fp {
+        tracker.record_dir_strict(pkg_dir, fp);
+    }
     let manifest_path = pkg_dir.join("Cargo.toml");
     let owned_table: toml::Table;
     let raw_bytes: Option<Vec<u8>>;
@@ -2340,13 +2528,19 @@ fn discover_targets(
                 #[cfg(target_os = "linux")]
                 if let Some(dir_f) = pkg_dir_file {
                     use std::os::unix::io::AsRawFd as _;
-                    match scan_src_dir_at_no_symlink(dir_f.as_raw_fd(), src_hint) {
+                    match scan_src_dir_at_no_symlink(
+                        dir_f.as_raw_fd(),
+                        src_hint,
+                        tracker.is_cacheable(),
+                    ) {
                         SrcDirOpenResult::Present {
                             entries,
                             dir_fp,
                             dir_file,
                         } => {
-                            tracker.record_dir_strict(&src_dir, dir_fp);
+                            if let Some(fp) = dir_fp {
+                                tracker.record_dir_strict(&src_dir, fp);
+                            }
                             Some(SrcDirScan {
                                 entries,
                                 dir_file: Some(dir_file),
@@ -3094,24 +3288,28 @@ fn scan_auto_target_dir(
             }
         };
         let fd = dir_file.as_raw_fd();
-        let (dir_fp, ftype) = fstat_fd_with_mode(fd)?;
-        if ftype != libc::S_IFDIR {
-            return None;
-        }
         if !dir_verified
             && dir_rel.contains('/')
-            && no_symlinks_under(pkg_dir, &dir, tracker).is_none()
+            && !no_intermediate_symlinks_under(pkg_dir, &dir, tracker)
         {
             return None;
         }
-        tracker.record_dir_strict(&dir, dir_fp);
+        if tracker.is_cacheable() {
+            let (dir_fp, ftype) = fstat_fd_with_mode(fd)?;
+            if ftype != libc::S_IFDIR {
+                return None;
+            }
+            tracker.record_dir_strict(&dir, dir_fp);
+        }
 
         let mut names: BTreeSet<String> = BTreeSet::new();
-        let mut buf = [0u8; 4096];
+        let mut aligned_buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+        let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+        let buf_len = std::mem::size_of::<[u64; 2048]>();
         loop {
             // SAFETY: `fd` is a valid open directory fd owned by `dir_file`
-            // and `buf` is a valid writable stack buffer of length `buf.len()`.
-            let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+            // and `[buf_ptr, buf_ptr + buf_len)` is a writable 16 KiB buffer.
+            let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -3123,6 +3321,11 @@ fn scan_auto_target_dir(
                 break;
             }
             let nread = usize::try_from(n).ok()?;
+            if nread > buf_len {
+                return None;
+            }
+            // SAFETY: kernel initialized `nread` bytes in `aligned_buf`.
+            let buf = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), nread) };
             let mut pos = 0usize;
             while pos + 19 <= nread {
                 let reclen = usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
@@ -5174,5 +5377,215 @@ name = "integ"
                 "in-place rust-toolchain.toml edit must be observed live"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_workspace_wave_dedup_disjoint_siblings_invalidates_member_racy_symlink_and_recheck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let ws1 = make_minimal_ws(&root.join("s1"));
+        let ws2 = make_minimal_ws(&root.join("s2"));
+        wait_past_racy_window();
+
+        let env = isolated_cache_env(&xdg, &home, &[]);
+        let recheck_env = isolated_cache_env(&xdg, &home, &[("VCI_PLAN_RECHECK", "1")]);
+
+        // Populate warm cache for both disjoint sibling workspaces.
+        assert!(!load_and_flush(&ws1, &env).unwrap().1);
+        assert!(!load_and_flush(&ws2, &env).unwrap().1);
+
+        // Warm hit under an active non-overlapping wave populates wave-shared
+        // verified dir fingerprints and stamp lstats for both disjoint roots.
+        {
+            let _g1 = super::super::CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env);
+            let _g2 = super::super::CargoWaveGuard::enter(&ws2, OsStr::new("cargo"), &env);
+            assert!(super::super::cargo_wave_active());
+            assert!(!ws1.starts_with(&ws2) && !ws2.starts_with(&ws1));
+
+            let a1 = CargoAdapter::new(&ws1);
+            let c1 = a1.shared_ctx(&env);
+            let (_, hit1) = try_load_direct_workspace_with_source(&a1, &env, &c1).unwrap();
+            assert!(hit1, "ws1 should hit warm direct workspace cache");
+            assert!(
+                super::super::cargo_probe_wave().contains_verified_dir_fp(ws1.as_std_path()),
+                "disjoint wave must record verified root dir fp"
+            );
+            assert!(
+                super::super::cargo_probe_wave()
+                    .contains_verified_dir_fp(ws1.join("a").as_std_path()),
+                "disjoint wave must record verified member dir fp"
+            );
+
+            // VCI_PLAN_RECHECK=1 must bypass direct workspace cache even inside an active wave.
+            let _gr = super::super::CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &recheck_env);
+            let a_rec = CargoAdapter::new(&ws1);
+            let c_rec = a_rec.shared_ctx(&recheck_env);
+            let (_, hit_rec) =
+                try_load_direct_workspace_with_source(&a_rec, &recheck_env, &c_rec).unwrap();
+            assert!(!hit_rec, "VCI_PLAN_RECHECK=1 must bypass warm cache");
+        }
+
+        // 1. Deterministic racy-mtime rejection: a stamp whose mtime equals `now`
+        //    must fail closed even inside an active wave.
+        let ws1_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(ws1.as_std_path()).unwrap());
+        let mem_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws1.join("a").as_std_path()).unwrap(),
+        );
+        let racy_entry = DirectWorkspaceCacheEntry {
+            workspace_root: ws1.to_string(),
+            is_standalone: false,
+            recorded_at_sec: mem_fp.mtime_sec,
+            recorded_at_nsec: mem_fp.mtime_nsec,
+            meta: Metadata {
+                packages: vec![],
+                workspace_members: vec![],
+                workspace_root: ws1.to_string(),
+                target_directory: ws1.join("target").to_string(),
+            },
+            stamps: vec![("a".to_owned(), DirectStampKind::DirStrict(mem_fp.clone()))],
+            root_snapshot: None,
+        };
+        {
+            let _g1 = super::super::CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env);
+            assert!(
+                !validate_direct_workspace_cache_entry(
+                    &ws1,
+                    &racy_entry,
+                    (mem_fp.mtime_sec, mem_fp.mtime_nsec),
+                    Some(&ws1_fp),
+                ),
+                "racy member dir mtime must fail closed inside an active wave"
+            );
+        }
+
+        // 2. Member Cargo.toml in-place edit invalidates warm cache immediately.
+        std::fs::write(
+            ws1.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let (ws_edited, hit_edited) = load_and_flush(&ws1, &env).unwrap();
+        assert!(!hit_edited, "member Cargo.toml edit must invalidate");
+        assert_eq!(ws_edited.meta.packages[0].version, "0.2.0");
+
+        wait_past_racy_window();
+        let _ = load_and_flush(&ws1, &env).unwrap();
+        assert!(load_and_flush(&ws1, &env).unwrap().1);
+
+        // 3. Replacing member Cargo.toml with a symlink fails closed (returns None).
+        let ext = root.join("ext-cargo.toml");
+        std::fs::write(
+            &ext,
+            "[package]\nname = \"a\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::remove_file(ws1.join("a/Cargo.toml")).unwrap();
+        std::os::unix::fs::symlink(ext.as_std_path(), ws1.join("a/Cargo.toml").as_std_path())
+            .unwrap();
+        wait_past_racy_window();
+        assert!(
+            load_and_flush(&ws1, &env).is_none(),
+            "symlinked member Cargo.toml must fail closed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_16kib_getdents64_scans_large_dirs_globs_symlinks_and_no_cache_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("crates/pkg_a/src/bin")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/pkg_a/tests")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/pkg_b/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(
+            ws.join("crates/pkg_a/Cargo.toml"),
+            "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("crates/pkg_a/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws.join("crates/pkg_a/src/bin/cli.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            ws.join("crates/pkg_a/tests/int_a.rs"),
+            "#[test] fn t() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("crates/pkg_b/Cargo.toml"),
+            "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("crates/pkg_b/src/lib.rs"), "pub fn b() {}\n").unwrap();
+
+        // Populate >4 KiB of directory entries in pkg_a, pkg_a/src, and crates/
+        // so 16 KiB SYS_getdents64 scanning is exercised on realistic large dirs.
+        for i in 0..180 {
+            std::fs::write(
+                ws.join(format!("crates/pkg_a/extra_file_{i:03}_padding_name.txt")),
+                b"x",
+            )
+            .unwrap();
+            std::fs::write(
+                ws.join(format!("crates/pkg_a/src/mod_{i:03}_padding_name.rs")),
+                b"",
+            )
+            .unwrap();
+            std::fs::create_dir(ws.join(format!("crates/non_member_dir_{i:03}_padding"))).unwrap();
+        }
+        wait_past_racy_window();
+
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let env_cached = isolated_cache_env(&xdg, &home, &[]);
+        let env_nocache = isolated_cache_env(&xdg, &home, &[("VCI_CARGO_PROBE_CACHE", "0")]);
+
+        let (ws_cached, hit_cold) = load_and_flush(&ws, &env_cached).unwrap();
+        assert!(!hit_cold);
+        let (ws_warm, hit_warm) = load_and_flush(&ws, &env_cached).unwrap();
+        assert!(hit_warm);
+        let (ws_nocache, hit_nocache) = load_and_flush(&ws, &env_nocache).unwrap();
+        assert!(!hit_nocache);
+
+        assert_eq!(
+            serde_json::to_value(&ws_cached.meta).unwrap(),
+            serde_json::to_value(&ws_warm.meta).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&ws_cached.meta).unwrap(),
+            serde_json::to_value(&ws_nocache.meta).unwrap()
+        );
+        assert_eq!(ws_cached.meta.packages.len(), 2);
+        let a_targets = target_names(&ws_cached, "pkg_a");
+        assert!(a_targets.contains(&(vec!["lib".into()], "pkg_a".into())));
+        assert!(a_targets.contains(&(vec!["bin".into()], "cli".into())));
+        assert!(a_targets.contains(&(vec!["test".into()], "int_a".into())));
+
+        // Symlinked directory inside glob base must fail closed.
+        let ext_dir = root.join("ext_pkg");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::os::unix::fs::symlink(
+            ext_dir.as_std_path(),
+            ws.join("crates/sym_pkg").as_std_path(),
+        )
+        .unwrap();
+        assert!(
+            load_and_flush(&ws, &env_nocache).is_none(),
+            "glob scan must fail closed on symlinked entry"
+        );
     }
 }

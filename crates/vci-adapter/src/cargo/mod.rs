@@ -78,7 +78,7 @@ use crate::cache_util::stat_and_canonicalize_path_linux;
 use crate::cache_util::{
     CanonWaveGuard, GitRepo, canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo,
     find_git_repo_from_canonical, find_git_root_fast, looks_like_shim_path,
-    stat_fingerprint_from_meta,
+    stat_fingerprint_from_meta, write_checked_cache_returning_path,
 };
 use crate::golang::normalise;
 use crate::pytest::{
@@ -1362,42 +1362,64 @@ enum SharedCtxSlot {
 type CargoBgWriteJob = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Default)]
-struct CargoBgCacheWriterState {
-    queue: VecDeque<CargoBgWriteJob>,
+struct SharedCargoBgWorkerState {
+    queue: VecDeque<(Arc<CargoBgScopeState>, CargoBgWriteJob)>,
     worker_active: bool,
-    flush_waiters: usize,
-    shutdown: bool,
-    handles: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    total_spawns: usize,
 }
 
 #[derive(Default)]
-struct CargoBgCacheWriterInner {
-    state: Mutex<CargoBgCacheWriterState>,
-    notify: Condvar,
+struct SharedCargoBgWorker {
+    state: Mutex<SharedCargoBgWorkerState>,
 }
 
-/// Lazily-spawned single-thread background writer for cold-miss XDG probe and
-/// workspace caches. Warm hits enqueue nothing and spawn zero threads; cold
-/// misses overlap serialization and atomic temp-file/rename persistence with
-/// downstream verification, self-exit immediately once the queue drains so
-/// `Drop` pays zero wake/context-switch overhead, and join cleanly on `Drop`
-/// so no `.tmp*` files are ever left behind.
+fn shared_cargo_bg_worker() -> &'static SharedCargoBgWorker {
+    static WORKER: OnceLock<SharedCargoBgWorker> = OnceLock::new();
+    WORKER.get_or_init(SharedCargoBgWorker::default)
+}
+
+#[derive(Default)]
+struct CargoBgScopeInner {
+    pending: usize,
+    waiters: usize,
+    enqueued_any: bool,
+    peers: Vec<Arc<CargoBgScopeState>>,
+}
+
+#[derive(Default)]
+struct CargoBgScopeState {
+    inner: Mutex<CargoBgScopeInner>,
+    done: Condvar,
+}
+
+impl std::fmt::Debug for CargoBgScopeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pending = self.inner.lock().map(|g| g.pending).unwrap_or(0);
+        f.debug_struct("CargoBgScopeState")
+            .field("pending", &pending)
+            .finish()
+    }
+}
+
+/// Process-shared lazy single-thread background writer with per-adapter
+/// completion scopes for cold-miss XDG probe and workspace caches. Warm hits
+/// enqueue nothing and spawn zero threads; concurrent cold misses across
+/// multiple workspaces share one OS thread instead of spawning one per
+/// adapter, self-exit once the shared queue drains, and deterministically
+/// wait for every job owned by (or wave-claimed for) this adapter on `Drop`
+/// so no `.tmp*` files are ever left behind and warm-after-cold callers never
+/// race.
 #[derive(Default)]
 struct CargoBgCacheWriter {
-    inner: Arc<CargoBgCacheWriterInner>,
+    scope: Arc<CargoBgScopeState>,
 }
 
 impl std::fmt::Debug for CargoBgCacheWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (queued, active) = self
-            .inner
-            .state
-            .lock()
-            .map(|g| (g.queue.len(), g.worker_active))
-            .unwrap_or((0, false));
+        let pending = self.scope.inner.lock().map(|g| g.pending).unwrap_or(0);
         f.debug_struct("CargoBgCacheWriter")
-            .field("queued", &queued)
-            .field("active", &active)
+            .field("pending", &pending)
             .finish()
     }
 }
@@ -1405,112 +1427,146 @@ impl std::fmt::Debug for CargoBgCacheWriter {
 impl CargoBgCacheWriter {
     const WORKER_STACK_BYTES: usize = 128 * 1024;
 
+    fn scope(&self) -> &Arc<CargoBgScopeState> {
+        &self.scope
+    }
+
+    fn attach_peer_scope(&self, peer: Arc<CargoBgScopeState>) {
+        if Arc::ptr_eq(&self.scope, &peer) {
+            return;
+        }
+        let mut guard = self.scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.peers.iter().any(|p| Arc::ptr_eq(p, &peer)) {
+            guard.peers.push(peer);
+        }
+    }
+
     fn enqueue(&self, work: impl FnOnce() + Send + 'static) {
         let job: CargoBgWriteJob = Box::new(work);
-        let fallback = {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.shutdown {
-                Some(job)
-            } else {
-                guard.queue.push_back(job);
-                if !guard.worker_active {
-                    let worker_inner = Arc::clone(&self.inner);
-                    match std::thread::Builder::new()
-                        .name("vci-cargo-cache".into())
-                        .stack_size(Self::WORKER_STACK_BYTES)
-                        .spawn(move || Self::worker_loop(worker_inner))
+        {
+            let mut sg = self.scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            sg.pending += 1;
+            sg.enqueued_any = true;
+        }
+        let shared = shared_cargo_bg_worker();
+        let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queue.push_back((Arc::clone(&self.scope), job));
+        if !guard.worker_active {
+            match std::thread::Builder::new()
+                .name("vci-cargo-cache".into())
+                .stack_size(Self::WORKER_STACK_BYTES)
+                .spawn(move || Self::worker_loop(shared))
+            {
+                Ok(_) => {
+                    guard.worker_active = true;
+                    #[cfg(test)]
                     {
-                        Ok(handle) => {
-                            guard.worker_active = true;
-                            guard.handles.push(handle);
-                            None
-                        }
-                        Err(_) => {
-                            // Thread spawn failed (e.g. OS thread limit): skip
-                            // best-effort cache persistence rather than failing.
-                            let _ = guard.queue.pop_back();
-                            None
-                        }
+                        guard.total_spawns += 1;
                     }
-                } else {
-                    None
+                }
+                Err(_) => {
+                    // Thread spawn failed (e.g. OS thread limit): drop the
+                    // best-effort write and release the pending count so
+                    // `Drop`/`flush` never blocks.
+                    let _ = guard.queue.pop_back();
+                    drop(guard);
+                    Self::finish_scope_job(&self.scope);
                 }
             }
-        };
-        if let Some(job) = fallback {
+        }
+    }
+
+    fn finish_scope_job(scope: &CargoBgScopeState) {
+        let mut sg = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sg.pending = sg.pending.saturating_sub(1);
+        if sg.pending == 0 && sg.waiters > 0 {
+            scope.done.notify_all();
+        }
+    }
+
+    fn worker_loop(shared: &'static SharedCargoBgWorker) {
+        struct WorkerPanicCleanup(&'static SharedCargoBgWorker);
+        impl Drop for WorkerPanicCleanup {
+            fn drop(&mut self) {
+                let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.worker_active = false;
+            }
+        }
+        struct JobDoneGuard(Arc<CargoBgScopeState>);
+        impl Drop for JobDoneGuard {
+            fn drop(&mut self) {
+                CargoBgCacheWriter::finish_scope_job(&self.0);
+            }
+        }
+        let _worker_cleanup = WorkerPanicCleanup(shared);
+        loop {
+            let item = {
+                let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(item) = guard.queue.pop_front() {
+                    Some(item)
+                } else {
+                    guard.worker_active = false;
+                    None
+                }
+            };
+            let Some((scope, job)) = item else {
+                break;
+            };
+            let _done = JobDoneGuard(scope);
             job();
         }
     }
 
-    fn worker_loop(inner: Arc<CargoBgCacheWriterInner>) {
-        struct PanicCleanup(Arc<CargoBgCacheWriterInner>);
-        impl Drop for PanicCleanup {
-            fn drop(&mut self) {
-                let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.worker_active = false;
-                if guard.flush_waiters > 0 {
-                    self.0.notify.notify_all();
-                }
-            }
+    fn wait_scope(scope: &CargoBgScopeState) {
+        let mut guard = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pending == 0 {
+            return;
         }
-        let _cleanup = PanicCleanup(Arc::clone(&inner));
-        loop {
-            let job = {
-                let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(job) = guard.queue.pop_front() {
-                    Some(job)
-                } else {
-                    guard.worker_active = false;
-                    if guard.flush_waiters > 0 {
-                        inner.notify.notify_all();
-                    }
-                    None
-                }
-            };
-            let Some(job) = job else {
-                break;
-            };
-            job();
+        guard.waiters += 1;
+        while guard.pending > 0 {
+            guard = scope.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.waiters = guard.waiters.saturating_sub(1);
+    }
+
+    fn flush_all(&self) {
+        Self::wait_scope(&self.scope);
+        let peers = {
+            let mut guard = self.scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut guard.peers)
+        };
+        for peer in peers {
+            Self::wait_scope(&peer);
         }
     }
 
     #[cfg(test)]
     fn flush(&self) {
-        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.queue.is_empty() && !guard.worker_active {
-            return;
-        }
-        guard.flush_waiters += 1;
-        while !guard.queue.is_empty() || guard.worker_active {
-            guard = self
-                .inner
-                .notify
-                .wait(guard)
-                .unwrap_or_else(|e| e.into_inner());
-        }
-        guard.flush_waiters = guard.flush_waiters.saturating_sub(1);
+        self.flush_all();
     }
 
     #[cfg(test)]
     fn has_spawned_worker(&self) -> bool {
-        self.inner
+        self.scope
+            .inner
+            .lock()
+            .map(|g| g.enqueued_any)
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    fn shared_worker_spawn_count() -> usize {
+        shared_cargo_bg_worker()
             .state
             .lock()
-            .map(|g| !g.handles.is_empty())
-            .unwrap_or(false)
+            .map(|g| g.total_spawns)
+            .unwrap_or(0)
     }
 }
 
 impl Drop for CargoBgCacheWriter {
     fn drop(&mut self) {
-        let handles = {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.shutdown = true;
-            std::mem::take(&mut guard.handles)
-        };
-        for h in handles {
-            let _ = h.join();
-        }
+        self.flush_all();
     }
 }
 
@@ -2896,38 +2952,82 @@ impl CargoAdapter {
                     && self.write_direct_versions_cache(env, &ctx, entry)
             });
             if !wrote_full_inline {
-                let writer = self.detached_cache_writer();
-                let env_owned = env.clone();
-                let ctx_owned = Arc::clone(&ctx);
-                let probe_owned = probe.clone();
-                self.spawn_cache_write(move || {
-                    let wrote_full_direct_versions =
-                        direct_versions_to_cache.as_ref().is_some_and(|entry| {
-                            writer.write_direct_versions_cache(&env_owned, &ctx_owned, entry)
-                                && entry.versions.plain_cfg.is_some()
-                        });
-                    if wrote_full_direct_versions {
-                        return;
-                    }
-                    let direct_ref = ctx_owned.direct_toolchain(&env_owned);
-                    if let (Some(d), Some((cvv, rvv, sr, pcfg))) = (direct_ref, direct_tc_to_cache)
-                    {
-                        writer.write_direct_tc_cache(
-                            &env_owned, d, &ctx_owned, &cvv, &rvv, &sr, &pcfg,
-                        );
-                    }
+                let mut claimed_probe_key: Option<CargoCacheKey> = None;
+                let mut skip_enqueue = false;
+                if direct_versions_to_cache.is_none() && direct_tc_to_cache.is_none() {
                     let key = cache_key
-                        .unwrap_or_else(|| writer.probe_cache_key_with_ctx(&env_owned, &ctx_owned));
-                    if let Some(k) = &key {
-                        writer.write_probe_cache_with_ctx(
-                            k,
-                            &env_owned,
-                            &probe_owned,
-                            &ctx_owned,
-                            direct_ref,
-                        );
+                        .take()
+                        .unwrap_or_else(|| self.probe_cache_key_with_ctx(env, &ctx));
+                    if let Some(k) = key {
+                        let primary_root = if k.portable {
+                            ctx.primary_xdg_cache_root(env)
+                        } else {
+                            ctx.explicit_xdg_cache_root(env)
+                        };
+                        if let Some(root) = primary_root {
+                            let bucket_dir = root.join(CARGO_PROBE_CACHE_BUCKET);
+                            match cargo_probe_wave().claim_probe_cache_write(
+                                &bucket_dir,
+                                &k.key,
+                                self.bg_cache_writer.scope(),
+                            ) {
+                                ProbeWriteClaim::AlreadyWritten(peer) => {
+                                    if let Some(peer_scope) = peer {
+                                        self.bg_cache_writer.attach_peer_scope(peer_scope);
+                                    }
+                                    skip_enqueue = true;
+                                }
+                                ProbeWriteClaim::Claimed => {
+                                    claimed_probe_key = Some(k);
+                                }
+                            }
+                        } else {
+                            claimed_probe_key = Some(k);
+                        }
+                    } else {
+                        skip_enqueue = true;
                     }
-                });
+                }
+                if !skip_enqueue {
+                    let writer = self.detached_cache_writer();
+                    let env_owned = env.clone();
+                    let ctx_owned = Arc::clone(&ctx);
+                    let probe_owned = probe.clone();
+                    let already_claimed = claimed_probe_key.is_some();
+                    self.spawn_cache_write(move || {
+                        let wrote_full_direct_versions =
+                            direct_versions_to_cache.as_ref().is_some_and(|entry| {
+                                writer.write_direct_versions_cache(&env_owned, &ctx_owned, entry)
+                                    && entry.versions.plain_cfg.is_some()
+                            });
+                        if wrote_full_direct_versions {
+                            return;
+                        }
+                        let direct_ref = ctx_owned.direct_toolchain(&env_owned);
+                        if let (Some(d), Some((cvv, rvv, sr, pcfg))) =
+                            (direct_ref, direct_tc_to_cache)
+                        {
+                            writer.write_direct_tc_cache(
+                                &env_owned, d, &ctx_owned, &cvv, &rvv, &sr, &pcfg,
+                            );
+                        }
+                        let key = claimed_probe_key.or_else(|| {
+                            cache_key.unwrap_or_else(|| {
+                                writer.probe_cache_key_with_ctx(&env_owned, &ctx_owned)
+                            })
+                        });
+                        if let Some(k) = &key {
+                            writer.write_probe_cache_with_ctx(
+                                k,
+                                &env_owned,
+                                &probe_owned,
+                                &ctx_owned,
+                                direct_ref,
+                                already_claimed,
+                            );
+                        }
+                    });
+                }
             }
         }
         Ok(probe)
@@ -5883,7 +5983,12 @@ impl CargoConfigsCtx {
                         .clone()
                         .unwrap_or_else(|| repo_root_of(&self.project_dir))
                 };
-                is_inside_clone(ch_path, &self.project_dir, &self.raw_project_dir, &rr)
+                is_cargo_home_inside_clone_shared(
+                    ch_path,
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    &rr,
+                )
             }
         });
         Some((buf, !ch_inside))
@@ -7194,6 +7299,56 @@ impl WaveChildStampKind {
 }
 
 #[derive(Debug, Default)]
+struct WaveStampScope {
+    id: u64,
+    project_dir: PathBuf,
+    workspace_roots: Vec<PathBuf>,
+}
+
+impl WaveStampScope {
+    fn owns_stamp_path(&self, path: &Path) -> bool {
+        if path.starts_with(&self.project_dir) || self.project_dir.starts_with(path) {
+            return true;
+        }
+        self.workspace_roots
+            .iter()
+            .any(|w| path.starts_with(w) || w.starts_with(path))
+    }
+}
+
+#[derive(Debug, Default)]
+struct WaveStampState {
+    scopes: Vec<WaveStampScope>,
+    stamp_lstats: BTreeMap<PathBuf, WaveStampLstat>,
+    /// Verified non-racy parent directory `DirFingerprint`s recorded within the
+    /// active wave so direct child `Absent`/`RegularFile`/`DirNonSymlink`
+    /// probes fold without extra `statx` syscalls (strictly bypassed under
+    /// `VCI_PLAN_RECHECK=1`).
+    verified_dir_fps: BTreeMap<PathBuf, StatFingerprint>,
+}
+
+impl WaveStampState {
+    fn evict_unowned(&mut self) {
+        if self.scopes.is_empty() {
+            self.stamp_lstats.clear();
+            self.verified_dir_fps.clear();
+            return;
+        }
+        let scopes = &self.scopes;
+        self.stamp_lstats
+            .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
+        self.verified_dir_fps
+            .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
+    }
+}
+
+enum WaveStampLookup {
+    Hit(WaveStampLstat),
+    OwnedMiss,
+    Unowned,
+}
+
+#[derive(Debug, Default)]
 struct CargoProbeWaveState {
     next_id: u64,
     active_scopes: Vec<WaveScope>,
@@ -7204,6 +7359,7 @@ struct CargoProbeWaveState {
     toolchain_dir_files: BTreeMap<Utf8PathBuf, Option<SharedToolchainDirFiles>>,
     enclosing_cargo_toml_absent: BTreeMap<Utf8PathBuf, bool>,
     cargo_home_configs: BTreeMap<PathBuf, CargoHomeProbeList>,
+    cargo_home_canon: BTreeMap<PathBuf, Option<PathBuf>>,
     rustup_settings: BTreeMap<PathBuf, Option<RawRustupSettings>>,
     direct_toolchain_core: BTreeMap<DirectToolchainCacheKey, Option<ResolvedDirectToolchainCore>>,
     bin_info: BTreeMap<WaveBinKey, SharedBinInfo>,
@@ -7212,12 +7368,6 @@ struct CargoProbeWaveState {
     cache_root_exists: BTreeMap<Utf8PathBuf, bool>,
     direct_versions_read: BTreeMap<WaveDirectVersionsKey, WaveDirectVersionsEntry>,
     direct_versions_written: BTreeSet<(Utf8PathBuf, String)>,
-    stamp_lstats: BTreeMap<PathBuf, WaveStampLstat>,
-    /// Verified non-racy parent directory `DirFingerprint`s recorded within the
-    /// active wave so direct child `Absent`/`RegularFile`/`DirNonSymlink`
-    /// probes fold without extra `statx` syscalls (strictly bypassed under
-    /// `VCI_PLAN_RECHECK=1`).
-    verified_dir_fps: BTreeMap<PathBuf, StatFingerprint>,
     /// Wave-shared verified native binary identities keyed by canonical ELF
     /// path (`native_binary_identity_from_canonical`).
     native_binary_ids: BTreeMap<PathBuf, WaveNativeBinaryEntry>,
@@ -7228,8 +7378,16 @@ struct CargoProbeWaveState {
     sysroot_stats: BTreeMap<Utf8PathBuf, WaveSysrootStatEntry>,
     /// Wave-shared `cargo-probe-v2` cache reads keyed by `(bucket_dir, key)`.
     probe_cache_reads: BTreeMap<(Utf8PathBuf, String), Option<Probe>>,
-    /// Portable `cargo-probe-v2` cache keys already written in this wave.
-    probe_cache_written: BTreeSet<(Utf8PathBuf, String)>,
+    /// Portable `cargo-probe-v2` cache keys already claimed or written in this
+    /// wave, optionally linked to the owning adapter's background-write scope so
+    /// peer adapters that skip duplicate writes still flush deterministically.
+    probe_cache_written: BTreeMap<(Utf8PathBuf, String), Option<Arc<CargoBgScopeState>>>,
+}
+
+#[derive(Debug)]
+enum ProbeWriteClaim {
+    Claimed,
+    AlreadyWritten(Option<Arc<CargoBgScopeState>>),
 }
 
 impl CargoProbeWaveState {
@@ -7241,6 +7399,7 @@ impl CargoProbeWaveState {
         self.toolchain_dir_files.clear();
         self.enclosing_cargo_toml_absent.clear();
         self.cargo_home_configs.clear();
+        self.cargo_home_canon.clear();
         self.rustup_settings.clear();
         self.direct_toolchain_core.clear();
         self.bin_info.clear();
@@ -7249,8 +7408,6 @@ impl CargoProbeWaveState {
         self.cache_root_exists.clear();
         self.direct_versions_read.clear();
         self.direct_versions_written.clear();
-        self.stamp_lstats.clear();
-        self.verified_dir_fps.clear();
         self.native_binary_ids.clear();
         self.tool_probe_outputs.clear();
         self.sysroot_stats.clear();
@@ -7277,6 +7434,11 @@ impl CargoProbeWaveState {
         self.enclosing_cargo_toml_absent
             .retain(|dir, _| scopes.iter().any(|s| s.project_dir.starts_with(dir)));
         self.cargo_home_configs.retain(|ch, _| {
+            scopes
+                .iter()
+                .any(|s| s.cargo_home.as_deref() == Some(ch.as_path()))
+        });
+        self.cargo_home_canon.retain(|ch, _| {
             scopes
                 .iter()
                 .any(|s| s.cargo_home.as_deref() == Some(ch.as_path()))
@@ -7308,10 +7470,6 @@ impl CargoProbeWaveState {
                 .parent()
                 .is_some_and(|root| scopes.iter().any(|s| s.matches_cache_root(root)))
         });
-        self.stamp_lstats
-            .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
-        self.verified_dir_fps
-            .retain(|path, _| scopes.iter().any(|s| s.owns_stamp_path(path)));
         self.native_binary_ids.retain(|canon, entry| {
             scopes.iter().any(|s| {
                 s.owns_binary_path(canon) || entry.owners.iter().any(|o| s.owns_binary_path(o))
@@ -7332,7 +7490,7 @@ impl CargoProbeWaveState {
                 .parent()
                 .is_some_and(|root| scopes.iter().any(|s| s.matches_cache_root(root)))
         });
-        self.probe_cache_written.retain(|(bucket_dir, _)| {
+        self.probe_cache_written.retain(|(bucket_dir, _), _| {
             bucket_dir
                 .parent()
                 .is_some_and(|root| scopes.iter().any(|s| s.matches_cache_root(root)))
@@ -7348,6 +7506,8 @@ impl CargoProbeWaveState {
 /// never observe stale filesystem metadata.
 struct CargoProbeWave {
     state: RwLock<CargoProbeWaveState>,
+    stamp_state: RwLock<WaveStampState>,
+    has_active_scope: AtomicBool,
     has_overlapping_roots: AtomicBool,
 }
 
@@ -7355,11 +7515,15 @@ impl CargoProbeWave {
     fn new() -> Self {
         Self {
             state: RwLock::new(CargoProbeWaveState::default()),
+            stamp_state: RwLock::new(WaveStampState::default()),
+            has_active_scope: AtomicBool::new(false),
             has_overlapping_roots: AtomicBool::new(false),
         }
     }
 
-    fn refresh_overlapping_roots(&self, scopes: &[WaveScope]) {
+    fn refresh_scope_flags(&self, scopes: &[WaveScope]) {
+        self.has_active_scope
+            .store(!scopes.is_empty(), Ordering::Release);
         let mut overlaps = false;
         for (i, a) in scopes.iter().enumerate() {
             for b in &scopes[i + 1..] {
@@ -7376,6 +7540,11 @@ impl CargoProbeWave {
             .store(overlaps, Ordering::Release);
     }
 
+    fn has_active_scope_fast(&self) -> bool {
+        !cargo_wave_recheck_active() && self.has_active_scope.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     fn has_overlapping_roots(&self) -> bool {
         !cargo_wave_recheck_active() && self.has_overlapping_roots.load(Ordering::Acquire)
     }
@@ -7386,6 +7555,14 @@ impl CargoProbeWave {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, CargoProbeWaveState> {
         self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stamp_read(&self) -> std::sync::RwLockReadGuard<'_, WaveStampState> {
+        self.stamp_state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stamp_write(&self) -> std::sync::RwLockWriteGuard<'_, WaveStampState> {
+        self.stamp_state.write().unwrap_or_else(|e| e.into_inner())
     }
 
     fn enter(&self, project_dir: &Utf8Path, cargo: &OsStr, env: &ChildEnv) -> CargoWaveGuard {
@@ -7426,8 +7603,16 @@ impl CargoProbeWave {
             bin_key,
             cache_roots,
         });
-        self.refresh_overlapping_roots(&st.active_scopes);
+        self.refresh_scope_flags(&st.active_scopes);
         drop(st);
+        {
+            let mut sst = self.stamp_write();
+            sst.scopes.push(WaveStampScope {
+                id,
+                project_dir: project_dir.as_std_path().to_path_buf(),
+                workspace_roots: Vec::new(),
+            });
+        }
         let canon_wave = CanonWaveGuard::enter(canon_roots);
         CargoWaveGuard {
             id: Some(id),
@@ -7437,12 +7622,19 @@ impl CargoProbeWave {
     }
 
     fn exit(&self, id: u64) {
-        let mut st = self.write();
-        if let Some(pos) = st.active_scopes.iter().position(|s| s.id == id) {
-            st.active_scopes.swap_remove(pos);
+        {
+            let mut st = self.write();
+            if let Some(pos) = st.active_scopes.iter().position(|s| s.id == id) {
+                st.active_scopes.swap_remove(pos);
+            }
+            self.refresh_scope_flags(&st.active_scopes);
+            st.evict_unowned();
         }
-        self.refresh_overlapping_roots(&st.active_scopes);
-        st.evict_unowned();
+        let mut sst = self.stamp_write();
+        if let Some(pos) = sst.scopes.iter().position(|s| s.id == id) {
+            sst.scopes.swap_remove(pos);
+        }
+        sst.evict_unowned();
     }
 
     fn register_cache_root(&self, project_dir: &Utf8Path, root: &Utf8Path) {
@@ -7461,61 +7653,70 @@ impl CargoProbeWave {
         if cargo_wave_recheck_active() || ws_root == project_dir {
             return;
         }
-        let mut st = self.write();
-        let mut changed = false;
-        for scope in &mut st.active_scopes {
-            if scope.project_dir == project_dir
-                && !scope.workspace_roots.iter().any(|w| w == ws_root)
-            {
-                scope.workspace_roots.push(ws_root.to_owned());
-                changed = true;
+        let mut matched_ids = Vec::new();
+        {
+            let mut st = self.write();
+            let mut changed = false;
+            for scope in &mut st.active_scopes {
+                if scope.project_dir == project_dir
+                    && !scope.workspace_roots.iter().any(|w| w == ws_root)
+                {
+                    scope.workspace_roots.push(ws_root.to_owned());
+                    matched_ids.push(scope.id);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.refresh_scope_flags(&st.active_scopes);
             }
         }
-        if changed {
-            self.refresh_overlapping_roots(&st.active_scopes);
+        if !matched_ids.is_empty() {
+            let ws_pb = ws_root.as_std_path().to_path_buf();
+            let mut sst = self.stamp_write();
+            for scope in &mut sst.scopes {
+                if matched_ids.contains(&scope.id)
+                    && !scope.workspace_roots.iter().any(|w| w == &ws_pb)
+                {
+                    scope.workspace_roots.push(ws_pb.clone());
+                }
+            }
         }
     }
 
-    fn owns_stamp_path(&self, path: &Path) -> bool {
+    fn lookup_stamp_lstat(&self, path: &Path) -> WaveStampLookup {
         if cargo_wave_recheck_active() {
-            return false;
+            return WaveStampLookup::Unowned;
         }
-        let st = self.read();
-        st.active_scopes.iter().any(|s| s.owns_stamp_path(path))
-    }
-
-    fn get_stamp_lstat(&self, path: &Path) -> Option<WaveStampLstat> {
-        if cargo_wave_recheck_active() {
-            return None;
-        }
-        let st = self.read();
-        if !st.active_scopes.iter().any(|s| s.owns_stamp_path(path)) {
-            return None;
+        let st = self.stamp_read();
+        if !st.scopes.iter().any(|s| s.owns_stamp_path(path)) {
+            return WaveStampLookup::Unowned;
         }
         if let Some(exact) = st.stamp_lstats.get(path) {
-            return Some(exact.clone());
+            return WaveStampLookup::Hit(exact.clone());
         }
         // Fold descendants of any wave-owned ancestor already known absent
         // (`NotFound`) without issuing redundant `ENOENT` `statx` probes.
         for anc in path.ancestors().skip(1) {
-            if !st.active_scopes.iter().any(|s| s.owns_stamp_path(anc)) {
+            if !st.scopes.iter().any(|s| s.owns_stamp_path(anc)) {
                 break;
             }
             match st.stamp_lstats.get(anc) {
-                Some(WaveStampLstat::NotFound) => return Some(WaveStampLstat::NotFound),
+                Some(WaveStampLstat::NotFound) => {
+                    return WaveStampLookup::Hit(WaveStampLstat::NotFound);
+                }
                 Some(WaveStampLstat::Dir(_)) => break,
                 _ => {}
             }
         }
-        None
+        WaveStampLookup::OwnedMiss
     }
 
     fn insert_stamp_lstat(&self, path: &Path, val: &WaveStampLstat) {
         if cargo_wave_recheck_active() {
             return;
         }
-        let mut st = self.write();
-        if !st.active_scopes.iter().any(|s| s.owns_stamp_path(path)) {
+        let mut st = self.stamp_write();
+        if !st.scopes.iter().any(|s| s.owns_stamp_path(path)) {
             return;
         }
         if st.stamp_lstats.len() >= MAX_WAVE_STAMP_LSTATS && !st.stamp_lstats.contains_key(path) {
@@ -7528,8 +7729,8 @@ impl CargoProbeWave {
         if cargo_wave_recheck_active() {
             return;
         }
-        let mut st = self.write();
-        if !st.active_scopes.iter().any(|s| s.owns_stamp_path(dir)) {
+        let mut st = self.stamp_write();
+        if !st.scopes.iter().any(|s| s.owns_stamp_path(dir)) {
             return;
         }
         if st.verified_dir_fps.len() >= MAX_WAVE_STAMP_LSTATS
@@ -7538,19 +7739,22 @@ impl CargoProbeWave {
             st.verified_dir_fps.clear();
         }
         st.verified_dir_fps.insert(dir.to_path_buf(), fp.clone());
-        if st.stamp_lstats.len() >= MAX_WAVE_STAMP_LSTATS && !st.stamp_lstats.contains_key(dir) {
-            st.stamp_lstats.clear();
+        if st.stamp_lstats.get(dir) != Some(&WaveStampLstat::Dir(fp.clone())) {
+            if st.stamp_lstats.len() >= MAX_WAVE_STAMP_LSTATS && !st.stamp_lstats.contains_key(dir)
+            {
+                st.stamp_lstats.clear();
+            }
+            st.stamp_lstats
+                .insert(dir.to_path_buf(), WaveStampLstat::Dir(fp.clone()));
         }
-        st.stamp_lstats
-            .insert(dir.to_path_buf(), WaveStampLstat::Dir(fp.clone()));
     }
 
     fn is_verified_dir_fp(&self, dir: &Path, expected: &StatFingerprint) -> bool {
         if cargo_wave_recheck_active() {
             return false;
         }
-        let st = self.read();
-        if !st.active_scopes.iter().any(|s| s.owns_stamp_path(dir)) {
+        let st = self.stamp_read();
+        if !st.scopes.iter().any(|s| s.owns_stamp_path(dir)) {
             return false;
         }
         st.verified_dir_fps.get(dir) == Some(expected)
@@ -7558,12 +7762,12 @@ impl CargoProbeWave {
 
     #[cfg(test)]
     fn contains_stamp_lstat(&self, path: &Path) -> bool {
-        self.read().stamp_lstats.contains_key(path)
+        self.stamp_read().stamp_lstats.contains_key(path)
     }
 
     #[cfg(test)]
     fn contains_verified_dir_fp(&self, dir: &Path) -> bool {
-        self.read().verified_dir_fps.contains_key(dir)
+        self.stamp_read().verified_dir_fps.contains_key(dir)
     }
 
     fn get_dot_cargo(&self, dir: &Utf8Path) -> Option<DotCargoDirProbe> {
@@ -8159,6 +8363,31 @@ impl CargoProbeWave {
         }
     }
 
+    fn get_cargo_home_canon(&self, cargo_home: &Path) -> Option<Option<PathBuf>> {
+        if cargo_wave_recheck_active() {
+            return None;
+        }
+        let st = self.read();
+        (!st.active_scopes.is_empty())
+            .then(|| st.cargo_home_canon.get(cargo_home).cloned())
+            .flatten()
+    }
+
+    fn insert_cargo_home_canon(&self, cargo_home: &Path, canon: &Option<PathBuf>) {
+        if cargo_wave_recheck_active() {
+            return;
+        }
+        let mut st = self.write();
+        if st
+            .active_scopes
+            .iter()
+            .any(|s| s.cargo_home.as_deref() == Some(cargo_home))
+        {
+            st.cargo_home_canon
+                .insert(cargo_home.to_path_buf(), canon.clone());
+        }
+    }
+
     fn has_probe_cache_written(&self, dirs: &[Utf8PathBuf], key: &str) -> bool {
         if cargo_wave_recheck_active() {
             return false;
@@ -8167,8 +8396,35 @@ impl CargoProbeWave {
         !st.active_scopes.is_empty()
             && dirs.iter().any(|d| {
                 st.probe_cache_written
-                    .contains(&(d.clone(), key.to_owned()))
+                    .contains_key(&(d.clone(), key.to_owned()))
             })
+    }
+
+    fn claim_probe_cache_write(
+        &self,
+        bucket_dir: &Utf8Path,
+        key: &str,
+        scope: &Arc<CargoBgScopeState>,
+    ) -> ProbeWriteClaim {
+        if cargo_wave_recheck_active() {
+            return ProbeWriteClaim::Claimed;
+        }
+        let mut st = self.write();
+        if st.active_scopes.is_empty() {
+            return ProbeWriteClaim::Claimed;
+        }
+        let entry_key = (bucket_dir.to_owned(), key.to_owned());
+        if let Some(existing) = st.probe_cache_written.get(&entry_key) {
+            return ProbeWriteClaim::AlreadyWritten(existing.clone());
+        }
+        if bucket_dir
+            .parent()
+            .is_some_and(|root| st.active_scopes.iter().any(|s| s.matches_cache_root(root)))
+        {
+            st.probe_cache_written
+                .insert(entry_key, Some(Arc::clone(scope)));
+        }
+        ProbeWriteClaim::Claimed
     }
 
     fn record_probe_cache_written(&self, bucket_dir: &Utf8Path, key: &str) {
@@ -8177,7 +8433,8 @@ impl CargoProbeWave {
         if let Some(root) = bucket_dir.parent() {
             if st.active_scopes.iter().any(|s| s.matches_cache_root(root)) {
                 st.probe_cache_written
-                    .insert((bucket_dir.to_owned(), key.to_owned()));
+                    .entry((bucket_dir.to_owned(), key.to_owned()))
+                    .or_insert(None);
             }
             st.cache_bucket
                 .retain(|(r, b), _| !(r == root && *b == CARGO_PROBE_CACHE_BUCKET));
@@ -8296,8 +8553,44 @@ pub(super) fn probe_enclosing_cargo_toml_absent_shared(dir: &Utf8Path) -> bool {
     })
 }
 
+pub(super) fn cargo_wave_active() -> bool {
+    cargo_probe_wave().has_active_scope_fast()
+}
+
+#[cfg(test)]
 pub(super) fn wave_has_overlapping_roots() -> bool {
     cargo_probe_wave().has_overlapping_roots()
+}
+
+fn cargo_home_canon_single_flight() -> &'static ValueSingleFlight<PathBuf, Option<PathBuf>> {
+    static SF: OnceLock<ValueSingleFlight<PathBuf, Option<PathBuf>>> = OnceLock::new();
+    SF.get_or_init(ValueSingleFlight::new)
+}
+
+fn is_cargo_home_inside_clone_shared(
+    ch_path: &Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> bool {
+    if is_canon_inside_clone(ch_path, project_dir, raw_project_dir, repo_root) {
+        return true;
+    }
+    let canon = if let Some(hit) = cargo_probe_wave().get_cargo_home_canon(ch_path) {
+        hit
+    } else if cargo_wave_active() {
+        cargo_home_canon_single_flight().run_or_wait(ch_path.to_path_buf(), || {
+            if let Some(hit) = cargo_probe_wave().get_cargo_home_canon(ch_path) {
+                return hit;
+            }
+            let val = canonicalize_path_cached(ch_path).ok();
+            cargo_probe_wave().insert_cargo_home_canon(ch_path, &val);
+            val
+        })
+    } else {
+        canonicalize_path_cached(ch_path).ok()
+    };
+    canon.is_some_and(|c| is_canon_inside_clone(&c, project_dir, raw_project_dir, repo_root))
 }
 
 pub(super) fn register_wave_workspace_root(project_dir: &Utf8Path, ws_root: &Utf8Path) {
@@ -8316,14 +8609,13 @@ where
     if cargo_wave_recheck_active() {
         return probe(path);
     }
-    if let Some(hit) = cargo_probe_wave().get_stamp_lstat(path) {
-        return hit;
-    }
-    if !cargo_probe_wave().owns_stamp_path(path) {
-        return probe(path);
+    match cargo_probe_wave().lookup_stamp_lstat(path) {
+        WaveStampLookup::Hit(hit) => return hit,
+        WaveStampLookup::Unowned => return probe(path),
+        WaveStampLookup::OwnedMiss => {}
     }
     stamp_lstat_single_flight().run_or_wait(path.to_path_buf(), || {
-        if let Some(hit) = cargo_probe_wave().get_stamp_lstat(path) {
+        if let WaveStampLookup::Hit(hit) = cargo_probe_wave().lookup_stamp_lstat(path) {
             return hit;
         }
         let val = probe(path);
@@ -12050,7 +12342,48 @@ impl CargoAdapter {
         if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
             return false;
         }
-        !ctx.cache_dirs_existing(env, bucket, portable).is_empty()
+        // Probe candidate cache roots lazily in exact `cache_roots_for`
+        // priority order so a hit in the primary XDG root avoids touching
+        // `.git/commondir`, `.git/vci`, and `$HOME/.cache/vci`.
+        if portable {
+            let primary = ctx.primary_xdg_cache_root(env);
+            if let Some(root) = primary
+                && ctx.cache_dir_existing_for_root(root, bucket).is_some()
+            {
+                return true;
+            }
+            if let Some(git_root) = ctx.git_common_cache_root()
+                && primary != Some(git_root)
+                && ctx.cache_dir_existing_for_root(git_root, bucket).is_some()
+            {
+                return true;
+            }
+            false
+        } else {
+            let explicit = ctx.explicit_xdg_cache_root(env);
+            if let Some(root) = explicit
+                && ctx.cache_dir_existing_for_root(root, bucket).is_some()
+            {
+                return true;
+            }
+            let git_root = ctx.git_common_cache_root();
+            if let Some(root) = git_root
+                && explicit != Some(root)
+                && ctx.cache_dir_existing_for_root(root, bucket).is_some()
+            {
+                return true;
+            }
+            if let Some(default_root) = ctx.default_user_cache_root(env)
+                && explicit != Some(default_root)
+                && git_root != Some(default_root)
+                && ctx
+                    .cache_dir_existing_for_root(default_root, bucket)
+                    .is_some()
+            {
+                return true;
+            }
+            false
+        }
     }
 
     fn direct_versions_cache_eligible(
@@ -12154,17 +12487,30 @@ impl CargoAdapter {
         ) {
             return false;
         }
-        let dirs = ctx.cache_dirs(env, CARGO_DIRECT_VERSIONS_CACHE_BUCKET, true);
-        if dirs.is_empty() {
-            return false;
-        }
         let p = &entry.proof;
         let key = toolchain::direct_versions_cache_key(
             Utf8Path::new(&p.sysroot),
             &p.toolchain_name,
             &p.host,
         );
-        write_direct_versions_cache_shared(&dirs, &key, entry)
+        // Write to the primary XDG cache root first so cold runs never touch
+        // `.git/commondir` or `.git/vci` when the primary root succeeds.
+        let primary = ctx.primary_xdg_cache_root(env);
+        if let Some(root) = primary
+            && let Some(dir) =
+                ctx.cache_dir_for_root_write(root, CARGO_DIRECT_VERSIONS_CACHE_BUCKET)
+            && write_direct_versions_cache_shared(std::slice::from_ref(&dir), &key, entry)
+        {
+            return true;
+        }
+        if let Some(git_root) = ctx.git_common_cache_root()
+            && primary != Some(git_root)
+            && let Some(dir) =
+                ctx.cache_dir_for_root_write(git_root, CARGO_DIRECT_VERSIONS_CACHE_BUCKET)
+        {
+            return write_direct_versions_cache_shared(std::slice::from_ref(&dir), &key, entry);
+        }
+        false
     }
 
     #[cfg(test)]
@@ -12264,10 +12610,6 @@ impl CargoAdapter {
         env: &ChildEnv,
         ctx: &SharedEnvCtx,
     ) -> Option<Probe> {
-        let dirs = ctx.cache_dirs_existing(env, CARGO_PROBE_CACHE_BUCKET, key.portable);
-        if dirs.is_empty() {
-            return None;
-        }
         let load_from_dir = |bucket_dir: &Utf8PathBuf| -> Option<Probe> {
             let entry = read_checked_cache::<CargoProbeCacheEntry>(
                 std::slice::from_ref(bucket_dir),
@@ -12308,33 +12650,71 @@ impl CargoAdapter {
             })
         };
 
-        let active_wave = !cargo_wave_recheck_active() && cargo_probe_wave().has_active_scope();
-        for dir in &dirs {
-            let probe = if !active_wave {
-                load_from_dir(dir)
-            } else if let Some(hit) = cargo_probe_wave().get_probe_cache_read(dir, &key.key) {
+        let active_wave = cargo_wave_active();
+        let try_root = |root: &Utf8Path| -> Option<Probe> {
+            let dir = ctx.cache_dir_existing_for_root(root, CARGO_PROBE_CACHE_BUCKET)?;
+            if !active_wave {
+                load_from_dir(&dir)
+            } else if let Some(hit) = cargo_probe_wave().get_probe_cache_read(&dir, &key.key) {
                 hit
             } else {
                 probe_cache_read_single_flight().run_or_wait((dir.clone(), key.key.clone()), || {
-                    if let Some(hit) = cargo_probe_wave().get_probe_cache_read(dir, &key.key) {
+                    if let Some(hit) = cargo_probe_wave().get_probe_cache_read(&dir, &key.key) {
                         return hit;
                     }
-                    let val = load_from_dir(dir);
-                    cargo_probe_wave().insert_probe_cache_read(dir, &key.key, val.clone());
+                    let val = load_from_dir(&dir);
+                    cargo_probe_wave().insert_probe_cache_read(&dir, &key.key, val.clone());
                     val
                 })
-            };
-            if let Some(hit) = probe {
+            }
+        };
+
+        // Probe candidate cache roots lazily in exact `cache_roots_for`
+        // priority order so a warm hit in the primary XDG root avoids touching
+        // `.git/commondir`, `.git/vci`, and `$HOME/.cache/vci`.
+        if key.portable {
+            let primary = ctx.primary_xdg_cache_root(env);
+            if let Some(root) = primary
+                && let Some(hit) = try_root(root)
+            {
                 return Some(hit);
             }
+            if let Some(git_root) = ctx.git_common_cache_root()
+                && primary != Some(git_root)
+                && let Some(hit) = try_root(git_root)
+            {
+                return Some(hit);
+            }
+            None
+        } else {
+            let explicit = ctx.explicit_xdg_cache_root(env);
+            if let Some(root) = explicit
+                && let Some(hit) = try_root(root)
+            {
+                return Some(hit);
+            }
+            let git_root = ctx.git_common_cache_root();
+            if let Some(root) = git_root
+                && explicit != Some(root)
+                && let Some(hit) = try_root(root)
+            {
+                return Some(hit);
+            }
+            if let Some(default_root) = ctx.default_user_cache_root(env)
+                && explicit != Some(default_root)
+                && git_root != Some(default_root)
+                && let Some(hit) = try_root(default_root)
+            {
+                return Some(hit);
+            }
+            None
         }
-        None
     }
 
     #[cfg(test)]
     fn write_probe_cache(&self, key: &CargoCacheKey, env: &ChildEnv, probe: &Probe) {
         let ctx = SharedEnvCtx::compute(&self.project_dir, &self.raw_project_dir, &self.cargo, env);
-        self.write_probe_cache_with_ctx(key, env, probe, &ctx, None);
+        self.write_probe_cache_with_ctx(key, env, probe, &ctx, None, false);
     }
 
     fn write_probe_cache_with_ctx(
@@ -12344,14 +12724,21 @@ impl CargoAdapter {
         probe: &Probe,
         ctx: &SharedEnvCtx,
         direct: Option<&DirectToolchain>,
+        already_claimed: bool,
     ) {
-        let expected_dirs: Vec<Utf8PathBuf> = ctx
-            .cache_roots_for(env, key.portable)
-            .iter()
-            .map(|r| r.join(CARGO_PROBE_CACHE_BUCKET))
-            .collect();
-        if cargo_probe_wave().has_probe_cache_written(&expected_dirs, &key.key) {
-            return;
+        if !already_claimed {
+            let primary_dir = if key.portable {
+                ctx.primary_xdg_cache_root(env)
+                    .map(|r| r.join(CARGO_PROBE_CACHE_BUCKET))
+            } else {
+                ctx.explicit_xdg_cache_root(env)
+                    .map(|r| r.join(CARGO_PROBE_CACHE_BUCKET))
+            };
+            if let Some(dir) = primary_dir
+                && cargo_probe_wave().has_probe_cache_written(std::slice::from_ref(&dir), &key.key)
+            {
+                return;
+            }
         }
         if key.portable {
             let repo_root = ctx.repo_root();
@@ -12421,10 +12808,54 @@ impl CargoAdapter {
             sysroot_rustc,
             sysroot_cargo,
         };
-        let dirs = ctx.cache_dirs(env, CARGO_PROBE_CACHE_BUCKET, key.portable);
-        write_checked_cache(&dirs, &key.key, &entry);
-        for dir in &dirs {
-            cargo_probe_wave().record_probe_cache_written(dir, &key.key);
+        let try_write_root = |root: &Utf8Path| -> bool {
+            let Some(dir) = ctx.cache_dir_for_root_write(root, CARGO_PROBE_CACHE_BUCKET) else {
+                return false;
+            };
+            if write_checked_cache_returning_path(std::slice::from_ref(&dir), &key.key, &entry)
+                .is_some()
+            {
+                cargo_probe_wave().record_probe_cache_written(&dir, &key.key);
+                true
+            } else {
+                false
+            }
+        };
+        // Persist lazily in exact `cache_roots_for` priority order so a
+        // successful primary XDG write avoids `.git/commondir` and fallback
+        // cache directory probes.
+        if key.portable {
+            let primary = ctx.primary_xdg_cache_root(env);
+            if let Some(root) = primary
+                && try_write_root(root)
+            {
+                return;
+            }
+            if let Some(git_root) = ctx.git_common_cache_root()
+                && primary != Some(git_root)
+            {
+                let _ = try_write_root(git_root);
+            }
+        } else {
+            let explicit = ctx.explicit_xdg_cache_root(env);
+            if let Some(root) = explicit
+                && try_write_root(root)
+            {
+                return;
+            }
+            let git_root = ctx.git_common_cache_root();
+            if let Some(root) = git_root
+                && explicit != Some(root)
+                && try_write_root(root)
+            {
+                return;
+            }
+            if let Some(default_root) = ctx.default_user_cache_root(env)
+                && explicit != Some(default_root)
+                && git_root != Some(default_root)
+            {
+                let _ = try_write_root(default_root);
+            }
         }
     }
 
@@ -18317,5 +18748,220 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         );
         assert_eq!(after, Some(expected_id));
         assert_eq!(probes.load(Ordering::SeqCst), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_wave_stamp_lstat_dedups_disjoint_sibling_roots_and_bypasses_on_recheck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws1 = root.join("ws1");
+        let ws2 = root.join("ws2");
+        std::fs::create_dir_all(ws1.join("a/src")).unwrap();
+        std::fs::create_dir_all(ws2.join("a/src")).unwrap();
+        let shared_anc = root.as_std_path().to_path_buf();
+        let ws1_manifest = ws1.join("a/Cargo.toml");
+        std::fs::write(&ws1_manifest, "[package]\nname = \"a\"\n").unwrap();
+
+        let env: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), root.join("xdg").into())]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), root.join("xdg").into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        let anc_probes = std::sync::atomic::AtomicUsize::new(0);
+        let member_probes = std::sync::atomic::AtomicUsize::new(0);
+
+        {
+            let _g1 = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env);
+            let _g2 = CargoWaveGuard::enter(&ws2, OsStr::new("cargo"), &env);
+            assert!(
+                cargo_wave_active(),
+                "disjoint sibling workspaces must still activate wave-wide stamp sharing"
+            );
+            assert!(
+                !ws1.starts_with(&ws2) && !ws2.starts_with(&ws1),
+                "test workspaces must be disjoint siblings"
+            );
+
+            // Repeated probes of shared ancestor and member manifest coalesce to 1 live stat each.
+            let first_anc = stat_stamp_path_shared_with(&shared_anc, |p| {
+                anc_probes.fetch_add(1, Ordering::SeqCst);
+                WaveStampLstat::probe_live(p)
+            });
+            let second_anc = stat_stamp_path_shared_with(&shared_anc, |p| {
+                anc_probes.fetch_add(1, Ordering::SeqCst);
+                WaveStampLstat::probe_live(p)
+            });
+            assert_eq!(first_anc, second_anc);
+            assert_eq!(anc_probes.load(Ordering::SeqCst), 1);
+
+            let first_mem = stat_stamp_path_shared_with(ws1_manifest.as_std_path(), |p| {
+                member_probes.fetch_add(1, Ordering::SeqCst);
+                WaveStampLstat::probe_live(p)
+            });
+            let second_mem = stat_stamp_path_shared_with(ws1_manifest.as_std_path(), |p| {
+                member_probes.fetch_add(1, Ordering::SeqCst);
+                WaveStampLstat::probe_live(p)
+            });
+            assert_eq!(first_mem, second_mem);
+            assert_eq!(member_probes.load(Ordering::SeqCst), 1);
+            assert!(cargo_probe_wave().contains_stamp_lstat(ws1_manifest.as_std_path()));
+
+            // VCI_PLAN_RECHECK=1 must bypass wave-shared lstats completely.
+            {
+                let _gr = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &recheck_env);
+                assert!(!cargo_wave_active());
+                let live = stat_stamp_path_shared_with(ws1_manifest.as_std_path(), |p| {
+                    member_probes.fetch_add(1, Ordering::SeqCst);
+                    WaveStampLstat::probe_live(p)
+                });
+                assert_eq!(live, first_mem);
+                assert_eq!(member_probes.load(Ordering::SeqCst), 2);
+            }
+        }
+
+        // Exiting both scopes evicts wave entries immediately.
+        assert!(!cargo_probe_wave().contains_stamp_lstat(ws1_manifest.as_std_path()));
+        assert!(!cargo_probe_wave().contains_stamp_lstat(&shared_anc));
+    }
+
+    #[test]
+    fn cargo_bg_cache_writer_shares_single_worker_and_flushes_peer_claims_deterministically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let xdg = root.join("xdg");
+        let bucket = xdg.join("vci").join(CARGO_PROBE_CACHE_BUCKET);
+        let ws1 = root.join("ws1");
+        let ws2 = root.join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+        std::fs::create_dir_all(&bucket).unwrap();
+
+        let env: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), xdg.as_str().into())]);
+
+        // 1. Multiple concurrent writers holding the shared worker busy share
+        //    a single background worker thread rather than spawning one per writer.
+        let (tx_started, rx_started) = std::sync::mpsc::channel::<()>();
+        let (tx_release, rx_release) = std::sync::mpsc::channel::<()>();
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let w1 = CargoBgCacheWriter::default();
+        let w2 = CargoBgCacheWriter::default();
+        let w3 = CargoBgCacheWriter::default();
+        assert!(!w1.has_spawned_worker());
+        assert!(!w2.has_spawned_worker());
+
+        let c1 = Arc::clone(&completed);
+        w1.enqueue(move || {
+            let _ = tx_started.send(());
+            let _ = rx_release.recv();
+            c1.fetch_add(1, Ordering::SeqCst);
+        });
+        rx_started.recv().unwrap();
+        let spawns_while_active = CargoBgCacheWriter::shared_worker_spawn_count();
+
+        let c2 = Arc::clone(&completed);
+        w2.enqueue(move || {
+            c2.fetch_add(1, Ordering::SeqCst);
+        });
+        let c3 = Arc::clone(&completed);
+        w3.enqueue(move || {
+            c3.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            CargoBgCacheWriter::shared_worker_spawn_count(),
+            spawns_while_active,
+            "concurrent CargoBgCacheWriter::enqueue must reuse the active shared worker"
+        );
+        assert!(w1.has_spawned_worker());
+        assert!(w2.has_spawned_worker());
+        assert!(w3.has_spawned_worker());
+
+        let _ = tx_release.send(());
+        drop(w1);
+        drop(w2);
+        drop(w3);
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            3,
+            "Drop must deterministically flush every enqueued background write"
+        );
+
+        // 2. Wave-scoped atomic claim lets peer adapters skip duplicate writes
+        //    while still waiting for the owner's write to land before Drop returns.
+        let marker = bucket.join("claimed-entry.json");
+        let (tx_w_started, rx_w_started) = std::sync::mpsc::channel::<()>();
+        let (tx_w_go, rx_w_go) = std::sync::mpsc::channel::<()>();
+        let _g1 = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env);
+        let _g2 = CargoWaveGuard::enter(&ws2, OsStr::new("cargo"), &env);
+
+        let owner = CargoBgCacheWriter::default();
+        let peer = CargoBgCacheWriter::default();
+        assert!(matches!(
+            cargo_probe_wave().claim_probe_cache_write(&bucket, "k-shared", owner.scope()),
+            ProbeWriteClaim::Claimed
+        ));
+        let marker_w = marker.clone();
+        owner.enqueue(move || {
+            let _ = tx_w_started.send(());
+            let _ = rx_w_go.recv();
+            std::fs::write(marker_w.as_std_path(), b"ok").unwrap();
+        });
+        rx_w_started.recv().unwrap();
+
+        match cargo_probe_wave().claim_probe_cache_write(&bucket, "k-shared", peer.scope()) {
+            ProbeWriteClaim::AlreadyWritten(Some(owner_scope)) => {
+                peer.attach_peer_scope(owner_scope);
+            }
+            other => panic!("expected AlreadyWritten with owner scope, got {other:?}"),
+        }
+        assert!(
+            !peer.has_spawned_worker(),
+            "peer adapter should skip enqueuing a duplicate write"
+        );
+
+        let peer_drop = std::thread::spawn(move || {
+            drop(peer);
+            assert!(
+                marker.exists(),
+                "peer Drop must not return before claimed owner write completes"
+            );
+        });
+        let _ = tx_w_go.send(());
+        peer_drop.join().unwrap();
+        drop(owner);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_probe_cache_lazy_primary_root_skips_git_commondir_on_hit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let repo = root.join("repo");
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let bucket = xdg.join("vci").join(CARGO_PROBE_CACHE_BUCKET);
+        std::fs::create_dir_all(&bucket).unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ("HOME".into(), home.as_str().into()),
+        ]);
+        let adapter = CargoAdapter::new(&repo);
+        let ctx = adapter.shared_ctx(&env);
+
+        assert!(adapter.cache_bucket_has_dir_with_ctx(&env, &ctx, CARGO_PROBE_CACHE_BUCKET, false));
+        assert!(
+            ctx.git_common_root.get().is_none(),
+            "non-portable bucket hit in explicit XDG must not initialize git_common_cache_root"
+        );
+        assert!(
+            ctx.default_user_root.get().is_none(),
+            "non-portable bucket hit in explicit XDG must not initialize default_user_cache_root"
+        );
     }
 }
