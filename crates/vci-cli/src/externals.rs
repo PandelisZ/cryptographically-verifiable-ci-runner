@@ -2046,7 +2046,10 @@ pub(crate) mod file_cache {
         read_open_file_with_meta(f, meta)
     }
 
-    fn read_open_file_with_len(f: &mut std::fs::File, file_len: u64) -> std::io::Result<String> {
+    fn read_open_file_with_len_portable(
+        f: &mut std::fs::File,
+        file_len: u64,
+    ) -> std::io::Result<String> {
         let expected = usize::try_from(file_len)
             .ok()
             .filter(|&n| n > 0 && n <= 16 * 1024 * 1024);
@@ -2078,6 +2081,123 @@ pub(crate) mod file_cache {
             }
         }
         String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn read_open_file_with_len(f: &mut std::fs::File, file_len: u64) -> std::io::Result<String> {
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd as _;
+
+        let fd = f.as_raw_fd();
+        let expected = usize::try_from(file_len)
+            .ok()
+            .filter(|&n| n <= 16 * 1024 * 1024);
+
+        if expected.is_some_and(|n| n < linux_fstat::SMALL_FILE_PREAD_STACK_CAP) {
+            let mut stack = MaybeUninit::<[u8; linux_fstat::SMALL_FILE_PREAD_STACK_CAP]>::uninit();
+            let buf_ptr = stack.as_mut_ptr().cast::<u8>();
+            let first_n = match linux_fstat::pread64_fd(
+                fd,
+                buf_ptr,
+                linux_fstat::SMALL_FILE_PREAD_STACK_CAP,
+                0,
+            ) {
+                Ok(n) => n,
+                Err(e) if e.raw_os_error() == Some(linux_fstat::ESPIPE) => {
+                    return read_open_file_with_len_portable(f, file_len);
+                }
+                Err(e) => return Err(e),
+            };
+            if first_n < linux_fstat::SMALL_FILE_PREAD_STACK_CAP {
+                // SAFETY: `pread64` initialized `stack[..first_n]`.
+                let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
+                let s = std::str::from_utf8(slice)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                return Ok(s.to_owned());
+            }
+            let mut out = Vec::with_capacity(linux_fstat::SMALL_FILE_PREAD_STACK_CAP * 2);
+            // SAFETY: `pread64` initialized `stack[..first_n]`.
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
+            out.extend_from_slice(slice);
+            let mut off = i64::try_from(first_n).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+            })?;
+            loop {
+                let n = linux_fstat::pread64_fd(
+                    fd,
+                    buf_ptr,
+                    linux_fstat::SMALL_FILE_PREAD_STACK_CAP,
+                    off,
+                )?;
+                if n == 0 {
+                    break;
+                }
+                // SAFETY: `pread64` initialized `stack[..n]`.
+                let chunk = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), n) };
+                out.extend_from_slice(chunk);
+                if n < linux_fstat::SMALL_FILE_PREAD_STACK_CAP {
+                    break;
+                }
+                let step = i64::try_from(n).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+                })?;
+                off = off.checked_add(step).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+                })?;
+            }
+            return String::from_utf8(out)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+
+        let init_cap = expected.unwrap_or(0).saturating_add(1).max(8192);
+        let mut out: Vec<u8> = Vec::with_capacity(init_cap);
+        let mut off = 0i64;
+        loop {
+            if out.len() == out.capacity() {
+                let grow = out.capacity().max(8192);
+                out.reserve(grow);
+            }
+            let spare = out.spare_capacity_mut();
+            let req = spare.len();
+            let n = match linux_fstat::pread64_fd(fd, spare.as_mut_ptr().cast::<u8>(), req, off) {
+                Ok(n) => n,
+                Err(e) if off == 0 && e.raw_os_error() == Some(linux_fstat::ESPIPE) => {
+                    return read_open_file_with_len_portable(f, file_len);
+                }
+                Err(e) => return Err(e),
+            };
+            if n == 0 {
+                break;
+            }
+            let new_len = out.len().checked_add(n).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file size overflow")
+            })?;
+            // SAFETY: `pread64` initialized `n` bytes at `spare[..n]` and `new_len <= out.capacity()`.
+            unsafe { out.set_len(new_len) };
+            // Requesting `expected + 1` (or more) bytes on a regular file and
+            // receiving exact `expected` bytes on the first read proves EOF.
+            if off == 0 && expected == Some(n) && n < req {
+                break;
+            }
+            let step = i64::try_from(n).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+            })?;
+            off = off.checked_add(step).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+            })?;
+        }
+        String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    fn read_open_file_with_len(f: &mut std::fs::File, file_len: u64) -> std::io::Result<String> {
+        read_open_file_with_len_portable(f, file_len)
     }
 
     fn read_open_file_with_meta(
@@ -2580,6 +2700,15 @@ pub(crate) mod file_cache {
         )
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn fstat_dir_fp(fd: std::os::fd::RawFd) -> Option<DirFingerprint> {
+        let st = linux_fstat::fstat_fd(fd).ok()?;
+        st.is_dir().then(|| st.to_dir_fingerprint())
+    }
+
     fn lookup_shared_utf8_snapshot_entry(
         norm: &Path,
     ) -> Option<(Option<FileFingerprint>, Arc<str>)> {
@@ -2587,6 +2716,13 @@ pub(crate) mod file_cache {
             .read()
             .ok()
             .and_then(|g| g.get(norm).map(|e| (e.live_fp, Arc::clone(&e.text))))
+    }
+
+    pub(crate) fn lookup_shared_utf8_snapshot(
+        path: &Path,
+    ) -> Option<(Option<FileFingerprint>, Arc<str>)> {
+        let norm = normalized_path_cow(path);
+        lookup_shared_utf8_snapshot_entry(norm.as_ref())
     }
 
     pub(crate) fn store_shared_utf8(
@@ -2598,7 +2734,7 @@ pub(crate) mod file_cache {
         store_shared_utf8_mode(path, fp, text, now_sec, false);
     }
 
-    fn store_shared_utf8_mode(
+    pub(crate) fn store_shared_utf8_mode(
         path: &Path,
         fp: FileFingerprint,
         text: Arc<str>,
@@ -3095,16 +3231,75 @@ pub(crate) mod file_cache {
         Some(LockedPackages { versions, local })
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[inline(never)]
-    fn load_uv_lock_disk_cache(
-        cache_file: &Path,
+    fn load_uv_lock_disk_cache_from_file(
+        f: std::fs::File,
         norm_lock_path: &Path,
         expected_fp: FileFingerprint,
     ) -> Option<Arc<LockedPackages>> {
-        let mut f = open_no_follow_regular(cache_file)?;
-        // Fast path: most parsed `uv.lock` payloads fit under 16 KiB; a single
-        // `read` shorter than the stack buffer proves EOF without `fstat` or a
-        // trailing `read() = 0`.
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd as _;
+
+        let fd = f.as_raw_fd();
+        // Fast path: parsed `uv.lock` payloads almost always fit under 32 KiB;
+        // a single uninitialized `pread64` shorter than the buffer proves EOF
+        // without zeroing the stack, without `fstat`, and without a trailing
+        // `read() = 0`.
+        let mut stack = MaybeUninit::<[u8; linux_fstat::SMALL_FILE_PREAD_STACK_CAP]>::uninit();
+        let buf_ptr = stack.as_mut_ptr().cast::<u8>();
+        let first =
+            linux_fstat::pread64_fd(fd, buf_ptr, linux_fstat::SMALL_FILE_PREAD_STACK_CAP, 0)
+                .ok()?;
+        if first < linux_fstat::SMALL_FILE_PREAD_STACK_CAP {
+            // SAFETY: `pread64` initialized `stack[..first]`.
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first) };
+            return decode_uv_lock_disk_cache(slice, norm_lock_path, expected_fp).map(Arc::new);
+        }
+        let st = linux_fstat::fstat_fd(fd).ok()?;
+        let st_size = usize::try_from(st.size_u64()).ok()?;
+        if !st.is_regular_file() || st_size > UV_LOCK_DISK_MAX_BYTES {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(st_size.max(first));
+        // SAFETY: `pread64` initialized `stack[..first]`.
+        let first_slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first) };
+        buf.extend_from_slice(first_slice);
+        let mut off = i64::try_from(first).ok()?;
+        loop {
+            let n =
+                linux_fstat::pread64_fd(fd, buf_ptr, linux_fstat::SMALL_FILE_PREAD_STACK_CAP, off)
+                    .ok()?;
+            if n == 0 {
+                break;
+            }
+            if buf.len().saturating_add(n) > UV_LOCK_DISK_MAX_BYTES {
+                return None;
+            }
+            // SAFETY: `pread64` initialized `stack[..n]`.
+            let chunk = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), n) };
+            buf.extend_from_slice(chunk);
+            if n < linux_fstat::SMALL_FILE_PREAD_STACK_CAP {
+                break;
+            }
+            off = off.checked_add(i64::try_from(n).ok()?)?;
+        }
+        decode_uv_lock_disk_cache(&buf, norm_lock_path, expected_fp).map(Arc::new)
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    #[inline(never)]
+    fn load_uv_lock_disk_cache_from_file(
+        mut f: std::fs::File,
+        norm_lock_path: &Path,
+        expected_fp: FileFingerprint,
+    ) -> Option<Arc<LockedPackages>> {
         let mut stack = [0u8; 16384];
         let first = loop {
             match f.read(&mut stack) {
@@ -3125,6 +3320,16 @@ pub(crate) mod file_cache {
         buf.extend_from_slice(&stack[..first]);
         f.read_to_end(&mut buf).ok()?;
         decode_uv_lock_disk_cache(&buf, norm_lock_path, expected_fp).map(Arc::new)
+    }
+
+    #[inline(never)]
+    fn load_uv_lock_disk_cache(
+        cache_file: &Path,
+        norm_lock_path: &Path,
+        expected_fp: FileFingerprint,
+    ) -> Option<Arc<LockedPackages>> {
+        let f = open_no_follow_regular(cache_file)?;
+        load_uv_lock_disk_cache_from_file(f, norm_lock_path, expected_fp)
     }
 
     #[cfg(all(
@@ -3298,15 +3503,65 @@ pub(crate) mod file_cache {
                         }
                     }
                 }
-                // When no XDG disk cache is configured, open directly without a
-                // preceding path `statx` for regular non-symlink files.
-                if disk_cache_dir.is_none() {
+                // Fold absent or directory `uv.lock` in 0 syscalls when its
+                // parent directory snapshot is already loaded.
+                if let (Some(parent), Some(name)) = (
+                    std_path.parent(),
+                    std_path.file_name().and_then(|s| s.to_str()),
+                ) && matches!(
+                    crate::global::cached_dir_entry_if_loaded(parent, name),
+                    Some(None | Some(crate::global::EntryKind::Directory))
+                ) {
+                    store_uv_lock_entry(
+                        norm.as_ref(),
+                        UvLockEntry {
+                            live_fp: None,
+                            val: None,
+                        },
+                    );
+                    return Some(None);
+                }
+                let disk_cache_info =
+                    disk_cache_dir.map(|dir| (dir, uv_lock_disk_cache_file(dir, norm.as_ref())));
+                // Try opening the XDG disk cache file first when configured:
+                // on a cold miss (or when no disk cache is configured), open
+                // `uv.lock` directly with `O_NOFOLLOW | O_NONBLOCK` + `fstat`
+                // and skip the separate path `statx` at `symlink_metadata`.
+                let mut opened_disk_cache = disk_cache_info
+                    .as_ref()
+                    .and_then(|(_, cache_file)| open_no_follow_regular(cache_file));
+                if opened_disk_cache.is_none() {
                     match read_regular_file_direct_fp(std_path) {
                         Ok((open_fp, text)) => {
                             let live_ok = !open_fp.is_racy(now_sec);
-                            match parse_uv_lock(&text) {
+                            let parsed_res = if live_ok {
+                                let mut fp_err: Option<String> = None;
+                                let fp_hit = uv_lock_fp_sf().run_or_wait(
+                                    open_fp,
+                                    || lookup_uv_lock_fp(open_fp),
+                                    || match parse_uv_lock(&text).map(Arc::new) {
+                                        Ok(parsed) => {
+                                            store_uv_lock_fp(open_fp, &parsed);
+                                            Some(parsed)
+                                        }
+                                        Err(e) => {
+                                            fp_err = Some(e);
+                                            None
+                                        }
+                                    },
+                                );
+                                match fp_hit {
+                                    Some(parsed) => Ok(parsed),
+                                    None => match fp_err {
+                                        Some(e) => Err(e),
+                                        None => parse_uv_lock(&text).map(Arc::new),
+                                    },
+                                }
+                            } else {
+                                parse_uv_lock(&text).map(Arc::new)
+                            };
+                            match parsed_res {
                                 Ok(parsed) => {
-                                    let parsed = Arc::new(parsed);
                                     if live_ok {
                                         store_uv_lock_fp(open_fp, &parsed);
                                     }
@@ -3324,6 +3579,16 @@ pub(crate) mod file_cache {
                                         now_sec,
                                         true,
                                     );
+                                    if live_ok && let Some((dir, ref cache_file)) = disk_cache_info
+                                    {
+                                        save_uv_lock_disk_cache(
+                                            dir,
+                                            cache_file,
+                                            norm.as_ref(),
+                                            open_fp,
+                                            &parsed,
+                                        );
+                                    }
                                     return Some(Some(parsed));
                                 }
                                 Err(e) => {
@@ -3385,7 +3650,7 @@ pub(crate) mod file_cache {
                 let fp = FileFingerprint::from_meta(&meta);
                 let racy = fp.is_racy(now_sec);
                 let disk_cache_target = if !is_symlink && !racy {
-                    disk_cache_dir.map(|dir| (dir, uv_lock_disk_cache_file(dir, norm.as_ref())))
+                    disk_cache_info
                 } else {
                     None
                 };
@@ -3406,8 +3671,18 @@ pub(crate) mod file_cache {
                                         );
                                         (parsed, fp, true, None, false)
                                     } else if let Some((_, ref cache_file)) = disk_cache_target
-                                        && let Some(hit) =
-                                            load_uv_lock_disk_cache(cache_file, norm.as_ref(), fp)
+                                        && let Some(hit) = match opened_disk_cache.take() {
+                                            Some(cache_f) => load_uv_lock_disk_cache_from_file(
+                                                cache_f,
+                                                norm.as_ref(),
+                                                fp,
+                                            ),
+                                            None => load_uv_lock_disk_cache(
+                                                cache_file,
+                                                norm.as_ref(),
+                                                fp,
+                                            ),
+                                        }
                                     {
                                         (hit, fp, true, None, true)
                                     } else {
@@ -6217,5 +6492,229 @@ source = { virtual = "." }
         assert!(file_cache::is_pnpm_store_snapshot_cached(
             missing_store.as_std_path()
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uv_lock_disk_cache_pread64_handles_small_large_corrupt_and_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache_dir = root.join("xdg_cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let future = file_cache::now_unix_secs().saturating_add(3600);
+
+        // 1. Small uv.lock (< 32 KiB disk cache payload) round-trips through disk cache.
+        let small_lock = root.join("small/uv.lock");
+        std::fs::create_dir_all(small_lock.parent().unwrap()).unwrap();
+        std::fs::write(
+            &small_lock,
+            "version = 1\n\n[[package]]\nname = \"pytest\"\nversion = \"8.3.5\"\n",
+        )
+        .unwrap();
+        let p_cold = file_cache::read_uv_lock_if_file_with_disk_cache(
+            &small_lock,
+            future,
+            Some(cache_dir.as_std_path()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(p_cold.get("pytest").unwrap().contains("8.3.5"));
+        file_cache::evict_uv_lock_mem_caches(small_lock.as_std_path());
+        let p_warm = file_cache::read_uv_lock_if_file_with_disk_cache(
+            &small_lock,
+            future,
+            Some(cache_dir.as_std_path()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(*p_warm, *p_cold);
+
+        // 2. Large uv.lock (> 32 KiB disk cache payload, forcing tail `pread64` loop).
+        let large_lock = root.join("large/uv.lock");
+        std::fs::create_dir_all(large_lock.parent().unwrap()).unwrap();
+        let mut big = String::from("version = 1\n");
+        for i in 0..1400 {
+            big.push_str(&format!(
+                "\n[[package]]\nname = \"pkg-long-name-padding-{i:04}\"\nversion = \"1.2.{i}\"\n"
+            ));
+        }
+        std::fs::write(&large_lock, &big).unwrap();
+        let l_cold = file_cache::read_uv_lock_if_file_with_disk_cache(
+            &large_lock,
+            future,
+            Some(cache_dir.as_std_path()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(l_cold.versions.len(), 1400);
+        // Verify the serialized disk cache file exceeds 32 KiB so the tail-read path ran.
+        let disk_files: Vec<_> = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("uv-lock-"))
+            .collect();
+        let large_cache = disk_files
+            .iter()
+            .find(|e| e.metadata().unwrap().len() > 32 * 1024)
+            .expect("expected >32 KiB uv-lock disk cache file");
+        assert!(large_cache.metadata().unwrap().len() > 32 * 1024);
+
+        file_cache::evict_uv_lock_mem_caches(large_lock.as_std_path());
+        let l_warm = file_cache::read_uv_lock_if_file_with_disk_cache(
+            &large_lock,
+            future,
+            Some(cache_dir.as_std_path()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(*l_warm, *l_cold);
+
+        // 3. Corrupt disk cache file fails closed and falls back to parsing uv.lock.
+        std::fs::write(large_cache.path(), b"VCIUVLK1corrupt").unwrap();
+        file_cache::evict_uv_lock_mem_caches(large_lock.as_std_path());
+        let l_recover = file_cache::read_uv_lock_if_file_with_disk_cache(
+            &large_lock,
+            future,
+            Some(cache_dir.as_std_path()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(*l_recover, *l_cold);
+
+        // 4. Symlinked disk cache file fails closed (`O_NOFOLLOW`) and falls back safely.
+        let real_copy = root.join("copy.v1");
+        std::fs::copy(large_cache.path(), &real_copy).unwrap();
+        std::fs::remove_file(large_cache.path()).unwrap();
+        symlink(&real_copy, large_cache.path()).unwrap();
+        file_cache::evict_uv_lock_mem_caches(large_lock.as_std_path());
+        let l_sym = file_cache::read_uv_lock_if_file_with_disk_cache(
+            &large_lock,
+            future,
+            Some(cache_dir.as_std_path()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(*l_sym, *l_cold);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_to_string_sized_and_direct_fp_uninit_pread64_boundaries() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+
+        for len in [0usize, 1, 16384, 32767, 32768, 32769, 70000] {
+            let p = root.join(format!("f_{len}.txt"));
+            let expected: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+            std::fs::write(&p, &expected).unwrap();
+
+            let (meta, got_sized) = file_cache::read_file_to_string_sized(p.as_std_path()).unwrap();
+            assert_eq!(meta.len() as usize, len);
+            assert_eq!(got_sized, expected);
+
+            let (fp, got_direct) =
+                file_cache::read_regular_file_direct_fp(p.as_std_path()).unwrap();
+            assert_eq!(fp.len as usize, len);
+            assert_eq!(got_direct, expected);
+        }
+
+        // Invalid UTF-8 returns InvalidData on both helpers.
+        let bad = root.join("bad_utf8.bin");
+        std::fs::write(&bad, [0xff, 0xfe, 0xfd]).unwrap();
+        assert_eq!(
+            file_cache::read_file_to_string_sized(bad.as_std_path())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            file_cache::read_regular_file_direct_fp(bad.as_std_path())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // Symlink: `read_regular_file_direct_fp` fails closed; `read_file_to_string_sized` follows.
+        let sym = root.join("sym.txt");
+        symlink(root.join("f_32768.txt"), &sym).unwrap();
+        assert!(file_cache::read_regular_file_direct_fp(sym.as_std_path()).is_err());
+        let (_, sym_text) = file_cache::read_file_to_string_sized(sym.as_std_path()).unwrap();
+        assert_eq!(sym_text.len(), 32768);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uv_lock_snapshot_mode_cold_direct_open_absent_fold_and_symlink_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache_dir = root.join("xdg_snap");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let future = file_cache::now_unix_secs().saturating_add(3600);
+
+        // 1. Absent uv.lock in an already-loaded dir folds to None without reading disk.
+        let empty_dir = root.join("no_lock");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(crate::global::cached_dir_snapshot(empty_dir.as_std_path()).is_some());
+        assert!(
+            file_cache::read_uv_lock_if_file_with_disk_cache_mode(
+                &empty_dir.join("uv.lock"),
+                future,
+                Some(cache_dir.as_std_path()),
+                true,
+            )
+            .is_none()
+        );
+
+        // 2. Cold snapshot miss opens uv.lock directly, populates shared_utf8_cache & disk cache.
+        let lock = root.join("app/uv.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(
+            &lock,
+            "version = 1\n\n[[package]]\nname = \"ruff\"\nversion = \"0.11.0\"\n",
+        )
+        .unwrap();
+        let cold = file_cache::read_uv_lock_if_file_with_disk_cache_mode(
+            &lock,
+            future,
+            Some(cache_dir.as_std_path()),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cold.get("ruff").unwrap().contains("0.11.0"));
+        assert!(file_cache::lookup_shared_utf8_snapshot(lock.as_std_path()).is_some());
+
+        // 3. Evict in-memory entries and verify warm snapshot hit decodes from disk cache.
+        file_cache::evict_uv_lock_mem_caches(lock.as_std_path());
+        file_cache::evict_shared_utf8(lock.as_std_path());
+        let warm = file_cache::read_uv_lock_if_file_with_disk_cache_mode(
+            &lock,
+            future,
+            Some(cache_dir.as_std_path()),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(*warm, *cold);
+
+        // 4. Symlinked uv.lock fails closed in snapshot mode and matches live mode.
+        let sym_lock = root.join("sym_app/uv.lock");
+        std::fs::create_dir_all(sym_lock.parent().unwrap()).unwrap();
+        symlink(&lock, &sym_lock).unwrap();
+        let sym_snap = file_cache::read_uv_lock_if_file_with_disk_cache_mode(
+            &sym_lock,
+            future,
+            Some(cache_dir.as_std_path()),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(*sym_snap, *cold);
     }
 }

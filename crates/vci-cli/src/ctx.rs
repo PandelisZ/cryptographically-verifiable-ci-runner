@@ -211,6 +211,9 @@ pub(crate) fn canonicalize_under_known_root(
             return path.canonicalize_utf8();
         };
         if rel.is_empty() {
+            if crate::global::readonly_plan_snapshot_mode() && is_known_canonical_root(repo_root) {
+                return Ok(repo_root.to_owned());
+            }
             return match std::fs::symlink_metadata(repo_root) {
                 Ok(meta) if !meta.file_type().is_symlink() => Ok(repo_root.to_owned()),
                 _ => path.canonicalize_utf8(),
@@ -219,8 +222,21 @@ pub(crate) fn canonicalize_under_known_root(
         let mut cur = repo_root.to_owned();
         let mut parts = rel.split('/').peekable();
         while let Some(seg) = parts.next() {
+            let parent = cur.clone();
             cur.push(seg);
             let is_last = parts.peek().is_none();
+            if let Some(entry) =
+                crate::global::cached_dir_entry_if_loaded(parent.as_std_path(), seg)
+            {
+                match entry {
+                    Some(crate::global::EntryKind::Directory) => continue,
+                    Some(crate::global::EntryKind::RegularFile) if is_last => continue,
+                    Some(crate::global::EntryKind::RegularFile) | None => {
+                        return path.canonicalize_utf8();
+                    }
+                    Some(crate::global::EntryKind::Other) => {}
+                }
+            }
             match std::fs::symlink_metadata(&cur) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     return path.canonicalize_utf8();
@@ -247,10 +263,67 @@ fn is_clean_ancestor_of_linux_getcwd(cwd: &Utf8Path, candidate: &Utf8Path) -> bo
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
 enum ProjectDirFast {
     Dir(Utf8PathBuf),
     Missing,
     Fallback,
+}
+
+#[cfg(target_os = "linux")]
+fn compute_preload_parents(
+    root: &Utf8Path,
+    specs: &[crate::config::ProjectSpec],
+    snapshot_mode: bool,
+) -> BTreeSet<Utf8PathBuf> {
+    if !snapshot_mode && specs.len() < 2 {
+        return BTreeSet::new();
+    }
+    let mut children_by_parent: BTreeMap<Utf8PathBuf, BTreeSet<String>> = BTreeMap::new();
+    let mut vitest_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+    for spec in specs {
+        let dir = if spec.rel == "." {
+            root.to_owned()
+        } else {
+            root.join(&spec.rel)
+        };
+        if spec.adapter == "vitest" {
+            vitest_dirs.insert(dir.clone());
+        }
+        if spec.rel == "." {
+            continue;
+        }
+        if let Some(rel) = clean_relative_under_root(root, &dir)
+            && !rel.is_empty()
+        {
+            let mut cur = root.to_owned();
+            for seg in rel.split('/') {
+                children_by_parent
+                    .entry(cur.clone())
+                    .or_default()
+                    .insert(seg.to_owned());
+                cur.push(seg);
+            }
+        }
+    }
+    if snapshot_mode {
+        // In single-shot read-only plan snapshot mode, every project's
+        // `global::observations` lists every ancestor directory from
+        // `project_dir` up to `repo_root`, so preloading all non-vitest
+        // ancestor parents here shifts those listings earlier at zero extra
+        // `getdents64` cost and elides per-segment `symlink_metadata` `statx`
+        // calls even for single-project plans. Exclude vitest project roots so
+        // `VitestAdapter`'s `vitest-stat-memo-v1` bridge still runs first.
+        children_by_parent
+            .into_keys()
+            .filter(|parent| !vitest_dirs.contains(parent))
+            .collect()
+    } else {
+        children_by_parent
+            .into_iter()
+            .filter_map(|(parent, kids)| (kids.len() >= 2).then_some(parent))
+            .collect()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -259,12 +332,16 @@ fn verify_project_dir_under_known_root(
     path: &Utf8Path,
     verified_dirs: &mut BTreeSet<Utf8PathBuf>,
     preload_parents: &BTreeSet<Utf8PathBuf>,
+    snapshot_mode: bool,
 ) -> ProjectDirFast {
     let Some(rel) = clean_relative_under_root(repo_root, path) else {
         return ProjectDirFast::Fallback;
     };
     if rel.is_empty() {
-        if verified_dirs.contains(repo_root) {
+        if verified_dirs.contains(repo_root)
+            || (snapshot_mode && is_known_canonical_root(repo_root))
+        {
+            verified_dirs.insert(repo_root.to_owned());
             return ProjectDirFast::Dir(repo_root.to_owned());
         }
         return match std::fs::symlink_metadata(repo_root) {
@@ -288,26 +365,36 @@ fn verify_project_dir_under_known_root(
             continue;
         }
         if let Some(entry) = crate::global::cached_dir_entry_if_loaded(parent.as_std_path(), seg) {
-            if entry == Some(crate::global::EntryKind::Directory) {
-                verified_dirs.insert(cur.clone());
-                if is_last {
-                    return ProjectDirFast::Dir(cur);
+            match entry {
+                Some(crate::global::EntryKind::Directory) => {
+                    verified_dirs.insert(cur.clone());
+                    if is_last {
+                        return ProjectDirFast::Dir(cur);
+                    }
+                    continue;
                 }
-                continue;
+                None => return ProjectDirFast::Missing,
+                Some(crate::global::EntryKind::RegularFile | crate::global::EntryKind::Other) => {
+                    return ProjectDirFast::Fallback;
+                }
             }
-            return ProjectDirFast::Fallback;
         }
         if preload_parents.contains(&parent)
             && let Some(snap) = crate::global::cached_dir_snapshot(parent.as_std_path())
         {
-            if snap.get(std::ffi::OsStr::new(seg)) == Some(&crate::global::EntryKind::Directory) {
-                verified_dirs.insert(cur.clone());
-                if is_last {
-                    return ProjectDirFast::Dir(cur);
+            match snap.get(std::ffi::OsStr::new(seg)) {
+                Some(&crate::global::EntryKind::Directory) => {
+                    verified_dirs.insert(cur.clone());
+                    if is_last {
+                        return ProjectDirFast::Dir(cur);
+                    }
+                    continue;
                 }
-                continue;
+                None => return ProjectDirFast::Missing,
+                Some(&crate::global::EntryKind::RegularFile | &crate::global::EntryKind::Other) => {
+                    return ProjectDirFast::Fallback;
+                }
             }
-            return ProjectDirFast::Fallback;
         }
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_dir() => {
@@ -638,36 +725,12 @@ impl Ctx {
         let root_is_canonical = is_known_canonical_root(&root)
             || root.canonicalize_utf8().ok().as_deref() == Some(root.as_path());
         #[cfg(target_os = "linux")]
+        let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
+        #[cfg(target_os = "linux")]
         let mut verified_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
         #[cfg(target_os = "linux")]
-        let preload_parents: BTreeSet<Utf8PathBuf> = if root_is_canonical && specs.len() >= 2 {
-            let mut children_by_parent: BTreeMap<Utf8PathBuf, BTreeSet<String>> = BTreeMap::new();
-            for spec in &specs {
-                if spec.rel == "." {
-                    continue;
-                }
-                let dir = root.join(&spec.rel);
-                if let Some(rel) = clean_relative_under_root(&root, &dir)
-                    && !rel.is_empty()
-                {
-                    let mut cur = root.clone();
-                    for seg in rel.split('/') {
-                        children_by_parent
-                            .entry(cur.clone())
-                            .or_default()
-                            .insert(seg.to_owned());
-                        cur.push(seg);
-                    }
-                }
-            }
-            let mut out: BTreeSet<Utf8PathBuf> = children_by_parent
-                .into_iter()
-                .filter_map(|(parent, kids)| (kids.len() >= 2).then_some(parent))
-                .collect();
-            if crate::global::readonly_plan_snapshot_mode() {
-                out.insert(root.clone());
-            }
-            out
+        let preload_parents: BTreeSet<Utf8PathBuf> = if root_is_canonical {
+            compute_preload_parents(&root, &specs, snapshot_mode)
         } else {
             BTreeSet::new()
         };
@@ -693,6 +756,7 @@ impl Ctx {
                     &dir,
                     &mut verified_dirs,
                     &preload_parents,
+                    snapshot_mode,
                 )
             } else {
                 ProjectDirFast::Fallback
@@ -1306,5 +1370,131 @@ adapter = "pytest"
         symlink(&target, root.join(CONFIG_FILE)).unwrap();
         let sym = working_tree_config(&root).unwrap();
         assert_eq!(sym.project_specs()[0].name, "a");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compute_preload_parents_and_verify_project_dir_snapshot_mode() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let py_dir = root.join("demo/py-app");
+        let real_target = root.join("real_target");
+        std::fs::create_dir_all(&py_dir).unwrap();
+        std::fs::create_dir_all(&real_target).unwrap();
+        std::fs::write(root.join("demo/not_a_dir"), "file\n").unwrap();
+        symlink(&real_target, root.join("demo/sym_dir")).unwrap();
+
+        let cfg_single: Config = toml::from_str(
+            "[[projects]]\nname = \"py\"\npath = \"demo/py-app\"\nadapter = \"pytest\"\n",
+        )
+        .unwrap();
+        let specs_single = cfg_single.project_specs();
+        // Single-project live mode does not preload; snapshot mode preloads root & demo.
+        assert!(compute_preload_parents(&root, &specs_single, false).is_empty());
+        let snap_pre = compute_preload_parents(&root, &specs_single, true);
+        assert!(snap_pre.contains(&root));
+        assert!(snap_pre.contains(&root.join("demo")));
+
+        // Vitest project root is never preloaded so `VitestAdapter`'s bridge still runs first.
+        let cfg_vitest: Config = toml::from_str(
+            "[[projects]]\nname = \"web\"\npath = \".\"\nadapter = \"vitest\"\n\
+             [[projects]]\nname = \"sub\"\npath = \"sub/app\"\nadapter = \"pytest\"\n",
+        )
+        .unwrap();
+        let vitest_pre = compute_preload_parents(&root, &cfg_vitest.project_specs(), true);
+        assert!(!vitest_pre.contains(&root));
+        assert!(vitest_pre.contains(&root.join("sub")));
+
+        // Root project fast path in snapshot mode with known canonical root.
+        record_known_canonical_root(&root);
+        let mut verified = BTreeSet::new();
+        assert_eq!(
+            verify_project_dir_under_known_root(&root, &root, &mut verified, &snap_pre, true),
+            ProjectDirFast::Dir(root.clone())
+        );
+
+        // Existing nested dir resolves via preload; absent dir folds directly to Missing.
+        assert_eq!(
+            verify_project_dir_under_known_root(&root, &py_dir, &mut verified, &snap_pre, true),
+            ProjectDirFast::Dir(py_dir.clone())
+        );
+        assert_eq!(
+            verify_project_dir_under_known_root(
+                &root,
+                &root.join("demo/no_such_app"),
+                &mut verified,
+                &snap_pre,
+                true,
+            ),
+            ProjectDirFast::Missing
+        );
+
+        // Regular file and symlink fail closed to Fallback.
+        assert_eq!(
+            verify_project_dir_under_known_root(
+                &root,
+                &root.join("demo/not_a_dir"),
+                &mut verified,
+                &snap_pre,
+                true,
+            ),
+            ProjectDirFast::Fallback
+        );
+        assert_eq!(
+            verify_project_dir_under_known_root(
+                &root,
+                &root.join("demo/sym_dir"),
+                &mut verified,
+                &snap_pre,
+                true,
+            ),
+            ProjectDirFast::Fallback
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonicalize_under_known_root_reuses_dir_stat_cache_and_fails_closed_on_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let app = root.join("demo/app");
+        let target_dir = root.join("target_dir");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let regular = app.join("file.txt");
+        let target_file = target_dir.join("real.txt");
+        std::fs::write(&regular, "ok\n").unwrap();
+        std::fs::write(&target_file, "real\n").unwrap();
+        let sym_file = app.join("link.txt");
+        let sym_dir = root.join("demo/link_dir");
+        symlink(&target_file, &sym_file).unwrap();
+        symlink(&target_dir, &sym_dir).unwrap();
+
+        // Seed `dir_stat_cache` for root, demo, and demo/app.
+        assert!(crate::global::cached_dir_snapshot(root.as_std_path()).is_some());
+        assert!(crate::global::cached_dir_snapshot(root.join("demo").as_std_path()).is_some());
+        assert!(crate::global::cached_dir_snapshot(app.as_std_path()).is_some());
+
+        assert_eq!(canonicalize_under_known_root(&root, &app).unwrap(), app);
+        assert_eq!(
+            canonicalize_under_known_root(&root, &regular).unwrap(),
+            regular
+        );
+        // Symlinks (leaf and intermediate) must resolve to their canonical targets.
+        assert_eq!(
+            canonicalize_under_known_root(&root, &sym_file).unwrap(),
+            target_file
+        );
+        assert_eq!(
+            canonicalize_under_known_root(&root, &sym_dir.join("real.txt")).unwrap(),
+            target_file
+        );
+        // Missing path and non-dir intermediate fail closed with I/O errors.
+        assert!(canonicalize_under_known_root(&root, &app.join("missing.txt")).is_err());
+        assert!(canonicalize_under_known_root(&root, &regular.join("child")).is_err());
     }
 }

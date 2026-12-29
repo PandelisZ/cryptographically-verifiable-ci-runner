@@ -152,8 +152,9 @@ impl<'a> Collector<'a> {
                 {
                     let std_path = abs.as_std_path();
                     let snap_mode = self.dir_cache.snapshot_mode();
-                    if let Some(cached_exists) =
-                        self.dir_cache.lookup_loaded_parent_exists(std_path)
+                    if let Some(cached_exists) = self
+                        .dir_cache
+                        .lookup_loaded_parent_exists_under(std_path, self.repo_root.as_std_path())
                     {
                         cached_exists
                     } else if snap_mode
@@ -381,7 +382,7 @@ impl<'a> Collector<'a> {
         #[cfg(unix)]
         if let Some(exists) = self
             .dir_cache
-            .lookup_loaded_parent_exists(abs.as_std_path())
+            .lookup_loaded_parent_exists_under(abs.as_std_path(), self.repo_root.as_std_path())
         {
             return exists;
         }
@@ -396,14 +397,24 @@ impl<'a> Collector<'a> {
         #[cfg(unix)]
         {
             let entry = if load_parent {
-                match (abs.parent(), abs.file_name()) {
-                    (Some(parent), Some(name)) => {
-                        self.dir_cache.entry_kind(parent.as_std_path(), name)
+                if self
+                    .dir_cache
+                    .lookup_loaded_ancestor_absent(abs.as_std_path(), self.repo_root.as_std_path())
+                {
+                    Some(None)
+                } else {
+                    match (abs.parent(), abs.file_name()) {
+                        (Some(parent), Some(name)) => {
+                            self.dir_cache.entry_kind(parent.as_std_path(), name)
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 }
             } else {
-                self.dir_cache.lookup_loaded_parent_kind(abs.as_std_path())
+                self.dir_cache.lookup_loaded_parent_kind_or_ancestor_absent(
+                    abs.as_std_path(),
+                    self.repo_root.as_std_path(),
+                )
             };
             if let Some(entry) = entry {
                 match entry {
@@ -421,7 +432,10 @@ impl<'a> Collector<'a> {
 
     fn is_dir_cached(&mut self, abs: &Utf8Path) -> bool {
         #[cfg(unix)]
-        if let Some(entry) = self.dir_cache.lookup_loaded_parent_kind(abs.as_std_path()) {
+        if let Some(entry) = self.dir_cache.lookup_loaded_parent_kind_or_ancestor_absent(
+            abs.as_std_path(),
+            self.repo_root.as_std_path(),
+        ) {
             match entry {
                 Some(dir_stat_cache::EntryKind::Directory) => return true,
                 Some(dir_stat_cache::EntryKind::RegularFile) | None => return false,
@@ -932,18 +946,6 @@ fn cargo_observations(
     if !pkg.starts_with(project_dir) {
         bail!("package dir {pkg} is outside the project dir {project_dir}");
     }
-    let mut dir = Some(pkg.as_path());
-    while let Some(d) = dir {
-        if d == project_dir || !d.starts_with(project_dir) {
-            c.observe_in_dir(d, "Cargo.toml", None)?;
-        } else {
-            c.observe(&d.join("Cargo.toml"))?;
-        }
-        if d == repo_root || !d.starts_with(repo_root) {
-            break;
-        }
-        dir = d.parent();
-    }
     let allow_cargo_subdir: fn(&str) -> bool = |seg| seg == ".cargo";
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
@@ -953,6 +955,18 @@ fn cargo_observations(
             CARGO_PROJECT_FILES,
             Some(allow_cargo_subdir),
         )?;
+        if d == repo_root || !d.starts_with(repo_root) {
+            break;
+        }
+        dir = d.parent();
+    }
+    let mut dir = Some(pkg.as_path());
+    while let Some(d) = dir {
+        if d == project_dir || !d.starts_with(project_dir) {
+            c.observe_in_dir(d, "Cargo.toml", None)?;
+        } else {
+            c.observe(&d.join("Cargo.toml"))?;
+        }
         if d == repo_root || !d.starts_with(repo_root) {
             break;
         }
@@ -1256,6 +1270,41 @@ mod dir_stat_cache {
         &CACHE
     }
 
+    fn snapshot_missing_dirs() -> &'static RwLock<std::collections::BTreeSet<PathBuf>> {
+        static CACHE: RwLock<std::collections::BTreeSet<PathBuf>> =
+            RwLock::new(std::collections::BTreeSet::new());
+        &CACHE
+    }
+
+    fn is_snapshot_missing_dir(dir: &Path) -> bool {
+        snapshot_missing_dirs()
+            .read()
+            .is_ok_and(|g| g.contains(dir))
+    }
+
+    fn record_snapshot_missing_dir(dir: &Path) {
+        if let Ok(mut g) = snapshot_missing_dirs().write() {
+            if g.len() >= MAX_CACHE_ENTRIES && !g.contains(dir) {
+                g.clear();
+            }
+            g.insert(dir.to_path_buf());
+        }
+    }
+
+    fn ancestor_absent_in_cache(guard: &CacheMap, dir: &Path) -> bool {
+        let mut cur = dir;
+        while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+            if name.is_empty() || name == OsStr::new(".") || name == OsStr::new("..") {
+                return false;
+            }
+            if let Some((_, parent_snap)) = guard.get(parent) {
+                return matches!(parent_snap.get(name), None | Some(EntryKind::RegularFile));
+            }
+            cur = parent;
+        }
+        false
+    }
+
     fn direct_exists_cache() -> &'static RwLock<BTreeMap<PathBuf, bool>> {
         static CACHE: RwLock<BTreeMap<PathBuf, bool>> = RwLock::new(BTreeMap::new());
         &CACHE
@@ -1342,13 +1391,52 @@ mod dir_stat_cache {
         now_sec: i64,
         snapshot_mode: bool,
     ) -> Option<(Arc<[String]>, Option<FileFingerprint>)> {
-        if snapshot_mode
-            && let Some((fp, hit)) = config_refs_cache()
+        if snapshot_mode {
+            if let Some((fp, hit)) = config_refs_cache()
                 .read()
                 .ok()
                 .and_then(|g| g.get(file).map(|(fp, v)| (*fp, Arc::clone(v))))
-        {
-            return Some((hit, Some(fp)));
+            {
+                return Some((hit, Some(fp)));
+            }
+            if let Some((live_fp, text)) =
+                crate::externals::file_cache::lookup_shared_utf8_snapshot(file)
+            {
+                let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
+                if let Some(fp) = live_fp
+                    && let Ok(mut g) = config_refs_cache().write()
+                {
+                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(file) {
+                        g.clear();
+                    }
+                    g.insert(file.to_path_buf(), (fp, Arc::clone(&lits)));
+                }
+                return Some((lits, live_fp));
+            }
+            match crate::externals::file_cache::read_regular_file_direct_fp(file) {
+                Ok((open_fp, text)) => {
+                    let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
+                    let dep = (!open_fp.is_racy(now_sec)).then_some(open_fp);
+                    if let Some(fp) = dep
+                        && let Ok(mut g) = config_refs_cache().write()
+                    {
+                        if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(file) {
+                            g.clear();
+                        }
+                        g.insert(file.to_path_buf(), (fp, Arc::clone(&lits)));
+                    }
+                    crate::externals::file_cache::store_shared_utf8_mode(
+                        file,
+                        open_fp,
+                        Arc::from(text),
+                        now_sec,
+                        true,
+                    );
+                    return Some((lits, dep));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(_) => {}
+            }
         }
         let lmeta = std::fs::symlink_metadata(file).ok()?;
         let is_symlink = lmeta.file_type().is_symlink();
@@ -1455,13 +1543,50 @@ mod dir_stat_cache {
         snapshot_mode: bool,
     ) -> Result<(Arc<[String]>, Option<FileFingerprint>)> {
         let std_path = file.as_std_path();
-        if snapshot_mode
-            && let Some((fp, hit)) = tsconfig_cache()
+        if snapshot_mode {
+            if let Some((fp, hit)) = tsconfig_cache()
                 .read()
                 .ok()
                 .and_then(|g| g.get(std_path).map(|(fp, v)| (*fp, Arc::clone(v))))
-        {
-            return Ok((hit, Some(fp)));
+            {
+                return Ok((hit, Some(fp)));
+            }
+            if let Some((live_fp, text)) =
+                crate::externals::file_cache::lookup_shared_utf8_snapshot(std_path)
+            {
+                let exts: Arc<[String]> = Arc::from(super::parse_tsconfig_extends(file, &text)?);
+                if let Some(fp) = live_fp
+                    && let Ok(mut g) = tsconfig_cache().write()
+                {
+                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(std_path) {
+                        g.clear();
+                    }
+                    g.insert(std_path.to_path_buf(), (fp, Arc::clone(&exts)));
+                }
+                return Ok((exts, live_fp));
+            }
+            if let Ok((open_fp, text)) =
+                crate::externals::file_cache::read_regular_file_direct_fp(std_path)
+            {
+                let exts: Arc<[String]> = Arc::from(super::parse_tsconfig_extends(file, &text)?);
+                let dep = (!open_fp.is_racy(now_sec)).then_some(open_fp);
+                if let Some(fp) = dep
+                    && let Ok(mut g) = tsconfig_cache().write()
+                {
+                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(std_path) {
+                        g.clear();
+                    }
+                    g.insert(std_path.to_path_buf(), (fp, Arc::clone(&exts)));
+                }
+                crate::externals::file_cache::store_shared_utf8_mode(
+                    std_path,
+                    open_fp,
+                    Arc::from(text),
+                    now_sec,
+                    true,
+                );
+                return Ok((exts, dep));
+            }
         }
         if let Ok(lmeta) = std::fs::symlink_metadata(std_path) {
             let is_symlink = lmeta.file_type().is_symlink();
@@ -1635,7 +1760,7 @@ mod dir_stat_cache {
             fn syscall(number: c_long, ...) -> c_long;
         }
 
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(32);
         let mut aligned_buf = MaybeUninit::<[u64; 4096]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
         let buf_len = std::mem::size_of::<[u64; 4096]>();
@@ -1733,16 +1858,13 @@ mod dir_stat_cache {
         use std::os::fd::AsRawFd as _;
 
         let file = open_dir_nofollow(dir)?;
-        let meta = file.metadata().ok()?;
-        if !meta.file_type().is_dir() {
-            return None;
-        }
-        let fp = DirFingerprint::from_meta(&meta);
+        let fd = file.as_raw_fd();
+        let fp = crate::externals::file_cache::fstat_dir_fp(fd)?;
         let racy = fp.is_racy(now_sec);
         if racy && skip_racy_read_dir {
             return None;
         }
-        let snap = read_dir_entries_from_fd(dir, file.as_raw_fd())?;
+        let snap = read_dir_entries_from_fd(dir, fd)?;
         Some((fp, racy, snap))
     }
 
@@ -1760,12 +1882,9 @@ mod dir_stat_cache {
         use std::os::fd::AsRawFd as _;
 
         let file = open_dir_nofollow(dir)?;
-        let meta = file.metadata().ok()?;
-        if !meta.file_type().is_dir() {
-            return None;
-        }
-        let fp = DirFingerprint::from_meta(&meta);
-        let snap = read_dir_entries_from_fd(dir, file.as_raw_fd())?;
+        let fd = file.as_raw_fd();
+        let fp = crate::externals::file_cache::fstat_dir_fp(fd)?;
+        let snap = read_dir_entries_from_fd(dir, fd)?;
         Some((fp, snap))
     }
 
@@ -1875,6 +1994,11 @@ mod dir_stat_cache {
     }
 
     fn store_dir_cache(dir: &Path, fp: Option<DirFingerprint>, snap: &DirSnapshot) {
+        if is_snapshot_missing_dir(dir)
+            && let Ok(mut mg) = snapshot_missing_dirs().write()
+        {
+            mg.remove(dir);
+        }
         if let Ok(mut g) = cache().write() {
             if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(dir) {
                 g.clear();
@@ -1922,22 +2046,26 @@ mod dir_stat_cache {
             if let Some((fp, snap)) = lookup_plan() {
                 return Some((fp, fp.is_none_or(|f| f.is_racy(now_sec)), snap));
             }
-            // If `dir`'s parent is already loaded in snapshot mode and proves
-            // `dir` is absent or a regular file, short-circuit without `openat`.
-            if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name())
-                && !name.is_empty()
-                && name != OsStr::new(".")
-                && name != OsStr::new("..")
-                && let Ok(guard) = cache().read()
-                && let Some((_, parent_snap)) = guard.get(parent)
-                && matches!(parent_snap.get(name), None | Some(EntryKind::RegularFile))
+            if is_snapshot_missing_dir(dir) {
+                return None;
+            }
+            // If any ancestor of `dir` is already loaded in snapshot mode and
+            // proves an intermediate component is absent or a regular file,
+            // short-circuit without `openat`.
+            if let Ok(guard) = cache().read()
+                && ancestor_absent_in_cache(&guard, dir)
             {
                 return None;
             }
             let (fp, snap) = plan_dir_sf().run_or_wait(dir.to_path_buf(), lookup_plan, || {
+                let mut bridge_fp: Option<DirFingerprint> = None;
                 if check_vitest_bridge {
-                    let lmeta = std::fs::symlink_metadata(dir).ok()?;
+                    let Some(lmeta) = std::fs::symlink_metadata(dir).ok() else {
+                        record_snapshot_missing_dir(dir);
+                        return None;
+                    };
                     if !lmeta.file_type().is_dir() {
+                        record_snapshot_missing_dir(dir);
                         return None;
                     }
                     let fp = DirFingerprint::from_meta(&lmeta);
@@ -1945,10 +2073,14 @@ mod dir_stat_cache {
                         store_dir_cache(dir, Some(fp), &snap);
                         return Some((Some(fp), snap));
                     }
+                    bridge_fp = Some(fp);
                 }
-                let snap = read_dir_snapshot_direct(dir)?;
-                store_dir_cache(dir, None, &snap);
-                Some((None, snap))
+                let Some(snap) = read_dir_snapshot_direct(dir) else {
+                    record_snapshot_missing_dir(dir);
+                    return None;
+                };
+                store_dir_cache(dir, bridge_fp, &snap);
+                Some((bridge_fp, snap))
             })?;
             return Some((fp, fp.is_none_or(|f| f.is_racy(now_sec)), snap));
         }
@@ -1961,7 +2093,21 @@ mod dir_stat_cache {
             let mut local_racy: Option<(DirFingerprint, DirSnapshot)> = None;
             let sf_res = cold_live_dir_sf().run_or_wait(
                 dir.to_path_buf(),
-                || None,
+                || {
+                    let (cached_fp, snap) = cache().read().ok().and_then(|g| {
+                        g.get(dir)
+                            .and_then(|(fp, snap)| (*fp).map(|f| (f, Arc::clone(snap))))
+                    })?;
+                    if cached_fp.is_racy(now_sec) {
+                        return None;
+                    }
+                    let lmeta = std::fs::symlink_metadata(dir).ok()?;
+                    if !lmeta.file_type().is_dir() {
+                        return None;
+                    }
+                    let live_fp = DirFingerprint::from_meta(&lmeta);
+                    (live_fp == cached_fp && !live_fp.is_racy(now_sec)).then_some((live_fp, snap))
+                },
                 || {
                     ran_leader = true;
                     let (open_fp, racy, snap) =
@@ -2397,12 +2543,90 @@ mod dir_stat_cache {
             Some(kind)
         }
 
+        /// Return `true` when any already-loaded ancestor directory strictly
+        /// beneath (or equal to) `stop_at` proves an intermediate component of
+        /// `path` is absent or a regular file, so `path` cannot exist (0 syscalls,
+        /// fail-closed on symlinks / `.` / `..` / unloaded ancestors).
+        pub(super) fn lookup_loaded_ancestor_absent(
+            &mut self,
+            path: &Path,
+            stop_at: &Path,
+        ) -> bool {
+            let Some(leaf) = path.file_name() else {
+                return false;
+            };
+            if leaf.is_empty() || leaf == OsStr::new(".") || leaf == OsStr::new("..") {
+                return false;
+            }
+            let Some(mut cur) = path.parent() else {
+                return false;
+            };
+            while cur != stop_at && cur.starts_with(stop_at) {
+                let (Some(anc_parent), Some(seg)) = (cur.parent(), cur.file_name()) else {
+                    break;
+                };
+                if seg.is_empty() || seg == OsStr::new(".") || seg == OsStr::new("..") {
+                    return false;
+                }
+                if let Some(idx) = self
+                    .entries
+                    .iter()
+                    .position(|(p, _)| p.as_path() == anc_parent)
+                {
+                    let Some((_, _, snap)) = self.entries[idx].1.as_ref() else {
+                        return false;
+                    };
+                    return matches!(snap.get(seg), None | Some(EntryKind::RegularFile));
+                }
+                if self.snapshot_mode
+                    && let Some(cached) = cache().read().ok().and_then(|g| {
+                        g.get(anc_parent).map(|(fp, snap)| {
+                            (
+                                *fp,
+                                fp.is_none_or(|f| f.is_racy(self.now_sec)),
+                                Arc::clone(snap),
+                            )
+                        })
+                    })
+                {
+                    let absent = matches!(cached.2.get(seg), None | Some(EntryKind::RegularFile));
+                    self.entries.push((anc_parent.to_path_buf(), Some(cached)));
+                    return absent;
+                }
+                cur = anc_parent;
+            }
+            false
+        }
+
+        /// Look up `path`'s entry kind from an already-loaded direct parent, or
+        /// fold to `Some(None)` (absent) when an already-loaded ancestor under
+        /// `stop_at` proves an intermediate component is absent or a regular file.
+        pub(super) fn lookup_loaded_parent_kind_or_ancestor_absent(
+            &mut self,
+            path: &Path,
+            stop_at: &Path,
+        ) -> Option<Option<EntryKind>> {
+            if let Some(kind) = self.lookup_loaded_parent_kind(path) {
+                return Some(kind);
+            }
+            if self.lookup_loaded_ancestor_absent(path, stop_at) {
+                return Some(None);
+            }
+            None
+        }
+
         /// Resolve whether `path` exists from an already-loaded parent directory
-        /// snapshot without issuing any filesystem syscalls. Fails closed
-        /// (`None`) on symlinks / special files (`EntryKind::Other`) or unloaded
-        /// parents so callers fall back to live `symlink_metadata` / `exists()`.
-        pub(super) fn lookup_loaded_parent_exists(&mut self, path: &Path) -> Option<bool> {
-            match self.lookup_loaded_parent_kind(path)? {
+        /// snapshot (or an already-loaded ancestor under `stop_at` proving an
+        /// intermediate component is absent or a regular file) without issuing
+        /// any filesystem syscalls. Fails closed (`None`) on symlinks / special
+        /// files (`EntryKind::Other`) or unloaded directories so callers fall
+        /// back to live `symlink_metadata` / `exists()`.
+        pub(super) fn lookup_loaded_parent_exists_under(
+            &mut self,
+            path: &Path,
+            stop_at: &Path,
+        ) -> Option<bool> {
+            match self.lookup_loaded_parent_kind_or_ancestor_absent(path, stop_at)? {
                 None => Some(false),
                 Some(EntryKind::RegularFile | EntryKind::Directory) => Some(true),
                 Some(EntryKind::Other) => None,
@@ -5298,5 +5522,232 @@ mod tests {
             Some(&Observation::Probe)
         );
         assert_eq!(find(&snap_obs, "package.json"), Some(&Observation::Probe));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_presence_folding_handles_missing_regular_symlink_dotdot_and_preserves_cacheability()
+    {
+        use std::os::unix::fs::symlink;
+
+        let (_t, root) = tmp_repo();
+        write(&root, "regular_blocker", "not a dir\n");
+        write(&root, "real_target/sub/file.txt", "ok\n");
+        write(&root, "real_dir/child.txt", "ok\n");
+        symlink(root.join("real_target"), root.join("sym_dir")).unwrap();
+        symlink(root.join("real_dir/child.txt"), root.join("sym_leaf.txt")).unwrap();
+
+        let future = dir_stat_cache::now_unix_secs().saturating_add(3600);
+
+        // Load `root` into local `Collector` cache in live mode (`snapshot_mode=false`).
+        let mut c = Collector::new_at_mode(&root, future, false, false);
+        assert!(c.dir_cache.dir_meta(root.as_std_path()).is_some());
+
+        // Absent intermediate dir folds to Probe while preserving `obs_cacheable`.
+        assert!(!c.observe(&root.join("no_such/deep/file.txt")).unwrap());
+        assert_eq!(
+            c.out.get(&RepoPath::new("no_such/deep/file.txt").unwrap()),
+            Some(&Observation::Probe)
+        );
+        assert!(
+            c.obs_cacheable,
+            "absent ancestor fold must preserve obs_cacheable"
+        );
+
+        // Regular-file intermediate folds to Probe while preserving `obs_cacheable`.
+        assert!(
+            !c.observe(&root.join("regular_blocker/sub/file.txt"))
+                .unwrap()
+        );
+        assert_eq!(
+            c.out
+                .get(&RepoPath::new("regular_blocker/sub/file.txt").unwrap()),
+            Some(&Observation::Probe)
+        );
+        assert!(
+            c.obs_cacheable,
+            "regular-file ancestor fold must preserve obs_cacheable"
+        );
+
+        // `..` segment must fail closed (never falsely fold to absent).
+        assert!(!c.dir_cache.lookup_loaded_ancestor_absent(
+            root.join("no_such/../real_dir/child.txt").as_std_path(),
+            root.as_std_path(),
+        ));
+
+        // Symlinked intermediate dir must fail closed (never fold to absent) and
+        // observe the real target file via live `symlink_metadata`.
+        assert!(c.observe(&root.join("sym_dir/sub/file.txt")).unwrap());
+        assert_eq!(
+            c.out.get(&RepoPath::new("sym_dir/sub/file.txt").unwrap()),
+            Some(&Observation::Read)
+        );
+        assert!(
+            c.direct_file_deps
+                .iter()
+                .any(|(p, _)| p == root.join("sym_dir/sub/file.txt").as_std_path()),
+            "symlinked intermediate dir must fall through to live direct-file tracking"
+        );
+
+        // Symlinked leaf fails closed and marks `obs_cacheable = false`.
+        let mut c_sym = Collector::new_at_mode(&root, future, false, false);
+        assert!(c_sym.dir_cache.dir_meta(root.as_std_path()).is_some());
+        assert!(c_sym.observe(&root.join("sym_leaf.txt")).unwrap());
+        assert!(!c_sym.obs_cacheable);
+
+        // Creating the previously absent directory invalidates live mode cleanly
+        // (sleep past Linux's ~4ms coarse timestamp granularity so `root` mtime advances).
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        write(&root, "no_such/deep/file.txt", "created\n");
+        let mut c2 = Collector::new_at_mode(&root, future.saturating_add(10), false, false);
+        assert!(c2.dir_cache.dir_meta(root.as_std_path()).is_some());
+        assert!(c2.observe(&root.join("no_such/deep/file.txt")).unwrap());
+        assert_eq!(
+            c2.out.get(&RepoPath::new("no_such/deep/file.txt").unwrap()),
+            Some(&Observation::Read)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_missing_dir_and_live_singleflight_coalescing_preserve_invalidation() {
+        use std::sync::{Arc, Barrier};
+
+        let (_t, root) = tmp_repo();
+        let future = dir_stat_cache::now_unix_secs().saturating_add(3600);
+        let missing = root.join("created_later_dir");
+
+        // Snapshot mode records missing dir, and `store_dir_cache` via live mode
+        // clears that negative entry once the directory exists.
+        assert!(
+            dir_stat_cache::listing_meta_at_opts_mode(
+                missing.as_std_path(),
+                future,
+                false,
+                false,
+                true,
+            )
+            .is_none()
+        );
+        write(&missing, "hello.txt", "hi\n");
+        let live_res = dir_stat_cache::listing_meta_at_opts_mode(
+            missing.as_std_path(),
+            future,
+            false,
+            false,
+            false,
+        )
+        .expect("live mode must observe newly created directory");
+        assert!(live_res.2.get(std::ffi::OsStr::new("hello.txt")).is_some());
+        let snap_after = dir_stat_cache::listing_meta_at_opts_mode(
+            missing.as_std_path(),
+            future,
+            false,
+            false,
+            true,
+        )
+        .expect("snapshot mode must see directory after store_dir_cache clears negative entry");
+        assert!(
+            snap_after
+                .2
+                .get(std::ffi::OsStr::new("hello.txt"))
+                .is_some()
+        );
+
+        // Concurrent cold live-mode directory loads coalesce cleanly.
+        let conc_dir = root.join("concurrent_live_dir");
+        write(&conc_dir, "a.txt", "a\n");
+        write(&conc_dir, "b.txt", "b\n");
+        let barrier = Arc::new(Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let b = Arc::clone(&barrier);
+                    let d = conc_dir.clone();
+                    s.spawn(move || {
+                        b.wait();
+                        dir_stat_cache::listing_meta_at_opts_mode(
+                            d.as_std_path(),
+                            future,
+                            false,
+                            false,
+                            false,
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in &results {
+            assert!(r.2.get(std::ffi::OsStr::new("a.txt")).is_some());
+            assert!(r.2.get(std::ffi::OsStr::new("b.txt")).is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_mode_config_refs_and_tsconfig_direct_read_and_symlink_parity() {
+        use std::os::unix::fs::symlink;
+
+        let (_t, root) = tmp_repo();
+        let future = dir_stat_cache::now_unix_secs().saturating_add(3600);
+
+        let cfg = root.join("vitest.config.ts");
+        write(&root, "vitest.config.ts", "import './setup.ts';\n");
+        let (lits_snap, dep_snap) =
+            dir_stat_cache::read_relative_literals_with_dep_mode(cfg.as_std_path(), future, true)
+                .unwrap();
+        let (lits_live, dep_live) =
+            dir_stat_cache::read_relative_literals_with_dep_mode(cfg.as_std_path(), future, false)
+                .unwrap();
+        assert_eq!(lits_snap.as_ref(), lits_live.as_ref());
+        assert_eq!(dep_snap, dep_live);
+        assert!(dep_snap.is_some());
+        assert!(lits_snap.iter().any(|s| s == "./setup.ts"));
+
+        // Symlinked config fails closed and preserves exact parity.
+        let cfg_sym = root.join("vitest.sym.ts");
+        symlink(&cfg, &cfg_sym).unwrap();
+        let (sym_snap, sym_dep) = dir_stat_cache::read_relative_literals_with_dep_mode(
+            cfg_sym.as_std_path(),
+            future,
+            true,
+        )
+        .unwrap();
+        assert_eq!(sym_snap.as_ref(), lits_live.as_ref());
+        assert!(sym_dep.is_none());
+
+        // Missing config returns None in snapshot mode.
+        assert!(
+            dir_stat_cache::read_relative_literals_with_dep_mode(
+                root.join("missing.config.ts").as_std_path(),
+                future,
+                true,
+            )
+            .is_none()
+        );
+
+        // `tsconfig.json` direct read + symlink parity in snapshot mode.
+        let ts = root.join("tsconfig.json");
+        write(
+            &root,
+            "tsconfig.json",
+            r#"{"extends": "./tsconfig.base.json"}"#,
+        );
+        let (exts_snap, ts_dep_snap) =
+            dir_stat_cache::read_tsconfig_extends_with_dep_mode(&ts, future, true).unwrap();
+        let (exts_live, ts_dep_live) =
+            dir_stat_cache::read_tsconfig_extends_with_dep_mode(&ts, future, false).unwrap();
+        assert_eq!(exts_snap.as_ref(), exts_live.as_ref());
+        assert_eq!(ts_dep_snap, ts_dep_live);
+        assert_eq!(exts_snap.as_ref(), &["./tsconfig.base.json".to_owned()]);
+
+        let ts_sym = root.join("tsconfig.sym.json");
+        symlink(&ts, &ts_sym).unwrap();
+        let (ts_sym_exts, ts_sym_dep) =
+            dir_stat_cache::read_tsconfig_extends_with_dep_mode(&ts_sym, future, true).unwrap();
+        assert_eq!(ts_sym_exts.as_ref(), exts_live.as_ref());
+        assert!(ts_sym_dep.is_none());
     }
 }
