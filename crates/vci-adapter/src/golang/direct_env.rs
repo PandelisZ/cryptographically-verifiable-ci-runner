@@ -416,6 +416,14 @@ fn resolve_and_verify_go_binary_linux(
     if looks_like_go_shim(&canon_bin) {
         return Err("canonical go binary looks like a shim");
     }
+    crate::cache_util::seed_active_canon_from_fd(&resolved_bin, &canon_bin, &canon_stat);
+    super::wave::record_lstat_if_active(
+        &canon_bin,
+        &super::wave::GoWaveLstat::RegularFile {
+            fp: canon_stat.clone(),
+            exec: true,
+        },
+    );
     let mut hdr = [0u8; 20];
     file.read_exact(&mut hdr)
         .map_err(|_| "go binary shorter than header")?;
