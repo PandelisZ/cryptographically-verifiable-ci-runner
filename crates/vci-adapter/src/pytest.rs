@@ -34317,6 +34317,9 @@ dependencies = [
         let barrier = Arc::new(std::sync::Barrier::new(4));
 
         // 1. 4 concurrent callers coalesce into 1 leader computation; only leader gets `extra`.
+        // Wait for all 3 followers to attach to the in-flight `Arc<ValueFlightSlot>`
+        // (strong_count = 1 in map + 1 in leader + 3 followers = 5) instead of sleeping a
+        // fixed duration that can flake under heavy CFS contention (`nice 4` CI shards).
         let mut extras_seen = 0usize;
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..4)
@@ -34327,7 +34330,21 @@ dependencies = [
                     s.spawn(move || {
                         barrier.wait();
                         sf.run_with_leader_extra("k1".to_owned(), || {
-                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            while std::time::Instant::now() < deadline {
+                                let attached = sf
+                                    .inflight
+                                    .lock()
+                                    .unwrap()
+                                    .get("k1")
+                                    .map(Arc::strong_count)
+                                    .unwrap_or(0);
+                                if attached >= 5 {
+                                    break;
+                                }
+                                std::thread::yield_now();
+                            }
                             let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                             (n, "leader-token")
                         })
