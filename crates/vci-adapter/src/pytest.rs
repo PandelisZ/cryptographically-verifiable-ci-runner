@@ -4042,6 +4042,7 @@ fn path_is_wave_lstat_cacheable(path: &Path) -> bool {
         b"/python-elf-v1" as &[u8],
         b"/base-interp-v1" as &[u8],
         b".vci-precompile-warm" as &[u8],
+        b"/pycache-precompile-done" as &[u8],
         b".vci-tmp" as &[u8],
         b"__vci_venv_" as &[u8],
     ] {
@@ -4081,16 +4082,62 @@ fn path_is_process_wave_stdlib_cacheable(path: &Path) -> bool {
     })
 }
 
+/// Returns true iff `path` may be carried across read-only pre-run adapter
+/// phases (`list_test_files` -> `run_probe` -> `warnings` -> pre-spawn
+/// `run_collect`/`run_plain`) and invalidated on the `run_collect`/`run_plain`
+/// test-execution boundary.
 #[cfg(target_os = "linux")]
-fn path_is_site_packages_cacheable(path: &Path) -> bool {
+fn path_is_phase_probe_cacheable(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     if !path_is_wave_lstat_cacheable(path) {
         return false;
     }
     let bytes = path.as_os_str().as_bytes();
-    bytes
+    if bytes
         .windows(b"/site-packages".len())
         .any(|w| w == b"/site-packages")
+        || bytes.windows(b"/.venv/".len()).any(|w| w == b"/.venv/")
+        || bytes.ends_with(b"/.venv")
+        || bytes
+            .windows(b"/lib/python".len())
+            .any(|w| w == b"/lib/python")
+        || bytes
+            .windows(b"/bin/python".len())
+            .any(|w| w == b"/bin/python")
+    {
+        return true;
+    }
+    matches!(
+        path.file_name().and_then(OsStr::to_str),
+        Some(
+            "pyproject.toml"
+                | "uv.lock"
+                | ".python-version"
+                | ".python-versions"
+                | "uv.toml"
+                | "pyvenv.cfg"
+                | "pytest.ini"
+        )
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn path_is_phase_not_found_cacheable(path: &Path) -> bool {
+    if !path_is_wave_lstat_cacheable(path) {
+        return false;
+    }
+    matches!(
+        path.file_name().and_then(OsStr::to_str),
+        Some(
+            "direct_url.json"
+                | "_virtualenv.pth"
+                | "uv.toml"
+                | ".python-versions"
+                | ".python-version"
+                | "sitecustomize.py"
+                | "usercustomize.py"
+        )
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -5981,12 +6028,12 @@ struct LocalLstatMemoGuard {
 
 impl LocalLstatMemoGuard {
     fn enter(env: &ChildEnv) -> Self {
-        Self::enter_inner(env, None, false)
+        Self::enter_inner(env, None, None, false)
     }
 
     #[cfg(target_os = "linux")]
     fn enter_for_probe(env: &ChildEnv, phase_site_fstatats: &PhaseSiteFstatatMap) -> Self {
-        Self::enter_inner(env, Some(Arc::clone(phase_site_fstatats)), true)
+        Self::enter_inner(env, Some(Arc::clone(phase_site_fstatats)), None, true)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -5995,8 +6042,31 @@ impl LocalLstatMemoGuard {
     }
 
     #[cfg(target_os = "linux")]
+    fn enter_for_probe_with_list_seed(
+        env: &ChildEnv,
+        phase_site_fstatats: &PhaseSiteFstatatMap,
+        list_to_probe_fstatats: &PhaseSiteFstatatMap,
+    ) -> Self {
+        Self::enter_inner(
+            env,
+            Some(Arc::clone(phase_site_fstatats)),
+            Some(Arc::clone(list_to_probe_fstatats)),
+            true,
+        )
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn enter_for_probe_with_list_seed(
+        env: &ChildEnv,
+        _phase_site_fstatats: &(),
+        _list_to_probe_fstatats: &(),
+    ) -> Self {
+        Self::enter(env)
+    }
+
+    #[cfg(target_os = "linux")]
     fn enter_with_phase_seed(env: &ChildEnv, phase_site_fstatats: &PhaseSiteFstatatMap) -> Self {
-        Self::enter_inner(env, Some(Arc::clone(phase_site_fstatats)), false)
+        Self::enter_inner(env, Some(Arc::clone(phase_site_fstatats)), None, false)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -6008,6 +6078,8 @@ impl LocalLstatMemoGuard {
         env: &ChildEnv,
         #[cfg(target_os = "linux")] phase_site_fstatats: Option<PhaseSiteFstatatMap>,
         #[cfg(not(target_os = "linux"))] phase_site_fstatats: Option<()>,
+        #[cfg(target_os = "linux")] drain_seed_src: Option<PhaseSiteFstatatMap>,
+        #[cfg(not(target_os = "linux"))] drain_seed_src: Option<()>,
         record_on_drop: bool,
     ) -> Self {
         #[cfg(target_os = "linux")]
@@ -6038,24 +6110,37 @@ impl LocalLstatMemoGuard {
                 }
             } else {
                 let mut map = HashMap::with_capacity(64);
+                let now = current_unix_time();
+                let seed_from_entries =
+                    |map: &mut HashMap<PathBuf, WaveLstatEntry>,
+                     entries: &HashMap<PathBuf, WaveLstatEntry>| {
+                        for (k, &v) in entries {
+                            let ok = match v {
+                                WaveLstatEntry::NotFound => path_is_phase_not_found_cacheable(k),
+                                WaveLstatEntry::Stat(ref st) => {
+                                    let fp = stat_fingerprint_from_libc_stat(st);
+                                    fp.ino != 0
+                                        && now.is_some_and(|t| stat_is_stable_for_cache(&fp, t))
+                                }
+                            };
+                            if ok {
+                                map.insert(k.clone(), v);
+                            }
+                        }
+                    };
+                if let Some(ref drain_src) = drain_seed_src
+                    && let Ok(mut src) = drain_src.lock()
+                    && !src.is_empty()
+                {
+                    let drained = std::mem::take(&mut *src);
+                    seed_from_entries(&mut map, &drained);
+                }
                 if !record_on_drop
                     && let Some(ref seed_src) = phase_site_fstatats
                     && let Ok(src) = seed_src.lock()
                     && !src.is_empty()
                 {
-                    let now = current_unix_time();
-                    for (k, &v) in src.iter() {
-                        let ok = match v {
-                            WaveLstatEntry::NotFound => true,
-                            WaveLstatEntry::Stat(ref st) => {
-                                let fp = stat_fingerprint_from_libc_stat(st);
-                                fp.ino != 0 && now.is_some_and(|t| stat_is_stable_for_cache(&fp, t))
-                            }
-                        };
-                        if ok {
-                            map.insert(k.clone(), v);
-                        }
-                    }
+                    seed_from_entries(&mut map, &src);
                 }
                 let prev = LOCAL_LSTAT_MEMO.with(|c| c.borrow_mut().replace(map));
                 Self {
@@ -6066,7 +6151,7 @@ impl LocalLstatMemoGuard {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (env, phase_site_fstatats, record_on_drop);
+            let _ = (env, phase_site_fstatats, drain_seed_src, record_on_drop);
             Self {}
         }
     }
@@ -6086,15 +6171,19 @@ impl Drop for LocalLstatMemoGuard {
                         && let Ok(mut dst) = target.lock()
                     {
                         for (k, &v) in map {
-                            if !path_is_site_packages_cacheable(k) {
-                                continue;
-                            }
-                            let WaveLstatEntry::Stat(ref st) = v else {
-                                continue;
+                            let ok = match v {
+                                WaveLstatEntry::Stat(ref st) => {
+                                    if !path_is_phase_probe_cacheable(k) {
+                                        false
+                                    } else {
+                                        let fp = stat_fingerprint_from_libc_stat(st);
+                                        fp.ino != 0
+                                            && now.is_some_and(|t| stat_is_stable_for_cache(&fp, t))
+                                    }
+                                }
+                                WaveLstatEntry::NotFound => path_is_phase_not_found_cacheable(k),
                             };
-                            let fp = stat_fingerprint_from_libc_stat(st);
-                            if fp.ino == 0 || !now.is_some_and(|t| stat_is_stable_for_cache(&fp, t))
-                            {
+                            if !ok {
                                 continue;
                             }
                             if dst.len() >= 1024 && !dst.contains_key(k) {
@@ -6571,14 +6660,31 @@ pub struct PytestAdapter {
     /// probes return immediately without leaking temporary files or dropping
     /// cache updates before process exit.
     bg_cache_writer: PytestBgCacheWriter,
-    /// Non-racy `site-packages` `fstatat` observations captured during
-    /// `run_probe` and handed off to `interpreter_warnings` / `run_collect` /
-    /// `run_plain` on the same adapter (bypassed under `VCI_PLAN_RECHECK=1`
-    /// and cleared on `uv run` fallback).
+    /// Non-racy `site-packages`/`.venv`/stdlib/config `fstatat` observations
+    /// captured during `run_probe` and handed off to `interpreter_warnings` /
+    /// `verified_direct_venv_for_run` / pre-spawn `run_collect` / `run_plain`
+    /// on the same adapter (bypassed under `VCI_PLAN_RECHECK=1` and invalidated
+    /// on every `run_collect` / `run_plain` test-execution boundary and on
+    /// `uv run` fallback so mutated workspace files are never stale).
     #[cfg(target_os = "linux")]
     phase_site_fstatats: PhaseSiteFstatatMap,
     #[cfg(not(target_os = "linux"))]
     phase_site_fstatats: (),
+    /// One-shot non-racy `fstatat` observations handed off from an initial
+    /// `list_test_files` call to `run_probe` (drained on entry to `run_probe`
+    /// and never reused across repeated `list_test_files` calls).
+    #[cfg(target_os = "linux")]
+    list_to_probe_fstatats: PhaseSiteFstatatMap,
+    #[cfg(not(target_os = "linux"))]
+    list_to_probe_fstatats: (),
+}
+
+struct RunBoundaryMemoGuard<'a>(&'a PytestAdapter);
+
+impl Drop for RunBoundaryMemoGuard<'_> {
+    fn drop(&mut self) {
+        self.0.invalidate_phase_fstatats();
+    }
 }
 
 impl Drop for PytestAdapter {
@@ -6918,6 +7024,29 @@ impl PytestAdapter {
             phase_site_fstatats: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(not(target_os = "linux"))]
             phase_site_fstatats: (),
+            #[cfg(target_os = "linux")]
+            list_to_probe_fstatats: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(not(target_os = "linux"))]
+            list_to_probe_fstatats: (),
+        }
+    }
+
+    /// Invalidate all scoped phase/local/process-wave `fstatat` memos and
+    /// cached stat-entry memos across a test-execution boundary so files
+    /// mutated during test execution are never served from pre-run stats.
+    fn invalidate_phase_fstatats(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(mut g) = self.phase_site_fstatats.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = self.list_to_probe_fstatats.lock() {
+                g.clear();
+            }
+            clear_local_lstat_memo_linux();
+        }
+        if let Ok(mut g) = self.warm_stat_entry_memo.lock() {
+            g.cached = None;
         }
     }
 
@@ -7092,6 +7221,12 @@ impl PytestAdapter {
                     return Some(cached.clone());
                 }
                 if let Some(ref hit) = cached.loaded {
+                    if hit.file_stat.is_none()
+                        && !wave.any_recheck.load(Ordering::Relaxed)
+                        && self.probe.get().is_none()
+                    {
+                        return Some(cached.clone());
+                    }
                     let cached_clone = cached.clone();
                     let stat_file = hit.stat_file.clone();
                     let expected_stat = hit.file_stat.clone();
@@ -7169,8 +7304,8 @@ impl PytestAdapter {
                 return None;
             }
             let stat_file = stat_dir.join(format!("{stat_key}.json"));
-            let need_stat =
-                !(wave.has_concurrent_siblings() && !wave.any_recheck.load(Ordering::Relaxed));
+            let need_stat = wave.any_recheck.load(Ordering::Relaxed)
+                || (!wave.has_concurrent_siblings() && self.probe.get().is_some());
             let loaded = read_pytest_checked_cache_file_with_optional_stat::<PytestStatCacheEntry>(
                 &stat_file, need_stat,
             )
@@ -8064,7 +8199,11 @@ impl PytestAdapter {
 
     fn run_probe(&self, env: &ChildEnv) -> Result<EnvProbe, AdapterError> {
         let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
-        let _lstat_memo = LocalLstatMemoGuard::enter_for_probe(env, &self.phase_site_fstatats);
+        let _lstat_memo = LocalLstatMemoGuard::enter_for_probe_with_list_seed(
+            env,
+            &self.phase_site_fstatats,
+            &self.list_to_probe_fstatats,
+        );
         let cache_enabled = !probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE");
         let mut stat_key: Option<String> = None;
         let mut checked_xdg_stat_dir: Option<Utf8PathBuf> = None;
@@ -10855,6 +10994,7 @@ struct BgPycachePrecompile {
     child: Option<std::process::Child>,
     _manifest: Option<tempfile::NamedTempFile>,
     stop_on_drop: bool,
+    post_run_stamp: Option<PycachePrecompileDoneWriteCtx>,
 }
 
 #[cfg(unix)]
@@ -10908,6 +11048,9 @@ impl Drop for BgPycachePrecompile {
             } else {
                 let _ = child.wait();
             }
+        }
+        if let Some(ctx) = self.post_run_stamp.take() {
+            try_write_post_run_pycache_done_stamp(ctx);
         }
     }
 }
@@ -11231,6 +11374,24 @@ fn has_valid_shipped_pyc_with_lite_stat(
         .join("__pycache__")
         .join(format!("{stem}.{cache_tag}.pyc"));
     #[cfg(target_os = "linux")]
+    let known_shipped_st = match lookup_any_lstat_memo_linux(shipped.as_std_path()) {
+        Some(WaveLstatEntry::NotFound) => return None,
+        Some(WaveLstatEntry::Stat(st)) if !libc_stat_is_reg(&st) || st.st_size <= 16 => {
+            return None;
+        }
+        Some(WaveLstatEntry::Stat(st)) => {
+            let fp = stat_fingerprint_from_libc_stat(&st);
+            if fp.ino != 0
+                && current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&fp, now))
+            {
+                Some(st)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    #[cfg(target_os = "linux")]
     let sf = open_via_wave_parent_fd_linux(
         shipped.as_std_path(),
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
@@ -11246,11 +11407,18 @@ fn has_valid_shipped_pyc_with_lite_stat(
     let (pyc_fp, hdr) = {
         use std::os::fd::AsRawFd as _;
         let fd = sf.as_raw_fd();
-        let st = fstat_fd_linux(fd).ok()?;
-        if !libc_stat_is_reg(&st) || st.st_size <= 16 {
-            return None;
-        }
-        let mut hdr = [0u8; 16];
+        let st = match known_shipped_st {
+            Some(kst) => kst,
+            None => {
+                let live = fstat_fd_linux(fd).ok()?;
+                record_lstat_memo_linux(shipped.as_std_path(), WaveLstatEntry::Stat(live));
+                if !libc_stat_is_reg(&live) || live.st_size <= 16 {
+                    return None;
+                }
+                live
+            }
+        };
+        let mut hdr = [0u8; 17];
         let mut filled = 0usize;
         while filled < hdr.len() {
             // SAFETY: `fd` is open and `&mut hdr[filled..]` is writable.
@@ -11274,7 +11442,8 @@ fn has_valid_shipped_pyc_with_lite_stat(
             }
             filled += n as usize;
         }
-        (stat_fingerprint_from_libc_stat(&st), hdr)
+        let header: [u8; 16] = hdr[..16].try_into().ok()?;
+        (stat_fingerprint_from_libc_stat(&st), header)
     };
     #[cfg(not(target_os = "linux"))]
     let (pyc_fp, hdr) = {
@@ -11582,10 +11751,27 @@ fn has_cached_pyc_with_lite_stat(
         )
         .ok()?;
         let fd = f.as_raw_fd();
-        let st = fstat_fd_linux(fd).ok()?;
-        if !libc_stat_is_reg(&st) || st.st_size <= 16 {
-            return None;
-        }
+        let known_reg_st = match lookup_any_lstat_memo_linux(cached_pyc.as_std_path()) {
+            Some(WaveLstatEntry::Stat(st)) if libc_stat_is_reg(&st) && st.st_size > 16 => {
+                current_unix_time()
+                    .is_some_and(|now| {
+                        stat_is_stable_for_cache(&stat_fingerprint_from_libc_stat(&st), now)
+                    })
+                    .then_some(st)
+            }
+            _ => None,
+        };
+        let st = match known_reg_st {
+            Some(kst) => kst,
+            None => {
+                let live = fstat_fd_linux(fd).ok()?;
+                record_lstat_memo_linux(cached_pyc.as_std_path(), WaveLstatEntry::Stat(live));
+                if !libc_stat_is_reg(&live) || live.st_size <= 16 {
+                    return None;
+                }
+                live
+            }
+        };
         let mut hdr = [0u8; 16];
         let mut filled = 0usize;
         while filled < hdr.len() {
@@ -12081,6 +12267,694 @@ fn write_pycache_warm_stamp(
         }
         guard.insert(key, stamp);
     }
+}
+
+#[cfg(unix)]
+const PYTEST_PYCACHE_PRECOMPILE_DONE_BUCKET: &str = "pycache-precompile-done-v1";
+#[cfg(unix)]
+const PYCACHE_PRECOMPILE_DONE_MAGIC: &str = "vci-pyc-done-v1";
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PycachePrecompileDoneKey {
+    pycache: Utf8PathBuf,
+    base_lib_dir: Utf8PathBuf,
+    site_packages: Utf8PathBuf,
+    cache_tag: String,
+}
+
+#[cfg(unix)]
+impl PycachePrecompileDoneKey {
+    fn file_name(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"vci-pyc-done-key-v1\0");
+        h.update(self.cache_tag.as_bytes());
+        h.update(b"\0");
+        h.update(self.pycache.as_str().as_bytes());
+        h.update(b"\0");
+        h.update(self.base_lib_dir.as_str().as_bytes());
+        h.update(b"\0");
+        h.update(self.site_packages.as_str().as_bytes());
+        h.update(b"\0");
+        format!("{}.stamp", hex::encode(h.finalize()))
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PycachePrecompileDoneStamp {
+    key: PycachePrecompileDoneKey,
+    py_exe_canon: String,
+    py_bin_stat: StatFingerprint,
+    base_lib_stat: StatFingerprint,
+    site_packages_stat: StatFingerprint,
+    pyvenv_cfg_stat: StatFingerprint,
+    pycache_stat: StatFingerprint,
+    plugin_vci_dir: Option<Utf8PathBuf>,
+    plugin_sentinel: Option<PycacheWarmSentinelEntry>,
+    sentinels: Vec<PycacheWarmSentinelEntry>,
+    dirs: Vec<PycacheWarmDirEntry>,
+    absent_cached_pycs: Vec<Utf8PathBuf>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct PycachePrecompileDoneWriteCtx {
+    stamp_dir: Utf8PathBuf,
+    key: PycachePrecompileDoneKey,
+    py_exe: Utf8PathBuf,
+    canon_venv: Utf8PathBuf,
+    plugin_vci_dir: Option<Utf8PathBuf>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PycacheDoneValidation {
+    Miss,
+    CoreWarmOnly,
+    CoreAndPluginWarm,
+}
+
+#[cfg(unix)]
+fn pycache_precompile_done_memo()
+-> &'static Mutex<HashMap<(Utf8PathBuf, PycachePrecompileDoneKey), PycachePrecompileDoneStamp>> {
+    static MEMO: OnceLock<
+        Mutex<HashMap<(Utf8PathBuf, PycachePrecompileDoneKey), PycachePrecompileDoneStamp>>,
+    > = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn pycache_precompile_done_dir(
+    env: &ChildEnv,
+    working_tree_roots: &[Utf8PathBuf],
+    base_lib_dir: &Utf8Path,
+    canon_cache: Option<&CanonCache>,
+) -> Option<Utf8PathBuf> {
+    let raw_xdg = xdg_cache_root(env)?;
+    let raw_dir = raw_xdg
+        .join("vci")
+        .join(PYTEST_PYCACHE_PRECOMPILE_DONE_BUCKET);
+    if is_inside_any(&raw_dir, working_tree_roots)
+        || raw_dir == base_lib_dir
+        || raw_dir.starts_with(base_lib_dir)
+    {
+        return None;
+    }
+    let resolved_xdg = match canon_cache {
+        Some(cc) => cc
+            .resolve_for_containment(&raw_xdg)
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| raw_xdg.clone()),
+        None => std::fs::canonicalize(raw_xdg.as_std_path())
+            .ok()
+            .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
+            .unwrap_or_else(|| raw_xdg.clone()),
+    };
+    let resolved_dir = resolved_xdg
+        .join("vci")
+        .join(PYTEST_PYCACHE_PRECOMPILE_DONE_BUCKET);
+    if is_inside_any(&resolved_dir, working_tree_roots)
+        || resolved_dir == base_lib_dir
+        || resolved_dir.starts_with(base_lib_dir)
+    {
+        return None;
+    }
+    Some(resolved_dir)
+}
+
+#[cfg(unix)]
+fn encode_pycache_precompile_done_stamp(stamp: &PycachePrecompileDoneStamp) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(1536);
+    let _ = writeln!(out, "{PYCACHE_PRECOMPILE_DONE_MAGIC}");
+    let _ = writeln!(out, "tag\t{}", stamp.key.cache_tag);
+    let _ = writeln!(out, "pyc\t{}", stamp.key.pycache);
+    let _ = writeln!(out, "base\t{}", stamp.key.base_lib_dir);
+    let _ = writeln!(out, "site\t{}", stamp.key.site_packages);
+    let _ = writeln!(
+        out,
+        "py\t{}\t{}",
+        stamp.py_exe_canon,
+        encode_stat_fingerprint_line(&stamp.py_bin_stat)
+    );
+    let _ = writeln!(
+        out,
+        "bstat\t{}",
+        encode_stat_fingerprint_line(&stamp.base_lib_stat)
+    );
+    let _ = writeln!(
+        out,
+        "sstat\t{}",
+        encode_stat_fingerprint_line(&stamp.site_packages_stat)
+    );
+    let _ = writeln!(
+        out,
+        "cstat\t{}",
+        encode_stat_fingerprint_line(&stamp.pyvenv_cfg_stat)
+    );
+    let _ = writeln!(
+        out,
+        "pstat\t{}",
+        encode_stat_fingerprint_line(&stamp.pycache_stat)
+    );
+    let _ = writeln!(
+        out,
+        "plug\t{}",
+        stamp
+            .plugin_vci_dir
+            .as_deref()
+            .map(Utf8Path::as_str)
+            .unwrap_or("")
+    );
+    if let Some(ref ps) = stamp.plugin_sentinel {
+        let _ = writeln!(
+            out,
+            "ps\t{}\t{}\t{}\t{}\t{}",
+            ps.src_path,
+            ps.src_size,
+            ps.src_mtime_sec,
+            ps.pyc_path,
+            encode_stat_fingerprint_line(&ps.pyc_stat)
+        );
+    }
+    for s in &stamp.sentinels {
+        let _ = writeln!(
+            out,
+            "s\t{}\t{}\t{}\t{}\t{}",
+            s.src_path,
+            s.src_size,
+            s.src_mtime_sec,
+            s.pyc_path,
+            encode_stat_fingerprint_line(&s.pyc_stat)
+        );
+    }
+    for d in &stamp.dirs {
+        let _ = writeln!(
+            out,
+            "d\t{}\t{}",
+            d.dir_path,
+            encode_stat_fingerprint_line(&d.dir_stat)
+        );
+    }
+    for a in &stamp.absent_cached_pycs {
+        let _ = writeln!(out, "a\t{a}");
+    }
+    out
+}
+
+#[cfg(unix)]
+fn decode_pycache_precompile_done_stamp(text: &str) -> Option<PycachePrecompileDoneStamp> {
+    let mut lines = text.lines();
+    if lines.next()? != PYCACHE_PRECOMPILE_DONE_MAGIC {
+        return None;
+    }
+    let mut cache_tag: Option<String> = None;
+    let mut pycache: Option<Utf8PathBuf> = None;
+    let mut base_lib_dir: Option<Utf8PathBuf> = None;
+    let mut site_packages: Option<Utf8PathBuf> = None;
+    let mut py_exe_canon: Option<String> = None;
+    let mut py_bin_stat: Option<StatFingerprint> = None;
+    let mut base_lib_stat: Option<StatFingerprint> = None;
+    let mut site_packages_stat: Option<StatFingerprint> = None;
+    let mut pyvenv_cfg_stat: Option<StatFingerprint> = None;
+    let mut pycache_stat: Option<StatFingerprint> = None;
+    let mut plugin_vci_dir: Option<Option<Utf8PathBuf>> = None;
+    let mut plugin_sentinel: Option<PycacheWarmSentinelEntry> = None;
+    let mut sentinels: Vec<PycacheWarmSentinelEntry> = Vec::with_capacity(6);
+    let mut dirs: Vec<PycacheWarmDirEntry> = Vec::with_capacity(6);
+    let mut absent_cached_pycs: Vec<Utf8PathBuf> = Vec::new();
+
+    for line in lines {
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts.first().copied()? {
+            "tag" if parts.len() == 2 => cache_tag = Some(parts[1].to_owned()),
+            "pyc" if parts.len() == 2 => pycache = Some(Utf8PathBuf::from(parts[1])),
+            "base" if parts.len() == 2 => base_lib_dir = Some(Utf8PathBuf::from(parts[1])),
+            "site" if parts.len() == 2 => site_packages = Some(Utf8PathBuf::from(parts[1])),
+            "py" if parts.len() == 10 => {
+                py_exe_canon = Some(parts[1].to_owned());
+                py_bin_stat = Some(decode_stat_fingerprint_fields(&parts[2..10])?);
+            }
+            "bstat" if parts.len() == 9 => {
+                base_lib_stat = Some(decode_stat_fingerprint_fields(&parts[1..9])?);
+            }
+            "sstat" if parts.len() == 9 => {
+                site_packages_stat = Some(decode_stat_fingerprint_fields(&parts[1..9])?);
+            }
+            "cstat" if parts.len() == 9 => {
+                pyvenv_cfg_stat = Some(decode_stat_fingerprint_fields(&parts[1..9])?);
+            }
+            "pstat" if parts.len() == 9 => {
+                pycache_stat = Some(decode_stat_fingerprint_fields(&parts[1..9])?);
+            }
+            "plug" if parts.len() == 2 => {
+                plugin_vci_dir = Some(if parts[1].is_empty() {
+                    None
+                } else {
+                    Some(Utf8PathBuf::from(parts[1]))
+                });
+            }
+            "ps" if parts.len() == 13 => {
+                plugin_sentinel = Some(PycacheWarmSentinelEntry {
+                    src_path: Utf8PathBuf::from(parts[1]),
+                    src_size: parts[2].parse().ok()?,
+                    src_mtime_sec: parts[3].parse().ok()?,
+                    pyc_path: Utf8PathBuf::from(parts[4]),
+                    pyc_stat: decode_stat_fingerprint_fields(&parts[5..13])?,
+                });
+            }
+            "s" if parts.len() == 13 => {
+                sentinels.push(PycacheWarmSentinelEntry {
+                    src_path: Utf8PathBuf::from(parts[1]),
+                    src_size: parts[2].parse().ok()?,
+                    src_mtime_sec: parts[3].parse().ok()?,
+                    pyc_path: Utf8PathBuf::from(parts[4]),
+                    pyc_stat: decode_stat_fingerprint_fields(&parts[5..13])?,
+                });
+            }
+            "d" if parts.len() == 10 => {
+                dirs.push(PycacheWarmDirEntry {
+                    dir_path: Utf8PathBuf::from(parts[1]),
+                    dir_stat: decode_stat_fingerprint_fields(&parts[2..10])?,
+                });
+            }
+            "a" if parts.len() == 2 && !parts[1].is_empty() => {
+                absent_cached_pycs.push(Utf8PathBuf::from(parts[1]));
+            }
+            _ => return None,
+        }
+    }
+    if sentinels.is_empty() || dirs.is_empty() {
+        return None;
+    }
+    Some(PycachePrecompileDoneStamp {
+        key: PycachePrecompileDoneKey {
+            pycache: pycache?,
+            base_lib_dir: base_lib_dir?,
+            site_packages: site_packages?,
+            cache_tag: cache_tag?,
+        },
+        py_exe_canon: py_exe_canon?,
+        py_bin_stat: py_bin_stat?,
+        base_lib_stat: base_lib_stat?,
+        site_packages_stat: site_packages_stat?,
+        pyvenv_cfg_stat: pyvenv_cfg_stat?,
+        pycache_stat: pycache_stat?,
+        plugin_vci_dir: plugin_vci_dir?,
+        plugin_sentinel,
+        sentinels,
+        dirs,
+        absent_cached_pycs,
+    })
+}
+
+#[cfg(unix)]
+fn pycache_precompile_done_is_fresh_live(
+    stamp: &PycachePrecompileDoneStamp,
+    expected_key: &PycachePrecompileDoneKey,
+    py_exe: &Utf8Path,
+    canon_venv: &Utf8Path,
+    expected_plugin_vci_dir: Option<&Utf8Path>,
+    canon_cache: Option<&CanonCache>,
+) -> PycacheDoneValidation {
+    if stamp.key != *expected_key || stamp.sentinels.is_empty() || stamp.dirs.is_empty() {
+        return PycacheDoneValidation::Miss;
+    }
+    let Ok(live_py_canon) = canonicalize_cached(canon_cache, py_exe.as_std_path()) else {
+        return PycacheDoneValidation::Miss;
+    };
+    if live_py_canon.to_string_lossy() != stamp.py_exe_canon {
+        return PycacheDoneValidation::Miss;
+    }
+    let live_py_stat = stat_non_symlink(&live_py_canon);
+    if live_py_stat.as_ref() != Some(&stamp.py_bin_stat) {
+        return PycacheDoneValidation::Miss;
+    }
+    if stat_non_symlink(expected_key.base_lib_dir.as_std_path()).as_ref()
+        != Some(&stamp.base_lib_stat)
+    {
+        return PycacheDoneValidation::Miss;
+    }
+    if stat_non_symlink(expected_key.site_packages.as_std_path()).as_ref()
+        != Some(&stamp.site_packages_stat)
+    {
+        return PycacheDoneValidation::Miss;
+    }
+    if stat_non_symlink(canon_venv.join("pyvenv.cfg").as_std_path()).as_ref()
+        != Some(&stamp.pyvenv_cfg_stat)
+    {
+        return PycacheDoneValidation::Miss;
+    }
+    let Some(live_pycache) = stat_non_symlink(expected_key.pycache.as_std_path()) else {
+        return PycacheDoneValidation::Miss;
+    };
+    if live_pycache.dev != stamp.pycache_stat.dev
+        || live_pycache.ino != stamp.pycache_stat.ino
+        || !is_stat_dir(&live_pycache)
+    {
+        return PycacheDoneValidation::Miss;
+    }
+    for s in &stamp.sentinels {
+        let Some(live_src) = FileStatLite::from_path(s.src_path.as_std_path()) else {
+            return PycacheDoneValidation::Miss;
+        };
+        if live_src.size != s.src_size || live_src.mtime_sec != s.src_mtime_sec {
+            return PycacheDoneValidation::Miss;
+        }
+        if stat_non_symlink(s.pyc_path.as_std_path()).as_ref() != Some(&s.pyc_stat) {
+            return PycacheDoneValidation::Miss;
+        }
+    }
+    for absent in &stamp.absent_cached_pycs {
+        if !cached_pyc_slot_is_absent(absent) {
+            return PycacheDoneValidation::Miss;
+        }
+    }
+    match (expected_plugin_vci_dir, stamp.plugin_vci_dir.as_deref()) {
+        (None, None) => PycacheDoneValidation::CoreAndPluginWarm,
+        (Some(exp_plug), Some(rec_plug)) if exp_plug == rec_plug => {
+            if let Some(ref ps) = stamp.plugin_sentinel
+                && let Some(live_src) = FileStatLite::from_path(ps.src_path.as_std_path())
+                && live_src.size == ps.src_size
+                && live_src.mtime_sec == ps.src_mtime_sec
+                && stat_non_symlink(ps.pyc_path.as_std_path()).as_ref() == Some(&ps.pyc_stat)
+            {
+                PycacheDoneValidation::CoreAndPluginWarm
+            } else {
+                PycacheDoneValidation::CoreWarmOnly
+            }
+        }
+        _ => PycacheDoneValidation::CoreWarmOnly,
+    }
+}
+
+#[cfg(unix)]
+fn try_validate_pycache_precompile_done(
+    stamp_dir: &Utf8Path,
+    key: &PycachePrecompileDoneKey,
+    py_exe: &Utf8Path,
+    canon_venv: &Utf8Path,
+    expected_plugin_vci_dir: Option<&Utf8Path>,
+    canon_cache: Option<&CanonCache>,
+) -> PycacheDoneValidation {
+    #[cfg(not(target_os = "linux"))]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let memo_key = (stamp_dir.to_owned(), key.clone());
+    if let Ok(guard) = pycache_precompile_done_memo().lock()
+        && let Some(cached) = guard.get(&memo_key).cloned()
+    {
+        drop(guard);
+        let res = pycache_precompile_done_is_fresh_live(
+            &cached,
+            key,
+            py_exe,
+            canon_venv,
+            expected_plugin_vci_dir,
+            canon_cache,
+        );
+        if res != PycacheDoneValidation::Miss {
+            return res;
+        }
+        if let Ok(mut guard) = pycache_precompile_done_memo().lock() {
+            guard.remove(&memo_key);
+        }
+        return PycacheDoneValidation::Miss;
+    }
+
+    let stamp_path = stamp_dir.join(key.file_name());
+    #[cfg(target_os = "linux")]
+    let raw = {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(opened) = openat_bytes_linux(
+            libc::AT_FDCWD,
+            stamp_path.as_std_path().as_os_str().as_bytes(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        ) else {
+            return PycacheDoneValidation::Miss;
+        };
+        match read_open_regular_fd_bytes_no_stat_linux(opened.as_raw_fd(), Some(16 * 1024)) {
+            Ok(Some(bytes)) if !bytes.is_empty() => bytes,
+            _ => return PycacheDoneValidation::Miss,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let raw = {
+        let Ok(mut f) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(stamp_path.as_std_path())
+        else {
+            return PycacheDoneValidation::Miss;
+        };
+        let Ok(meta) = f.metadata() else {
+            return PycacheDoneValidation::Miss;
+        };
+        if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > 16 * 1024 {
+            return PycacheDoneValidation::Miss;
+        }
+        let Ok(raw) = read_all_from_file(&mut f, meta.len()) else {
+            return PycacheDoneValidation::Miss;
+        };
+        raw
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return PycacheDoneValidation::Miss;
+    };
+    let Some(stamp) = decode_pycache_precompile_done_stamp(text) else {
+        return PycacheDoneValidation::Miss;
+    };
+    let res = pycache_precompile_done_is_fresh_live(
+        &stamp,
+        key,
+        py_exe,
+        canon_venv,
+        expected_plugin_vci_dir,
+        canon_cache,
+    );
+    if res != PycacheDoneValidation::Miss
+        && let Ok(mut guard) = pycache_precompile_done_memo().lock()
+    {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(memo_key, stamp);
+    }
+    res
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn write_pycache_precompile_done_stamp(
+    stamp_dir: &Utf8Path,
+    key: PycachePrecompileDoneKey,
+    py_exe: &Utf8Path,
+    canon_venv: &Utf8Path,
+    plugin_vci_dir: Option<Utf8PathBuf>,
+    plugin_sentinel: Option<PycacheWarmSentinelEntry>,
+    sentinels: Vec<PycacheWarmSentinelEntry>,
+    absent_cached_pycs: Vec<Utf8PathBuf>,
+    canon_cache: Option<&CanonCache>,
+) -> bool {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    static DONE_STAMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    if sentinels.is_empty()
+        || stamp_dir == key.base_lib_dir.as_path()
+        || stamp_dir.starts_with(key.base_lib_dir.as_path())
+    {
+        return false;
+    }
+    let Ok(py_canon) = canonicalize_cached(canon_cache, py_exe.as_std_path()) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    let Some(py_bin_stat) = stat_follow_linux(&py_canon) else {
+        return false;
+    };
+    #[cfg(not(target_os = "linux"))]
+    let Some(py_bin_stat) = stat_fingerprint(&py_canon) else {
+        return false;
+    };
+    let Some(base_lib_stat) = stat_non_symlink(key.base_lib_dir.as_std_path()) else {
+        return false;
+    };
+    let Some(site_packages_stat) = stat_non_symlink(key.site_packages.as_std_path()) else {
+        return false;
+    };
+    let Some(pyvenv_cfg_stat) = stat_non_symlink(canon_venv.join("pyvenv.cfg").as_std_path())
+    else {
+        return false;
+    };
+    let Some(now) = current_unix_time() else {
+        return false;
+    };
+    if !stat_is_stable_for_cache(&py_bin_stat, now)
+        || !stat_is_stable_for_cache(&base_lib_stat, now)
+        || !stat_is_stable_for_cache(&site_packages_stat, now)
+        || !stat_is_stable_for_cache(&pyvenv_cfg_stat, now)
+    {
+        return false;
+    }
+    let Some(pycache_stat) = stat_non_symlink(key.pycache.as_std_path()) else {
+        return false;
+    };
+    let mut seen_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+    let mut dirs: Vec<PycacheWarmDirEntry> = Vec::with_capacity(6);
+    for s in sentinels.iter().chain(plugin_sentinel.iter()) {
+        let Some(parent) = s.pyc_path.parent() else {
+            return false;
+        };
+        if seen_dirs.insert(parent.to_owned()) {
+            let Some(dir_stat) = stat_non_symlink(parent.as_std_path()) else {
+                return false;
+            };
+            dirs.push(PycacheWarmDirEntry {
+                dir_path: parent.to_owned(),
+                dir_stat,
+            });
+        }
+    }
+    if std::fs::create_dir_all(stamp_dir.as_std_path()).is_err() {
+        return false;
+    }
+    let stamp = PycachePrecompileDoneStamp {
+        key: key.clone(),
+        py_exe_canon: py_canon.to_string_lossy().into_owned(),
+        py_bin_stat,
+        base_lib_stat,
+        site_packages_stat,
+        pyvenv_cfg_stat,
+        pycache_stat,
+        plugin_vci_dir,
+        plugin_sentinel,
+        sentinels,
+        dirs,
+        absent_cached_pycs,
+    };
+    let encoded = encode_pycache_precompile_done_stamp(&stamp);
+    let fname = key.file_name();
+    let target = stamp_dir.join(&fname);
+    let seq = DONE_STAMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = stamp_dir.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp.as_std_path())
+    else {
+        return false;
+    };
+    if f.write_all(encoded.as_bytes()).is_err() {
+        drop(f);
+        let _ = std::fs::remove_file(tmp.as_std_path());
+        return false;
+    }
+    drop(f);
+    if std::fs::rename(tmp.as_std_path(), target.as_std_path()).is_err() {
+        let _ = std::fs::remove_file(tmp.as_std_path());
+        return false;
+    }
+    if let Ok(mut guard) = pycache_precompile_done_memo().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert((stamp_dir.to_owned(), key), stamp);
+    }
+    true
+}
+
+/// Persist the `pycache-precompile-done` stamp in `$XDG_CACHE_HOME` once a
+/// cold `vci run` finishes (after `pytest` + background precompile complete)
+/// provided the core stdlib + `.venv` sentinels now have valid `.pyc` bytecode
+/// in `PYTHONPYCACHEPREFIX` (or valid shipped `.pyc` with an absent cached
+/// slot). Strictly read-only with respect to `base_lib_dir`.
+#[cfg(unix)]
+fn try_write_post_run_pycache_done_stamp(ctx: PycachePrecompileDoneWriteCtx) {
+    let pycache = ctx.key.pycache.as_path();
+    let cache_tag = ctx.key.cache_tag.as_str();
+    let mut sentinels: Vec<PycacheWarmSentinelEntry> = Vec::with_capacity(5);
+    let mut absent_cached_pycs: Vec<Utf8PathBuf> = Vec::new();
+
+    let probe_sentinel = |src: &Utf8Path,
+                          out_s: &mut Vec<PycacheWarmSentinelEntry>,
+                          out_a: &mut Vec<Utf8PathBuf>|
+     -> bool {
+        let Some(lite) = FileStatLite::from_path(src.as_std_path()) else {
+            return false;
+        };
+        if let Some(pyc_stat) =
+            has_cached_pyc_with_lite_stat(src.as_std_path(), lite, pycache, cache_tag)
+            && let Some(pyc_path) = cached_pyc_path_for_source(src, pycache, cache_tag)
+        {
+            out_s.push(PycacheWarmSentinelEntry {
+                src_path: src.to_owned(),
+                src_size: lite.size,
+                src_mtime_sec: lite.mtime_sec,
+                pyc_path,
+                pyc_stat,
+            });
+            return true;
+        }
+        if let Some(cached_slot) = cached_pyc_path_for_source(src, pycache, cache_tag)
+            && cached_pyc_slot_is_absent(&cached_slot)
+            && let Some((shipped_path, pyc_stat)) =
+                has_valid_shipped_pyc_with_lite_stat(src, lite, cache_tag)
+        {
+            out_s.push(PycacheWarmSentinelEntry {
+                src_path: src.to_owned(),
+                src_size: lite.size,
+                src_mtime_sec: lite.mtime_sec,
+                pyc_path: shipped_path,
+                pyc_stat,
+            });
+            out_a.push(cached_slot);
+            return true;
+        }
+        false
+    };
+
+    // Core required sentinels: stdlib `inspect.py` + venv `_pytest/config/__init__.py`.
+    let inspect_path = ctx.key.base_lib_dir.join("inspect.py");
+    let venv_cfg_path = ctx.key.site_packages.join("_pytest/config/__init__.py");
+    if !probe_sentinel(&inspect_path, &mut sentinels, &mut absent_cached_pycs)
+        || !probe_sentinel(&venv_cfg_path, &mut sentinels, &mut absent_cached_pycs)
+    {
+        return;
+    }
+    // Optional sentinels recorded when present so any later edit invalidates.
+    let typing_path = ctx.key.base_lib_dir.join("typing.py");
+    let _ = probe_sentinel(&typing_path, &mut sentinels, &mut absent_cached_pycs);
+    let pygments_path = ctx.key.site_packages.join("pygments/lexers/_mapping.py");
+    let _ = probe_sentinel(&pygments_path, &mut sentinels, &mut absent_cached_pycs);
+
+    let plugin_sentinel = ctx.plugin_vci_dir.as_deref().and_then(|pdir| {
+        let coll = pdir.join("_collector.py");
+        let lite = FileStatLite::from_path(coll.as_std_path())?;
+        let pyc_stat = has_cached_pyc_with_lite_stat(coll.as_std_path(), lite, pycache, cache_tag)?;
+        let pyc_path = cached_pyc_path_for_source(&coll, pycache, cache_tag)?;
+        Some(PycacheWarmSentinelEntry {
+            src_path: coll,
+            src_size: lite.size,
+            src_mtime_sec: lite.mtime_sec,
+            pyc_path,
+            pyc_stat,
+        })
+    });
+
+    let _ = write_pycache_precompile_done_stamp(
+        &ctx.stamp_dir,
+        ctx.key,
+        &ctx.py_exe,
+        &ctx.canon_venv,
+        ctx.plugin_vci_dir,
+        plugin_sentinel,
+        sentinels,
+        absent_cached_pycs,
+        None,
+    );
 }
 
 #[cfg(all(unix, test))]
@@ -12771,7 +13645,15 @@ impl PytestAdapter {
         }
         push_unique(&mut working_tree_roots, self.project_dir.clone());
         push_unique(&mut working_tree_roots, self.raw_project_dir.clone());
-        let key = pycache_key_for_roots(&probe, &working_tree_roots);
+        let mut key_roots = working_tree_roots.clone();
+        if let Some(g) = git_repo
+            && g.common_dir.file_name() == Some(".git")
+            && let Some(main_root) = g.common_dir.parent()
+            && main_root != g.root.as_path()
+        {
+            push_unique(&mut key_roots, main_root.to_owned());
+        }
+        let key = pycache_key_for_roots(&probe, &key_roots);
         let purge_roots = prune_descendants(working_tree_roots.clone());
 
         let mut preserve_roots = Vec::new();
@@ -12904,6 +13786,39 @@ impl PytestAdapter {
         let base_lib_dir = canon_base_lib_dir.as_path();
 
         let plugin_vci_dir = plugin_dir.map(|p| p.join(PLUGIN_MODULE));
+        let mut wt_roots = Vec::new();
+        if let Some(g) = self.git_repo() {
+            push_unique(&mut wt_roots, g.root.clone());
+            push_unique(&mut wt_roots, g.raw_root.clone());
+        }
+        if let Some(g) = self.raw_git_repo() {
+            push_unique(&mut wt_roots, g.root.clone());
+            push_unique(&mut wt_roots, g.raw_root.clone());
+        }
+        push_unique(&mut wt_roots, self.project_dir.clone());
+        push_unique(&mut wt_roots, self.raw_project_dir.clone());
+        let done_stamp_dir =
+            pycache_precompile_done_dir(env, &wt_roots, base_lib_dir, Some(&self.canon_cache));
+        let done_stamp_key = PycachePrecompileDoneKey {
+            pycache: pycache.to_owned(),
+            base_lib_dir: base_lib_dir.to_owned(),
+            site_packages: venv.site_packages.clone(),
+            cache_tag: cache_tag.to_owned(),
+        };
+        let done_validation = match done_stamp_dir.as_deref() {
+            Some(dir) => try_validate_pycache_precompile_done(
+                dir,
+                &done_stamp_key,
+                &venv.py_exe,
+                &venv.canon_venv,
+                plugin_vci_dir.as_deref(),
+                Some(&self.canon_cache),
+            ),
+            None => PycacheDoneValidation::Miss,
+        };
+        if done_validation == PycacheDoneValidation::CoreAndPluginWarm {
+            return None;
+        }
         let warm_stamp_key = PycacheWarmStampKey {
             pycache: pycache.to_owned(),
             base_lib_dir: base_lib_dir.to_owned(),
@@ -12914,7 +13829,9 @@ impl PytestAdapter {
         // Warm-run fast path #1: validate the fail-closed `pycache` warm stamp
         // (source `.py` size/mtime + cached `.pyc` & `pycache` subdir
         // `StatFingerprint`s, all strictly non-racy) with zero `.pyc` opens.
-        if try_validate_pycache_warm_stamp(&warm_stamp_key) {
+        if done_validation == PycacheDoneValidation::Miss
+            && try_validate_pycache_warm_stamp(&warm_stamp_key)
+        {
             return None;
         }
 
@@ -12925,7 +13842,7 @@ impl PytestAdapter {
             plugin_vci_dir.as_deref(),
         );
         let mut any_sentinel_missed = false;
-        let mut any_cached_in_pycache = false;
+        let mut any_cached_in_pycache = done_validation == PycacheDoneValidation::CoreWarmOnly;
         let mut verified_sentinels: Vec<PycacheWarmSentinelEntry> = Vec::with_capacity(8);
         let mut absent_cached_pycs: Vec<Utf8PathBuf> = Vec::new();
         let mut sentinel_is_cached = |path: &Utf8Path, lite: FileStatLite| -> bool {
@@ -12961,13 +13878,18 @@ impl PytestAdapter {
         // `PYTHONPYCACHEPREFIX` with exact mtime/size validation (~0.02 ms),
         // keeping each sentinel's stat so cold runs never re-stat them and
         // short-circuiting remaining `pycache` probes after the first miss.
+        let core_prevalidated = done_validation == PycacheDoneValidation::CoreWarmOnly;
         let inspect_path = base_lib_dir.join("inspect.py");
-        let inspect_lite = FileStatLite::from_path(inspect_path.as_std_path());
-        let inspect_cached =
-            inspect_lite.is_some_and(|lite| sentinel_is_cached(&inspect_path, lite));
+        let inspect_lite = (!core_prevalidated)
+            .then(|| FileStatLite::from_path(inspect_path.as_std_path()))
+            .flatten();
+        let inspect_cached = core_prevalidated
+            || inspect_lite.is_some_and(|lite| sentinel_is_cached(&inspect_path, lite));
         let typing_path = base_lib_dir.join("typing.py");
         let mut typing_lite = None;
-        let mut need_stdlib = if !inspect_cached {
+        let mut need_stdlib = if core_prevalidated {
+            false
+        } else if !inspect_cached {
             true
         } else {
             typing_lite = FileStatLite::from_path(typing_path.as_std_path());
@@ -12975,14 +13897,18 @@ impl PytestAdapter {
         };
 
         let venv_cfg_sentinel = venv.site_packages.join("_pytest/config/__init__.py");
-        let venv_cfg_lite = FileStatLite::from_path(venv_cfg_sentinel.as_std_path());
-        let mut need_venv =
-            !venv_cfg_lite.is_some_and(|lite| sentinel_is_cached(&venv_cfg_sentinel, lite));
+        let venv_cfg_lite = (!core_prevalidated)
+            .then(|| FileStatLite::from_path(venv_cfg_sentinel.as_std_path()))
+            .flatten();
+        let mut need_venv = !core_prevalidated
+            && !venv_cfg_lite.is_some_and(|lite| sentinel_is_cached(&venv_cfg_sentinel, lite));
 
         let pygments_sentinel = venv.site_packages.join("pygments/lexers/_mapping.py");
-        let pygments_lite = FileStatLite::from_path(pygments_sentinel.as_std_path());
-        let mut need_pygments =
-            pygments_lite.is_some_and(|lite| !sentinel_is_cached(&pygments_sentinel, lite));
+        let pygments_lite = (!core_prevalidated)
+            .then(|| FileStatLite::from_path(pygments_sentinel.as_std_path()))
+            .flatten();
+        let mut need_pygments = !core_prevalidated
+            && pygments_lite.is_some_and(|lite| !sentinel_is_cached(&pygments_sentinel, lite));
 
         let collector_path = plugin_vci_dir
             .as_deref()
@@ -12994,6 +13920,14 @@ impl PytestAdapter {
             .as_deref()
             .zip(collector_lite)
             .is_some_and(|(coll, lite)| !sentinel_is_cached(coll, lite));
+        drop(sentinel_is_cached);
+        let verified_plugin_sentinel: Option<PycacheWarmSentinelEntry> =
+            collector_path.as_deref().and_then(|cp| {
+                verified_sentinels
+                    .iter()
+                    .find(|s| s.src_path == cp)
+                    .cloned()
+            });
 
         // Warm-run fast path #3 (shipped-`.pyc`-aware): when `PYTHONPYCACHEPREFIX`
         // is already warm (`any_cached_in_pycache`), any remaining non-plugin
@@ -13120,9 +14054,42 @@ impl PytestAdapter {
         }
 
         if !need_stdlib && !need_venv && !need_pygments && !need_plugin {
-            write_pycache_warm_stamp(warm_stamp_key, verified_sentinels, absent_cached_pycs);
+            if let Some(ref dir) = done_stamp_dir
+                && !core_prevalidated
+            {
+                let core_sentinels: Vec<PycacheWarmSentinelEntry> = verified_sentinels
+                    .iter()
+                    .filter(|s| {
+                        collector_path
+                            .as_deref()
+                            .is_none_or(|cp| s.src_path.as_path() != cp)
+                    })
+                    .cloned()
+                    .collect();
+                let _ = write_pycache_precompile_done_stamp(
+                    dir,
+                    done_stamp_key,
+                    &venv.py_exe,
+                    &venv.canon_venv,
+                    plugin_vci_dir,
+                    verified_plugin_sentinel,
+                    core_sentinels,
+                    absent_cached_pycs.clone(),
+                    Some(&self.canon_cache),
+                );
+            }
+            if !core_prevalidated {
+                write_pycache_warm_stamp(warm_stamp_key, verified_sentinels, absent_cached_pycs);
+            }
             return None;
         }
+        let post_run_stamp = done_stamp_dir.map(|stamp_dir| PycachePrecompileDoneWriteCtx {
+            stamp_dir,
+            key: done_stamp_key,
+            py_exe: venv.py_exe.clone(),
+            canon_venv: venv.canon_venv.clone(),
+            plugin_vci_dir: plugin_vci_dir.clone(),
+        });
 
         // `(size, path, mtime, allow_shipped, wave, prio_band, seq)`
         // `prio_band` orders the dynamic work queue chronologically:
@@ -14467,6 +15434,7 @@ impl PytestAdapter {
                 child: None,
                 _manifest: None,
                 stop_on_drop: false,
+                post_run_stamp,
             });
         }
 
@@ -14591,6 +15559,7 @@ impl PytestAdapter {
             child: Some(child),
             _manifest: Some(manifest),
             stop_on_drop: false,
+            post_run_stamp,
         })
     }
 
@@ -14861,7 +15830,8 @@ impl PytestAdapter {
     ) -> Option<VerifiedDirectVenv> {
         let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
         let (verified, _extras, write_task) = {
-            let _lstat_memo = LocalLstatMemoGuard::enter(env);
+            let _lstat_memo =
+                LocalLstatMemoGuard::enter_with_phase_seed(env, &self.phase_site_fstatats);
             self.verify_direct_venv_inner(env, require_pytest_script, None, None, None)?
         };
         if let Some(mut task) = write_task {
@@ -15082,6 +16052,28 @@ impl PytestAdapter {
                 )
             {
                 return Some((hit, None, None));
+            }
+            if !existing_stat_dirs.is_empty() {
+                let stop_root = self.git_root().unwrap_or(self.project_dir.as_path());
+                let config_lookup = |d: &Utf8Path| {
+                    dir_presences
+                        .and_then(|m| m.get(d).copied())
+                        .or_else(|| self.lookup_config_dir(d))
+                };
+                if let Some(hit) = read_direct_venv_from_sibling_probe_stat_cache(
+                    &existing_stat_dirs,
+                    &self.project_dir,
+                    stop_root,
+                    &self.uv,
+                    env,
+                    require_pytest_script,
+                    Some(&self.canon_cache),
+                    Some(&resolve_uv),
+                    Some(&config_lookup),
+                    self.lookup_uv_config_clean_stop_root(env).as_deref(),
+                ) {
+                    return Some((hit, None, None));
+                }
             }
         }
 
@@ -20996,22 +21988,27 @@ fn verify_linux_sysconfigdata_file_stat(
         false
     }
 
+    let known_reg_st = match lookup_any_lstat_memo_linux(path) {
+        Some(WaveLstatEntry::NotFound) => return None,
+        Some(WaveLstatEntry::Stat(st)) if !libc_stat_is_reg(&st) => return None,
+        Some(WaveLstatEntry::Stat(st)) => {
+            let fp = stat_fingerprint_from_libc_stat(&st);
+            if fp.ino != 0
+                && current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&fp, now))
+            {
+                Some(st)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
     let mut f = open_via_wave_parent_fd_linux(
         path,
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
     )
     .ok()?;
-    let st = fstat_fd_linux(f.as_raw_fd()).ok()?;
-    record_lstat_memo_linux(path, WaveLstatEntry::Stat(st));
-    if !libc_stat_is_reg(&st) {
-        return None;
-    }
-    let stat = stat_fingerprint_from_libc_stat(&st);
-    let len = stat.size;
-    if len > 4 * 1024 * 1024 {
-        return None;
-    }
-
     let soabi_sq = format!("'SOABI': 'cpython-{}{}-", py_ver.0, py_ver.1);
     let soabi_dq = format!("\"SOABI\": \"cpython-{}{}-", py_ver.0, py_ver.1);
     let check_tokens = |buf: &[u8]| -> (bool, bool, bool, bool) {
@@ -21023,6 +22020,35 @@ fn verify_linux_sysconfigdata_file_stat(
             bytes_contains(buf, soabi_sq.as_bytes()) || bytes_contains(buf, soabi_dq.as_bytes()),
         )
     };
+
+    if let Some(kst) = known_reg_st
+        && u64::try_from(kst.st_size)
+            .is_ok_and(|sz| sz > 0 && sz < SMALL_FILE_PREAD_STACK_CAP as u64)
+    {
+        let (buf, final_st) =
+            read_open_small_regular_reusing_known_stat_linux(f.as_raw_fd(), kst).ok()??;
+        record_lstat_memo_linux(path, WaveLstatEntry::Stat(final_st));
+        let (has_abi, has_dbg, has_gil, has_soabi) = check_tokens(&buf);
+        return (has_abi && has_dbg && has_gil && has_soabi)
+            .then(|| stat_fingerprint_from_libc_stat(&final_st));
+    }
+
+    let st = match known_reg_st {
+        Some(kst) => kst,
+        None => {
+            let live = fstat_fd_linux(f.as_raw_fd()).ok()?;
+            record_lstat_memo_linux(path, WaveLstatEntry::Stat(live));
+            if !libc_stat_is_reg(&live) {
+                return None;
+            }
+            live
+        }
+    };
+    let stat = stat_fingerprint_from_libc_stat(&st);
+    let len = stat.size;
+    if len > 4 * 1024 * 1024 {
+        return None;
+    }
 
     // CPython's generated `_sysconfigdata` (~50 KiB) places `ABIFLAGS` in the
     // first 4 KiB and `Py_DEBUG`, `Py_GIL_DISABLED`, and `SOABI` in the last
@@ -21568,6 +22594,30 @@ fn write_pytest_probe_stat_cache_entry_for_project(
     #[cfg(not(unix))]
     let uv_clean_ancestor_dir_stats = Vec::new();
 
+    let venv_symlink_check = {
+        let raw_venv = project_dir.join(".venv");
+        match std::fs::symlink_metadata(raw_venv.as_std_path()) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let lstat = stat_fingerprint_from_meta(&meta);
+                if !stat_is_stable_for_cache(&lstat, now) {
+                    return (false, false);
+                }
+                let Ok(canon) = std::fs::canonicalize(raw_venv.as_std_path()) else {
+                    return (false, false);
+                };
+                if !is_real_non_symlink_dir(&canon) {
+                    return (false, false);
+                }
+                Some((
+                    raw_venv.into_string(),
+                    canon.to_string_lossy().into_owned(),
+                    lstat,
+                ))
+            }
+            _ => None,
+        }
+    };
+
     let stat_entry = PytestStatCacheEntry {
         stop_root,
         content_cache_path: content_cache_path.to_string(),
@@ -21588,6 +22638,7 @@ fn write_pytest_probe_stat_cache_entry_for_project(
         ancestor_dir_stats,
         list_cache,
         uv_clean_ancestor_dir_stats,
+        venv_symlink_check,
     };
     let wrote = write_checked_cache_returning_path(stat_dirs, stat_key, &stat_entry).is_some();
     (wrote && has_direct_venv, wrote && has_list_cache)
@@ -24382,6 +25433,27 @@ fn read_direct_venv_from_probe_stat_cache(
         return None;
     }
 
+    if let Some((ref raw_venv, ref expected_canon, ref expected_lstat)) = entry.venv_symlink_check {
+        let raw_p = Path::new(raw_venv);
+        #[cfg(target_os = "linux")]
+        let live_lstat = lstat_via_wave_parent_fd_linux(raw_p)
+            .ok()
+            .filter(libc_stat_is_symlink)
+            .map(|st| stat_fingerprint_from_libc_stat(&st));
+        #[cfg(not(target_os = "linux"))]
+        let live_lstat = std::fs::symlink_metadata(raw_p)
+            .ok()
+            .filter(|m| m.file_type().is_symlink())
+            .map(|m| stat_fingerprint_from_meta(&m));
+        if live_lstat.as_ref() != Some(expected_lstat) {
+            return None;
+        }
+        let live_canon = canonicalize_cached(canon_cache, raw_p).ok()?;
+        if live_canon.to_string_lossy() != *expected_canon {
+            return None;
+        }
+    }
+
     let (uv_resolved, uv_canon) = match uv_paths_resolver {
         Some(f) => f()?,
         None => {
@@ -24557,6 +25629,227 @@ fn read_direct_venv_from_probe_stat_cache(
     let probe = parse_probe(&entry.probe_line).ok()?;
     Some(VerifiedDirectVenv {
         canon_venv: Utf8PathBuf::from(meta.canon_venv),
+        bin_dir: Utf8PathBuf::from(meta.bin_dir),
+        py_exe: Utf8PathBuf::from(meta.py_exe),
+        pytest_script: Utf8PathBuf::from(meta.pytest_script),
+        pyvenv_home: meta.pyvenv_home,
+        site_packages: Utf8PathBuf::from(meta.site_packages_path),
+        base_lib_dir: meta.base_lib_dir.map(Utf8PathBuf::from),
+        expected_dists: probe.dists,
+    })
+}
+
+/// Fail-closed sibling direct-venv reuse for linked git worktrees whose
+/// `project_dir/.venv` is a symlink pointing to another project's `.venv`
+/// (e.g. `<main>/demo/pytest-app/.venv`).
+///
+/// Looks up the canonical `.venv`'s owning project entry in
+/// `pytest-probe-stat-v1` and verifies:
+/// 1. `project_dir/.venv` is a symlink canonicalizing to `meta.canon_venv`.
+/// 2. Live `uv`, `py_exe`, optional `pytest_script`, `pyvenv.cfg`, `lib`,
+///    `site-packages`, and `site_child_stats` all match the cached entry.
+/// 3. The owning project's `pyproject.toml`, `uv.lock`, and `.python-version`
+///    still match their recorded stats AND `project_dir`'s live files have
+///    identical bytes (and `.python-version` presence/bytes match).
+/// 4. `project_dir` itself has clean `direct_venv_config_clean` (checked by
+///    the caller or inline).
+#[allow(clippy::too_many_arguments)]
+fn read_direct_venv_from_sibling_probe_stat_cache(
+    stat_dirs: &[Utf8PathBuf],
+    project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+    uv: &OsStr,
+    env: &ChildEnv,
+    require_pytest_script: bool,
+    canon_cache: Option<&CanonCache>,
+    uv_paths_resolver: Option<&dyn Fn() -> Option<(PathBuf, PathBuf)>>,
+    config_dir_lookup: Option<ConfigDirLookup<'_>>,
+    known_uv_clean_stop_root: Option<&Utf8Path>,
+) -> Option<VerifiedDirectVenv> {
+    if !cfg!(unix) || stat_dirs.is_empty() {
+        return None;
+    }
+    let raw_venv = project_dir.join(".venv");
+    let raw_venv_meta = std::fs::symlink_metadata(raw_venv.as_std_path()).ok()?;
+    if !raw_venv_meta.file_type().is_symlink() {
+        return None;
+    }
+    let canon_venv_pb = canonicalize_cached(canon_cache, raw_venv.as_std_path()).ok()?;
+    if !is_real_non_symlink_dir(&canon_venv_pb) {
+        return None;
+    }
+    let canon_venv = Utf8PathBuf::from_path_buf(canon_venv_pb).ok()?;
+    let owner_project_dir = canon_venv.parent()?;
+    if owner_project_dir == project_dir {
+        return None;
+    }
+    let owner_stat_key = compute_probe_stat_lookup_key(owner_project_dir, uv, env)?;
+    let entry: PytestStatCacheEntry = read_pytest_checked_cache(stat_dirs, &owner_stat_key)?;
+    let meta = entry.direct_venv?;
+    if meta.canon_venv != canon_venv.as_str() {
+        return None;
+    }
+    if wave_stat_fingerprint_if_shared(Path::new(&entry.content_cache_path)).as_ref()
+        != Some(&entry.content_cache_stat)
+    {
+        return None;
+    }
+    if !direct_venv_config_clean_with_stop_root(
+        project_dir,
+        stop_root,
+        env,
+        known_uv_clean_stop_root,
+        config_dir_lookup,
+    ) {
+        return None;
+    }
+
+    let (uv_resolved, uv_canon) = match uv_paths_resolver {
+        Some(f) => f()?,
+        None => {
+            let r = resolve_executable_path(uv, env)?;
+            let c = canonicalize_cached(canon_cache, &r).ok()?;
+            (r, c)
+        }
+    };
+    if looks_like_shim_path(&uv_resolved, &uv_canon)
+        || uv_canon.to_string_lossy() != entry.uv_canonical_path
+        || wave_stat_fingerprint_if_shared(&uv_canon).as_ref() != Some(&entry.uv_stat)
+    {
+        return None;
+    }
+
+    let py_exe_path = Path::new(&meta.py_exe);
+    let py_canon = canonicalize_cached(canon_cache, py_exe_path).ok()?;
+    if looks_like_shim_path(py_exe_path, &py_canon)
+        || py_canon.to_string_lossy() != entry.executable_canonical_path
+        || wave_stat_fingerprint_if_shared(&py_canon).as_ref() != Some(&entry.executable_stat)
+    {
+        return None;
+    }
+    if require_pytest_script && !pytest_console_script_valid(Path::new(&meta.pytest_script)) {
+        return None;
+    }
+
+    let owner_pyproject = owner_project_dir.join("pyproject.toml");
+    let owner_uv_lock = owner_project_dir.join("uv.lock");
+    let owner_py_ver = owner_project_dir.join(".python-version");
+    let owner_pyproject_exp = entry
+        .input_stats
+        .iter()
+        .find(|(p, _)| p == owner_pyproject.as_str())
+        .and_then(|(_, st)| st.as_ref())?;
+    let owner_uv_lock_exp = entry
+        .input_stats
+        .iter()
+        .find(|(p, _)| p == owner_uv_lock.as_str())
+        .and_then(|(_, st)| st.as_ref())?;
+    let owner_py_ver_exp = entry
+        .input_stats
+        .iter()
+        .find(|(p, _)| p == owner_py_ver.as_str())?
+        .1
+        .as_ref();
+
+    let files_match_bytes =
+        |wt_p: &Utf8Path, owner_p: &Utf8Path, owner_exp: &StatFingerprint| -> bool {
+            let Some(owner_st) = stat_non_symlink(owner_p.as_std_path()) else {
+                return false;
+            };
+            if &owner_st != owner_exp {
+                return false;
+            }
+            let Some(wt_st) = stat_non_symlink(wt_p.as_std_path()) else {
+                return false;
+            };
+            if wt_st.size != owner_st.size {
+                return false;
+            }
+            if wt_st.dev == owner_st.dev && wt_st.ino == owner_st.ino {
+                return true;
+            }
+            let Ok(wt_bytes) = std::fs::read(wt_p.as_std_path()) else {
+                return false;
+            };
+            let Ok(owner_bytes) = std::fs::read(owner_p.as_std_path()) else {
+                return false;
+            };
+            wt_bytes == owner_bytes
+        };
+
+    if !files_match_bytes(
+        &project_dir.join("pyproject.toml"),
+        &owner_pyproject,
+        owner_pyproject_exp,
+    ) {
+        return None;
+    }
+    if !files_match_bytes(
+        &project_dir.join("uv.lock"),
+        &owner_uv_lock,
+        owner_uv_lock_exp,
+    ) {
+        return None;
+    }
+    let wt_py_ver = project_dir.join(".python-version");
+    match owner_py_ver_exp {
+        None => {
+            if !wave_path_is_absent(owner_py_ver.as_std_path())
+                || !wave_path_is_absent(wt_py_ver.as_std_path())
+            {
+                return None;
+            }
+        }
+        Some(exp) => {
+            if !files_match_bytes(&wt_py_ver, &owner_py_ver, exp) {
+                return None;
+            }
+        }
+    }
+
+    if non_empty_env(env, "UV_PYTHON_PREFERENCE")
+        && (meta.pyvenv_home.is_empty()
+            || !python_preference_matches_home(env, &meta.pyvenv_home, canon_cache))
+    {
+        return None;
+    }
+
+    let expected_pyvenv_cfg = canon_venv.join("pyvenv.cfg");
+    let exp_pyvenv_stat = entry.pyvenv_cfg_stat.as_ref()?;
+    if entry.pyvenv_cfg_path != expected_pyvenv_cfg.as_str()
+        || stat_non_symlink(expected_pyvenv_cfg.as_std_path()).as_ref() != Some(exp_pyvenv_stat)
+    {
+        return None;
+    }
+    if stat_non_symlink(Path::new(&meta.lib_dir_path)).as_ref() != Some(&meta.lib_dir_stat) {
+        return None;
+    }
+    let sp_check = entry
+        .sys_path_stats
+        .iter()
+        .find(|sc| sc.path == meta.site_packages_path)?;
+    let exp_sp_stat = sp_check.dir_stat.as_ref()?;
+    let sp_path = Path::new(&meta.site_packages_path);
+    if stat_non_symlink(sp_path).as_ref() != Some(exp_sp_stat) {
+        return None;
+    }
+    let recheck = is_recheck_env(env) || pytest_probe_wave().any_recheck.load(Ordering::Relaxed);
+    #[cfg(unix)]
+    let fold_dist_info_dirs = !recheck && is_stat_dir(exp_sp_stat);
+    for (child_path, exp_child) in &sp_check.child_stats {
+        let cp = Path::new(child_path);
+        #[cfg(unix)]
+        if fold_dist_info_dirs && is_foldable_dist_info_child(sp_path, cp, exp_child) {
+            continue;
+        }
+        if stat_non_symlink(cp).as_ref() != Some(exp_child) {
+            return None;
+        }
+    }
+
+    let probe = parse_probe(&entry.probe_line).ok()?;
+    Some(VerifiedDirectVenv {
+        canon_venv,
         bin_dir: Utf8PathBuf::from(meta.bin_dir),
         py_exe: Utf8PathBuf::from(meta.py_exe),
         pytest_script: Utf8PathBuf::from(meta.pytest_script),
@@ -25591,16 +26884,21 @@ fn read_uv_python_dir_cache_with_git(
     if uv_canon.to_string_lossy() != entry.uv_canonical_path {
         return None;
     }
-    if stat_fingerprint(&uv_canon).as_ref() != Some(&entry.uv_stat) {
+    #[cfg(target_os = "linux")]
+    let uv_stat_now = stat_follow_linux(&uv_canon);
+    #[cfg(not(target_os = "linux"))]
+    let uv_stat_now = stat_fingerprint(&uv_canon);
+    if uv_stat_now.as_ref() != Some(&entry.uv_stat) {
         return None;
     }
     for (path, expected) in &entry.config_stats {
         let p = Path::new(path);
         match expected {
-            None => match std::fs::symlink_metadata(p) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return None,
-            },
+            None => {
+                if !wave_path_is_absent(p) {
+                    return None;
+                }
+            }
             Some(exp) => {
                 if stat_non_symlink(p).as_ref() != Some(exp) {
                     return None;
@@ -25662,6 +26960,12 @@ struct PytestStatCacheEntry {
     list_cache: Option<PytestListCacheEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     uv_clean_ancestor_dir_stats: Vec<(String, StatFingerprint)>,
+    /// When `project_dir/.venv` is a symlink (e.g. a linked git worktree sharing
+    /// the main worktree's `.venv`), records `(raw_venv_path, canon_venv_path,
+    /// symlink_lstat)` so warm stat validation fails closed if the symlink is
+    /// repointed, deleted, or replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    venv_symlink_check: Option<(String, String, StatFingerprint)>,
 }
 
 fn current_unix_time() -> Option<(i64, u32)> {
@@ -26436,6 +27740,28 @@ fn validate_pytest_probe_stat_cache_entry(
         return None;
     }
 
+    // Fail closed if a symlinked `.venv` was repointed, deleted, or replaced.
+    if let Some((ref raw_venv, ref expected_canon, ref expected_lstat)) = entry.venv_symlink_check {
+        let raw_p = Path::new(raw_venv);
+        #[cfg(target_os = "linux")]
+        let live_lstat = lstat_via_wave_parent_fd_linux(raw_p)
+            .ok()
+            .filter(libc_stat_is_symlink)
+            .map(|st| stat_fingerprint_from_libc_stat(&st));
+        #[cfg(not(target_os = "linux"))]
+        let live_lstat = std::fs::symlink_metadata(raw_p)
+            .ok()
+            .filter(|m| m.file_type().is_symlink())
+            .map(|m| stat_fingerprint_from_meta(&m));
+        if live_lstat.as_ref() != Some(expected_lstat) {
+            return None;
+        }
+        let live_canon = canonicalize_cached(canon_cache, raw_p).ok()?;
+        if live_canon.to_string_lossy() != *expected_canon {
+            return None;
+        }
+    }
+
     // Verify `uv` resolves to the exact same canonical binary and stat without
     // reading 8 KiB of the binary on every warm plan.
     let (uv_resolved, uv_canon, uv_leaf_stat) = match uv_paths_resolver {
@@ -26714,8 +28040,24 @@ fn read_pytest_probe_cache_with_entry_and_canon(
     if require_portable && !entry.portable {
         return None;
     }
-    let venv_is_real_dir =
-        std::fs::symlink_metadata(venv_root.as_std_path()).is_ok_and(|m| m.file_type().is_dir());
+    let (effective_venv_root, venv_is_real_dir): (Utf8PathBuf, bool) =
+        match std::fs::symlink_metadata(venv_root.as_std_path()) {
+            Ok(m) if m.file_type().is_dir() => (venv_root.to_owned(), true),
+            Ok(m) if m.file_type().is_symlink() => {
+                match canonicalize_cached(canon_cache, venv_root.as_std_path())
+                    .ok()
+                    .and_then(|c| {
+                        is_real_non_symlink_dir(&c)
+                            .then(|| Utf8PathBuf::from_path_buf(c).ok())
+                            .flatten()
+                    }) {
+                    Some(canon) => (canon, true),
+                    None => (venv_root.to_owned(), false),
+                }
+            }
+            _ => (venv_root.to_owned(), false),
+        };
+    let venv_root = effective_venv_root.as_path();
 
     let (resolved_pyvenv_cfg, resolved_pyvenv_cfg_stat) = match &entry.pyvenv_cfg_path {
         Some(pp) => {
@@ -27312,7 +28654,11 @@ impl Adapter for PytestAdapter {
     /// `--pyargs`) is an error, which makes `vci plan` run everything.
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
         let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
-        let _lstat_memo = LocalLstatMemoGuard::enter(env);
+        let _lstat_memo = if self.probe.get().is_none() {
+            LocalLstatMemoGuard::enter_for_probe(env, &self.list_to_probe_fstatats)
+        } else {
+            LocalLstatMemoGuard::enter(env)
+        };
         let addopts: Option<String> = match env {
             Some(vars) => vars
                 .iter()
@@ -27501,6 +28847,11 @@ impl Adapter for PytestAdapter {
             let bg_precompile: Option<()> = None;
             (plugin, pyc, direct, bg_precompile)
         };
+        // Invalidate scoped phase/wave stat memos across the test-execution
+        // boundary (both before spawning tests and on drop after tests finish)
+        // so files mutated during test execution are never served stale.
+        self.invalidate_phase_fstatats();
+        let _run_boundary_reset = RunBoundaryMemoGuard(self);
         #[cfg(unix)]
         let skip_batch_precompile = _bg_precompile.is_some();
         #[cfg(not(unix))]
@@ -27556,6 +28907,11 @@ impl Adapter for PytestAdapter {
             let bg_precompile: Option<()> = None;
             (pyc, direct, plugin, batch_script, bg_precompile)
         };
+        // Invalidate scoped phase/wave stat memos across the test-execution
+        // boundary (both before spawning tests and on drop after tests finish)
+        // so files mutated during test execution are never served stale.
+        self.invalidate_phase_fstatats();
+        let _run_boundary_reset = RunBoundaryMemoGuard(self);
         #[cfg(unix)]
         let skip_batch_precompile = _bg_precompile.is_some();
         #[cfg(not(unix))]
@@ -35063,6 +36419,7 @@ dependencies = [
             ancestor_dir_stats: Vec::new(),
             list_cache: None,
             uv_clean_ancestor_dir_stats: Vec::new(),
+            venv_symlink_check: None,
         };
         let key = "coalesced-stat-test-key";
         write_checked_cache(std::slice::from_ref(&stat_dir), key, &entry);
@@ -37311,6 +38668,7 @@ dependencies = [
             ancestor_dir_stats: Vec::new(),
             list_cache: Some(list_cache),
             uv_clean_ancestor_dir_stats: Vec::new(),
+            venv_symlink_check: None,
         };
         assert!(
             write_checked_cache_returning_path(
@@ -38547,6 +39905,7 @@ dependencies = [
             ancestor_dir_stats: Vec::new(),
             list_cache: None,
             uv_clean_ancestor_dir_stats: Vec::new(),
+            venv_symlink_check: None,
         };
 
         let uv_res = || {
@@ -40819,6 +42178,7 @@ os.utime(os.path.dirname(dst), (1700000000, 1700000000))
             ],
             uv_clean_ancestor_dir_stats: Vec::new(),
             list_cache: None,
+            venv_symlink_check: None,
         };
 
         // 1. `record_warm_stat_direct_venv` -> `cached_probe_verified_venv` hits.
@@ -41894,5 +43254,867 @@ os.utime(os.path.dirname(dst), (1700000000, 1700000000))
             lookup_local_lstat_memo_linux(&deep_file),
             Some(WaveLstatEntry::Stat(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pycache_precompile_done_stamp_persists_hits_and_invalidates_fail_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let xdg = root.join("xdg");
+        let worktree = root.join("repo");
+        let base_lib = root.join("ro-cpython/lib/python3.14");
+        let venv = worktree.join(".venv");
+        let site_pkgs = venv.join("lib/python3.14/site-packages");
+        let pycache = xdg.join("vci/pycache/cpython-314-test");
+        let plugin_dir = root.join("plugin/vci_pytest");
+        let other_plugin_dir = root.join("plugin-b/vci_pytest");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&base_lib).unwrap();
+        std::fs::create_dir_all(site_pkgs.join("_pytest/config")).unwrap();
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::create_dir_all(&pycache).unwrap();
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::create_dir_all(&other_plugin_dir).unwrap();
+
+        let py_real = root.join("ro-cpython/bin/python3.14");
+        std::fs::create_dir_all(py_real.parent().unwrap()).unwrap();
+        std::fs::write(&py_real, b"#!/bin/sh\necho py-v1\n").unwrap();
+        std::fs::set_permissions(
+            py_real.as_std_path(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let py_exe = venv.join("bin/python");
+        std::os::unix::fs::symlink(&py_real, &py_exe).unwrap();
+        let pyvenv_cfg = venv.join("pyvenv.cfg");
+        std::fs::write(&pyvenv_cfg, "home = /opt/py/bin\nversion_info = 3.14.4\n").unwrap();
+
+        let inspect_py = base_lib.join("inspect.py");
+        std::fs::write(&inspect_py, "def inspect_fn(): return 1\n").unwrap();
+        let cfg_py = site_pkgs.join("_pytest/config/__init__.py");
+        std::fs::write(&cfg_py, "CONFIG = 1\n").unwrap();
+        let coll_py = plugin_dir.join("_collector.py");
+        std::fs::write(&coll_py, "COLLECTOR = 1\n").unwrap();
+
+        let make_pyc = |src: &Utf8Path, pyc_root: &Utf8Path| -> PycacheWarmSentinelEntry {
+            let lite = FileStatLite::from_path(src.as_std_path()).unwrap();
+            let pyc_path = cached_pyc_path_for_source(src, pyc_root, "cpython-314").unwrap();
+            std::fs::create_dir_all(pyc_path.parent().unwrap()).unwrap();
+            let mut bytes = vec![0u8; 24];
+            bytes[8..12].copy_from_slice(&(lite.mtime_sec as u32).to_le_bytes());
+            bytes[12..16].copy_from_slice(&(lite.size as u32).to_le_bytes());
+            std::fs::write(&pyc_path, &bytes).unwrap();
+            PycacheWarmSentinelEntry {
+                src_path: src.to_owned(),
+                src_size: lite.size,
+                src_mtime_sec: lite.mtime_sec,
+                pyc_stat: stat_non_symlink(pyc_path.as_std_path()).unwrap(),
+                pyc_path,
+            }
+        };
+        let s_inspect = make_pyc(&inspect_py, &pycache);
+        let s_cfg = make_pyc(&cfg_py, &pycache);
+        let s_coll = make_pyc(&coll_py, &pycache);
+
+        // Lock down `base_lib` read-only (0o555) to verify 0 writes inside RO CPython stdlib.
+        std::fs::set_permissions(
+            base_lib.as_std_path(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        // Let initial fixture timestamps settle past the 20ms racy-stat window.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let env_in_wt: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            worktree.join("cache").into_os_string(),
+        )]);
+        assert!(
+            pycache_precompile_done_dir(
+                &env_in_wt,
+                std::slice::from_ref(&worktree),
+                &base_lib,
+                None
+            )
+            .is_none(),
+            "stamp dir inside working tree must be refused"
+        );
+        let env_in_stdlib: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            base_lib.clone().into_os_string(),
+        )]);
+        assert!(
+            pycache_precompile_done_dir(
+                &env_in_stdlib,
+                std::slice::from_ref(&worktree),
+                &base_lib,
+                None
+            )
+            .is_none(),
+            "stamp dir inside base_lib_dir must be refused"
+        );
+
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            xdg.clone().into_os_string(),
+        )]);
+        let stamp_dir =
+            pycache_precompile_done_dir(&env, std::slice::from_ref(&worktree), &base_lib, None)
+                .expect("XDG stamp dir");
+        let key = PycachePrecompileDoneKey {
+            pycache: pycache.clone(),
+            base_lib_dir: base_lib.clone(),
+            site_packages: site_pkgs.clone(),
+            cache_tag: "cpython-314".to_owned(),
+        };
+        assert!(write_pycache_precompile_done_stamp(
+            &stamp_dir,
+            key.clone(),
+            &py_exe,
+            &venv,
+            Some(plugin_dir.clone()),
+            Some(s_coll.clone()),
+            vec![s_inspect.clone(), s_cfg.clone()],
+            Vec::new(),
+            None,
+        ));
+
+        // 1. Fresh disk read (after clearing in-process memo) hits CoreAndPluginWarm.
+        pycache_precompile_done_memo().lock().unwrap().clear();
+        assert_eq!(
+            try_validate_pycache_precompile_done(
+                &stamp_dir,
+                &key,
+                &py_exe,
+                &venv,
+                Some(&plugin_dir),
+                None,
+            ),
+            PycacheDoneValidation::CoreAndPluginWarm
+        );
+        // Zero `.pyc` or `__pycache__` written inside RO stdlib.
+        assert!(!base_lib.join("__pycache__").exists());
+        assert!(
+            std::fs::read_dir(base_lib.as_std_path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| e.path().extension().and_then(|s| s.to_str()) != Some("pyc"))
+        );
+
+        // 2. Different plugin dir returns CoreWarmOnly (skips stdlib/venv, checks only plugin).
+        assert_eq!(
+            try_validate_pycache_precompile_done(
+                &stamp_dir,
+                &key,
+                &py_exe,
+                &venv,
+                Some(&other_plugin_dir),
+                None,
+            ),
+            PycacheDoneValidation::CoreWarmOnly
+        );
+
+        // 3. Working-tree subdir churn inside `pycache` root does NOT false-invalidate.
+        let wt_sub = pycache.join("tmp-wt-churn");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::remove_dir(&wt_sub).unwrap();
+        pycache_precompile_done_memo().lock().unwrap().clear();
+        assert_eq!(
+            try_validate_pycache_precompile_done(
+                &stamp_dir,
+                &key,
+                &py_exe,
+                &venv,
+                Some(&plugin_dir),
+                None,
+            ),
+            PycacheDoneValidation::CoreAndPluginWarm
+        );
+
+        // 4. Editing interpreter binary invalidates fail-closed.
+        std::fs::write(&py_real, b"#!/bin/sh\necho py-v2-longer\n").unwrap();
+        pycache_precompile_done_memo().lock().unwrap().clear();
+        assert_eq!(
+            try_validate_pycache_precompile_done(
+                &stamp_dir,
+                &key,
+                &py_exe,
+                &venv,
+                Some(&plugin_dir),
+                None,
+            ),
+            PycacheDoneValidation::Miss
+        );
+        // Rewrite stamp for py-v2 after timestamp settles past 20ms racy window.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(write_pycache_precompile_done_stamp(
+            &stamp_dir,
+            key.clone(),
+            &py_exe,
+            &venv,
+            Some(plugin_dir.clone()),
+            Some(s_coll.clone()),
+            vec![s_inspect.clone(), s_cfg.clone()],
+            Vec::new(),
+            None,
+        ));
+        assert_eq!(
+            try_validate_pycache_precompile_done(
+                &stamp_dir,
+                &key,
+                &py_exe,
+                &venv,
+                Some(&plugin_dir),
+                None,
+            ),
+            PycacheDoneValidation::CoreAndPluginWarm
+        );
+
+        // 5. Editing pyvenv.cfg invalidates fail-closed.
+        std::fs::write(
+            &pyvenv_cfg,
+            "home = /opt/py/bin\nversion_info = 3.14.5\n# changed\n",
+        )
+        .unwrap();
+        assert_eq!(
+            try_validate_pycache_precompile_done(
+                &stamp_dir,
+                &key,
+                &py_exe,
+                &venv,
+                Some(&plugin_dir),
+                None,
+            ),
+            PycacheDoneValidation::Miss
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(write_pycache_precompile_done_stamp(
+            &stamp_dir,
+            key.clone(),
+            &py_exe,
+            &venv,
+            Some(plugin_dir.clone()),
+            Some(s_coll.clone()),
+            vec![s_inspect.clone(), s_cfg.clone()],
+            Vec::new(),
+            None,
+        ));
+
+        // 6. Modifying site-packages (new dist-info) invalidates fail-closed.
+        std::fs::create_dir_all(site_pkgs.join("newpkg-1.0.dist-info")).unwrap();
+        assert_eq!(
+            try_validate_pycache_precompile_done(
+                &stamp_dir,
+                &key,
+                &py_exe,
+                &venv,
+                Some(&plugin_dir),
+                None,
+            ),
+            PycacheDoneValidation::Miss
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(write_pycache_precompile_done_stamp(
+            &stamp_dir,
+            key.clone(),
+            &py_exe,
+            &venv,
+            Some(plugin_dir.clone()),
+            Some(s_coll.clone()),
+            vec![s_inspect.clone(), s_cfg.clone()],
+            Vec::new(),
+            None,
+        ));
+
+        // 7. Editing a sentinel `.py` invalidates fail-closed.
+        std::fs::write(&cfg_py, "CONFIG = 22222\n").unwrap();
+        assert_eq!(
+            try_validate_pycache_precompile_done(
+                &stamp_dir,
+                &key,
+                &py_exe,
+                &venv,
+                Some(&plugin_dir),
+                None,
+            ),
+            PycacheDoneValidation::Miss
+        );
+
+        // 8. Replacing `pycache` with a fresh directory (new inode) invalidates fail-closed.
+        std::fs::write(&cfg_py, "CONFIG = 1\n").unwrap();
+        let s_cfg2 = make_pyc(&cfg_py, &pycache);
+        assert!(write_pycache_precompile_done_stamp(
+            &stamp_dir,
+            key.clone(),
+            &py_exe,
+            &venv,
+            Some(plugin_dir.clone()),
+            Some(s_coll.clone()),
+            vec![s_inspect, s_cfg2],
+            Vec::new(),
+            None,
+        ));
+        let pycache_old = xdg.join("vci/pycache/cpython-314-test-old");
+        std::fs::rename(&pycache, &pycache_old).unwrap();
+        std::fs::create_dir_all(&pycache).unwrap();
+        assert_eq!(
+            try_validate_pycache_precompile_done(
+                &stamp_dir,
+                &key,
+                &py_exe,
+                &venv,
+                Some(&plugin_dir),
+                None,
+            ),
+            PycacheDoneValidation::Miss
+        );
+
+        // Restore write permission so TempDir cleanup succeeds.
+        let _ = std::fs::set_permissions(
+            base_lib.as_std_path(),
+            std::fs::Permissions::from_mode(0o755),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_worktree_prepare_pycache_shares_main_key_without_widening_purge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let main_repo = root.join("main");
+        let wt_repo = root.join("wt");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(main_repo.join("app")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::write(
+            main_repo.join("app/test_a.py"),
+            "def test_a(): assert True\n",
+        )
+        .unwrap();
+
+        let git = |dir: &Utf8Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&main_repo, &["init", "-q"]);
+        git(&main_repo, &["config", "user.email", "t@local"]);
+        git(&main_repo, &["config", "user.name", "T"]);
+        git(&main_repo, &["add", "."]);
+        git(&main_repo, &["commit", "-q", "-m", "init"]);
+        git(
+            &main_repo,
+            &["worktree", "add", "-q", "-b", "wt-branch", wt_repo.as_str()],
+        );
+
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            xdg.clone().into_os_string(),
+        )]);
+        let main_adapter = PytestAdapter::new(&main_repo.join("app"));
+        let wt_adapter = PytestAdapter::new(&wt_repo.join("app"));
+        let dummy_probe = parse_probe(
+            &serde_json::json!({
+                "python": "3.14.4",
+                "implementation": "cpython",
+                "pytest": "9.1.1",
+                "dists": {},
+                "libs": "sqlite=3.50.4",
+                "basePrefix": "/opt/py",
+                "prefix": "",
+                "execPrefix": "",
+                "executable": "/opt/py/bin/python3.14",
+                "cacheTag": "cpython-314",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _ = main_adapter.probe.set(Ok(dummy_probe.clone()));
+        let _ = wt_adapter.probe.set(Ok(dummy_probe));
+
+        let main_pc = main_adapter
+            .prepare_pycache(&env)
+            .expect("main pycache")
+            .path()
+            .to_owned();
+        let wt_pc = wt_adapter
+            .prepare_pycache(&env)
+            .expect("wt pycache")
+            .path()
+            .to_owned();
+        assert_eq!(
+            main_pc, wt_pc,
+            "linked worktree must share main worktree's PYTHONPYCACHEPREFIX key"
+        );
+
+        // Place dummy `.pyc` files under both main and wt subtrees inside the shared pycache.
+        let main_rel = main_repo.as_str().trim_start_matches('/');
+        let wt_rel = wt_repo.as_str().trim_start_matches('/');
+        let main_sub = main_pc.join(main_rel).join("app/test_a.cpython-314.pyc");
+        let wt_sub = wt_pc.join(wt_rel).join("app/test_a.cpython-314.pyc");
+        std::fs::create_dir_all(main_sub.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(wt_sub.parent().unwrap()).unwrap();
+        std::fs::write(&main_sub, b"main-pyc").unwrap();
+        std::fs::write(&wt_sub, b"wt-pyc").unwrap();
+
+        // Preparing pycache for `wt` purges `wt`'s subtree only, never `main`'s.
+        let _ = wt_adapter.prepare_pycache(&env).unwrap();
+        assert!(!wt_sub.exists(), "wt's own working-tree pyc must be purged");
+        assert!(
+            main_sub.exists(),
+            "main worktree's pyc must NOT be purged by a sibling linked worktree"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn phase_fstatat_memo_shares_across_phases_and_invalidates_on_run_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let proj = root.join("proj");
+        let site_pkgs = proj.join(".venv/lib/python3.14/site-packages");
+        std::fs::create_dir_all(&site_pkgs).unwrap();
+        let pyproj = proj.join("pyproject.toml");
+        std::fs::write(&pyproj, "[project]\nname = \"demo\"\n").unwrap();
+        let absent_uv_toml = proj.join("uv.toml");
+
+        // Age `pyproject.toml` outside the 20ms racy window so phase promotion accepts it.
+        let old_ts = [
+            libc::timespec {
+                tv_sec: 1_700_000_000,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: 1_700_000_000,
+                tv_nsec: 0,
+            },
+        ];
+        let c_pyproj = std::ffi::CString::new(pyproj.as_str()).unwrap();
+        // SAFETY: valid NUL-terminated path and two `timespec` values.
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_pyproj.as_ptr(), old_ts.as_ptr(), 0) },
+            0
+        );
+        // Also let ctime settle past 20ms racy guard.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let env: ChildEnv = Some(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+        let adapter = PytestAdapter::new(&proj);
+
+        // Phase 1: stat `pyproject.toml` + `absent_uv_toml` inside `enter_for_probe`
+        // (records eligible non-racy stats into `adapter.phase_site_fstatats` on drop).
+        {
+            let _g = LocalLstatMemoGuard::enter_for_probe(&env, &adapter.phase_site_fstatats);
+            let st1 = stat_non_symlink(pyproj.as_std_path()).expect("pyproject stat");
+            assert_eq!(st1.size, "[project]\nname = \"demo\"\n".len() as u64);
+            assert!(wave_path_is_absent(absent_uv_toml.as_std_path()));
+        }
+
+        // Phase 2: new phase guard inherits both the Stat and NotFound entries.
+        {
+            let _g = LocalLstatMemoGuard::enter_with_phase_seed(&env, &adapter.phase_site_fstatats);
+            assert!(matches!(
+                lookup_local_lstat_memo_linux(pyproj.as_std_path()),
+                Some(WaveLstatEntry::Stat(_))
+            ));
+            assert!(matches!(
+                lookup_local_lstat_memo_linux(absent_uv_toml.as_std_path()),
+                Some(WaveLstatEntry::NotFound)
+            ));
+        }
+
+        // Run boundary invalidation: clears phase memo BEFORE and AFTER test execution so
+        // any file mutated during the test run is freshly re-statted (never stale!).
+        {
+            adapter.invalidate_phase_fstatats();
+            let _boundary = RunBoundaryMemoGuard(&adapter);
+            assert!(adapter.phase_site_fstatats.lock().unwrap().is_empty());
+            // Simulate test execution mutating `pyproject.toml` and creating `uv.toml`.
+            std::fs::write(&pyproj, "[project]\nname = \"mutated-during-test\"\n").unwrap();
+            std::fs::write(&absent_uv_toml, "offline = true\n").unwrap();
+        }
+        assert!(adapter.phase_site_fstatats.lock().unwrap().is_empty());
+        {
+            let _g = LocalLstatMemoGuard::enter_with_phase_seed(&env, &adapter.phase_site_fstatats);
+            let st_after = stat_non_symlink(pyproj.as_std_path()).expect("fresh stat");
+            assert_eq!(
+                st_after.size,
+                "[project]\nname = \"mutated-during-test\"\n".len() as u64
+            );
+            assert!(
+                !wave_path_is_absent(absent_uv_toml.as_std_path()),
+                "file created during test execution must never appear absent after run boundary"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn small_regular_fstat_elision_reuses_known_stat_and_fails_closed_on_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let sc_path = root.join("_sysconfigdata__linux_x86_64-linux-gnu.py");
+        let valid_body = "build_time_vars = {'ABIFLAGS': '', 'Py_DEBUG': 0, 'Py_GIL_DISABLED': 0, 'SOABI': 'cpython-314-x86_64-linux-gnu'}\n";
+        std::fs::write(&sc_path, valid_body).unwrap();
+
+        let py_src = root.join("mod.py");
+        std::fs::write(&py_src, "x = 1\n").unwrap();
+        let lite = FileStatLite::from_path(py_src.as_std_path()).unwrap();
+        let shipped_dir = root.join("__pycache__");
+        std::fs::create_dir_all(&shipped_dir).unwrap();
+        let shipped_pyc = shipped_dir.join("mod.cpython-314.pyc");
+        let mut pyc_bytes = vec![0u8; 32];
+        pyc_bytes[0..4].copy_from_slice(&[0x2b, 0x0e, 0x0d, 0x0a]);
+        pyc_bytes[8..12].copy_from_slice(&(lite.mtime_sec as u32).to_le_bytes());
+        pyc_bytes[12..16].copy_from_slice(&(lite.size as u32).to_le_bytes());
+        std::fs::write(&shipped_pyc, &pyc_bytes).unwrap();
+
+        // Let ctime/mtime settle past the 20ms non-racy guard.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let env: ChildEnv = Some(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+        let _g = LocalLstatMemoGuard::enter(&env);
+
+        // Seed `local_lstat_memo` with the live non-racy stat for both small files.
+        let sc_st = stat_non_symlink(sc_path.as_std_path()).unwrap();
+        let _ = stat_non_symlink(shipped_pyc.as_std_path()).unwrap();
+
+        // 1. Both helpers succeed while reusing the known non-racy stat (0 redundant `fstat`).
+        let verified_sc = verify_linux_sysconfigdata_file_stat(sc_path.as_std_path(), (3, 14, 4))
+            .expect("small sysconfigdata valid");
+        assert_eq!(verified_sc, sc_st);
+        assert!(has_valid_shipped_pyc_with_lite_stat(&py_src, lite, "cpython-314").is_some());
+
+        // 2. Truncating the shipped `.pyc` to <= 16 bytes fails closed even if memo had old stat.
+        std::fs::write(&shipped_pyc, &pyc_bytes[..16]).unwrap();
+        assert!(
+            has_valid_shipped_pyc_with_lite_stat(&py_src, lite, "cpython-314").is_none(),
+            "truncated .pyc must fail closed despite memoized size > 16"
+        );
+
+        // 3. Mutating `_sysconfigdata` to remove required tokens fails closed even with memoized stat.
+        std::fs::write(&sc_path, "build_time_vars = {'Py_DEBUG': 1}\n").unwrap();
+        assert!(
+            verify_linux_sysconfigdata_file_stat(sc_path.as_std_path(), (3, 14, 4)).is_none(),
+            "mutated sysconfigdata must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_venv_probe_cache_and_sibling_direct_venv_hit_and_invalidate_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        // Main worktree project with real `.venv`.
+        let main_repo = base.join("main");
+        let main_proj = main_repo.join("app");
+        let main_venv = main_proj.join(".venv");
+        let bin_dir = main_venv.join("bin");
+        let site = main_venv.join("lib/python3.14/site-packages");
+        let dist = site.join("pytest-9.1.1.dist-info");
+        std::fs::create_dir_all(main_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            main_proj.join("pyproject.toml"),
+            "[project]\nname = \"app\"\n",
+        )
+        .unwrap();
+        std::fs::write(main_proj.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(main_proj.join(".python-version"), "3.14\n").unwrap();
+        std::fs::write(
+            main_venv.join("pyvenv.cfg"),
+            "home = /opt/uv/python/bin\nversion_info = 3.14.4\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&exe, bin_dir.join("python")).unwrap();
+        let pytest_script = bin_dir.join("pytest");
+        std::fs::write(
+            &pytest_script,
+            format!(
+                "#!{}\nfrom pytest import console_main\n",
+                bin_dir.join("python")
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                pytest_script.as_std_path(),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        std::fs::write(dist.join("METADATA"), "Name: pytest\nVersion: 9.1.1\n").unwrap();
+
+        // Linked worktree project with `.venv` symlinked to `main_venv`.
+        let wt_repo = base.join("wt");
+        let wt_proj = wt_repo.join("app");
+        std::fs::create_dir_all(wt_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&wt_proj).unwrap();
+        std::fs::write(
+            wt_proj.join("pyproject.toml"),
+            "[project]\nname = \"app\"\n",
+        )
+        .unwrap();
+        std::fs::write(wt_proj.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(wt_proj.join(".python-version"), "3.14\n").unwrap();
+        let wt_venv = wt_proj.join(".venv");
+        std::os::unix::fs::symlink(&main_venv, &wt_venv).unwrap();
+
+        // Let stats settle past 20ms racy window so stat cache writes succeed.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let xdg = base.join("xdg");
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            xdg.clone().into_os_string(),
+        )]);
+
+        let mut main_adapter = PytestAdapter::new(&main_proj);
+        main_adapter.uv = exe.clone().into_os_string();
+        let mut wt_adapter = PytestAdapter::new(&wt_proj);
+        wt_adapter.uv = exe.clone().into_os_string();
+
+        let keys_main = main_adapter.probe_cache_keys(&env).unwrap();
+        let keys_wt = wt_adapter.probe_cache_keys(&env).unwrap();
+        assert_eq!(keys_main.portable_key, keys_wt.portable_key);
+
+        let pdirs = pytest_xdg_cache_dirs(&main_proj, &main_proj, &env, PYTEST_PROBE_CACHE_BUCKET);
+        let ldirs = probe_cache_dirs(&main_proj, &main_proj, &env, PYTEST_PROBE_CACHE_BUCKET);
+        let stat_dirs =
+            pytest_xdg_cache_dirs(&main_proj, &main_proj, &env, PYTEST_PROBE_STAT_CACHE_BUCKET);
+        let probe_line = serde_json::json!({
+            "python": "3.14.4",
+            "implementation": "cpython",
+            "pytest": "9.1.1",
+            "dists": { "pytest": ["9.1.1"] },
+            "libs": "sqlite=3.50.4",
+            "basePrefix": "/opt/uv/python",
+            "prefix": main_venv.as_str(),
+            "execPrefix": main_venv.as_str(),
+            "executable": exe.to_string_lossy(),
+            "cacheTag": "cpython-314",
+        })
+        .to_string();
+        let deps = PytestProbeDeps {
+            sys_path: vec![PytestSysPathDep {
+                path: site.to_string(),
+                kind: "dir".into(),
+            }],
+            has_zip_path: false,
+            pyvenv_cfg: main_venv.join("pyvenv.cfg").to_string(),
+            sys_executable: bin_dir.join("python").to_string(),
+            executable: exe.to_string_lossy().into_owned(),
+            ext_files: vec![],
+        };
+        let (content_path, resolved_main) =
+            write_pytest_probe_cache_with_fallback(&pdirs, &ldirs, &keys_main, &probe_line, &deps)
+                .expect("write portable probe cache");
+
+        // 1. Linked worktree hits portable `pytest-probe-v2` via symlinked `.venv`!
+        let (wt_probe, resolved_wt, wt_content_path) =
+            read_pytest_probe_cache_with_entry_and_canon(
+                &pdirs,
+                &keys_wt.portable_key,
+                &keys_wt.venv_root,
+                true,
+                None,
+            )
+            .expect("symlinked .venv must hit portable probe cache");
+        assert_eq!(wt_probe.prefix, main_venv.as_str());
+        assert_eq!(wt_content_path, content_path);
+
+        // 2. Write `pytest-probe-stat-v1` for main (with `direct_venv`) and for wt (records `venv_symlink_check`).
+        let main_stat_key =
+            compute_probe_stat_lookup_key(&main_proj, &main_adapter.uv, &env).unwrap();
+        let main_dv_meta = PytestStatDirectVenvMeta {
+            venv_raw_path: main_venv.to_string(),
+            canon_venv: main_venv.to_string(),
+            bin_dir: bin_dir.to_string(),
+            py_exe: bin_dir.join("python").to_string(),
+            pytest_script: pytest_script.to_string(),
+            pyvenv_home: "/opt/uv/python/bin".to_owned(),
+            base_lib_dir: None,
+            lib_dir_path: main_venv.join("lib").to_string(),
+            lib_dir_stat: stat_non_symlink(main_venv.join("lib").as_std_path()).unwrap(),
+            site_packages_path: site.to_string(),
+        };
+        let (wrote_main_dv, _) = write_pytest_probe_stat_cache_entry_for_project(
+            &main_proj,
+            &main_proj,
+            &main_adapter.uv,
+            &stat_dirs,
+            &main_stat_key,
+            &env,
+            &content_path,
+            &resolved_main,
+            Some(&keys_main.uv_bin),
+            main_adapter.git_repo(),
+            keys_main.input_stats.as_ref(),
+            true,
+            Some(main_dv_meta),
+            None,
+            None,
+            None,
+        );
+        assert!(wrote_main_dv);
+
+        let wt_stat_key = compute_probe_stat_lookup_key(&wt_proj, &wt_adapter.uv, &env).unwrap();
+        let _ = write_pytest_probe_stat_cache_entry_for_project(
+            &wt_proj,
+            &wt_proj,
+            &wt_adapter.uv,
+            &stat_dirs,
+            &wt_stat_key,
+            &env,
+            &wt_content_path,
+            &resolved_wt,
+            Some(&keys_wt.uv_bin),
+            wt_adapter.git_repo(),
+            keys_wt.input_stats.as_ref(),
+            true,
+            None,
+            None,
+            None,
+            None,
+        );
+        let wt_stat_entry: PytestStatCacheEntry =
+            read_pytest_checked_cache(&stat_dirs, &wt_stat_key).expect("wt stat entry");
+        assert!(
+            wt_stat_entry.venv_symlink_check.is_some(),
+            "wt stat entry must record venv_symlink_check"
+        );
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &wt_stat_entry,
+                &wt_repo,
+                &wt_adapter.uv,
+                &env,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_some(),
+            "wt stat entry must validate when symlink is intact"
+        );
+
+        // 3. Sibling direct-venv cache lookup hits for `wt_proj` without scanning `site-packages`.
+        let sib_hit = read_direct_venv_from_sibling_probe_stat_cache(
+            &stat_dirs,
+            &wt_proj,
+            &wt_repo,
+            &wt_adapter.uv,
+            &env,
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("sibling direct-venv hit for symlinked .venv");
+        assert_eq!(sib_hit.canon_venv, main_venv);
+
+        // 4. Editing `wt_proj/pyproject.toml` invalidates sibling direct-venv reuse fail-closed.
+        std::fs::write(
+            wt_proj.join("pyproject.toml"),
+            "[project]\nname = \"changed\"\n",
+        )
+        .unwrap();
+        assert!(
+            read_direct_venv_from_sibling_probe_stat_cache(
+                &stat_dirs,
+                &wt_proj,
+                &wt_repo,
+                &wt_adapter.uv,
+                &env,
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "edited wt pyproject.toml must invalidate sibling direct-venv reuse"
+        );
+        std::fs::write(
+            wt_proj.join("pyproject.toml"),
+            "[project]\nname = \"app\"\n",
+        )
+        .unwrap();
+
+        // 5. Adding `wt_proj/uv.toml` invalidates sibling direct-venv reuse fail-closed.
+        std::fs::write(wt_proj.join("uv.toml"), "offline = true\n").unwrap();
+        assert!(
+            read_direct_venv_from_sibling_probe_stat_cache(
+                &stat_dirs,
+                &wt_proj,
+                &wt_repo,
+                &wt_adapter.uv,
+                &env,
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "adding wt uv.toml must invalidate sibling direct-venv reuse"
+        );
+        std::fs::remove_file(wt_proj.join("uv.toml")).unwrap();
+
+        // 6. Repointing `wt_proj/.venv` symlink invalidates BOTH `wt_stat_entry` AND sibling direct-venv.
+        let other_venv = base.join("other-venv");
+        std::fs::create_dir_all(&other_venv).unwrap();
+        std::fs::remove_file(&wt_venv).unwrap();
+        std::os::unix::fs::symlink(&other_venv, &wt_venv).unwrap();
+        assert!(
+            validate_pytest_probe_stat_cache_entry(
+                &wt_stat_entry,
+                &wt_repo,
+                &wt_adapter.uv,
+                &env,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "repointed .venv symlink must invalidate wt stat cache"
+        );
+        assert!(
+            read_direct_venv_from_sibling_probe_stat_cache(
+                &stat_dirs,
+                &wt_proj,
+                &wt_repo,
+                &wt_adapter.uv,
+                &env,
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "repointed .venv symlink must invalidate sibling direct-venv reuse"
+        );
     }
 }
