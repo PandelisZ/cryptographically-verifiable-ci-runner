@@ -1863,6 +1863,14 @@ fn local_cold_fetch(
     ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
     index_pack: PackIndexer<'_>,
 ) -> Option<ColdFetchOutcome> {
+    // In-process local fetch fast path:
+    // - For standard local bare/worktree repos (even without
+    //   `uploadpack.allowFilter = true`), resolves `MissingRef` and `UpToDate`
+    //   (`tip` already in `have_commits`) without spawning `git upload-pack`,
+    //   failing closed on reftable/alternates/shallow/invalid-HEAD/symlink/
+    //   `hideRefs`/overriding-config/diverged-non-filter remotes.
+    // - When `uploadpack.allowFilter = true`, also builds the filtered pack
+    //   in-process without spawning `git upload-pack`.
     if std::env::var("VCI_DIRECT_LOCAL_FETCH").ok().as_deref() != Some("0")
         && !gix_read::has_overriding_git_config_env()
         && let Some(direct) = gix_read::direct_local_fetch_pack(
