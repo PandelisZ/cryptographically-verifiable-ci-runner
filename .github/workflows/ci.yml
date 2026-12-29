@@ -2802,25 +2802,30 @@ jobs:
         if: steps.ws-bin-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
-          rm -rf target/debug/.vci-ci-unit-adapter target/debug/.vci-ci-unit-core target/debug/incremental
-          rustup_pid=""
-          if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
-            export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
-          elif [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null &
-            rustup_pid=$!
-          fi
-          scripts/ci-ws-cache.sh restore-mtimes --unit-linux
-          if [ -n "$rustup_pid" ]; then
-            wait "$rustup_pid"
-          fi
+          # Overlap workspace cleanup, content-hashed mtime restoration, and
+          # optional rustup activation inside the background compile subshell
+          # with Setup Go + go-overlay-cache restore below (100% disjoint paths).
           scripts/ci-bg.sh start unit-linux-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            rustup_pid=""
+            if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
+              export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
+            elif [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
+              rustup default stable --force-non-host >/dev/null &
+              rustup_pid=$!
+            fi
+            rm -rf target/debug/.vci-ci-unit-adapter target/debug/.vci-ci-unit-core target/debug/incremental
+            scripts/ci-ws-cache.sh restore-mtimes --unit-linux
+            if [ -n "$rustup_pid" ]; then
+              wait "$rustup_pid"
+            fi
             export CARGO_INCREMENTAL=0
+            export CARGO_BUILD_PIPELINING=true
             offline=$1
             json_out=$2
             shift 2
@@ -3045,6 +3050,7 @@ jobs:
           rm_out=$(cat "$key_tmp/rm")
           printf '%s\n%s\n' "$demo_out" "$rm_out" >> "$GITHUB_OUTPUT"
           bin_key=$(printf '%s\n' "$bins_out" | sed -n 's/^key=//p' | head -n1)
+          probe_bin=$(printf '%s\n' "$bins_out" | sed -n 's/^probe_bin=//p' | head -n1)
           ws_lock_hash=$(printf '%s\n' "$bins_out" | sed -n 's/^ws_lock_hash=//p' | head -n1)
           ws_src_hash=$(printf '%s\n' "$bins_out" | sed -n 's/^ws_src_hash=//p' | head -n1)
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
@@ -3063,11 +3069,13 @@ jobs:
           ws_restore_key="otel-ws-v16-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
           ws_fallback_restore_key="otel-ws-bin-v15-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
           printf 'bin_key=otel-bin-v11-%s-%s-%s-%s-%s\n' "${RUNNER_OS:-Linux}" "${RUNNER_ARCH:-X64}" "$tc_id" "$ws_lock_hash" "$bin_suffix" >> "$GITHUB_OUTPUT"
+          printf 'probe_bin=%s\n' "${probe_bin:-1}" >> "$GITHUB_OUTPUT"
           printf 'ws_key=%s%s\n' "$ws_restore_key" "$ws_src_hash" >> "$GITHUB_OUTPUT"
           printf 'ws_restore_key=%s\n' "$ws_restore_key" >> "$GITHUB_OUTPUT"
           printf 'ws_fallback_restore_key=%s\n' "$ws_fallback_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: otel-bin-cache
+        if: steps.otel-key.outputs.probe_bin != '0'
         with:
           path: target/release/vci
           key: ${{ steps.otel-key.outputs.bin_key }}
@@ -3136,9 +3144,7 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.otel-deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_ACTIVATE_RUSTUP: ${{ (steps.otel-deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.otel-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.otel-key.outputs.rustup_home, steps.otel-key.outputs.triple) || '' }}
-        run: |
-          rm -f target/release/vci target/release/vci.d
-          scripts/ci-ws-cache.sh otel-start
+        run: scripts/ci-ws-cache.sh otel-start
 
       # Coalesce the pinned standalone minimal otelcol 0.116.1 binary (OTLP gRPC
       # receiver + file exporter) and the pruned demo-setup-v1 runtime toolchains
@@ -3525,7 +3531,8 @@ jobs:
       # Coalesce the minimal stable rustup toolchain and immutable third-party
       # debug dependencies into a single restore (store-cli-toolchain-deps-v1,
       # shared with store-cli-libsql and store-cli-credential) and keep the
-      # workspace crates in a slim no-incremental overlay (store-cli-ws-v14).
+      # workspace crates in a zstd --long=29 packed overlay (store-cli-ws-v15,
+      # ~25 MiB, with read-only fallback to store-cli-ws-v14).
       - name: Prepare store-cli toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
@@ -3547,14 +3554,14 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v14 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
-              --fallback-prefix store-cli-ws-v13 \
+              --fallback-prefix store-cli-ws-v14 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v14 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
-              --fallback-prefix store-cli-ws-v13 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-cli-ws-v14 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
         id: deps-cache
@@ -3598,37 +3605,36 @@ jobs:
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
         with:
+          path: target/debug/.vci-ci-store-cli-ws-pack
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
+      - uses: actions/cache/restore@v4
+        id: ws-fallback-cache
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.fallback_restore_key != ''
+        with:
           path: |
             target/debug/build/vci-*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
-          key: ${{ steps.ws-key.outputs.key }}
+          key: ${{ steps.ws-key.outputs.fallback_restore_key }}exact
           restore-keys: |
-            ${{ steps.ws-key.outputs.restore_key }}
             ${{ steps.ws-key.outputs.fallback_restore_key }}
       - name: Start compiling the store CLI tests
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
-          rustup_pid=""
-          if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
-            export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
-          elif [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null &
-            rustup_pid=$!
-          fi
-          scripts/ci-ws-cache.sh restore-mtimes
-          if [ -n "$rustup_pid" ]; then
-            wait "$rustup_pid"
-          fi
           # Optimistically build target/debug/vci + the tiny std-only
           # workflow_key target (preserving vci-cli dev-dependency feature
-          # unification with store-cli-ws-v14) so backends-harness-cache
-          # restores in parallel below instead of sitting serially before cargo.
+          # unification with store-cli-ws-v15) while overlapping zstd unpack,
+          # mtime restoration, and optional rustup activation inside the
+          # background compile subshell with backends-harness-go-cache restore
+          # below (100% disjoint paths).
           test_targets=(-p vci-cli --test store_backends)
           if [ -f crates/vci-cli/tests/workflow_key.rs ]; then
             test_targets=(-p vci-cli --test workflow_key)
@@ -3636,7 +3642,22 @@ jobs:
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            rustup_pid=""
+            if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
+              export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
+            elif [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
+              rustup default stable --force-non-host >/dev/null &
+              rustup_pid=$!
+            fi
+            if [ -f target/debug/.vci-ci-store-cli-ws-pack/manifest.tsv ]; then
+              scripts/ci-ws-cache.sh unpack-store-cli-ws target/debug/.vci-ci-store-cli-ws-pack || true
+            fi
+            scripts/ci-ws-cache.sh restore-mtimes
+            if [ -n "$rustup_pid" ]; then
+              wait "$rustup_pid"
+            fi
             export CARGO_INCREMENTAL=0
+            export CARGO_BUILD_PIPELINING=true
             offline=$1
             json_out=$2
             shift 2
@@ -3783,8 +3804,9 @@ jobs:
           # target/debug/vci and store_backends are cached separately in
           # store-cli-bins-v17 / store-cli-backends-go-v2 (and already stripped
           # by the linker); remove vci-cli build/deps/fingerprint entries before
-          # saving store-cli-ws-v14 so only library rlibs (libvci_*) are archived.
+          # packing store-cli-ws-v15 so only library rlibs (libvci_*) are archived.
           rm -rf \
+            target/debug/.vci-ci-store-cli-ws-pack \
             target/debug/build/vci-cli \
             target/debug/.fingerprint/vci-cli-* \
             target/debug/deps/store_backends-* \
@@ -3803,9 +3825,9 @@ jobs:
         # the complementary 20 libsql tests (including
         # a_shared_input_manifest_the_store_refuses_is_not_relied_on) and
         # store-cli-credential runs store_select in parallel so every test lands
-        # in exactly one job. When main is saving store-cli-ws-v14
-        # (VCI_WS_SAVE=1), yield gently at nice +1 / ionice 2 so tar|zstdmt
-        # finishes inside the 15 s test window without letting pg_slow (-12)
+        # in exactly one job. When main is packing/saving store-cli-ws-v15
+        # (VCI_WS_SAVE=1), yield gently at nice +1 / ionice 2 so pack + upload
+        # finish inside the 15 s test window without letting pg_slow (-12)
         # starve non_pg_heavy.
         env:
           VCI_PREBUILT_BINS: "1"
@@ -3818,6 +3840,9 @@ jobs:
           rm -rf "${VCI_STORE_BACKENDS_TEMPLATE_DIR}" &&
           scripts/ci-bg.sh start store-cli-tests -- bash -euo pipefail -c
           'if [ "${VCI_WS_SAVE:-0}" = "1" ]; then renice -n 1 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 2 -p $$ >/dev/null 2>&1 || true; else sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; fi; exec scripts/ci-cargo-test.sh --store-cli-lpt'
+      - name: Pack store-cli workspace cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-cache.outputs.cache-hit != 'true'
+        run: nice -n 5 scripts/ci-ws-cache.sh pack-store-cli-ws
       - uses: actions/cache/save@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -3826,11 +3851,7 @@ jobs:
           ZSTD_CLEVEL: "1"
           ZSTD_NBTHREADS: "4"
         with:
-          path: |
-            target/debug/build/vci-*
-            target/debug/deps/libvci_*
-            target/debug/.fingerprint/vci-*
-            target/debug/.vci-ci-src-manifest.tsv
+          path: target/debug/.vci-ci-store-cli-ws-pack
           key: ${{ steps.ws-key.outputs.key }}
       # store-cli-libsql owns saving the shared store-cli-bins-v17,
       # store-cli-backends-go-v2, and store-cli-go-overlay-v1 caches on main
@@ -3978,8 +3999,10 @@ jobs:
             ~/.local/vci-sqld-0.24.32
           key: ${{ steps.bins-key.outputs.harness_go_key }}
       # Share store-cli's coalesced toolchain + third-party dependency cache so
-      # its dependency fingerprints match the store-cli-ws-v14 workspace overlay
-      # saved by store-cli (both run the identical store_backends compile).
+      # its dependency fingerprints match the zstd --long=29 packed
+      # store-cli-ws-v15 workspace overlay saved by store-cli (read-only
+      # fallback to store-cli-ws-v14; both run the identical store_backends
+      # compile).
       - name: Prepare store-cli toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
@@ -4001,14 +4024,14 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v14 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
-              --fallback-prefix store-cli-ws-v13 \
+              --fallback-prefix store-cli-ws-v14 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v14 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
-              --fallback-prefix store-cli-ws-v13 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-cli-ws-v14 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
         id: deps-cache
@@ -4052,33 +4075,30 @@ jobs:
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
         with:
+          path: target/debug/.vci-ci-store-cli-ws-pack
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
+      - uses: actions/cache/restore@v4
+        id: ws-fallback-cache
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.fallback_restore_key != ''
+        with:
           path: |
             target/debug/build/vci-*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
-          key: ${{ steps.ws-key.outputs.key }}
+          key: ${{ steps.ws-key.outputs.fallback_restore_key }}exact
           restore-keys: |
-            ${{ steps.ws-key.outputs.restore_key }}
             ${{ steps.ws-key.outputs.fallback_restore_key }}
       - name: Start compiling the libSQL store CLI tests
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
-          rustup_pid=""
-          if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
-            export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
-          elif [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null &
-            rustup_pid=$!
-          fi
-          scripts/ci-ws-cache.sh restore-mtimes
-          if [ -n "$rustup_pid" ]; then
-            wait "$rustup_pid"
-          fi
           test_targets=(-p vci-cli --test store_backends)
           if [ -f crates/vci-cli/tests/workflow_key.rs ]; then
             test_targets=(-p vci-cli --test workflow_key)
@@ -4086,7 +4106,22 @@ jobs:
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            rustup_pid=""
+            if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
+              export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
+            elif [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
+              rustup default stable --force-non-host >/dev/null &
+              rustup_pid=$!
+            fi
+            if [ -f target/debug/.vci-ci-store-cli-ws-pack/manifest.tsv ]; then
+              scripts/ci-ws-cache.sh unpack-store-cli-ws target/debug/.vci-ci-store-cli-ws-pack || true
+            fi
+            scripts/ci-ws-cache.sh restore-mtimes
+            if [ -n "$rustup_pid" ]; then
+              wait "$rustup_pid"
+            fi
             export CARGO_INCREMENTAL=0
+            export CARGO_BUILD_PIPELINING=true
             offline=$1
             json_out=$2
             shift 2
@@ -4436,8 +4471,9 @@ jobs:
             ~/.local/vci-sqld-0.24.32
           key: ${{ steps.bins-key.outputs.harnesses_go_key }}
       # Share store-cli's coalesced toolchain + third-party dependency cache
-      # (store-cli-toolchain-deps-v1) and read-only library workspace overlay
-      # (store-cli-ws-v14; store-cli owns saving it).
+      # (store-cli-toolchain-deps-v1) and read-only zstd --long=29 packed
+      # library workspace overlay (store-cli-ws-v15, with read-only fallback
+      # to store-cli-ws-v14; store-cli owns saving it).
       - name: Prepare credential toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
@@ -4459,14 +4495,14 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v14 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
-              --fallback-prefix store-cli-ws-v13 \
+              --fallback-prefix store-cli-ws-v14 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v14 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
-              --fallback-prefix store-cli-ws-v13 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-cli-ws-v14 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
         id: deps-cache
@@ -4510,33 +4546,30 @@ jobs:
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
         with:
+          path: target/debug/.vci-ci-store-cli-ws-pack
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
+      - uses: actions/cache/restore@v4
+        id: ws-fallback-cache
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.ws-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.fallback_restore_key != ''
+        with:
           path: |
             target/debug/build/vci-*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
-          key: ${{ steps.ws-key.outputs.key }}
+          key: ${{ steps.ws-key.outputs.fallback_restore_key }}exact
           restore-keys: |
-            ${{ steps.ws-key.outputs.restore_key }}
             ${{ steps.ws-key.outputs.fallback_restore_key }}
       - name: Start compiling the credential and store-selection tests
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
-          rustup_pid=""
-          if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
-            export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
-          elif [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null &
-            rustup_pid=$!
-          fi
-          scripts/ci-ws-cache.sh restore-mtimes
-          if [ -n "$rustup_pid" ]; then
-            wait "$rustup_pid"
-          fi
           test_targets=(-p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select)
           if [ -f crates/vci-cli/tests/workflow_key.rs ]; then
             test_targets=(-p vci-cli --test workflow_key)
@@ -4544,7 +4577,22 @@ jobs:
           scripts/ci-bg.sh start credential-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            rustup_pid=""
+            if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
+              export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
+            elif [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
+              rustup default stable --force-non-host >/dev/null &
+              rustup_pid=$!
+            fi
+            if [ -f target/debug/.vci-ci-store-cli-ws-pack/manifest.tsv ]; then
+              scripts/ci-ws-cache.sh unpack-store-cli-ws target/debug/.vci-ci-store-cli-ws-pack || true
+            fi
+            scripts/ci-ws-cache.sh restore-mtimes
+            if [ -n "$rustup_pid" ]; then
+              wait "$rustup_pid"
+            fi
             export CARGO_INCREMENTAL=0
+            export CARGO_BUILD_PIPELINING=true
             offline=$1
             json_out=$2
             shift 2
