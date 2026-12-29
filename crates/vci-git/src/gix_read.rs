@@ -2368,7 +2368,23 @@ struct LinuxKernelStat {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn fstat_regular_file_stamp_linux(fd: std::os::fd::RawFd) -> std::io::Result<FileStamp> {
+pub(crate) struct LinuxRegFileMeta {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: i64,
+    pub(crate) ctime_sec: i64,
+    pub(crate) ctime_nsec: i64,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn fstat_regular_file_meta_linux(
+    fd: std::os::fd::RawFd,
+) -> std::io::Result<LinuxRegFileMeta> {
     use std::ffi::c_long;
     use std::mem::MaybeUninit;
 
@@ -2398,12 +2414,29 @@ fn fstat_regular_file_stamp_linux(fd: std::os::fd::RawFd) -> std::io::Result<Fil
             "not a regular file",
         ));
     }
-    Ok(FileStamp {
+    Ok(LinuxRegFileMeta {
         dev: st.st_dev,
         ino: st.st_ino,
-        len: u64::try_from(st.st_size).unwrap_or(0),
-        mtime: system_time_from_timespec(st.st_mtime, st.st_mtime_nsec),
-        ctime: (st.st_ctime, st.st_ctime_nsec),
+        size: u64::try_from(st.st_size).unwrap_or(0),
+        mtime_sec: st.st_mtime,
+        mtime_nsec: st.st_mtime_nsec,
+        ctime_sec: st.st_ctime,
+        ctime_nsec: st.st_ctime_nsec,
+    })
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn fstat_regular_file_stamp_linux(fd: std::os::fd::RawFd) -> std::io::Result<FileStamp> {
+    let st = fstat_regular_file_meta_linux(fd)?;
+    Ok(FileStamp {
+        dev: st.dev,
+        ino: st.ino,
+        len: st.size,
+        mtime: system_time_from_timespec(st.mtime_sec, st.mtime_nsec),
+        ctime: (st.ctime_sec, st.ctime_nsec),
     })
 }
 
@@ -3060,13 +3093,15 @@ fn open_relative_to_dir_fd(
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Component;
 
-    const O_CLOEXEC: std::ffi::c_long = 0x0008_0000;
+    const O_NONBLOCK_CLOEXEC: std::ffi::c_long = 0x0000_0800 | 0x0008_0000;
     let rel = path.strip_prefix(base_dir).ok()?;
     if rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
     }
     let rel_bytes = rel.as_os_str().as_bytes();
-    with_stack_name_nul(rel_bytes, |nul| open_file_at_linux(dir_fd, nul, O_CLOEXEC))
+    with_stack_name_nul(rel_bytes, |nul| {
+        open_file_at_linux(dir_fd, nul, O_NONBLOCK_CLOEXEC)
+    })
 }
 
 #[cfg(all(
@@ -3228,23 +3263,52 @@ fn file_stamp_scoped(path: &Path) -> Option<FileStamp> {
 }
 
 fn read_file_and_stamp_from_file(
-    mut f: std::fs::File,
+    f: std::fs::File,
     path: &Path,
 ) -> std::io::Result<(FileStamp, Vec<u8>)> {
-    use std::io::Read as _;
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    let stamp = {
+    {
+        use std::mem::MaybeUninit;
         use std::os::fd::AsRawFd as _;
-        fstat_regular_file_stamp_linux(f.as_raw_fd())?
-    };
+
+        let fd = f.as_raw_fd();
+        let stamp = fstat_regular_file_stamp_linux(fd)?;
+        let expected_len = stamp.len;
+        if expected_len == 0 {
+            scoped_file_stamp_put(path, Some(stamp));
+            return Ok((stamp, Vec::new()));
+        }
+        let cap = usize::try_from(expected_len).unwrap_or(0).saturating_add(1);
+        let mut buf = Vec::with_capacity(cap.min(16 * 1024 * 1024));
+        let mut chunk = [MaybeUninit::<u8>::uninit(); 32_768];
+        let mut off = 0u64;
+        loop {
+            let n = pread64_uninit_linux(fd, &mut chunk, off)?;
+            if n == 0 {
+                break;
+            }
+            // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+            buf.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), n)
+            });
+            off += n as u64;
+            if expected_len < chunk.len() as u64 && off == expected_len && n < chunk.len() {
+                break;
+            }
+        }
+        scoped_file_stamp_put(path, Some(stamp));
+        Ok((stamp, buf))
+    }
     #[cfg(not(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
-    let stamp = {
+    {
+        use std::io::Read as _;
+        let mut f = f;
         let meta = f.metadata()?;
         if !meta.is_file() {
             return Err(std::io::Error::new(
@@ -3252,34 +3316,34 @@ fn read_file_and_stamp_from_file(
                 "not a regular file",
             ));
         }
-        file_stamp_from_meta(&meta)
-    };
-    let expected_len = stamp.len;
-    let cap = usize::try_from(expected_len).unwrap_or(0).saturating_add(1);
-    let mut buf = Vec::with_capacity(cap.min(16 * 1024 * 1024));
-    let mut chunk = [0u8; 8192];
-    loop {
-        match f.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                // On a regular file smaller than `chunk.len()`, a single read
-                // returning exactly `expected_len` bytes has already reached
-                // EOF, avoiding a redundant trailing `read() == 0` syscall.
-                if expected_len > 0
-                    && expected_len < chunk.len() as u64
-                    && buf.len() as u64 == expected_len
-                    && n < chunk.len()
-                {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+        let stamp = file_stamp_from_meta(&meta);
+        let expected_len = stamp.len;
+        if expected_len == 0 {
+            scoped_file_stamp_put(path, Some(stamp));
+            return Ok((stamp, Vec::new()));
         }
+        let cap = usize::try_from(expected_len).unwrap_or(0).saturating_add(1);
+        let mut buf = Vec::with_capacity(cap.min(16 * 1024 * 1024));
+        let mut chunk = [0u8; 32_768];
+        loop {
+            match f.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if expected_len < chunk.len() as u64
+                        && buf.len() as u64 == expected_len
+                        && n < chunk.len()
+                    {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        scoped_file_stamp_put(path, Some(stamp));
+        Ok((stamp, buf))
     }
-    scoped_file_stamp_put(path, Some(stamp));
-    Ok((stamp, buf))
 }
 
 #[cfg(all(
@@ -3377,6 +3441,82 @@ fn read_file_and_stamp_at_linux(
         Err(e) => return Err(e),
     };
     read_file_and_stamp_from_file(f, full_path)
+}
+
+/// Stat-free stack `pread64` reader for small regular files inside an active
+/// `RepoScope` (where `REPO_SCOPE` caches the parsed value without needing a
+/// `FileStamp`).
+///
+/// Opens via `(dir_fd, name_nul)` when supplied, else `scoped_open_via_dir_fd`
+/// -> `open_file_nonblock_linux` (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`, so FIFOs
+/// never block), and reads up to `STACK` bytes via one `pread64`:
+/// - `n < STACK`: invokes `parse(&stack[..n])` with **zero `fstat`** and
+///   **zero heap `Vec<u8>`**;
+/// - `n == STACK`: validates `S_IFREG` via `fstat_regular_file_stamp_linux`
+///   (rejecting seekable char/block devices like `/dev/zero`), reads the tail
+///   via `pread64`, and invokes `parse(&buf)`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn read_small_file_no_stamp_linux<const STACK: usize, T>(
+    path: &Path,
+    dir_fd_and_name: Option<(std::os::fd::RawFd, &[u8])>,
+    parse: impl FnOnce(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd as _;
+
+    if scoped_file_stamp_get(path) == Some(None) {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    const O_NONBLOCK_CLOEXEC: std::ffi::c_long = 0x0000_0800 | 0x0008_0000;
+    let open_res = if let Some((dir_fd, name_nul)) = dir_fd_and_name {
+        open_file_at_linux(dir_fd, name_nul, O_NONBLOCK_CLOEXEC)
+    } else {
+        scoped_open_via_dir_fd(path).unwrap_or_else(|| open_file_nonblock_linux(path))
+    };
+    let f = match open_res {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            scoped_missing_file_insert(path);
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    let fd = f.as_raw_fd();
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); STACK];
+    let n = pread64_uninit_linux(fd, &mut stack_buf, 0)?;
+    if n < STACK {
+        // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
+        return Ok(parse(bytes));
+    }
+    let stamp = fstat_regular_file_stamp_linux(fd)?;
+    let cap = usize::try_from(stamp.len)
+        .unwrap_or(0)
+        .max(n)
+        .min(16 * 1024 * 1024)
+        .saturating_add(1);
+    let mut buf = Vec::with_capacity(cap);
+    // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+    buf.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n)
+    });
+    let mut off = n as u64;
+    loop {
+        let m = pread64_uninit_linux(fd, &mut stack_buf, off)?;
+        if m == 0 {
+            break;
+        }
+        // SAFETY: `pread64_uninit_linux` initialized the first `m` bytes.
+        buf.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), m)
+        });
+        off += m as u64;
+    }
+    scoped_file_stamp_put(path, Some(stamp));
+    Ok(parse(&buf))
 }
 
 fn read_small_ref_from_file(mut f: std::fs::File) -> std::io::Result<String> {
@@ -3763,6 +3903,20 @@ fn read_head_raw_cached_at(git_dir: &Path, dir_fd: DirFdOpt) -> Option<String> {
             store_scoped_head(&raw);
             return Some(raw);
         }
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if has_any_active_repo_scope() {
+        let raw = read_small_file_no_stamp_linux::<1024, String>(
+            &head_path,
+            dir_fd.map(|fd| (fd, b"HEAD\0".as_slice())),
+            |bytes| std::str::from_utf8(bytes).ok().map(str::to_owned),
+        )
+        .ok()??;
+        store_scoped_head(&raw);
+        return Some(raw);
     }
     let (fd_stamp, bytes) = {
         #[cfg(all(
@@ -4600,23 +4754,48 @@ fn read_loose_ref_cached_inner(
         scoped_loose_ref_set(dir, refname, CachedLooseRef::Missing);
         return Some(CachedLooseRef::Missing);
     }
+    let parse_loose_ref_bytes = |bytes: &[u8]| -> Option<CachedLooseRef> {
+        let s = std::str::from_utf8(bytes).ok()?;
+        let t = s.trim_end_matches(['\r', '\n']);
+        if t.len() == 40
+            && let Ok(oid) = gix::ObjectId::from_hex(t.as_bytes())
+        {
+            Some(CachedLooseRef::Oid(oid))
+        } else {
+            let rest = t.strip_prefix("ref:")?;
+            let target = rest.trim();
+            if target.starts_with("refs/") {
+                Some(CachedLooseRef::Symref(target.to_owned()))
+            } else {
+                None
+            }
+        }
+    };
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if has_any_active_repo_scope() {
+        return match read_small_file_no_stamp_linux::<1024, CachedLooseRef>(
+            &ref_path,
+            None,
+            parse_loose_ref_bytes,
+        ) {
+            Ok(Some(parsed)) => {
+                scoped_loose_ref_set(dir, refname, parsed.clone());
+                Some(parsed)
+            }
+            Ok(None) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                scoped_loose_ref_set(dir, refname, CachedLooseRef::Missing);
+                Some(CachedLooseRef::Missing)
+            }
+            Err(_) => None,
+        };
+    }
     match read_file_and_stamp(&ref_path) {
         Ok((fd_stamp, bytes)) => {
-            let s = std::str::from_utf8(&bytes).ok()?;
-            let t = s.trim_end_matches(['\r', '\n']);
-            let parsed = if t.len() == 40
-                && let Ok(oid) = gix::ObjectId::from_hex(t.as_bytes())
-            {
-                CachedLooseRef::Oid(oid)
-            } else {
-                let rest = t.strip_prefix("ref:")?;
-                let target = rest.trim();
-                if target.starts_with("refs/") {
-                    CachedLooseRef::Symref(target.to_owned())
-                } else {
-                    return None;
-                }
-            };
+            let parsed = parse_loose_ref_bytes(&bytes)?;
             with_git_dir_info_mut(dir, |entry| {
                 if entry.loose_refs.len() >= GIT_DIR_INFO_MAX_LOOSE_REFS
                     && !entry.loose_refs.contains_key(refname)
@@ -4766,6 +4945,63 @@ fn read_packed_refs_cached_with_dir_stamp(
         set_scoped(&empty);
         return Some(empty);
     }
+    let parse_packed_refs_bytes = |bytes: &[u8]| -> Option<ParsedPackedRefs> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut has_replace = false;
+        let mut refs = HashMap::new();
+        for line in text.lines() {
+            if line.starts_with('#') || line.starts_with('^') || line.is_empty() {
+                continue;
+            }
+            if let Some((oid, refname)) = line.split_once(' ') {
+                if refname.starts_with("refs/replace/") {
+                    has_replace = true;
+                }
+                if oid.len() == 40
+                    && let Ok(id) = gix::ObjectId::from_hex(oid.as_bytes())
+                {
+                    refs.insert(refname.to_owned(), id);
+                }
+            }
+        }
+        Some(ParsedPackedRefs { has_replace, refs })
+    };
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if has_any_active_repo_scope() {
+        return match read_small_file_no_stamp_linux::<32_768, ParsedPackedRefs>(
+            &packed_path,
+            None,
+            parse_packed_refs_bytes,
+        ) {
+            Ok(Some(parsed_inner)) => {
+                let parsed = std::sync::Arc::new(parsed_inner);
+                set_scoped(&parsed);
+                Some(parsed)
+            }
+            Ok(None) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let dir_stamp = pre_dir_stamp.or_else(|| {
+                    scoped_file_stamp_get(common_dir)
+                        .flatten()
+                        .filter(|st| stamp_is_settled(*st))
+                });
+                if let Some(st) = dir_stamp {
+                    with_git_dir_info_mut(common_dir, |entry| {
+                        entry.sync_dir_stamp(st);
+                        entry.packed_refs = None;
+                        entry.has_packed_refs = Some(false);
+                    });
+                }
+                let empty = std::sync::Arc::clone(&EMPTY_PACKED_REFS);
+                set_scoped(&empty);
+                Some(empty)
+            }
+            Err(_) => None,
+        };
+    }
     let (fd_stamp, bytes) = match read_file_and_stamp(&packed_path) {
         Ok(pair) => pair,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4791,25 +5027,7 @@ fn read_packed_refs_cached_with_dir_stamp(
         }
         Err(_) => return None,
     };
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let mut has_replace = false;
-    let mut refs = HashMap::new();
-    for line in text.lines() {
-        if line.starts_with('#') || line.starts_with('^') || line.is_empty() {
-            continue;
-        }
-        if let Some((oid, refname)) = line.split_once(' ') {
-            if refname.starts_with("refs/replace/") {
-                has_replace = true;
-            }
-            if oid.len() == 40
-                && let Ok(id) = gix::ObjectId::from_hex(oid.as_bytes())
-            {
-                refs.insert(refname.to_owned(), id);
-            }
-        }
-    }
-    let parsed = std::sync::Arc::new(ParsedPackedRefs { has_replace, refs });
+    let parsed = std::sync::Arc::new(parse_packed_refs_bytes(&bytes)?);
     with_git_dir_info_mut(common_dir, |entry| {
         entry.packed_refs = Some((fd_stamp, std::sync::Arc::clone(&parsed)));
         if entry.dir_stamp.is_some() {
@@ -5068,18 +5286,46 @@ struct PackCacheEntry {
 
 static PACK_CACHE: std::sync::Mutex<Vec<PackCacheEntry>> = std::sync::Mutex::new(Vec::new());
 
-/// Warm `(pack_dir_stamp, idx_ino -> mtime)` cache for `objects/pack`
-/// directories with `> 4` packs. Validated strictly against both exact
-/// `FileStamp` equality (`dev, ino, len, mtime, ctime`) on `objects/pack` and
-/// exact bijection of `.idx` inodes, so any pack addition, removal, or
-/// replacement invalidates immediately while preserving newest-first sort order
-/// (`bare .idx == 4` on `unpacked120`).
+/// Warm incremental pack-mtime cache for `objects/pack` directories with `> 4`
+/// packs.
+///
+/// Each record binds `(idx_ino, pack_ino, fnv1a_64(idx_filename)) -> idx_mtime`
+/// and stores only entries whose own mtime has settled past
+/// `DIR_STAMP_SETTLE_WINDOW`:
+/// - When `objects/pack`'s `FileStamp` matches a settled snapshot with a 1-to-1
+///   bijection, all pack mtimes hit with **zero** `newfstatat` syscalls.
+/// - When `objects/pack` has the same `(dev, ino)` and non-regressed
+///   `mtime`/`ctime` (e.g. a new pack arrived or an old pack was removed on a
+///   diverged multi-pack push), unchanged `(idx_ino, pack_ino, name_hash)`
+///   entries reuse their cached mtime while any added, replaced, renamed, or
+///   racy pack misses and is freshly statted via `fstatat`.
+/// - Directory recreation (`dev`/`ino` change), timestamp rollback, corruption,
+///   or `force_rescan` fail closed and re-stat every pack.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackMtimeRecord {
+    idx_ino: u64,
+    pack_ino: u64,
+    name_hash: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackMtimeKey {
+    idx_ino: u64,
+    pack_ino: u64,
+    name_hash: u64,
+}
+
 #[cfg(unix)]
 struct PackMtimeCacheEntry {
     objects_dir: std::path::PathBuf,
     pack_dir_stamp: FileStamp,
-    /// Strictly ascending by `idx_ino`: `(idx_ino, mtime_sec, mtime_nsec)`.
-    idx_mtimes: Vec<(u64, i64, i64)>,
+    dir_stamp_settled: bool,
+    /// Strictly ascending by `idx_ino`.
+    records: Vec<PackMtimeRecord>,
 }
 
 #[cfg(unix)]
@@ -5087,14 +5333,51 @@ static PACK_MTIME_CACHE: std::sync::Mutex<Vec<PackMtimeCacheEntry>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(unix)]
-const PACK_MTIME_XDG_MAGIC: &[u8; 8] = b"VCIPMT01";
+const PACK_MTIME_XDG_MAGIC: &[u8; 8] = b"VCIPMT02";
 #[cfg(unix)]
 const PACK_MTIME_XDG_HEADER_LEN: usize = 72;
 #[cfg(unix)]
-const PACK_MTIME_XDG_RECORD_LEN: usize = 24;
+const PACK_MTIME_XDG_RECORD_LEN: usize = 40;
 #[cfg(unix)]
-const PACK_MTIME_XDG_MAX_BYTES: usize =
-    PACK_MTIME_XDG_HEADER_LEN + MAX_CACHED_PACKS * PACK_MTIME_XDG_RECORD_LEN;
+const PACK_MTIME_XDG_TRAILER_LEN: usize = 8;
+#[cfg(unix)]
+const PACK_MTIME_FLAG_DIR_SETTLED: u32 = 1;
+#[cfg(unix)]
+const PACK_MTIME_XDG_MAX_BYTES: usize = PACK_MTIME_XDG_HEADER_LEN
+    + MAX_CACHED_PACKS * PACK_MTIME_XDG_RECORD_LEN
+    + PACK_MTIME_XDG_TRAILER_LEN;
+
+#[cfg(unix)]
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[cfg(unix)]
+fn pack_idx_name_hash_from_path(idx_path: &Path, name_bytes: Option<&[u8]>) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = match name_bytes {
+        Some(b) => b,
+        None => idx_path.file_name()?.as_bytes(),
+    };
+    Some(fnv1a_64_bytes(bytes))
+}
+
+#[cfg(unix)]
+fn mtime_pair_is_settled(sec: i64, nsec: i64) -> bool {
+    let Some(mtime) = system_time_from_timespec(sec, nsec) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now();
+    let Ok(age) = now.duration_since(mtime) else {
+        return false;
+    };
+    age >= DIR_STAMP_SETTLE_WINDOW
+}
 
 #[cfg(unix)]
 fn pack_mtime_stamp_mtime_pair(stamp: FileStamp) -> Option<(i64, i64)> {
@@ -5115,6 +5398,20 @@ fn pack_mtime_stamp_mtime_pair(stamp: FileStamp) -> Option<(i64, i64)> {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn pack_mtime_stamp_not_regressed(cached: FileStamp, live: FileStamp) -> bool {
+    if cached.dev != live.dev || cached.ino != live.ino {
+        return false;
+    }
+    let (Some(c_mt), Some(l_mt)) = (
+        pack_mtime_stamp_mtime_pair(cached),
+        pack_mtime_stamp_mtime_pair(live),
+    ) else {
+        return false;
+    };
+    l_mt >= c_mt && live.ctime >= cached.ctime
 }
 
 #[cfg(unix)]
@@ -5163,13 +5460,24 @@ fn xdg_pack_mtime_cache_path(
 }
 
 #[cfg(unix)]
-fn encode_pack_mtime_cache(stamp: FileStamp, sorted_mtimes: &[(u64, i64, i64)]) -> Option<Vec<u8>> {
-    if sorted_mtimes.is_empty() || sorted_mtimes.len() > MAX_CACHED_PACKS {
+fn encode_pack_mtime_cache(
+    stamp: FileStamp,
+    dir_settled: bool,
+    sorted_records: &[PackMtimeRecord],
+) -> Option<Vec<u8>> {
+    if sorted_records.is_empty() || sorted_records.len() > MAX_CACHED_PACKS {
         return None;
     }
     let (mtime_sec, mtime_nsec) = pack_mtime_stamp_mtime_pair(stamp)?;
+    let flags = if dir_settled {
+        PACK_MTIME_FLAG_DIR_SETTLED
+    } else {
+        0
+    };
     let mut buf = Vec::with_capacity(
-        PACK_MTIME_XDG_HEADER_LEN + sorted_mtimes.len() * PACK_MTIME_XDG_RECORD_LEN,
+        PACK_MTIME_XDG_HEADER_LEN
+            + sorted_records.len() * PACK_MTIME_XDG_RECORD_LEN
+            + PACK_MTIME_XDG_TRAILER_LEN,
     );
     buf.extend_from_slice(PACK_MTIME_XDG_MAGIC);
     buf.extend_from_slice(&stamp.dev.to_le_bytes());
@@ -5179,23 +5487,31 @@ fn encode_pack_mtime_cache(stamp: FileStamp, sorted_mtimes: &[(u64, i64, i64)]) 
     buf.extend_from_slice(&mtime_nsec.to_le_bytes());
     buf.extend_from_slice(&stamp.ctime.0.to_le_bytes());
     buf.extend_from_slice(&stamp.ctime.1.to_le_bytes());
-    buf.extend_from_slice(&(sorted_mtimes.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(sorted_records.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&flags.to_le_bytes());
     debug_assert_eq!(buf.len(), PACK_MTIME_XDG_HEADER_LEN);
-    for &(ino, sec, nsec) in sorted_mtimes {
-        buf.extend_from_slice(&ino.to_le_bytes());
-        buf.extend_from_slice(&sec.to_le_bytes());
-        buf.extend_from_slice(&nsec.to_le_bytes());
+    for rec in sorted_records {
+        buf.extend_from_slice(&rec.idx_ino.to_le_bytes());
+        buf.extend_from_slice(&rec.pack_ino.to_le_bytes());
+        buf.extend_from_slice(&rec.name_hash.to_le_bytes());
+        buf.extend_from_slice(&rec.mtime_sec.to_le_bytes());
+        buf.extend_from_slice(&rec.mtime_nsec.to_le_bytes());
     }
+    let checksum = fnv1a_64_bytes(&buf);
+    buf.extend_from_slice(&checksum.to_le_bytes());
     Some(buf)
 }
 
 #[cfg(unix)]
-fn decode_pack_mtime_cache(
-    bytes: &[u8],
-    expected_stamp: FileStamp,
-) -> Option<Vec<(u64, i64, i64)>> {
-    if bytes.len() < PACK_MTIME_XDG_HEADER_LEN || &bytes[..8] != PACK_MTIME_XDG_MAGIC {
+fn decode_pack_mtime_cache_any(bytes: &[u8]) -> Option<(FileStamp, bool, Vec<PackMtimeRecord>)> {
+    if bytes.len() < PACK_MTIME_XDG_HEADER_LEN + PACK_MTIME_XDG_TRAILER_LEN
+        || &bytes[..8] != PACK_MTIME_XDG_MAGIC
+    {
+        return None;
+    }
+    let body_end = bytes.len() - PACK_MTIME_XDG_TRAILER_LEN;
+    let stored_hash = u64::from_le_bytes(bytes[body_end..].try_into().ok()?);
+    if fnv1a_64_bytes(&bytes[..body_end]) != stored_hash {
         return None;
     }
     let read_u64 = |off: usize| -> u64 {
@@ -5212,66 +5528,94 @@ fn decode_pack_mtime_cache(
     let ctime_sec = read_i64(48);
     let ctime_nsec = read_i64(56);
     let count = u32::from_le_bytes(bytes[64..68].try_into().expect("4-byte slice")) as usize;
-    let reserved = u32::from_le_bytes(bytes[68..72].try_into().expect("4-byte slice"));
-    if reserved != 0 || count == 0 || count > MAX_CACHED_PACKS {
+    let flags = u32::from_le_bytes(bytes[68..72].try_into().expect("4-byte slice"));
+    if (flags & !PACK_MTIME_FLAG_DIR_SETTLED) != 0 || count == 0 || count > MAX_CACHED_PACKS {
         return None;
     }
-    let expected_len = PACK_MTIME_XDG_HEADER_LEN + count * PACK_MTIME_XDG_RECORD_LEN;
+    let expected_len =
+        PACK_MTIME_XDG_HEADER_LEN + count * PACK_MTIME_XDG_RECORD_LEN + PACK_MTIME_XDG_TRAILER_LEN;
     if bytes.len() != expected_len {
         return None;
     }
-    let (exp_mtime_sec, exp_mtime_nsec) = pack_mtime_stamp_mtime_pair(expected_stamp)?;
-    if dev != expected_stamp.dev
-        || ino != expected_stamp.ino
-        || len != expected_stamp.len
-        || mtime_sec != exp_mtime_sec
-        || mtime_nsec != exp_mtime_nsec
-        || ctime_sec != expected_stamp.ctime.0
-        || ctime_nsec != expected_stamp.ctime.1
-    {
-        return None;
-    }
-    let mut entries = Vec::with_capacity(count);
+    let mtime = system_time_from_timespec(mtime_sec, mtime_nsec)?;
+    let stamp = FileStamp {
+        dev,
+        ino,
+        len,
+        mtime: Some(mtime),
+        ctime: (ctime_sec, ctime_nsec),
+    };
+    let mut records = Vec::with_capacity(count);
     let mut prev_ino: Option<u64> = None;
     let mut off = PACK_MTIME_XDG_HEADER_LEN;
     for _ in 0..count {
         let idx_ino = read_u64(off);
-        let sec = read_i64(off + 8);
-        let nsec = read_i64(off + 16);
+        let pack_ino = read_u64(off + 8);
+        let name_hash = read_u64(off + 16);
+        let sec = read_i64(off + 24);
+        let nsec = read_i64(off + 32);
         if prev_ino.is_some_and(|p| idx_ino <= p) {
             return None;
         }
         prev_ino = Some(idx_ino);
-        entries.push((idx_ino, sec, nsec));
+        records.push(PackMtimeRecord {
+            idx_ino,
+            pack_ino,
+            name_hash,
+            mtime_sec: sec,
+            mtime_nsec: nsec,
+        });
         off += PACK_MTIME_XDG_RECORD_LEN;
     }
-    Some(entries)
+    Some((stamp, (flags & PACK_MTIME_FLAG_DIR_SETTLED) != 0, records))
 }
 
 #[cfg(unix)]
-fn match_pack_mtimes_exact(
-    cached: &[(u64, i64, i64)],
-    live_inos: &[u64],
-) -> Option<Vec<(i64, i64)>> {
-    if cached.len() != live_inos.len() || cached.len() > MAX_CACHED_PACKS {
+type IncrementalPackMtimeMatch = (Vec<Option<(i64, i64)>>, usize);
+
+#[cfg(unix)]
+fn match_pack_mtimes_incremental(
+    cached: &[PackMtimeRecord],
+    live_keys: &[PackMtimeKey],
+) -> Option<IncrementalPackMtimeMatch> {
+    if cached.len() > MAX_CACHED_PACKS || live_keys.len() > MAX_CACHED_PACKS {
         return None;
     }
-    // `MAX_CACHED_PACKS == 512`, so an 8 × u64 stack bitset verifies strict
-    // 1-to-1 bijection between `live_inos` and `cached` with zero heap allocs.
+    // `MAX_CACHED_PACKS == 512`, so an 8 × u64 stack bitset verifies each
+    // cached record matches at most one live `.idx` entry with zero heap allocs.
     let mut seen = [0u64; MAX_CACHED_PACKS.div_ceil(64)];
-    let mut out = Vec::with_capacity(live_inos.len());
-    for &ino in live_inos {
-        let pos = cached.binary_search_by_key(&ino, |&(k, _, _)| k).ok()?;
-        let word = pos / 64;
-        let bit = 1u64 << (pos % 64);
-        if (seen[word] & bit) != 0 {
-            return None;
+    let mut out = Vec::with_capacity(live_keys.len());
+    let mut matched = 0usize;
+    for key in live_keys {
+        if let Ok(pos) = cached.binary_search_by_key(&key.idx_ino, |r| r.idx_ino) {
+            let word = pos / 64;
+            let bit = 1u64 << (pos % 64);
+            if (seen[word] & bit) != 0 {
+                return None;
+            }
+            seen[word] |= bit;
+            let rec = cached[pos];
+            if rec.pack_ino == key.pack_ino && rec.name_hash == key.name_hash {
+                out.push(Some((rec.mtime_sec, rec.mtime_nsec)));
+                matched += 1;
+            } else {
+                out.push(None);
+            }
+        } else {
+            out.push(None);
         }
-        seen[word] |= bit;
-        let (_, sec, nsec) = cached[pos];
-        out.push((sec, nsec));
     }
-    Some(out)
+    Some((out, matched))
+}
+
+#[cfg(unix)]
+struct PackMtimeLookup {
+    mtimes: Vec<Option<(i64, i64)>>,
+    exact_settled_hit: bool,
+    /// When loaded from an XDG cache file, `(cached_record_count, matched_count)`
+    /// so an unsettled directory whose settled pack subset did not change avoids
+    /// rewriting the identical XDG file.
+    xdg_basis: Option<(usize, usize)>,
 }
 
 #[cfg(unix)]
@@ -5280,20 +5624,34 @@ fn lookup_pack_mtime_cache(
     pack_dir: &Path,
     common_dir: Option<&Path>,
     live_stamp: FileStamp,
-    live_inos: &[u64],
-) -> Option<Vec<(i64, i64)>> {
+    live_keys: &[PackMtimeKey],
+) -> Option<PackMtimeLookup> {
     {
         let mut cache = PACK_MTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = cache.iter().position(|e| e.objects_dir == objects_dir) {
-            if cache[pos].pack_dir_stamp == live_stamp
-                && let Some(matched) = match_pack_mtimes_exact(&cache[pos].idx_mtimes, live_inos)
-            {
-                return Some(matched);
+            let exact_dir = cache[pos].dir_stamp_settled && cache[pos].pack_dir_stamp == live_stamp;
+            if exact_dir || pack_mtime_stamp_not_regressed(cache[pos].pack_dir_stamp, live_stamp) {
+                if let Some((mtimes, matched)) =
+                    match_pack_mtimes_incremental(&cache[pos].records, live_keys)
+                {
+                    let exact_settled_hit = exact_dir
+                        && matched == live_keys.len()
+                        && cache[pos].records.len() == live_keys.len();
+                    if exact_settled_hit || matched > 0 {
+                        let cached_len = cache[pos].records.len();
+                        return Some(PackMtimeLookup {
+                            mtimes,
+                            exact_settled_hit,
+                            xdg_basis: (cached_len > 8).then_some((cached_len, matched)),
+                        });
+                    }
+                }
+            } else {
+                cache.remove(pos);
             }
-            cache.remove(pos);
         }
     }
-    if live_inos.len() <= 8 {
+    if live_keys.len() <= 8 {
         return None;
     }
     let xdg_path = xdg_pack_mtime_cache_path(pack_dir, common_dir)?;
@@ -5301,14 +5659,16 @@ fn lookup_pack_mtime_cache(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    let decoded = read_small_regular_file_stack_linux(&xdg_path, PACK_MTIME_XDG_MAX_BYTES, |b| {
-        decode_pack_mtime_cache(b, live_stamp)
-    })?;
+    let (cached_stamp, cached_settled, decoded) = read_small_regular_file_stack_linux::<32_768, _>(
+        &xdg_path,
+        PACK_MTIME_XDG_MAX_BYTES,
+        decode_pack_mtime_cache_any,
+    )?;
     #[cfg(not(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
-    let decoded = {
+    let (cached_stamp, cached_settled, decoded) = {
         use std::io::Read as _;
         let mut f = std::fs::File::open(&xdg_path).ok()?;
         let meta = f.metadata().ok()?;
@@ -5319,10 +5679,20 @@ fn lookup_pack_mtime_cache(
         if f.read_to_end(&mut buf).is_err() || buf.len() > PACK_MTIME_XDG_MAX_BYTES {
             return None;
         }
-        decode_pack_mtime_cache(&buf, live_stamp)?
+        decode_pack_mtime_cache_any(&buf)?
     };
-    let matched = match_pack_mtimes_exact(&decoded, live_inos)?;
-    {
+    let exact_dir = cached_settled && cached_stamp == live_stamp;
+    if !exact_dir && !pack_mtime_stamp_not_regressed(cached_stamp, live_stamp) {
+        return None;
+    }
+    let (mtimes, matched) = match_pack_mtimes_incremental(&decoded, live_keys)?;
+    let exact_settled_hit =
+        exact_dir && matched == live_keys.len() && decoded.len() == live_keys.len();
+    if !exact_settled_hit && matched == 0 {
+        return None;
+    }
+    let cached_count = decoded.len();
+    if exact_settled_hit {
         let mut cache = PACK_MTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = cache.iter().position(|e| e.objects_dir == objects_dir) {
             cache.remove(pos);
@@ -5332,10 +5702,15 @@ fn lookup_pack_mtime_cache(
         cache.push(PackMtimeCacheEntry {
             objects_dir: objects_dir.to_path_buf(),
             pack_dir_stamp: live_stamp,
-            idx_mtimes: decoded,
+            dir_stamp_settled: true,
+            records: decoded,
         });
     }
-    Some(matched)
+    Some(PackMtimeLookup {
+        mtimes,
+        exact_settled_hit,
+        xdg_basis: Some((cached_count, matched)),
+    })
 }
 
 #[cfg(unix)]
@@ -5345,24 +5720,54 @@ fn store_pack_mtime_cache(
     common_dir: Option<&Path>,
     live_stamp: FileStamp,
     packs: &[std::sync::Arc<CachedPackSlot>],
+    xdg_basis: Option<(usize, usize)>,
 ) {
     use std::io::Write as _;
 
-    if packs.len() <= 4 || packs.len() > MAX_CACHED_PACKS || !stamp_is_settled(live_stamp) {
+    if packs.len() <= 4 || packs.len() > MAX_CACHED_PACKS {
         return;
     }
+    // Persist only settled pack mtimes so racy newly-created packs (< 20 ms
+    // old or future-dated) are never cached and are always re-statted on the
+    // next open until settled.
     let mut sorted = Vec::with_capacity(packs.len());
     for slot in packs {
-        let (Some(ino), Some((sec, nsec))) = (slot.idx_ino, slot.idx_mtime) else {
-            return;
+        let (Some(idx_ino), Some(pack_ino), Some((sec, nsec))) =
+            (slot.idx_ino, slot.pack_ino, slot.idx_mtime)
+        else {
+            continue;
         };
-        sorted.push((ino, sec, nsec));
+        if !mtime_pair_is_settled(sec, nsec) {
+            continue;
+        }
+        let Some(name_hash) = pack_idx_name_hash_from_path(&slot.idx_path, None) else {
+            continue;
+        };
+        sorted.push(PackMtimeRecord {
+            idx_ino,
+            pack_ino,
+            name_hash,
+            mtime_sec: sec,
+            mtime_nsec: nsec,
+        });
     }
-    sorted.sort_unstable_by_key(|&(ino, _, _)| ino);
-    if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
+    if sorted.len() <= 4 {
         return;
     }
-    let encoded = encode_pack_mtime_cache(live_stamp, &sorted);
+    sorted.sort_unstable_by_key(|r| r.idx_ino);
+    if sorted.windows(2).any(|w| w[0].idx_ino == w[1].idx_ino) {
+        return;
+    }
+    let dir_settled = stamp_is_settled(live_stamp) && sorted.len() == packs.len();
+    let xdg_unchanged = !dir_settled
+        && xdg_basis.is_some_and(|(cached_count, matched)| {
+            cached_count == sorted.len() && matched == sorted.len()
+        });
+    let encoded = if sorted.len() > 8 && !xdg_unchanged {
+        encode_pack_mtime_cache(live_stamp, dir_settled, &sorted)
+    } else {
+        None
+    };
     {
         let mut cache = PACK_MTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = cache.iter().position(|e| e.objects_dir == objects_dir) {
@@ -5373,12 +5778,12 @@ fn store_pack_mtime_cache(
         cache.push(PackMtimeCacheEntry {
             objects_dir: objects_dir.to_path_buf(),
             pack_dir_stamp: live_stamp,
-            idx_mtimes: sorted,
+            dir_stamp_settled: dir_settled,
+            records: sorted,
         });
     }
-    if packs.len() > 8
-        && let (Some(bytes), Some(xdg_path)) =
-            (encoded, xdg_pack_mtime_cache_path(pack_dir, common_dir))
+    if let (Some(bytes), Some(xdg_path)) =
+        (encoded, xdg_pack_mtime_cache_path(pack_dir, common_dir))
         && let Some(parent) = xdg_path.parent()
     {
         let tmp = match tempfile::NamedTempFile::new_in(parent) {
@@ -5867,97 +6272,100 @@ fn open_cached_packs_uncached(
             total_packs > 4 && (reuse_source.is_none() || newly_opened_raw.len() > 1);
 
         #[cfg(unix)]
-        let mut pack_mtime_cache_hit = false;
+        let mut pack_mtime_exact_hit = false;
+        #[cfg(unix)]
+        let mut pack_mtime_xdg_basis: Option<(usize, usize)> = None;
 
         #[cfg(unix)]
         let mut newly_opened_slots: Vec<std::sync::Arc<CachedPackSlot>> = {
-            let cached_mtimes = if need_mtime_stat
+            let lookup = if need_mtime_stat
                 && !force_rescan
                 && reuse_source.is_none()
                 && let Some(live_stamp) = stamp
-                && newly_opened_raw.iter().all(|e| e.pre_mtime.is_none())
+                && let Some(live_keys) = newly_opened_raw
+                    .iter()
+                    .map(|e| {
+                        let name_hash =
+                            pack_idx_name_hash_from_path(&e.idx_path, e.name_bytes.as_deref())?;
+                        Some(PackMtimeKey {
+                            idx_ino: e.idx_ino,
+                            pack_ino: e.pack_ino,
+                            name_hash,
+                        })
+                    })
+                    .collect::<Option<Vec<PackMtimeKey>>>()
             {
-                let live_inos: Vec<u64> = newly_opened_raw.iter().map(|e| e.idx_ino).collect();
-                lookup_pack_mtime_cache(objects_dir, &pack_dir, common_dir, live_stamp, &live_inos)
+                lookup_pack_mtime_cache(objects_dir, &pack_dir, common_dir, live_stamp, &live_keys)
             } else {
                 None
             };
-            if let Some(mtimes) = cached_mtimes {
-                pack_mtime_cache_hit = true;
-                newly_opened_raw
-                    .into_iter()
-                    .zip(mtimes)
-                    .map(|(entry, mtime)| {
-                        std::sync::Arc::new(CachedPackSlot {
-                            idx_path: entry.idx_path,
-                            idx: std::sync::OnceLock::new(),
-                            pack_path: entry.pack_path,
-                            idx_ino: Some(entry.idx_ino),
-                            pack_ino: Some(entry.pack_ino),
-                            idx_mtime: Some(mtime),
-                            pack: std::sync::OnceLock::new(),
-                        })
-                    })
-                    .collect()
-            } else {
-                #[cfg(all(
-                    target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
-                let dir_fd_opt = {
-                    use std::os::fd::AsRawFd as _;
-                    pack_dir_file.as_ref().map(|f| f.as_raw_fd())
-                };
-                newly_opened_raw
-                    .into_iter()
-                    .map(|entry| {
-                        let NewUnixPackEntry {
-                            idx_path: path,
-                            pack_path,
-                            idx_ino,
-                            pack_ino,
-                            name_bytes,
-                            pre_mtime,
-                        } = entry;
-                        let idx_mtime = if !need_mtime_stat || pre_mtime.is_some() {
-                            pre_mtime
-                        } else {
-                            #[cfg(all(
-                                target_os = "linux",
-                                any(target_arch = "x86_64", target_arch = "aarch64")
-                            ))]
-                            let st_mtime = dir_fd_opt
-                                .zip(name_bytes.as_deref())
-                                .and_then(|(dir_fd, nb)| {
-                                    with_stack_name_nul(nb, |nul| {
-                                        fstatat_nofollow_linux(dir_fd, nul)
-                                    })
+            let cached_mtimes = match lookup {
+                Some(res) => {
+                    pack_mtime_exact_hit = res.exact_settled_hit;
+                    pack_mtime_xdg_basis = res.xdg_basis;
+                    Some(res.mtimes)
+                }
+                None => None,
+            };
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let dir_fd_opt = {
+                use std::os::fd::AsRawFd as _;
+                pack_dir_file.as_ref().map(|f| f.as_raw_fd())
+            };
+            newly_opened_raw
+                .into_iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    let NewUnixPackEntry {
+                        idx_path: path,
+                        pack_path,
+                        idx_ino,
+                        pack_ino,
+                        name_bytes,
+                        pre_mtime,
+                    } = entry;
+                    let cached_slot_mtime = cached_mtimes.as_ref().and_then(|v| v[i]);
+                    let idx_mtime = if !need_mtime_stat || pre_mtime.is_some() {
+                        pre_mtime
+                    } else if cached_slot_mtime.is_some() {
+                        cached_slot_mtime
+                    } else {
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        let st_mtime = dir_fd_opt
+                            .zip(name_bytes.as_deref())
+                            .and_then(|(dir_fd, nb)| {
+                                with_stack_name_nul(nb, |nul| fstatat_nofollow_linux(dir_fd, nul))
                                     .and_then(Result::ok)
                                     .map(|st| (st.st_mtime, st.st_mtime_nsec))
-                                })
-                                .or_else(|| mtime_pair_for_path(&path));
-                            #[cfg(not(all(
-                                target_os = "linux",
-                                any(target_arch = "x86_64", target_arch = "aarch64")
-                            )))]
-                            let st_mtime = {
-                                let _ = name_bytes;
-                                mtime_pair_for_path(&path)
-                            };
-                            st_mtime
+                            })
+                            .or_else(|| mtime_pair_for_path(&path));
+                        #[cfg(not(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )))]
+                        let st_mtime = {
+                            let _ = name_bytes;
+                            mtime_pair_for_path(&path)
                         };
-                        std::sync::Arc::new(CachedPackSlot {
-                            idx_path: path,
-                            idx: std::sync::OnceLock::new(),
-                            pack_path,
-                            idx_ino: Some(idx_ino),
-                            pack_ino: Some(pack_ino),
-                            idx_mtime,
-                            pack: std::sync::OnceLock::new(),
-                        })
+                        st_mtime
+                    };
+                    std::sync::Arc::new(CachedPackSlot {
+                        idx_path: path,
+                        idx: std::sync::OnceLock::new(),
+                        pack_path,
+                        idx_ino: Some(idx_ino),
+                        pack_ino: Some(pack_ino),
+                        idx_mtime,
+                        pack: std::sync::OnceLock::new(),
                     })
-                    .collect()
-            }
+                })
+                .collect()
         };
 
         #[cfg(not(unix))]
@@ -6007,10 +6415,17 @@ fn open_cached_packs_uncached(
         packs.extend(reused.into_iter().map(|(_, slot)| slot));
         #[cfg(unix)]
         if need_mtime_stat
-            && !pack_mtime_cache_hit
+            && !pack_mtime_exact_hit
             && let Some(live_stamp) = stamp
         {
-            store_pack_mtime_cache(objects_dir, &pack_dir, common_dir, live_stamp, &packs);
+            store_pack_mtime_cache(
+                objects_dir,
+                &pack_dir,
+                common_dir,
+                live_stamp,
+                &packs,
+                pack_mtime_xdg_basis,
+            );
         }
         std::sync::Arc::new(CachedPacks { packs })
     };
@@ -10086,10 +10501,14 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
             return true;
         }
         let mut cur = sub;
+        let mut first = true;
         while cur != base {
-            if cur.join(".git").exists() {
-                return false;
+            match std::fs::symlink_metadata(cur.join(".git")) {
+                Ok(_) => return false,
+                Err(e) if first && e.kind() == std::io::ErrorKind::NotADirectory => return false,
+                Err(_) => {}
             }
+            first = false;
             let Some(parent) = cur.parent() else {
                 return false;
             };
@@ -10587,6 +11006,11 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         }
     }
 
+    // Ensure regular files (or symlinks pointing to regular files) never
+    // short-circuit `Repo::discover`'s `start.parent()` handling.
+    if !canon_dir.is_dir() {
+        return None;
+    }
     let (git_path, _trust) = gix::discover::upwards(&canon_dir).ok()?;
     let inside_git_dir = matches!(git_path, gix::discover::repository::Path::Repository(_));
     let git_dir_cand = std::fs::canonicalize(git_path.as_ref()).ok();
@@ -11339,15 +11763,28 @@ fn load_config_fast_for_common_dir_at(
     let mut needs_full = config_bytes_need_full_gix(local_bytes.as_slice());
     for p in extra_paths {
         let st = file_stamp_scoped(&p);
-        if !needs_full
-            && st.is_some_and(|s| s.len > 0)
-            && let Ok(bytes) = std::fs::read(&p)
-            && !bytes.is_empty()
-        {
-            if config_bytes_need_full_gix(&bytes) {
-                needs_full = true;
-            } else {
-                extra_buffers.push(bytes);
+        if !needs_full && st.is_some_and(|s| s.len > 0) {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let read_res =
+                read_small_file_no_stamp_linux::<32_768, Vec<u8>>(&p, None, |b| Some(b.to_vec()))
+                    .ok()
+                    .flatten();
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            let read_res = std::fs::read(&p).ok();
+            if let Some(bytes) = read_res
+                && !bytes.is_empty()
+            {
+                if config_bytes_need_full_gix(&bytes) {
+                    needs_full = true;
+                } else {
+                    extra_buffers.push(bytes);
+                }
             }
         }
         stamps.push((p, st));
@@ -14660,7 +15097,7 @@ fn xdg_repo_id_cache_path_from(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn pread64_uninit_linux(
+pub(crate) fn pread64_uninit_linux(
     fd: std::os::fd::RawFd,
     buf: &mut [std::mem::MaybeUninit<u8>],
     offset: u64,
@@ -14692,28 +15129,13 @@ fn pread64_uninit_linux(
     }
 }
 
-/// Stat-free 8 KiB stack `pread64` reader for small bounded regular files on
-/// Linux (`x86_64`/`aarch64`).
-///
-/// Opens `path` with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` (so FIFOs never block)
-/// and issues a single `pread64(fd, stack[8192], 0)`:
-/// - `ESPIPE`/`EISDIR`/`EAGAIN`/`ENXIO` fail closed immediately (`None`);
-/// - `0 < n < 8192` invokes `parse(&stack[..n])` with **zero `fstat`** and
-///   **zero heap allocation**;
-/// - `n == 8192` validates `S_IFREG` + `st.len <= max_bytes` via `fstat` (also
-///   rejecting seekable char/block devices like `/dev/zero`) and reads the tail
-///   via `pread64` up to `max_bytes`.
+/// Open `path` with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` (so FIFOs never block)
+/// using a stack NUL buffer for `< 512` byte paths.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn read_small_regular_file_stack_linux<T>(
-    path: &Path,
-    max_bytes: usize,
-    parse: impl FnOnce(&[u8]) -> Option<T>,
-) -> Option<T> {
-    use std::mem::MaybeUninit;
-    use std::os::fd::AsRawFd as _;
+pub(crate) fn open_file_nonblock_linux(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -14722,19 +15144,43 @@ fn read_small_regular_file_stack_linux<T>(
     const O_NONBLOCK_CLOEXEC: std::ffi::c_long = 0x0000_0800 | 0x0008_0000;
 
     let path_bytes = path.as_os_str().as_bytes();
-    let f = match with_stack_name_nul(path_bytes, |nul| {
+    match with_stack_name_nul(path_bytes, |nul| {
         open_file_at_linux(AT_FDCWD, nul, O_NONBLOCK_CLOEXEC)
     }) {
-        Some(Ok(f)) => f,
-        Some(Err(_)) => return None,
+        Some(res) => res,
         None => std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(O_NONBLOCK_I32)
-            .open(path)
-            .ok()?,
-    };
+            .open(path),
+    }
+}
+
+/// Stat-free `STACK`-byte stack `pread64` reader for small bounded regular files
+/// on Linux (`x86_64`/`aarch64`).
+///
+/// Opens `path` with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` (so FIFOs never block)
+/// and issues a single `pread64(fd, stack[STACK], 0)`:
+/// - `ESPIPE`/`EISDIR`/`EAGAIN`/`ENXIO` fail closed immediately (`None`);
+/// - `0 < n < STACK` invokes `parse(&stack[..n])` with **zero `fstat`** and
+///   **zero heap allocation**;
+/// - `n == STACK` validates `S_IFREG` + `st.len <= max_bytes` via `fstat` (also
+///   rejecting seekable char/block devices like `/dev/zero`) and reads the tail
+///   via `pread64` up to `max_bytes`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn read_small_regular_file_stack_linux<const STACK: usize, T>(
+    path: &Path,
+    max_bytes: usize,
+    parse: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd as _;
+
+    let f = open_file_nonblock_linux(path).ok()?;
     let fd = f.as_raw_fd();
-    let mut stack_buf = [MaybeUninit::<u8>::uninit(); 8192];
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); STACK];
     let n = pread64_uninit_linux(fd, &mut stack_buf, 0).ok()?;
     if n == 0 {
         return parse(&[]);
@@ -14747,7 +15193,7 @@ fn read_small_regular_file_stack_linux<T>(
         let bytes = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
         return parse(bytes);
     }
-    // `n == 8192`: validate regular file & size bound before reading any tail.
+    // `n == STACK`: validate regular file & size bound before reading any tail.
     let st = fstat_regular_file_stamp_linux(fd).ok()?;
     if st.len as usize > max_bytes {
         return None;
@@ -14836,7 +15282,7 @@ fn read_repo_id_cache_bounded(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        read_small_regular_file_stack_linux(path, REPO_ID_CACHE_MAX_BYTES, |bytes| {
+        read_small_regular_file_stack_linux::<8192, _>(path, REPO_ID_CACHE_MAX_BYTES, |bytes| {
             Some(parse_repo_id_cache_bytes(bytes, max_entries))
         })
         .unwrap_or_default()
@@ -18143,15 +18589,46 @@ fn has_non_comment_lines(path: &Path) -> Option<bool> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn has_non_comment_lines_at_linux(dir_fd: std::os::fd::RawFd, name_nul: &[u8]) -> Option<bool> {
-    use std::io::Read as _;
-    const O_CLOEXEC: std::ffi::c_long = 0x0008_0000;
-    let mut f = match open_file_at_linux(dir_fd, name_nul, O_CLOEXEC) {
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd as _;
+
+    const O_NONBLOCK_CLOEXEC: std::ffi::c_long = 0x0000_0800 | 0x0008_0000;
+    let f = match open_file_at_linux(dir_fd, name_nul, O_NONBLOCK_CLOEXEC) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
         Err(_) => return None,
     };
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
+    let fd = f.as_raw_fd();
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); 32_768];
+    let n = pread64_uninit_linux(fd, &mut stack_buf, 0).ok()?;
+    if n < stack_buf.len() {
+        // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
+        return Some(bytes_have_non_comment_lines(bytes));
+    }
+    let st = fstat_regular_file_stamp_linux(fd).ok()?;
+    let cap = usize::try_from(st.len)
+        .unwrap_or(0)
+        .max(n)
+        .min(16 * 1024 * 1024)
+        .saturating_add(1);
+    let mut buf = Vec::with_capacity(cap);
+    // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+    buf.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n)
+    });
+    let mut off = n as u64;
+    loop {
+        let m = pread64_uninit_linux(fd, &mut stack_buf, off).ok()?;
+        if m == 0 {
+            break;
+        }
+        // SAFETY: `pread64_uninit_linux` initialized the first `m` bytes.
+        buf.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), m)
+        });
+        off += m as u64;
+    }
     Some(bytes_have_non_comment_lines(&buf))
 }
 
@@ -36548,33 +37025,112 @@ mod tests {
             mtime: Some(std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456)),
             ctime: (1_700_000_001, 654_321),
         };
-        let records = vec![(10u64, 100i64, 1i64), (20, 200, 2), (30, 300, 3)];
-        let encoded = encode_pack_mtime_cache(dummy_stamp, &records).unwrap();
+        let records = vec![
+            PackMtimeRecord {
+                idx_ino: 10,
+                pack_ino: 110,
+                name_hash: fnv1a_64_bytes(b"pack-a.idx"),
+                mtime_sec: 100,
+                mtime_nsec: 1,
+            },
+            PackMtimeRecord {
+                idx_ino: 20,
+                pack_ino: 120,
+                name_hash: fnv1a_64_bytes(b"pack-b.idx"),
+                mtime_sec: 200,
+                mtime_nsec: 2,
+            },
+            PackMtimeRecord {
+                idx_ino: 30,
+                pack_ino: 130,
+                name_hash: fnv1a_64_bytes(b"pack-c.idx"),
+                mtime_sec: 300,
+                mtime_nsec: 3,
+            },
+        ];
+        let encoded = encode_pack_mtime_cache(dummy_stamp, true, &records).unwrap();
         assert_eq!(
-            decode_pack_mtime_cache(&encoded, dummy_stamp),
-            Some(records.clone())
+            decode_pack_mtime_cache_any(&encoded),
+            Some((dummy_stamp, true, records.clone()))
         );
-        // Wrong stamp fails closed.
-        let mut wrong_stamp = dummy_stamp;
-        wrong_stamp.ctime.0 += 1;
-        assert!(decode_pack_mtime_cache(&encoded, wrong_stamp).is_none());
-        // Truncated / bad magic / unsorted / duplicate ino all fail closed.
-        assert!(decode_pack_mtime_cache(&encoded[..encoded.len() - 1], dummy_stamp).is_none());
+        // Truncated / bad magic / flipped checksum / bad flags / unsorted / duplicate ino fail closed.
+        assert!(decode_pack_mtime_cache_any(&encoded[..encoded.len() - 1]).is_none());
         let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
-        assert!(decode_pack_mtime_cache(&bad_magic, dummy_stamp).is_none());
-        let unsorted = encode_pack_mtime_cache(dummy_stamp, &[(20, 1, 0), (10, 2, 0)]).unwrap();
-        assert!(decode_pack_mtime_cache(&unsorted, dummy_stamp).is_none());
-        let dup = encode_pack_mtime_cache(dummy_stamp, &[(10, 1, 0), (10, 2, 0)]).unwrap();
-        assert!(decode_pack_mtime_cache(&dup, dummy_stamp).is_none());
-        // Exact bijection matcher rejects subset, superset, duplicate, and wrong inode.
+        assert!(decode_pack_mtime_cache_any(&bad_magic).is_none());
+        let mut bad_hash = encoded.clone();
+        *bad_hash.last_mut().unwrap() ^= 0xff;
+        assert!(decode_pack_mtime_cache_any(&bad_hash).is_none());
+        let unsorted =
+            encode_pack_mtime_cache(dummy_stamp, true, &[records[1], records[0]]).unwrap();
+        assert!(decode_pack_mtime_cache_any(&unsorted).is_none());
+        let dup = encode_pack_mtime_cache(dummy_stamp, true, &[records[0], records[0]]).unwrap();
+        assert!(decode_pack_mtime_cache_any(&dup).is_none());
+        // Incremental matcher: exact hit, partial add/remove/rename/pack-replace, duplicate rejection.
+        let key_of = |r: &PackMtimeRecord| PackMtimeKey {
+            idx_ino: r.idx_ino,
+            pack_ino: r.pack_ino,
+            name_hash: r.name_hash,
+        };
         assert_eq!(
-            match_pack_mtimes_exact(&records, &[30, 10, 20]),
-            Some(vec![(300, 3), (100, 1), (200, 2)])
+            match_pack_mtimes_incremental(
+                &records,
+                &[
+                    key_of(&records[2]),
+                    key_of(&records[0]),
+                    key_of(&records[1])
+                ]
+            ),
+            Some((vec![Some((300, 3)), Some((100, 1)), Some((200, 2))], 3))
         );
-        assert!(match_pack_mtimes_exact(&records, &[10, 20]).is_none());
-        assert!(match_pack_mtimes_exact(&records, &[10, 10, 20]).is_none());
-        assert!(match_pack_mtimes_exact(&records, &[10, 20, 99]).is_none());
+        // Subset (removed pack) reuses surviving packs.
+        assert_eq!(
+            match_pack_mtimes_incremental(&records, &[key_of(&records[0]), key_of(&records[1])]),
+            Some((vec![Some((100, 1)), Some((200, 2))], 2))
+        );
+        // Added pack + renamed pack (same inodes, different name_hash) + replaced .pack (different pack_ino):
+        let renamed_key = PackMtimeKey {
+            idx_ino: records[1].idx_ino,
+            pack_ino: records[1].pack_ino,
+            name_hash: fnv1a_64_bytes(b"pack-b-renamed.idx"),
+        };
+        let replaced_pack_key = PackMtimeKey {
+            idx_ino: records[2].idx_ino,
+            pack_ino: 999,
+            name_hash: records[2].name_hash,
+        };
+        let added_key = PackMtimeKey {
+            idx_ino: 99,
+            pack_ino: 199,
+            name_hash: fnv1a_64_bytes(b"pack-new.idx"),
+        };
+        assert_eq!(
+            match_pack_mtimes_incremental(
+                &records,
+                &[
+                    key_of(&records[0]),
+                    renamed_key,
+                    replaced_pack_key,
+                    added_key
+                ]
+            ),
+            Some((vec![Some((100, 1)), None, None, None], 1))
+        );
+        // Duplicate live idx_ino fails closed.
+        assert!(
+            match_pack_mtimes_incremental(&records, &[key_of(&records[0]), key_of(&records[0])])
+                .is_none()
+        );
+        // Regressed directory timestamp fails closed.
+        let mut regressed_stamp = dummy_stamp;
+        regressed_stamp.ctime.0 -= 1;
+        assert!(!pack_mtime_stamp_not_regressed(
+            dummy_stamp,
+            regressed_stamp
+        ));
+        let mut different_ino = dummy_stamp;
+        different_ino.ino += 1;
+        assert!(!pack_mtime_stamp_not_regressed(dummy_stamp, different_ino));
 
         // 2. Real multi-pack repo (> 4 packs): cold populate, warm hit, pack addition & replacement invalidation.
         let pack_one = |prefix: &str,
@@ -36654,7 +37210,7 @@ mod tests {
             assert!(
                 cache
                     .iter()
-                    .any(|e| e.objects_dir == objects_dir && e.idx_mtimes.len() == 8),
+                    .any(|e| e.objects_dir == objects_dir && e.records.len() == 8),
                 "expected PACK_MTIME_CACHE to be populated for settled >4 pack repo"
             );
         }
@@ -36692,5 +37248,377 @@ mod tests {
                 .iter()
                 .any(|p| p.idx_path == pack_paths[0].1)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incremental_pack_mtime_cache_handles_add_remove_replace_rename_and_racy_pack() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let common_dir = dir.join(".git");
+        let objects_dir = common_dir.join("objects");
+        let pack_dir = objects_dir.join("pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        let make_pack = |prefix: &str,
+                         payload: &str,
+                         ts_sec: Option<u64>|
+         -> (std::path::PathBuf, std::path::PathBuf) {
+            use std::io::Write as _;
+            let mut hc = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            hc.stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            let out = hc.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let hex = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+
+            let pack_prefix = pack_dir.join(prefix);
+            let mut pc = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["pack-objects", "--quiet", pack_prefix.to_str().unwrap()])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            pc.stdin
+                .take()
+                .unwrap()
+                .write_all(format!("{hex}\n").as_bytes())
+                .unwrap();
+            let pout = pc.wait_with_output().unwrap();
+            assert!(pout.status.success());
+            let phex = String::from_utf8(pout.stdout).unwrap().trim().to_owned();
+            let idx = pack_dir.join(format!("{prefix}-{phex}.idx"));
+            let pack = pack_dir.join(format!("{prefix}-{phex}.pack"));
+            if let Some(sec) = ts_sec {
+                let mut perms = std::fs::metadata(&idx).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                std::fs::set_permissions(&idx, perms).unwrap();
+                let f = std::fs::OpenOptions::new().write(true).open(&idx).unwrap();
+                f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(sec))
+                    .unwrap();
+            }
+            let _ = std::fs::remove_file(objects_dir.join(&hex[..2]).join(&hex[2..]));
+            (idx, pack)
+        };
+
+        let key_for = |idx: &Path, pack: &Path| PackMtimeKey {
+            idx_ino: std::fs::symlink_metadata(idx).unwrap().ino(),
+            pack_ino: std::fs::symlink_metadata(pack).unwrap().ino(),
+            name_hash: pack_idx_name_hash_from_path(idx, None).unwrap(),
+        };
+
+        let base_ts = 1_700_000_000u64;
+        let mut packs = Vec::new();
+        for i in 0..10u64 {
+            packs.push(make_pack(
+                &format!("pack-inc-{i:02}"),
+                &format!("inc-payload-{i:02}\n"),
+                Some(base_ts + i * 10),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // 1. Cold open populates settled cache with 10 records.
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        let cold = open_cached_packs_uncached(&objects_dir, false, true, None, None).unwrap();
+        assert_eq!(cold.packs.len(), 10);
+        assert_eq!(cold.packs[0].idx_path, packs[9].0);
+
+        // 2. Add a brand-new settled pack -> dir stamp advances -> incremental diff
+        //    reuses all 10 existing entries and misses ONLY the newly added pack.
+        let added = make_pack("pack-inc-10", "inc-payload-10\n", Some(base_ts + 500));
+        let stamp_after_add = file_stamp(&pack_dir).unwrap();
+        let mut keys_after_add: Vec<PackMtimeKey> =
+            packs.iter().map(|(i, p)| key_for(i, p)).collect();
+        keys_after_add.push(key_for(&added.0, &added.1));
+        let lookup_add = lookup_pack_mtime_cache(
+            &objects_dir,
+            &pack_dir,
+            Some(&common_dir),
+            stamp_after_add,
+            &keys_after_add,
+        )
+        .expect("incremental hit on add");
+        assert!(!lookup_add.exact_settled_hit);
+        assert_eq!(
+            lookup_add.mtimes[..10]
+                .iter()
+                .filter(|m| m.is_some())
+                .count(),
+            10
+        );
+        assert!(
+            lookup_add.mtimes[10].is_none(),
+            "added pack must miss and be statted"
+        );
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        let after_add = open_cached_packs_uncached(&objects_dir, false, true, None, None).unwrap();
+        assert_eq!(after_add.packs.len(), 11);
+        assert_eq!(after_add.packs[0].idx_path, added.0);
+        packs.push(added);
+
+        // 3. Remove one pack -> incremental diff reuses all 10 surviving packs (0 misses).
+        let removed = packs.remove(0);
+        std::fs::remove_file(&removed.0).unwrap();
+        std::fs::remove_file(&removed.1).unwrap();
+        let stamp_after_rm = file_stamp(&pack_dir).unwrap();
+        let keys_after_rm: Vec<PackMtimeKey> = packs.iter().map(|(i, p)| key_for(i, p)).collect();
+        let lookup_rm = lookup_pack_mtime_cache(
+            &objects_dir,
+            &pack_dir,
+            Some(&common_dir),
+            stamp_after_rm,
+            &keys_after_rm,
+        )
+        .expect("incremental hit on remove");
+        assert_eq!(lookup_rm.mtimes.iter().filter(|m| m.is_some()).count(), 10);
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        let after_rm = open_cached_packs_uncached(&objects_dir, false, true, None, None).unwrap();
+        assert_eq!(after_rm.packs.len(), 10);
+
+        // 4. Replace a pack's `.pack` inode (atomic size/content replacement) AND rename another
+        //    pack pair (same inodes, different filename) -> both miss while 8 unchanged hit.
+        let rep_pack = packs[0].1.clone();
+        let tmp_pack = pack_dir.join("tmp-replace.pack");
+        std::fs::copy(&rep_pack, &tmp_pack).unwrap();
+        std::fs::rename(&tmp_pack, &rep_pack).unwrap();
+
+        let (old_ren_idx, old_ren_pack) = packs[1].clone();
+        let new_ren_idx = pack_dir.join("pack-renamed-pair.idx");
+        let new_ren_pack = pack_dir.join("pack-renamed-pair.pack");
+        std::fs::rename(&old_ren_idx, &new_ren_idx).unwrap();
+        std::fs::rename(&old_ren_pack, &new_ren_pack).unwrap();
+        packs[1] = (new_ren_idx.clone(), new_ren_pack);
+
+        let stamp_after_rep = file_stamp(&pack_dir).unwrap();
+        let keys_after_rep: Vec<PackMtimeKey> = packs.iter().map(|(i, p)| key_for(i, p)).collect();
+        let lookup_rep = lookup_pack_mtime_cache(
+            &objects_dir,
+            &pack_dir,
+            Some(&common_dir),
+            stamp_after_rep,
+            &keys_after_rep,
+        )
+        .expect("incremental hit after replace+rename");
+        assert!(
+            lookup_rep.mtimes[0].is_none(),
+            "replaced .pack inode must miss"
+        );
+        assert!(
+            lookup_rep.mtimes[1].is_none(),
+            "renamed pack filename must miss"
+        );
+        assert_eq!(
+            lookup_rep.mtimes[2..]
+                .iter()
+                .filter(|m| m.is_some())
+                .count(),
+            8
+        );
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        let after_rep = open_cached_packs_uncached(&objects_dir, false, true, None, None).unwrap();
+        assert_eq!(after_rep.packs.len(), 10);
+
+        // 5. Racy/unsettled pack (future mtime = now + 60s, deterministic even under CI load)
+        //    must NOT be cached until settled, while the 10 settled packs stay cached.
+        let future_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+        let racy = make_pack("pack-inc-racy", "inc-payload-racy\n", Some(future_sec));
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        let with_racy = open_cached_packs_uncached(&objects_dir, false, true, None, None).unwrap();
+        assert_eq!(with_racy.packs.len(), 11);
+        assert_eq!(with_racy.packs[0].idx_path, racy.0);
+        {
+            let cache = PACK_MTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = cache.iter().find(|e| e.objects_dir == objects_dir).unwrap();
+            assert!(!entry.dir_stamp_settled);
+            assert_eq!(
+                entry.records.len(),
+                10,
+                "racy pack must be excluded from cached records until settled"
+            );
+        }
+        // Once settled (backdated to past and > 20 ms after dir mtime/ctime update), re-opening
+        // stores all 11 records as an exact settled snapshot.
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&racy.0)
+            .unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(base_ts + 1000))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        let after_settle =
+            open_cached_packs_uncached(&objects_dir, false, true, None, None).unwrap();
+        assert_eq!(after_settle.packs.len(), 11);
+        assert_eq!(after_settle.packs[0].idx_path, racy.0);
+        {
+            let cache = PACK_MTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = cache.iter().find(|e| e.objects_dir == objects_dir).unwrap();
+            assert!(entry.dir_stamp_settled);
+            assert_eq!(entry.records.len(), 11);
+        }
+    }
+
+    #[test]
+    fn in_scope_stat_free_ref_packed_refs_and_file_read_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        run_git(&dir, &["add", "a.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "c1"]);
+        let c1 = run_git(&dir, &["rev-parse", "HEAD"]);
+        run_git(&dir, &["branch", "topic", &c1]);
+        run_git(&dir, &["pack-refs", "--all", "--prune"]);
+
+        let root = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+        let git_dir = dir.join(".git");
+
+        // Boundary sizes around `read_file_and_stamp`'s 0 B and 32 KiB fast paths.
+        for &len in &[0usize, 1, 41, 8192, 32_767, 32_768, 32_769, 70_000] {
+            let p = tmp.path().join(format!("stamp-{len}.dat"));
+            let data: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            std::fs::write(&p, &data).unwrap();
+            let (st, got) = read_file_and_stamp(&p).expect("read_file_and_stamp");
+            assert_eq!(st.len as usize, len);
+            assert_eq!(got, data);
+        }
+
+        // In-scope stat-free HEAD, loose ref, and packed-refs reads (including > 32 KiB packed-refs).
+        {
+            let _scope = repo_scope(&root);
+            assert_eq!(
+                read_head_raw_cached(&git_dir).as_deref(),
+                Some("ref: refs/heads/main\n")
+            );
+            let packed = read_packed_refs_cached(&git_dir).expect("packed-refs");
+            assert_eq!(
+                packed.refs.get("refs/heads/main").map(|o| o.to_string()),
+                Some(c1.clone())
+            );
+            assert!(matches!(
+                read_loose_ref_cached(&git_dir, "refs/heads/missing"),
+                Some(CachedLooseRef::Missing)
+            ));
+        }
+
+        // Create a > 32 KiB `packed-refs` file and a loose ref; verify in-scope fallback & freshness.
+        let mut big_packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for i in 0..550usize {
+            big_packed.push_str(&format!("{c1} refs/heads/bulk/ref-{i:04}\n"));
+        }
+        assert!(big_packed.len() > 32_768);
+        std::fs::write(git_dir.join("packed-refs"), &big_packed).unwrap();
+        run_git(&dir, &["update-ref", "refs/heads/loose-live", &c1]);
+        {
+            let _scope = repo_scope(&root);
+            let packed = read_packed_refs_cached(&git_dir).expect("large packed-refs");
+            assert_eq!(packed.refs.len(), 550);
+            assert_eq!(
+                packed
+                    .refs
+                    .get("refs/heads/bulk/ref-0549")
+                    .map(|o| o.to_string()),
+                Some(c1.clone())
+            );
+            assert_eq!(
+                read_loose_ref_oid_cached(&git_dir, "refs/heads/loose-live")
+                    .and_then(Result::ok)
+                    .map(|o| o.to_string()),
+                Some(c1.clone())
+            );
+        }
+
+        // After scope drop, external ref update must be observed immediately (no unstamped leak).
+        std::fs::write(dir.join("a.txt"), "v2\n").unwrap();
+        run_git(&dir, &["add", "a.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "c2"]);
+        let c2 = run_git(&dir, &["rev-parse", "HEAD"]);
+        assert_ne!(c1, c2);
+        run_git(&dir, &["update-ref", "refs/heads/loose-live", &c2]);
+        assert_eq!(
+            read_loose_ref_oid_cached(&git_dir, "refs/heads/loose-live")
+                .and_then(Result::ok)
+                .map(|o| o.to_string()),
+            Some(c2)
+        );
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            use std::os::fd::AsRawFd as _;
+            // `has_non_comment_lines_at_linux` across empty, < 32 KiB, and > 32 KiB files.
+            let ex_dir = tmp.path().join("excludes");
+            std::fs::create_dir_all(&ex_dir).unwrap();
+            std::fs::write(ex_dir.join("empty"), b"").unwrap();
+            std::fs::write(ex_dir.join("comments"), b"# c1\n   \n# c2\n").unwrap();
+            std::fs::write(ex_dir.join("small"), b"# c\n*.log\n").unwrap();
+            let mut large_comments = "# ".to_owned();
+            large_comments.push_str(&"x".repeat(40_000));
+            large_comments.push('\n');
+            std::fs::write(ex_dir.join("large_comments"), &large_comments).unwrap();
+            let mut large_hit = large_comments;
+            large_hit.push_str("dist/\n");
+            std::fs::write(ex_dir.join("large_hit"), &large_hit).unwrap();
+            let df = open_dir_nofollow_linux(&ex_dir).unwrap();
+            let fd = df.as_raw_fd();
+            assert_eq!(
+                has_non_comment_lines_at_linux(fd, b"missing\0"),
+                Some(false)
+            );
+            assert_eq!(has_non_comment_lines_at_linux(fd, b"empty\0"), Some(false));
+            assert_eq!(
+                has_non_comment_lines_at_linux(fd, b"comments\0"),
+                Some(false)
+            );
+            assert_eq!(has_non_comment_lines_at_linux(fd, b"small\0"), Some(true));
+            assert_eq!(
+                has_non_comment_lines_at_linux(fd, b"large_comments\0"),
+                Some(false)
+            );
+            assert_eq!(
+                has_non_comment_lines_at_linux(fd, b"large_hit\0"),
+                Some(true)
+            );
+
+            // FIFO at ref path must fail closed immediately (no hang).
+            let fifo_path = tmp.path().join("ref.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let _scope = repo_scope(&root);
+            assert!(
+                read_small_file_no_stamp_linux::<1024, Vec<u8>>(&fifo_path, None, |b| {
+                    Some(b.to_vec())
+                })
+                .is_err()
+            );
+        }
     }
 }

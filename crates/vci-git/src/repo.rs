@@ -144,8 +144,21 @@ impl Eq for Repo {}
 impl Repo {
     /// Find the repository containing `start` (a directory or a file).
     pub fn discover(start: &Utf8Path) -> Result<Self, GitError> {
+        // Most callers pass a directory (worktree root, subdir, or bare repo).
+        // Try in-process directory discovery first so the happy path avoids a
+        // redundant `statx(start)` for `start.is_file()`, falling back to
+        // `start.parent()` when `start` is a regular file (or symlink to one).
+        if let Some(repo) = Self::discover_in_process(start) {
+            return Ok(repo);
+        }
         let dir = if start.is_file() {
-            start.parent().unwrap_or(start)
+            let parent = start.parent().unwrap_or(start);
+            if parent != start
+                && let Some(repo) = Self::discover_in_process(parent)
+            {
+                return Ok(repo);
+            }
+            parent
         } else {
             start
         };
@@ -153,7 +166,7 @@ impl Repo {
             path: start.to_string(),
             detail,
         };
-        if let Some(repo) = Self::discover_once(dir) {
+        if let Some(repo) = Self::discover_via_git(dir) {
             return Ok(repo);
         }
         let (describe, out) = Git::at(dir)
@@ -189,39 +202,44 @@ impl Repo {
         })
     }
 
-    /// Discovery in-process via `gix`, falling back to one `git rev-parse`
-    /// (it used to take two, and the git directory, the common directory and
-    /// the bare flag each asked again later): `None` sends the caller to the
-    /// step-by-step discovery, which also words the errors (not a repository,
-    /// git older than `--path-format`, a work tree that is not there).
-    fn discover_once(dir: &Utf8Path) -> Option<Self> {
+    /// Discovery in-process via `gix` (directory-only: returns `None` on
+    /// regular files so [`Repo::discover`] can step to `start.parent()`).
+    fn discover_in_process(dir: &Utf8Path) -> Option<Self> {
         let _s = vci_core::span!(debug, "vci.git.discover");
-        if let Some(found) = gix_read::discover(dir) {
-            let token = GixCacheToken::new(&found.root);
-            let common_dir = found.linked_common.as_deref().unwrap_or(&found.git_dir);
-            gix_read::cache_isolated_repo(
-                token.id,
-                &found.root,
-                &found.git_dir,
-                common_dir,
-                found.bare,
-                found.gix_repo,
-                found.has_full_config,
-                found.pack_stamp,
-            );
-            let repo = Repo {
-                root: found.root,
-                git_dir: std::sync::OnceLock::new(),
-                linked_common: std::sync::OnceLock::from(found.linked_common),
-                bare: std::sync::OnceLock::from(found.bare),
-                head_tree: std::sync::OnceLock::new(),
-                commit_trees: std::sync::Mutex::new(BTreeMap::new()),
-                gix_cache: token,
-                repo_id_cache: std::sync::Mutex::new(None),
-            };
-            let _ = repo.git_dir.set(found.git_dir);
-            return Some(repo);
-        }
+        let found = gix_read::discover(dir)?;
+        let token = GixCacheToken::new(&found.root);
+        let common_dir = found.linked_common.as_deref().unwrap_or(&found.git_dir);
+        gix_read::cache_isolated_repo(
+            token.id,
+            &found.root,
+            &found.git_dir,
+            common_dir,
+            found.bare,
+            found.gix_repo,
+            found.has_full_config,
+            found.pack_stamp,
+        );
+        let repo = Repo {
+            root: found.root,
+            git_dir: std::sync::OnceLock::new(),
+            linked_common: std::sync::OnceLock::from(found.linked_common),
+            bare: std::sync::OnceLock::from(found.bare),
+            head_tree: std::sync::OnceLock::new(),
+            commit_trees: std::sync::Mutex::new(BTreeMap::new()),
+            gix_cache: token,
+            repo_id_cache: std::sync::Mutex::new(None),
+        };
+        let _ = repo.git_dir.set(found.git_dir);
+        Some(repo)
+    }
+
+    /// Single-invocation `git rev-parse` discovery fallback (for SHA-256,
+    /// reftable, or scrubbed `GIT_*` environments): `None` sends the caller to
+    /// the step-by-step discovery, which also words the errors (not a
+    /// repository, git older than `--path-format`, a work tree that is not
+    /// there).
+    fn discover_via_git(dir: &Utf8Path) -> Option<Self> {
+        let _s = vci_core::span!(debug, "vci.git.discover");
         let out = Git::at(dir)
             .args([
                 "rev-parse",

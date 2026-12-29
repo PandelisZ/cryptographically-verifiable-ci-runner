@@ -8772,7 +8772,11 @@ fn memo_file_stamp(meta: &std::fs::Metadata) -> MemoFileStamp {
 }
 
 struct MemoCacheEntry {
-    stamp: MemoFileStamp,
+    /// `Some(stamp)` when the file was stat-validated (e.g. written by
+    /// `remember_passing` or `>= 32 KiB` fallback); `None` when populated by
+    /// the stat-free `< 32 KiB` `pread64` fast path (valid within an active
+    /// `RoScopeMemoState::Trusted` scope, re-read directly outside it).
+    stamp: Option<MemoFileStamp>,
     /// `Some(Arc<MemoEntries>)` when the file at `stamp` parsed cleanly;
     /// `None` when the file at `stamp` failed magic/checksum/format validation.
     entries: Option<std::sync::Arc<MemoEntries>>,
@@ -8801,7 +8805,7 @@ fn evict_memo_cache_for_root(root: &Utf8Path) {
 
 fn store_memo_cache(
     path: &Utf8Path,
-    stamp: MemoFileStamp,
+    stamp: Option<MemoFileStamp>,
     entries: Option<std::sync::Arc<MemoEntries>>,
     from_write: bool,
 ) {
@@ -8830,12 +8834,42 @@ fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
             .map(|entry| (entry.stamp, entry.entries.clone()))
     };
     let ro_state = global_ro_scope_memo_state(path);
-    if let Some((cached_stamp, cached_entries)) = cached {
+    if let Some((cached_stamp_opt, cached_entries)) = cached {
         if ro_state == RoScopeMemoState::Trusted {
             return MemoRead::Hit(cached_entries);
         }
-        let meta = match std::fs::metadata(path) {
-            Ok(m) => m,
+        if let Some(cached_stamp) = cached_stamp_opt {
+            let meta = match std::fs::metadata(path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_memo_cache_path(path);
+                    mark_global_ro_scope_memo_missing(path);
+                    return MemoRead::Missing;
+                }
+                Err(_) => {
+                    evict_memo_cache_path(path);
+                    return MemoRead::IoError;
+                }
+            };
+            if cached_stamp == memo_file_stamp(&meta) {
+                set_global_ro_scope_memo_state(path, RoScopeMemoState::Trusted);
+                return MemoRead::Hit(cached_entries);
+            }
+        }
+    } else if ro_state == RoScopeMemoState::Missing {
+        return MemoRead::Missing;
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd as _;
+
+        let f = match crate::gix_read::open_file_nonblock_linux(path.as_std_path()) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 evict_memo_cache_path(path);
                 mark_global_ro_scope_memo_missing(path);
@@ -8846,47 +8880,123 @@ fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
                 return MemoRead::IoError;
             }
         };
-        if cached_stamp == memo_file_stamp(&meta) {
-            set_global_ro_scope_memo_state(path, RoScopeMemoState::Trusted);
-            return MemoRead::Hit(cached_entries);
-        }
-    } else if ro_state == RoScopeMemoState::Missing {
-        return MemoRead::Missing;
-    }
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            evict_memo_cache_path(path);
-            mark_global_ro_scope_memo_missing(path);
-            return MemoRead::Missing;
-        }
-        Err(_) => {
-            evict_memo_cache_path(path);
-            return MemoRead::IoError;
-        }
-    };
-    let Ok(fd_meta) = f.metadata() else {
-        evict_memo_cache_path(path);
-        return MemoRead::IoError;
-    };
-    let fd_stamp = memo_file_stamp(&fd_meta);
-    let cap = (fd_meta.len().min(4 * 1024 * 1024) as usize).saturating_add(1);
-    let mut data = Vec::with_capacity(cap);
-    let mut chunk = [0u8; 8192];
-    loop {
-        match std::io::Read::read(&mut f, &mut chunk) {
-            Ok(0) => break,
-            Ok(n) => data.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+        let fd = f.as_raw_fd();
+        let mut stack_buf = [MaybeUninit::<u8>::uninit(); 32_768];
+        let n = match crate::gix_read::pread64_uninit_linux(fd, &mut stack_buf, 0) {
+            Ok(n) => n,
             Err(_) => {
                 evict_memo_cache_path(path);
                 return MemoRead::IoError;
             }
+        };
+        if n < stack_buf.len() {
+            // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
+            let parsed = parse_memo_cache(bytes).map(std::sync::Arc::new);
+            store_memo_cache(path, None, parsed.clone(), false);
+            return MemoRead::Hit(parsed);
         }
+        // `n == 32 KiB`: validate regular file (rejects seekable char/block
+        // devices such as `/dev/zero`), capture `MemoFileStamp`, and read any
+        // remaining bytes via `pread64`.
+        let Ok(st) = crate::gix_read::fstat_regular_file_meta_linux(fd) else {
+            evict_memo_cache_path(path);
+            return MemoRead::IoError;
+        };
+        let fd_stamp = MemoFileStamp {
+            dev: st.dev,
+            ino: st.ino,
+            size: st.size,
+            mtime_sec: st.mtime_sec,
+            mtime_nsec: st.mtime_nsec,
+            ctime_sec: st.ctime_sec,
+            ctime_nsec: st.ctime_nsec,
+        };
+        let cap = (st.size.min(4 * 1024 * 1024) as usize)
+            .max(n)
+            .saturating_add(1);
+        let mut data = Vec::with_capacity(cap);
+        // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+        data.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n)
+        });
+        let mut off = n as u64;
+        loop {
+            match crate::gix_read::pread64_uninit_linux(fd, &mut stack_buf, off) {
+                Ok(0) => break,
+                Ok(m) => {
+                    // SAFETY: `pread64_uninit_linux` initialized the first `m` bytes.
+                    data.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), m)
+                    });
+                    off += m as u64;
+                }
+                Err(_) => {
+                    evict_memo_cache_path(path);
+                    return MemoRead::IoError;
+                }
+            }
+        }
+        let parsed = parse_memo_cache(&data).map(std::sync::Arc::new);
+        store_memo_cache(path, Some(fd_stamp), parsed.clone(), false);
+        MemoRead::Hit(parsed)
     }
-    let parsed = parse_memo_cache(&data).map(std::sync::Arc::new);
-    store_memo_cache(path, fd_stamp, parsed.clone(), false);
-    MemoRead::Hit(parsed)
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let mut f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                evict_memo_cache_path(path);
+                mark_global_ro_scope_memo_missing(path);
+                return MemoRead::Missing;
+            }
+            Err(_) => {
+                evict_memo_cache_path(path);
+                return MemoRead::IoError;
+            }
+        };
+        let Ok(fd_meta) = f.metadata() else {
+            evict_memo_cache_path(path);
+            return MemoRead::IoError;
+        };
+        if !fd_meta.is_file() {
+            evict_memo_cache_path(path);
+            return MemoRead::IoError;
+        }
+        let fd_stamp = memo_file_stamp(&fd_meta);
+        let expected_len = fd_meta.len();
+        let cap = (expected_len.min(4 * 1024 * 1024) as usize).saturating_add(1);
+        let mut data = Vec::with_capacity(cap);
+        if expected_len > 0 {
+            let mut chunk = [0u8; 32_768];
+            loop {
+                match std::io::Read::read(&mut f, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        data.extend_from_slice(&chunk[..n]);
+                        if expected_len < chunk.len() as u64
+                            && data.len() as u64 == expected_len
+                            && n < chunk.len()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        evict_memo_cache_path(path);
+                        return MemoRead::IoError;
+                    }
+                }
+            }
+        }
+        let parsed = parse_memo_cache(&data).map(std::sync::Arc::new);
+        store_memo_cache(path, Some(fd_stamp), parsed.clone(), false);
+        MemoRead::Hit(parsed)
+    }
 }
 
 fn parse_memo_cache(data: &[u8]) -> Option<MemoEntries> {
@@ -15549,7 +15659,7 @@ impl<'a> AttestStore<'a> {
             if same_inode && post_meta.len() == buf.len() as u64 {
                 store_memo_cache(
                     &path,
-                    memo_file_stamp(&post_meta),
+                    Some(memo_file_stamp(&post_meta)),
                     Some(std::sync::Arc::new(entries)),
                     true,
                 );
@@ -15767,10 +15877,65 @@ impl<'a> AttestStore<'a> {
         let Some(path) = self.blob_ref_cache_path(kind) else {
             return HashMap::new();
         };
-        let Ok(data) = std::fs::read(&path) else {
-            return HashMap::new();
-        };
-        parse_blob_ref_cache(&data)
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            use std::mem::MaybeUninit;
+            use std::os::fd::AsRawFd as _;
+
+            let Ok(f) = crate::gix_read::open_file_nonblock_linux(path.as_std_path()) else {
+                return HashMap::new();
+            };
+            let fd = f.as_raw_fd();
+            let mut stack_buf = [MaybeUninit::<u8>::uninit(); 32_768];
+            let Ok(n) = crate::gix_read::pread64_uninit_linux(fd, &mut stack_buf, 0) else {
+                return HashMap::new();
+            };
+            if n < stack_buf.len() {
+                // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
+                return parse_blob_ref_cache(bytes);
+            }
+            let Ok(st) = crate::gix_read::fstat_regular_file_meta_linux(fd) else {
+                return HashMap::new();
+            };
+            let cap = (st.size.min(16 * 1024 * 1024) as usize)
+                .max(n)
+                .saturating_add(1);
+            let mut data = Vec::with_capacity(cap);
+            // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+            data.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n)
+            });
+            let mut off = n as u64;
+            loop {
+                match crate::gix_read::pread64_uninit_linux(fd, &mut stack_buf, off) {
+                    Ok(0) => break,
+                    Ok(m) => {
+                        // SAFETY: `pread64_uninit_linux` initialized the first `m` bytes.
+                        data.extend_from_slice(unsafe {
+                            std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), m)
+                        });
+                        off += m as u64;
+                    }
+                    Err(_) => return HashMap::new(),
+                }
+            }
+            parse_blob_ref_cache(&data)
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let Ok(data) = std::fs::read(&path) else {
+                return HashMap::new();
+            };
+            parse_blob_ref_cache(&data)
+        }
     }
 
     /// What blobs name, remembered by blob id (2.7.19): `kind` "manifest"
@@ -32013,5 +32178,148 @@ mod tests {
             !guard3.matches(&path),
             "atomic rename replacement must fail closed"
         );
+    }
+
+    #[test]
+    fn read_memo_cache_cached_boundaries_symlink_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+
+        let encode_memo = |entries: &BTreeMap<(String, String), (String, i64)>| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(MEMO_MAGIC);
+            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for ((t, tk), (k, at)) in entries {
+                buf.extend_from_slice(&(t.len() as u16).to_le_bytes());
+                buf.extend_from_slice(t.as_bytes());
+                buf.extend_from_slice(&(tk.len() as u16).to_le_bytes());
+                buf.extend_from_slice(tk.as_bytes());
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                buf.extend_from_slice(&at.to_le_bytes());
+            }
+            let hash = fnv1a_64(&buf);
+            buf.extend_from_slice(&hash.to_le_bytes());
+            buf
+        };
+
+        // 1. Missing file -> MemoRead::Missing.
+        let missing = dir.join("missing.v1");
+        assert!(matches!(
+            read_memo_cache_cached(&missing),
+            MemoRead::Missing
+        ));
+
+        // 2. 0 B regular file -> MemoRead::Hit(None) (fail-closed).
+        let empty = dir.join("empty.v1");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            read_memo_cache_cached(&empty),
+            MemoRead::Hit(None)
+        ));
+
+        // 3. < 32 KiB valid memo file -> stat-free stack pread64 exact parse.
+        let small = dir.join("small.v1");
+        let mut small_entries = BTreeMap::new();
+        small_entries.insert(
+            ("0123456789abcdef".to_owned(), "unit/small".to_owned()),
+            ("vci:attestation:k_small".to_owned(), 1_700_000_000_000),
+        );
+        let small_bytes = encode_memo(&small_entries);
+        assert!(small_bytes.len() < 32_768);
+        std::fs::write(&small, &small_bytes).unwrap();
+        match read_memo_cache_cached(&small) {
+            MemoRead::Hit(Some(got)) => assert_eq!(*got, small_entries),
+            _ => panic!("expected Hit(Some) for <32 KiB memo"),
+        }
+
+        // 4. Exact 32 KiB (32_768 B) valid memo file -> hits fallback cleanly.
+        let exact_32k = dir.join("exact32k.v1");
+        // Header (12) + Trailer (8) = 20; one entry overhead: 2 + 16 + 2 + 10 + 4 + key_len + 8 = 42 + key_len.
+        // Total = 62 + key_len == 32_768 => key_len == 32_706.
+        let mut exact_entries = BTreeMap::new();
+        exact_entries.insert(
+            ("0123456789abcdef".to_owned(), "unit/exact".to_owned()),
+            ("k".repeat(32_768 - 62), 1_700_000_000_001),
+        );
+        let exact_bytes = encode_memo(&exact_entries);
+        assert_eq!(exact_bytes.len(), 32_768);
+        std::fs::write(&exact_32k, &exact_bytes).unwrap();
+        match read_memo_cache_cached(&exact_32k) {
+            MemoRead::Hit(Some(got)) => assert_eq!(*got, exact_entries),
+            _ => panic!("expected Hit(Some) for exact 32 KiB memo"),
+        }
+
+        // 5. > 32 KiB valid memo file (~48 KiB) + external modification invalidation.
+        let large = dir.join("large.v1");
+        let mut large_entries = BTreeMap::new();
+        for i in 0..550usize {
+            large_entries.insert(
+                ("fedcba9876543210".to_owned(), format!("unit/large/{i:04}")),
+                (format!("vci:attestation:{i:064x}"), 1_700_000_000_002),
+            );
+        }
+        let large_bytes = encode_memo(&large_entries);
+        assert!(large_bytes.len() > 32_768);
+        std::fs::write(&large, &large_bytes).unwrap();
+        match read_memo_cache_cached(&large) {
+            MemoRead::Hit(Some(got)) => assert_eq!(*got, large_entries),
+            _ => panic!("expected Hit(Some) for >32 KiB memo"),
+        }
+        // Corrupt the >32 KiB file externally -> must invalidate stamped cache immediately.
+        let mut bad_large = large_bytes.clone();
+        *bad_large.last_mut().unwrap() ^= 0xff;
+        let tmp_bad = dir.join("large.bad");
+        std::fs::write(&tmp_bad, &bad_large).unwrap();
+        std::fs::rename(&tmp_bad, &large).unwrap();
+        assert!(matches!(
+            read_memo_cache_cached(&large),
+            MemoRead::Hit(None)
+        ));
+
+        // 6. Directory at memo path -> MemoRead::IoError.
+        let subdir = dir.join("dir.v1");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert!(matches!(read_memo_cache_cached(&subdir), MemoRead::IoError));
+
+        // 7. Symlinks (<32 KiB, >32 KiB, dangling) and FIFO (must not block -> IoError).
+        #[cfg(unix)]
+        {
+            let link_small = dir.join("link-small.v1");
+            std::os::unix::fs::symlink(&small, &link_small).unwrap();
+            match read_memo_cache_cached(&link_small) {
+                MemoRead::Hit(Some(got)) => assert_eq!(*got, small_entries),
+                _ => panic!("expected Hit(Some) via symlink to <32 KiB memo"),
+            }
+
+            // Restore valid large file for >32 KiB symlink test.
+            std::fs::write(&large, &large_bytes).unwrap();
+            let link_large = dir.join("link-large.v1");
+            std::os::unix::fs::symlink(&large, &link_large).unwrap();
+            match read_memo_cache_cached(&link_large) {
+                MemoRead::Hit(Some(got)) => assert_eq!(*got, large_entries),
+                _ => panic!("expected Hit(Some) via symlink to >32 KiB memo"),
+            }
+
+            let link_dangling = dir.join("link-dangling.v1");
+            std::os::unix::fs::symlink(dir.join("no-such-target.v1"), &link_dangling).unwrap();
+            assert!(matches!(
+                read_memo_cache_cached(&link_dangling),
+                MemoRead::Missing
+            ));
+
+            let fifo = dir.join("memo.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(fifo.as_std_path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(
+                matches!(read_memo_cache_cached(&fifo), MemoRead::IoError),
+                "FIFO at memo path must return IoError immediately without blocking"
+            );
+        }
+
+        evict_memo_cache_for_root(&dir);
     }
 }
