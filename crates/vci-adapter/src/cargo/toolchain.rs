@@ -216,7 +216,7 @@ pub(super) fn direct_versions_proof_check_count(dir: &Utf8Path) -> usize {
 mod linux_x86_64 {
     use std::collections::HashMap;
     use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::{FileExt, MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::fs::{FileExt, OpenOptionsExt as _};
     use std::os::unix::io::AsRawFd as _;
     use std::path::Path;
     use std::sync::{Condvar, Mutex, OnceLock};
@@ -425,33 +425,18 @@ mod linux_x86_64 {
         dyn_phdr: Option<Phdr>,
     }
 
-    fn stat_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
-        StatFingerprint {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.len(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
-            ctime_sec: meta.ctime(),
-            ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
-            mode: meta.mode(),
-        }
-    }
-
     fn stat_regular_file_no_symlink(path: &Path) -> Option<StatFingerprint> {
-        let lmeta = std::fs::symlink_metadata(path).ok()?;
-        if !lmeta.file_type().is_file() {
-            return None;
+        match super::super::stat_stamp_path_shared_direct(path) {
+            super::super::WaveStampLstat::RegularFile(fp) => Some(fp),
+            _ => None,
         }
-        Some(stat_from_meta(&lmeta))
     }
 
     fn stat_dir_no_symlink(path: &Path) -> Option<StatFingerprint> {
-        let lmeta = std::fs::symlink_metadata(path).ok()?;
-        if !lmeta.file_type().is_dir() {
-            return None;
+        match super::super::stat_stamp_path_shared_direct(path) {
+            super::super::WaveStampLstat::Dir(fp) => Some(fp),
+            _ => None,
         }
-        Some(stat_from_meta(&lmeta))
     }
 
     /// Open a regular non-symlink file atomically with `O_NOFOLLOW | O_NONBLOCK`
@@ -468,6 +453,10 @@ mod linux_x86_64 {
         if ftype != libc::S_IFREG {
             return None;
         }
+        super::super::seed_wave_stamp_lstat(
+            path,
+            super::super::WaveStampLstat::RegularFile(stat.clone()),
+        );
         fadvise_random(&file);
         Some((file, stat))
     }
@@ -477,19 +466,6 @@ mod linux_x86_64 {
         // advisory and never mutates process memory or invalidates the fd.
         unsafe {
             let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
-        }
-    }
-
-    fn fadvise_willneed(file: &File, offset: u64, len: u64) {
-        if len == 0 {
-            return;
-        }
-        if let (Ok(off), Ok(l)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
-            // SAFETY: `file` is a valid open fd; `posix_fadvise` is strictly
-            // advisory and never mutates process memory or invalidates the fd.
-            unsafe {
-                let _ = libc::posix_fadvise(file.as_raw_fd(), off, l, libc::POSIX_FADV_WILLNEED);
-            }
         }
     }
 
@@ -2707,14 +2683,20 @@ mod linux_x86_64 {
         if ftype != libc::S_IFDIR {
             return None;
         }
+        super::super::seed_wave_stamp_lstat(
+            lib_dir,
+            super::super::WaveStampLstat::Dir(lib_dir_stat.clone()),
+        );
 
         let mut llvm_cand: Option<(u32, u32, String)> = None;
         let mut multiple = false;
-        let mut buf = [0u8; 4096];
+        let mut aligned_buf = std::mem::MaybeUninit::<[u64; 4096]>::uninit();
+        let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+        let buf_len = std::mem::size_of::<[u64; 4096]>();
         loop {
             // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-            // `buf` is a valid writable stack buffer of length `buf.len()`.
-            let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+            // `[buf_ptr, buf_ptr + buf_len)` is a writable 32 KiB buffer.
+            let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -2727,6 +2709,11 @@ mod linux_x86_64 {
                 break;
             }
             let nread = usize::try_from(n).ok()?;
+            if nread > buf_len {
+                return None;
+            }
+            // SAFETY: kernel initialized `nread` bytes in `aligned_buf`.
+            let buf = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), nread) };
             let mut pos = 0usize;
             while pos + 19 <= nread {
                 let reclen = usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
@@ -3008,8 +2995,6 @@ mod linux_x86_64 {
                 let (band_start, band_len) =
                     cargo_rodata_step1_band_for_offset(rodata.offset, rodata.size)?;
                 let band_off = rodata.offset.checked_add(band_start)?;
-                fadvise_willneed(&cargo_elf.file, comment_sh.offset, comment_sh.size);
-                fadvise_willneed(&cargo_elf.file, band_off, band_len as u64);
                 let cargo_comment = cargo_elf.read_section(comment_sh, MAX_COMMENT_BYTES)?;
                 let band_buf = pread_vec(&cargo_elf.file, cargo_elf.file_len, band_off, band_len)?;
                 let m = latch.wait()?;
@@ -3054,7 +3039,6 @@ mod linux_x86_64 {
                 drop(rustc_elf.file);
 
                 let driver_elf = Elf64::open_shdrs(lib_dir.join(&driver_name).as_std_path(), true)?;
-                let dyn_sh = driver_elf.find_section_by_type(SHT_DYNAMIC)?;
                 let comment_sh = driver_elf.find_section_by_name(".comment")?;
                 let rodata_sh = driver_elf
                     .find_section_by_name(".bolt.org.rodata")
@@ -3065,14 +3049,8 @@ mod linux_x86_64 {
                 if step1_len < 48 {
                     return None;
                 }
-                fadvise_willneed(&driver_elf.file, dyn_sh.offset, dyn_sh.size);
-                fadvise_willneed(&driver_elf.file, comment_sh.offset, comment_sh.size);
-                fadvise_willneed(&driver_elf.file, rodata_sh.offset, step1_len as u64);
 
                 let dyn_plan = driver_elf.prepare_dynamic()?;
-                if let Some((off, len, _)) = dyn_plan.prefetch {
-                    fadvise_willneed(&driver_elf.file, off, len as u64);
-                }
                 let (driver_needed, driver_runpath) = driver_elf.finish_dynamic(dyn_plan)?;
                 if driver_runpath.as_deref() != Some("$ORIGIN/../lib") {
                     return None;
@@ -3156,7 +3134,6 @@ mod linux_x86_64 {
                         llvm_elf
                             .llvm_data_producer_page_range()
                             .and_then(|(off, len)| {
-                                fadvise_willneed(&llvm_elf.file, off, len as u64);
                                 pread_vec(&llvm_elf.file, llvm_elf.file_len, off, len)
                             });
                     let (llvm_maj, llvm_min, llvm_pat) = llvm_elf
@@ -3550,8 +3527,23 @@ mod linux_x86_64 {
         Utf8PathBuf,
         Option<StatFingerprint>,
     )> {
+        // Inside an active wave, `CargoProbeWave::direct_versions_read`
+        // already memoizes this cache hit across all sibling workspaces, so
+        // elide `fstat` via bounded `< 32 KiB` `pread64` (keeping `fstat`
+        // outside waves so `mem_direct_versions_cache` still populates).
+        read_checked_direct_versions_with_opt_stat(dirs, key, !super::super::cargo_wave_active())
+    }
+
+    fn read_checked_direct_versions_with_opt_stat(
+        dirs: &[Utf8PathBuf],
+        key: &str,
+        need_stat: bool,
+    ) -> Option<(
+        DirectVersionsCacheEntry,
+        Utf8PathBuf,
+        Option<StatFingerprint>,
+    )> {
         use sha2::{Digest as _, Sha256};
-        use std::io::Read as _;
 
         let fname = format!("{key}.json");
         for dir in dirs {
@@ -3580,37 +3572,12 @@ mod linux_x86_64 {
                 }
                 Err(_) => continue,
             };
-            let Some((stat, ftype)) = super::super::fstat_fd_with_mode(file.as_raw_fd()) else {
+            let Ok((bytes, stat)) =
+                super::super::read_opened_regular_fd_fast(&mut file, need_stat, false)
+            else {
                 continue;
             };
-            if ftype != libc::S_IFREG {
-                continue;
-            }
-            let mut stack_buf = [0u8; 8192];
-            let n = loop {
-                match file.read(&mut stack_buf) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break usize::MAX,
-                }
-            };
-            if n == usize::MAX {
-                continue;
-            }
-            let owned;
-            let bytes: &[u8] = if n < stack_buf.len() {
-                &stack_buf[..n]
-            } else {
-                let cap = usize::try_from(stat.size).unwrap_or(16384).max(16384);
-                let mut v = Vec::with_capacity(cap);
-                v.extend_from_slice(&stack_buf[..n]);
-                if file.read_to_end(&mut v).is_err() {
-                    continue;
-                }
-                owned = v;
-                &owned
-            };
-            let Ok(env) = serde_json::from_slice::<DirectVersionsEnvelope>(bytes) else {
+            let Ok(env) = serde_json::from_slice::<DirectVersionsEnvelope>(&bytes) else {
                 continue;
             };
             if env.version != crate::cache_util::PROBE_CACHE_ENVELOPE_VERSION {
@@ -3621,7 +3588,7 @@ mod linux_x86_64 {
                 continue;
             }
             if let Ok(entry) = serde_json::from_str::<DirectVersionsCacheEntry>(&env.payload) {
-                return Some((entry, path, Some(stat)));
+                return Some((entry, path, stat));
             }
         }
         None
@@ -5591,6 +5558,148 @@ mod linux_x86_64 {
             let sym_lib = tmp.path().join("lib-sym");
             std::os::unix::fs::symlink(&lib_dir, &sym_lib).unwrap();
             assert!(scan_lib_dir_for_llvm_and_stat(&sym_lib, "1.95.0").is_none());
+        }
+
+        #[test]
+        fn toolchain_wave_lstat_sharing_stat_free_direct_versions_and_32k_lib_scan() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+            let ws1 = root.join("ws1");
+            let ws2 = root.join("ws2");
+            let sysroot = root.join("sysroot");
+            let lib_dir = sysroot.join("lib");
+            let cache_dir = root.join("cache");
+            std::fs::create_dir_all(&ws1).unwrap();
+            std::fs::create_dir_all(&ws2).unwrap();
+            std::fs::create_dir_all(&lib_dir).unwrap();
+            std::fs::create_dir_all(&cache_dir).unwrap();
+
+            // Populate >700 distractor `.so` entries (>24 KiB dirents, crossing old 4 KiB/16 KiB)
+            // plus one matching LLVM library to exercise 32 KiB uninit `getdents64`.
+            for i in 0..720 {
+                std::fs::write(lib_dir.join(format!("libnoise_{i:04}_padding.so")), b"").unwrap();
+            }
+            let llvm_name = "libLLVM.so.22.1-rust-1.95.0-stable";
+            let llvm_path = lib_dir.join(llvm_name);
+            std::fs::write(&llvm_path, b"elf").unwrap();
+
+            let (lib_st, cand) = scan_lib_dir_for_llvm_and_stat(lib_dir.as_std_path(), "1.95.0")
+                .expect("32 KiB lib dir scan must succeed");
+            assert_eq!(cand, Some((22, 1, llvm_name.to_owned())));
+
+            // Seed a valid DirectVersionsCacheEntry on disk.
+            let dummy_stat = StatFingerprint {
+                dev: 1,
+                ino: 2,
+                size: 3,
+                mtime_sec: 100,
+                mtime_nsec: 0,
+                ctime_sec: 100,
+                ctime_nsec: 0,
+                mode: 0o100644,
+            };
+            let entry = DirectVersionsCacheEntry {
+                versions: DirectVersions {
+                    cargo_vv: "cargo 1.96.0\n".to_owned(),
+                    rustc_vv: "rustc 1.95.0\n".to_owned(),
+                    plain_cfg: None,
+                },
+                proof: DirectVersionsProof {
+                    sysroot: sysroot.to_string(),
+                    toolchain_name: "1.95.0-x86_64-unknown-linux-gnu".to_owned(),
+                    host: "x86_64-unknown-linux-gnu".to_owned(),
+                    sysroot_stat: dummy_stat.clone(),
+                    bin_dir_stat: dummy_stat.clone(),
+                    lib_dir_stat: dummy_stat.clone(),
+                    rustlib_dir_stat: dummy_stat.clone(),
+                    manifest_path: sysroot
+                        .join("lib/rustlib/multirust-channel-manifest.toml")
+                        .to_string(),
+                    manifest_stat: dummy_stat.clone(),
+                    manifest_rustc_stat: dummy_stat.clone(),
+                    manifest_cargo_stat: dummy_stat.clone(),
+                    cargo_path: sysroot.join("bin/cargo").to_string(),
+                    cargo_stat: dummy_stat.clone(),
+                    rustc_path: sysroot.join("bin/rustc").to_string(),
+                    rustc_stat: dummy_stat.clone(),
+                    driver_name: "librustc_driver-test.so".to_owned(),
+                    driver_path: lib_dir.join("librustc_driver-test.so").to_string(),
+                    driver_stat: dummy_stat.clone(),
+                    llvm_name: llvm_name.to_owned(),
+                    llvm_path: llvm_path.to_string(),
+                    llvm_stat: dummy_stat.clone(),
+                    rustlib_host_lib_stat: Some(dummy_stat),
+                },
+            };
+            let key =
+                direct_versions_cache_key(&sysroot, &entry.proof.toolchain_name, &entry.proof.host);
+            let written = write_cache(std::slice::from_ref(&cache_dir), &entry).unwrap();
+            assert!(written.exists());
+
+            // Explicit `need_stat = true` returns `Some(stat)` for mem-cache population;
+            // `need_stat = false` uses stat-free `<32 KiB` `pread64` (`stat == None`).
+            let (out_entry, _, out_stat) = read_checked_direct_versions_with_opt_stat(
+                std::slice::from_ref(&cache_dir),
+                &key,
+                true,
+            )
+            .expect("cache read with need_stat=true must succeed");
+            assert_eq!(out_entry.versions, entry.versions);
+            assert!(
+                out_stat.is_some(),
+                "need_stat=true must return StatFingerprint"
+            );
+
+            // Inside an active wave, `read_checked_direct_versions_with_stat` uses stat-free `<32 KiB`
+            // `pread64` (`stat == None`) and `stat_*_no_symlink` shares sysroot lstats across workspaces.
+            let wave_env = Some(vec![
+                ("RUSTUP_HOME".into(), root.join("rustup").as_str().into()),
+                ("CARGO_HOME".into(), root.join("cargo").as_str().into()),
+            ]);
+            {
+                let _g1 = crate::cargo::CargoWaveGuard::enter(
+                    &ws1,
+                    std::ffi::OsStr::new("cargo"),
+                    &wave_env,
+                );
+                let _g2 = crate::cargo::CargoWaveGuard::enter(
+                    &ws2,
+                    std::ffi::OsStr::new("cargo"),
+                    &wave_env,
+                );
+                crate::cargo::register_wave_sysroot_for(&ws1, sysroot.as_std_path());
+
+                let (wave_entry, _, wave_stat) =
+                    read_checked_direct_versions_with_stat(std::slice::from_ref(&cache_dir), &key)
+                        .expect("cache read inside wave must succeed");
+                assert_eq!(wave_entry.versions, entry.versions);
+                assert!(
+                    wave_stat.is_none(),
+                    "inside active wave must elide fstat via stat-free pread64"
+                );
+
+                let f_st = stat_regular_file_no_symlink(llvm_path.as_std_path()).unwrap();
+                let d_st = stat_dir_no_symlink(lib_dir.as_std_path()).unwrap();
+                assert_eq!(d_st, lib_st);
+                assert_eq!(f_st.size, 3);
+                assert!(
+                    crate::cargo::cargo_probe_wave().contains_stamp_lstat(llvm_path.as_std_path())
+                );
+                assert!(
+                    crate::cargo::cargo_probe_wave().contains_stamp_lstat(lib_dir.as_std_path())
+                );
+
+                // Symlink under sysroot must still fail closed (`None`).
+                let sym = lib_dir.join("libLLVM-link.so");
+                std::os::unix::fs::symlink(llvm_path.as_std_path(), sym.as_std_path()).unwrap();
+                assert!(stat_regular_file_no_symlink(sym.as_std_path()).is_none());
+            }
+
+            // Dropping all wave guards evicts sysroot lstats immediately.
+            assert!(
+                !crate::cargo::cargo_probe_wave().contains_stamp_lstat(llvm_path.as_std_path())
+            );
+            assert!(!crate::cargo::cargo_probe_wave().contains_stamp_lstat(lib_dir.as_std_path()));
         }
 
         use camino::Utf8PathBuf;

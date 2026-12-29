@@ -67,6 +67,20 @@ pub(crate) fn direct_workspace_disabled(env: &ChildEnv) -> bool {
         || is_zero(std::env::var_os(CARGO_DIRECT_WORKSPACE_ENV))
 }
 
+/// Observed workspace-root `target` entry state used to elide redundant
+/// `symlink_metadata(<root>/target)` syscalls when `RootDirScan` (`DT_DIR`/`DT_REG`)
+/// or a non-racy verified `RootDirSnapshot` already proved it absent or present
+/// as a non-symlink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootTargetHint {
+    Unknown,
+    Absent,
+    PresentNonSymlink,
+}
+
+#[cfg(target_os = "linux")]
+const GETDENTS64_BUF_U64S: usize = 4096;
+
 /// Resolve Cargo's effective `target_directory` from env and Cargo configs
 /// without spawning `cargo metadata`. Returns `None` when config files are
 /// unreadable, use `include` or `build.build-dir`, specify target-dir
@@ -75,7 +89,7 @@ pub(super) fn resolve_target_dir_with_exists_hint(
     project_dir: &Utf8Path,
     env: &ChildEnv,
     cfg_files: &[config::ConfigFile],
-    default_target_known_absent: bool,
+    default_target_hint: RootTargetHint,
 ) -> Option<(Utf8PathBuf, bool)> {
     if CargoAdapter::child_var(env, "CARGO_BUILD_BUILD_DIR").is_some() {
         return None;
@@ -106,8 +120,12 @@ pub(super) fn resolve_target_dir_with_exists_hint(
         project_dir.join("target")
     };
 
-    if default_target_known_absent && raw == project_dir.join("target") {
-        return Some((raw, false));
+    if raw == project_dir.join("target") {
+        match default_target_hint {
+            RootTargetHint::Absent => return Some((raw, false)),
+            RootTargetHint::PresentNonSymlink => return Some((raw, true)),
+            RootTargetHint::Unknown => {}
+        }
     }
 
     match std::fs::symlink_metadata(raw.as_std_path()) {
@@ -210,6 +228,8 @@ struct RootDirSnapshot {
     dot_cargo_absent: bool,
     dot_git: Option<CachedRootDotGit>,
     target_absent: bool,
+    #[serde(default)]
+    target_present_non_symlink: bool,
     rust_toolchain_plain_absent: bool,
     rust_toolchain_toml: Option<CachedRootFile>,
     cargo_lock: Option<CachedRootLock>,
@@ -569,6 +589,8 @@ fn validate_and_seed_root_snapshot_inner(
     }
     if snap.target_absent {
         ctx.seed_root_target_absent();
+    } else if snap.target_present_non_symlink {
+        ctx.seed_root_target_present_non_symlink();
     }
 
     let mut path_buf = root_std.to_path_buf();
@@ -677,6 +699,7 @@ fn build_root_snapshot(
         None => None,
     };
     let target_absent = ctx.observed_default_target_absent();
+    let target_present_non_symlink = ctx.observed_default_target_present_non_symlink();
 
     let (rust_toolchain_plain_absent, rust_toolchain_toml) =
         match ctx.root_toolchain_files_for_snapshot() {
@@ -719,6 +742,7 @@ fn build_root_snapshot(
         dot_cargo_absent,
         dot_git,
         target_absent,
+        target_present_non_symlink,
         rust_toolchain_plain_absent,
         rust_toolchain_toml,
         cargo_lock,
@@ -1206,12 +1230,12 @@ fn scan_ws_root_dir_no_symlink(root: &Path, need_dir_fp: bool) -> Option<RootDir
     let mut rust_toolchain_plain = None;
     let mut child_entries: Vec<(String, EntryKind)> = Vec::new();
 
-    let mut aligned_buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+    let mut aligned_buf = std::mem::MaybeUninit::<[u64; GETDENTS64_BUF_U64S]>::uninit();
     let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-    let buf_len = std::mem::size_of::<[u64; 2048]>();
+    let buf_len = std::mem::size_of::<[u64; GETDENTS64_BUF_U64S]>();
     loop {
         // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-        // `[buf_ptr, buf_ptr + buf_len)` is a writable 16 KiB buffer.
+        // `[buf_ptr, buf_ptr + buf_len)` is a writable 32 KiB buffer.
         let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
@@ -1308,8 +1332,10 @@ fn seed_ctx_from_cold_root_scan(
         Some(EntryKind::Dir) => ctx.seed_root_dot_git_plain_dir_with_wave(publish_to_wave),
         _ => {}
     }
-    if scan.target.is_none() {
-        ctx.seed_root_target_absent();
+    match scan.target {
+        None => ctx.seed_root_target_absent(),
+        Some(EntryKind::Dir | EntryKind::Regular) => ctx.seed_root_target_present_non_symlink(),
+        Some(EntryKind::OtherOrSymlink | EntryKind::Unknown) => {}
     }
     if !ctx.root_toolchain_is_loaded() {
         match (scan.rust_toolchain_toml, scan.rust_toolchain_plain) {
@@ -1971,7 +1997,7 @@ enum SrcDirOpenResult {
 
 /// Open `pkg_dir` once with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (verifying
 /// that `pkg_dir` itself is a non-symlink directory), optionally stat via
-/// `libc::fstat(fd)` when caching, scan its top-level entries into a 16 KiB
+/// `libc::fstat(fd)` when caching, scan its top-level entries into a 32 KiB
 /// aligned stack buffer via `SYS_getdents64`, and retain the open `File` fd so
 /// `Cargo.toml` and `src/` can be opened directly via `openat(pkg_dir_fd)`.
 #[cfg(target_os = "linux")]
@@ -1996,12 +2022,12 @@ fn scan_opened_pkg_dir_no_symlink(
         None
     };
     let mut entries = PkgDirEntries::default();
-    let mut aligned_buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+    let mut aligned_buf = std::mem::MaybeUninit::<[u64; GETDENTS64_BUF_U64S]>::uninit();
     let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-    let buf_len = std::mem::size_of::<[u64; 2048]>();
+    let buf_len = std::mem::size_of::<[u64; GETDENTS64_BUF_U64S]>();
     loop {
         // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 16 KiB buffer.
+        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 32 KiB buffer.
         let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
@@ -2269,12 +2295,12 @@ fn scan_src_dir_at_no_symlink(
         None
     };
     let mut entries = SrcDirEntries::default();
-    let mut aligned_buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+    let mut aligned_buf = std::mem::MaybeUninit::<[u64; GETDENTS64_BUF_U64S]>::uninit();
     let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-    let buf_len = std::mem::size_of::<[u64; 2048]>();
+    let buf_len = std::mem::size_of::<[u64; GETDENTS64_BUF_U64S]>();
     loop {
         // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 16 KiB buffer.
+        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 32 KiB buffer.
         let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
@@ -2575,13 +2601,14 @@ fn resolve_workspace_members(
                         tracker.record_dir_strict(&base_dir, base_fp);
                     }
                     let mut matched = 0usize;
-                    let mut aligned_buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+                    let mut aligned_buf =
+                        std::mem::MaybeUninit::<[u64; GETDENTS64_BUF_U64S]>::uninit();
                     let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-                    let buf_len = std::mem::size_of::<[u64; 2048]>();
+                    let buf_len = std::mem::size_of::<[u64; GETDENTS64_BUF_U64S]>();
                     let mut rel_cstr_buf: Vec<u8> = Vec::with_capacity(64);
                     loop {
                         // SAFETY: `fd` is a valid open directory fd owned by `dir_file`
-                        // and `[buf_ptr, buf_ptr + buf_len)` is a writable 16 KiB buffer.
+                        // and `[buf_ptr, buf_ptr + buf_len)` is a writable 32 KiB buffer.
                         let n =
                             unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
                         if n < 0 {
@@ -4498,12 +4525,12 @@ fn scan_auto_target_dir(
         }
 
         let mut names: BTreeSet<String> = BTreeSet::new();
-        let mut aligned_buf = std::mem::MaybeUninit::<[u64; 2048]>::uninit();
+        let mut aligned_buf = std::mem::MaybeUninit::<[u64; GETDENTS64_BUF_U64S]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-        let buf_len = std::mem::size_of::<[u64; 2048]>();
+        let buf_len = std::mem::size_of::<[u64; GETDENTS64_BUF_U64S]>();
         loop {
             // SAFETY: `fd` is a valid open directory fd owned by `dir_file`
-            // and `[buf_ptr, buf_ptr + buf_len)` is a writable 16 KiB buffer.
+            // and `[buf_ptr, buf_ptr + buf_len)` is a writable 32 KiB buffer.
             let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
@@ -6503,6 +6530,7 @@ name = "integ"
             dot_cargo_absent: true,
             dot_git: Some(CachedRootDotGit::Absent),
             target_absent: true,
+            target_present_non_symlink: false,
             rust_toolchain_plain_absent: true,
             rust_toolchain_toml: Some(CachedRootFile::Present {
                 stat: tc_fp,
@@ -7683,5 +7711,157 @@ name = "integ"
             .is_none(),
             "symlinked intermediate `crates` directory must fail closed"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn getdents64_32k_uninit_scans_large_workspace_and_auto_target_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("pkg/src")).unwrap();
+        std::fs::create_dir_all(ws.join("pkg/tests")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"pkg\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("pkg/Cargo.toml"),
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("pkg/src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+
+        // Populate >700 distractor files in workspace root (>24 KiB dirents, >16 KiB)
+        // and >1300 files in `pkg/tests/` (>42 KiB dirents, spanning multiple 32 KiB
+        // `getdents64` calls).
+        for i in 0..720 {
+            std::fs::write(ws.join(format!("ws_noise_{i:04}_padding.txt")), b"").unwrap();
+        }
+        for i in 0..1300 {
+            std::fs::write(
+                ws.join(format!("pkg/tests/not_rust_{i:04}_padding.txt")),
+                b"",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            ws.join("pkg/tests/z_final_it.rs"),
+            "#[test] fn passes() {}\n",
+        )
+        .unwrap();
+
+        let scan = scan_ws_root_dir_no_symlink(ws.as_std_path(), true).unwrap();
+        assert_eq!(scan.pkg_entries.cargo_toml, Some(EntryKind::Regular));
+        assert!(scan.dir_fp.is_some());
+        assert!(
+            scan.child_entries
+                .iter()
+                .any(|(n, k)| n == "pkg" && *k == EntryKind::Dir),
+            "32 KiB root getdents64 must retain member dir among >700 entries"
+        );
+
+        let mut fds = MemberDirFds::default();
+        let mut tracker = DirectStampTracker::new(&ws);
+        let root_table: toml::Table =
+            toml::from_str(&std::fs::read_to_string(ws.join("Cargo.toml")).unwrap()).unwrap();
+        let ws_tbl = root_table.get("workspace").unwrap().as_table().unwrap();
+        let members = resolve_workspace_members(
+            &ws,
+            &root_table,
+            ws_tbl,
+            Some(&scan),
+            &mut fds,
+            &mut tracker,
+        )
+        .unwrap();
+        assert_eq!(members.len(), 1);
+
+        let member_set: BTreeSet<Utf8PathBuf> = members.iter().cloned().collect();
+        let parsed = parse_member_package(
+            &ws,
+            &ws.join("pkg"),
+            None,
+            None,
+            None,
+            &member_set,
+            false,
+            Some(&scan),
+            &mut fds,
+            &mut tracker,
+        )
+        .expect("32 KiB getdents64 multi-batch auto-target scan must succeed");
+        assert!(
+            parsed
+                .0
+                .targets
+                .iter()
+                .any(|t| t.name == "z_final_it" && t.kind.iter().any(|k| k == "test")),
+            "multi-batch 32 KiB getdents64 must discover z_final_it among >1300 entries"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_target_hint_present_non_symlink_elides_stat_and_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("target")).unwrap();
+
+        let scan = scan_ws_root_dir_no_symlink(ws.as_std_path(), true).unwrap();
+        assert_eq!(scan.target, Some(EntryKind::Dir));
+
+        // PresentNonSymlink resolves default target without extra stat.
+        assert_eq!(
+            resolve_target_dir_with_exists_hint(&ws, &None, &[], RootTargetHint::PresentNonSymlink),
+            Some((ws.join("target"), true))
+        );
+        // CARGO_TARGET_DIR override must still win over PresentNonSymlink hint.
+        let custom_td = root.join("custom-target");
+        let override_env: ChildEnv =
+            Some(vec![("CARGO_TARGET_DIR".into(), custom_td.as_str().into())]);
+        assert_eq!(
+            resolve_target_dir_with_exists_hint(
+                &ws,
+                &override_env,
+                &[],
+                RootTargetHint::PresentNonSymlink
+            ),
+            Some((custom_td, false))
+        );
+
+        // Symlinked `target` yields `OtherOrSymlink` -> `RootTargetHint::Unknown` -> fails closed.
+        let ext_target = root.join("ext-target");
+        std::fs::rename(ws.join("target"), &ext_target).unwrap();
+        symlink(ext_target.as_std_path(), ws.join("target").as_std_path()).unwrap();
+        let sym_scan = scan_ws_root_dir_no_symlink(ws.as_std_path(), true).unwrap();
+        assert_eq!(sym_scan.target, Some(EntryKind::OtherOrSymlink));
+        assert_eq!(
+            resolve_target_dir_with_exists_hint(&ws, &None, &[], RootTargetHint::Unknown),
+            None,
+            "symlinked target dir must fail closed"
+        );
+
+        // Backward-compatible deserialization when `target_present_non_symlink` is absent.
+        let legacy_json = serde_json::json!({
+            "root_stat": {
+                "dev": 1, "ino": 2, "size": 4096,
+                "mtime_sec": 100, "mtime_nsec": 0,
+                "ctime_sec": 100, "ctime_nsec": 0,
+                "mode": 16877
+            },
+            "dot_cargo_absent": true,
+            "dot_git": null,
+            "target_absent": false,
+            "rust_toolchain_plain_absent": true,
+            "rust_toolchain_toml": null,
+            "cargo_lock": null
+        });
+        let snap: RootDirSnapshot = serde_json::from_value(legacy_json).unwrap();
+        assert!(!snap.target_present_non_symlink);
     }
 }
