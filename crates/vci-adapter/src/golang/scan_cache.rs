@@ -22,9 +22,10 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+#[cfg(not(target_os = "linux"))]
+use crate::cache_util::stat_fingerprint_from_meta;
 use crate::cache_util::{
-    StatFingerprint, env_var_pub, probe_cache_disabled, read_checked_cache,
-    stat_fingerprint_from_meta, write_checked_cache,
+    StatFingerprint, env_var_pub, probe_cache_disabled, read_checked_cache, write_checked_cache,
 };
 use crate::{ChildEnv, InstalledExternals, ToolVersions};
 
@@ -522,6 +523,7 @@ fn verify_regular_non_symlink_rel(
     }
 }
 
+#[cfg(test)]
 fn verify_dir_non_symlink(path: &Path, expected: &StatFingerprint, now: (i64, u32)) -> bool {
     match super::wave::GoWaveLstat::probe_live(path) {
         super::wave::GoWaveLstat::Dir(cur) => {
@@ -794,20 +796,33 @@ fn verify_zdefaultcc_stamp_live(
                 fp
             }
             super::wave::GoWaveLstat::Symlink => {
-                let Ok(meta) = std::fs::metadata(cc_path) else {
-                    return false;
-                };
-                if !meta.is_file() {
-                    return false;
-                }
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    if (meta.permissions().mode() & 0o111) == 0 {
+                    let Some(fp) = crate::cache_util::stat_fingerprint(Path::new(cc_path)) else {
+                        return false;
+                    };
+                    if (fp.mode & libc::S_IFMT) != libc::S_IFREG || (fp.mode & 0o111) == 0 {
                         return false;
                     }
+                    fp
                 }
-                stat_fingerprint_from_meta(&meta)
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let Ok(meta) = std::fs::metadata(cc_path) else {
+                        return false;
+                    };
+                    if !meta.is_file() {
+                        return false;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        if (meta.permissions().mode() & 0o111) == 0 {
+                            return false;
+                        }
+                    }
+                    stat_fingerprint_from_meta(&meta)
+                }
             }
             _ => return false,
         };
@@ -852,19 +867,32 @@ fn validate_shared_toolchain_env_stamps_live(
     if stamps.resolved_bin != stamps.canon_bin {
         // Symlinked `go` binary (e.g. `/usr/bin/go -> /usr/lib/go-1.22/bin/go`):
         // verify the symlink chain still resolves to the exact same inode.
-        let res_meta = std::fs::metadata(&stamps.resolved_bin).ok()?;
-        if !res_meta.is_file() {
-            return None;
-        }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            if (res_meta.permissions().mode() & 0o111) == 0 {
+            let res_fp = crate::cache_util::stat_fingerprint(Path::new(&stamps.resolved_bin))?;
+            if (res_fp.mode & libc::S_IFMT) != libc::S_IFREG
+                || (res_fp.mode & 0o111) == 0
+                || res_fp != stamps.canon_bin_stat
+            {
                 return None;
             }
         }
-        if stat_fingerprint_from_meta(&res_meta) != stamps.canon_bin_stat {
-            return None;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let res_meta = std::fs::metadata(&stamps.resolved_bin).ok()?;
+            if !res_meta.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if (res_meta.permissions().mode() & 0o111) == 0 {
+                    return None;
+                }
+            }
+            if stat_fingerprint_from_meta(&res_meta) != stamps.canon_bin_stat {
+                return None;
+            }
         }
     }
 
@@ -917,11 +945,22 @@ fn validate_shared_toolchain_env_stamps_live(
     let cur_tool_fp = match super::wave::wave_lstat_shared(&tool_dir) {
         super::wave::GoWaveLstat::Dir(fp) => fp,
         super::wave::GoWaveLstat::Symlink => {
-            let tool_meta = std::fs::metadata(&tool_dir).ok()?;
-            if !tool_meta.is_dir() {
-                return None;
+            #[cfg(target_os = "linux")]
+            {
+                let fp = crate::cache_util::stat_fingerprint(&tool_dir)?;
+                if (fp.mode & libc::S_IFMT) != libc::S_IFDIR {
+                    return None;
+                }
+                fp
             }
-            stat_fingerprint_from_meta(&tool_meta)
+            #[cfg(not(target_os = "linux"))]
+            {
+                let tool_meta = std::fs::metadata(&tool_dir).ok()?;
+                if !tool_meta.is_dir() {
+                    return None;
+                }
+                stat_fingerprint_from_meta(&tool_meta)
+            }
         }
         _ => return None,
     };
@@ -971,6 +1010,7 @@ fn validate_shared_toolchain_env_stamps_live(
 /// Returns `Some(root_dir_unchanged)` on success.
 fn validate_env_section(
     project_dir: &Utf8Path,
+    root_fp: &StatFingerprint,
     section: &DirectEnvSection,
     go_bin_name: &str,
     now: (i64, u32),
@@ -1024,19 +1064,19 @@ fn validate_env_section(
             return None;
         }
     }
-    // `project_dir` itself (`idx == 0`) is project-private.
-    let mut root_stab = super::wave::WarmStampStability::default();
-    let root_dir_unchanged = verify_dir_without_child_live(
-        Path::new(&stamps.ancestor_dirs[0].0),
-        stamps.ancestor_dirs[0].1.as_ref(),
-        "go.work",
-        now,
-        &mut root_stab,
-    )
-    .ok()?;
-    if !stability_is_valid(root_stab, now) {
+    // `project_dir` itself (`idx == 0`) is project-private; reuse `root_fp`
+    // already verified by `open_and_store_root_dir` (`O_NOFOLLOW | O_DIRECTORY`)
+    // instead of re-statting `project_dir`.
+    let root_dir_unchanged = if let Some(exp) = stamps.ancestor_dirs[0].1.as_ref()
+        && root_fp == exp
+        && stat_is_stable_for_cache(root_fp, now)
+    {
+        true
+    } else if verify_absent_non_symlink_rel(project_dir, "go.work") {
+        false
+    } else {
         return None;
-    }
+    };
     // Strict ancestors (`idx >= 1`) are shared across sibling Go projects in
     // the same repo; coalesce as a single coarse wave batch.
     if let Some(parent_dir) = project_dir.parent()
@@ -1110,8 +1150,8 @@ fn validate_externals_section(
 
 fn validate_scan_section(
     project_dir: &Utf8Path,
+    root_fp: &StatFingerprint,
     section: &GoPkgScanSection,
-    root_dir_unchanged: bool,
     now: (i64, u32),
 ) -> Option<Vec<Utf8PathBuf>> {
     let seed_verified = |verified_dirs: usize, verified_files: usize| {
@@ -1129,22 +1169,13 @@ fn validate_scan_section(
     };
 
     // Require `""` (project_dir) to be present in `dir_stamps` so any root-dir
-    // add/remove/rename invalidates the scan.
+    // add/remove/rename invalidates the scan. Reuse `root_fp` already verified
+    // by `open_and_store_root_dir` (`O_NOFOLLOW | O_DIRECTORY`).
     let mut saw_root = false;
     for (dir_idx, (rel, fp)) in section.dir_stamps.iter().enumerate() {
         if rel.is_empty() {
             saw_root = true;
-            if root_dir_unchanged {
-                // `validate_env_section` already verified `project_dir` matched
-                // its stable stamp; cross-check against `section`'s recorded
-                // root stamp in case `env_section` was captured separately.
-                if !stat_is_stable_for_cache(fp, now) {
-                    seed_verified(dir_idx, 0);
-                    return None;
-                }
-                continue;
-            }
-            if !verify_dir_non_symlink(project_dir.as_std_path(), fp, now) {
+            if root_fp != fp || !stat_is_stable_for_cache(fp, now) {
                 seed_verified(dir_idx, 0);
                 return None;
             }
@@ -1200,22 +1231,13 @@ pub(crate) fn validate_direct_plan_entry(
     }
     let now = now_unix_timespec()?;
     let _dirfd_scope = super::dirfd_scope::GoDirFdScope::enter();
-    let _root_fp = super::dirfd_scope::open_and_store_root_dir(project_dir.as_std_path())?;
+    let root_fp = super::dirfd_scope::open_and_store_root_dir(project_dir.as_std_path())?;
     let go_bin_name = Path::new(go_bin)
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or("go");
     let root_dir_unchanged =
-        validate_env_section(project_dir, &entry.env_section, go_bin_name, now)?;
-
-    // Cross-check that `env_section.stamps.ancestor_dirs[0]` matches
-    // `scan_section.dir_stamps` root stamp when reusing `root_dir_unchanged`.
-    let env_root_fp = entry
-        .env_section
-        .stamps
-        .ancestor_dirs
-        .first()
-        .and_then(|(_, fp)| fp.as_ref());
+        validate_env_section(project_dir, &root_fp, &entry.env_section, go_bin_name, now)?;
 
     if let Some(gmc) = entry.env_section.vars.get("GOMODCACHE")
         && !gmc.is_empty()
@@ -1228,18 +1250,10 @@ pub(crate) fn validate_direct_plan_entry(
         .filter(|ext| validate_externals_section(project_dir, ext, root_dir_unchanged, now));
 
     let (scan, test_dirs_abs) = match entry.scan_section {
-        Some(scan) => {
-            let scan_root_matches_env = root_dir_unchanged
-                && scan
-                    .dir_stamps
-                    .iter()
-                    .find(|(r, _)| r.is_empty())
-                    .is_some_and(|(_, fp)| env_root_fp == Some(fp));
-            match validate_scan_section(project_dir, &scan, scan_root_matches_env, now) {
-                Some(dirs) => (Some(scan), Some(dirs)),
-                None => (None, None),
-            }
-        }
+        Some(scan) => match validate_scan_section(project_dir, &root_fp, &scan, now) {
+            Some(dirs) => (Some(scan), Some(dirs)),
+            None => (None, None),
+        },
         None => (None, None),
     };
 
@@ -2668,6 +2682,7 @@ mod tests {
     fn dirfd_scope_and_wave_lstat_verify_positive_negative_symlink_and_mutation() {
         use std::os::unix::fs::symlink;
 
+        let _wave_test_lock = super::super::wave::lock_wave_test();
         let tmp = tempfile::tempdir().unwrap();
         let root = utf8_dir(&tmp);
         let sub = root.join("sub");
@@ -2893,13 +2908,13 @@ mod tests {
                 &root, &ext_sec, true, future_now
             ));
             assert_eq!(
-                validate_scan_section(&root, &scan_sec, true, future_now),
+                validate_scan_section(&root, &root_fp, &scan_sec, future_now),
                 Some(vec![pkg.clone()])
             );
 
             // In-place `.go` edit invalidates `validate_scan_section` immediately.
             std::fs::write(&go_file, b"package pkg\n// edited in place\n").unwrap();
-            assert!(validate_scan_section(&root, &scan_sec, true, future_now).is_none());
+            assert!(validate_scan_section(&root, &root_fp, &scan_sec, future_now).is_none());
 
             // `go.sum` mutation invalidates `validate_externals_section` immediately
             // (both same-tick same-size edit under live `now`, and distinct-length edit).
@@ -2986,7 +3001,7 @@ mod tests {
             );
             // `validate_scan_section` fails on `pkg/b.go`, seeding verified `pkg` and
             // `pkg/a.go` into `dirfd_scope` while NOT seeding mutated `pkg/b.go`.
-            assert!(validate_scan_section(&root, &scan_sec, true, future_now).is_none());
+            assert!(validate_scan_section(&root, &root_fp, &scan_sec, future_now).is_none());
             assert_eq!(
                 super::super::dirfd_scope::get_pre_stat(pkg.as_std_path()),
                 Some(pkg_fp.clone())

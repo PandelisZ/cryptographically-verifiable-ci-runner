@@ -3864,9 +3864,11 @@ impl GoAdapter {
                     continue;
                 }
                 let p = ancestor.join(name);
-                match std::fs::symlink_metadata(&p) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Ok(_) => {
+                match wave::wave_lstat_shared(p.as_std_path()) {
+                    wave::GoWaveLstat::NotFound => continue,
+                    wave::GoWaveLstat::RegularFile { .. }
+                    | wave::GoWaveLstat::Dir(_)
+                    | wave::GoWaveLstat::Symlink => {
                         found_ancestor_work = true;
                         if name == "go.work" {
                             has_ancestor_go_work = true;
@@ -3879,7 +3881,7 @@ impl GoAdapter {
                         hash_str(&mut h, "work-path", p.as_str());
                         hash_optional_file(&mut h, name, p.as_std_path()).ok()?;
                     }
-                    Err(_) => return None,
+                    wave::GoWaveLstat::Other => return None,
                 }
             }
             if !is_project_dir && use_ancestor_cache {
@@ -3967,23 +3969,37 @@ impl GoAdapter {
             h.update(b"vendor=no\0");
             false
         } else {
-            let present = match std::fs::symlink_metadata(&vendor_dir) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        portable = false;
-                    }
-                    h.update(if vendor_dir.is_dir() {
+            let vendor_st = dirfd_scope::lstat_rel_from_root("vendor")
+                .unwrap_or_else(|| wave::wave_lstat_shared(vendor_dir.as_std_path()));
+            let present = match vendor_st {
+                wave::GoWaveLstat::Dir(_) => {
+                    h.update(b"vendor=dir\0");
+                    true
+                }
+                wave::GoWaveLstat::RegularFile { .. } => {
+                    h.update(b"vendor=no\0");
+                    true
+                }
+                wave::GoWaveLstat::Symlink => {
+                    portable = false;
+                    #[cfg(target_os = "linux")]
+                    let target_is_dir =
+                        crate::cache_util::stat_fingerprint(vendor_dir.as_std_path())
+                            .is_some_and(|fp| (fp.mode & libc::S_IFMT) == libc::S_IFDIR);
+                    #[cfg(not(target_os = "linux"))]
+                    let target_is_dir = vendor_dir.is_dir();
+                    h.update(if target_is_dir {
                         b"vendor=dir\0".as_slice()
                     } else {
                         b"vendor=no\0".as_slice()
                     });
                     true
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                wave::GoWaveLstat::NotFound => {
                     h.update(b"vendor=no\0");
                     false
                 }
-                Err(_) => return None,
+                wave::GoWaveLstat::Other => return None,
             };
             let _ = self.vendor_present.set(present);
             present
@@ -5992,9 +6008,11 @@ impl GoAdapter {
                                 let _ = ancestors.next();
                             }
                             for ancestor in ancestors {
-                                match std::fs::symlink_metadata(ancestor.join("go.work")) {
-                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                                    _ => return true,
+                                if !matches!(
+                                    wave::wave_lstat_shared(ancestor.join("go.work").as_std_path()),
+                                    wave::GoWaveLstat::NotFound
+                                ) {
+                                    return true;
                                 }
                             }
                             return false;
@@ -6033,12 +6051,12 @@ impl GoAdapter {
             let _ = ancestors.next();
         }
         for ancestor in ancestors {
-            match std::fs::symlink_metadata(ancestor.join("go.work")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                _ => {
-                    let _ = self.ancestor_go_work.set(true);
-                    return true;
-                }
+            if !matches!(
+                wave::wave_lstat_shared(ancestor.join("go.work").as_std_path()),
+                wave::GoWaveLstat::NotFound
+            ) {
+                let _ = self.ancestor_go_work.set(true);
+                return true;
             }
         }
         let _ = self.ancestor_go_work.set(false);
@@ -6050,10 +6068,10 @@ impl GoAdapter {
             if let Some(entries) = self.root_entries() {
                 return entries.iter().any(|(name, _)| name == "vendor");
             }
-            !matches!(
-                std::fs::symlink_metadata(self.project_dir.join("vendor")),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            )
+            let st = dirfd_scope::lstat_rel_from_root("vendor").unwrap_or_else(|| {
+                wave::wave_lstat_shared(self.project_dir.join("vendor").as_std_path())
+            });
+            !matches!(st, wave::GoWaveLstat::NotFound)
         })
     }
 
@@ -12033,6 +12051,7 @@ replace ( example.com/inline => ./inline )
         std::fs::write(&empty, b"").unwrap();
         std::fs::write(&large, &large_bytes).unwrap();
 
+        let _wave_test_lock = wave::lock_wave_test();
         let env: ChildEnv = Some(Vec::new());
         let _wg = wave::GoWaveGuard::enter(&root, std::ffi::OsStr::new("go"), &env);
         wave::register_wave_gomodcache(&root, root.as_std_path());
