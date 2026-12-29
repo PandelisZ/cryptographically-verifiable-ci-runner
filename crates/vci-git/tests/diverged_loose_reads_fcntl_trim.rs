@@ -11,6 +11,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
 use camino::Utf8PathBuf;
@@ -380,30 +381,67 @@ fn coalesced_read_tx_concurrent_reader_writer_wal_safety() {
     }
 
     let barrier = Arc::new(Barrier::new(3));
+    let writers_done = Arc::new(AtomicBool::new(false));
     let a_r1 = a.clone();
     let b1 = Arc::clone(&barrier);
+    let d1 = Arc::clone(&writers_done);
     let r1 = std::thread::spawn(move || {
         let repo = open_repo(&a_r1);
         let store = AttestStore::new(&repo);
         b1.wait();
-        for _ in 0..15 {
+        let mut iters = 0usize;
+        while iters < 15 || !d1.load(Ordering::Acquire) {
             let envs = store.list(None).unwrap();
             assert!(envs.len() >= 20);
+            iters += 1;
         }
     });
 
     let a_r2 = a.clone();
     let b2 = Arc::clone(&barrier);
+    let d2 = Arc::clone(&writers_done);
     let r2 = std::thread::spawn(move || {
         let repo = open_repo(&a_r2);
         let store = AttestStore::new(&repo);
         b2.wait();
-        for _ in 0..15 {
+        let mut iters = 0usize;
+        while iters < 15 || !d2.load(Ordering::Acquire) {
             let mut envs = store.list(None).unwrap();
             store.read_values(envs.iter_mut()).unwrap();
             for e in &envs {
-                assert!(e.error.is_none(), "concurrent read error: {:?}", e.error);
+                // `bare.git` enables `uploadpack.allowFilter = true`, so
+                // `store_a.push` fetches `store_b`'s newly pushed rows
+                // (`pkg/b_*`) bloblessly with `is_promised = 1`. Those remote
+                // rows legitimately surface `vci_store::NOT_FETCHED` until
+                // hydrated, whereas every locally written row (`pkg/c*` and
+                // `pkg/a_*`) must always read cleanly with non-torn JSON.
+                let is_remote_b = e.target.to_string().contains("pkg/b_");
+                if is_remote_b {
+                    assert!(
+                        e.error.is_none() || e.error.as_deref() == Some(vci_store::NOT_FETCHED),
+                        "unexpected concurrent read error on remote promised row {}: {:?}",
+                        e.target,
+                        e.error
+                    );
+                } else {
+                    assert!(
+                        e.error.is_none(),
+                        "concurrent read error on local row {}: {:?}",
+                        e.target,
+                        e.error
+                    );
+                }
+                if e.error.is_none() {
+                    let val = e.bytes.as_slice();
+                    assert!(
+                        val.starts_with(b"{") && val.ends_with(b"}"),
+                        "torn read payload on {}: {:?}",
+                        e.target,
+                        String::from_utf8_lossy(val)
+                    );
+                }
             }
+            iters += 1;
         }
     });
 
@@ -442,12 +480,37 @@ fn coalesced_read_tx_concurrent_reader_writer_wal_safety() {
             PushStatus::Pushed
         );
     }
+    writers_done.store(true, Ordering::Release);
 
     r1.join().unwrap();
     r2.join().unwrap();
 
-    let final_envs = store_a.list(None).unwrap();
+    let mut final_envs = store_a.list(None).unwrap();
     assert_eq!(final_envs.len(), 30);
+    store_a.read_values(final_envs.iter_mut()).unwrap();
+    let mut remote_promised = 0usize;
+    let mut local_ok = 0usize;
+    for e in &final_envs {
+        if e.target.to_string().contains("pkg/b_") {
+            assert_eq!(
+                e.error.as_deref(),
+                Some(vci_store::NOT_FETCHED),
+                "bloblessly fetched remote row {} should be promised before hydrate",
+                e.target
+            );
+            remote_promised += 1;
+        } else {
+            assert!(
+                e.error.is_none(),
+                "local row {} must read cleanly: {:?}",
+                e.target,
+                e.error
+            );
+            local_ok += 1;
+        }
+    }
+    assert_eq!(local_ok, 25);
+    assert_eq!(remote_promised, 5);
     drop(repo_a);
     assert_db_healthy_and_wal_zero(&a);
     git(&bare, &["fsck", "--full", "--no-dangling"]);

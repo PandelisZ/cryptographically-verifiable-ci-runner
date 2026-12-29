@@ -113,6 +113,41 @@ fn list_sidecars(xdg_root: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn wait_one_coarse_tick() {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        const CLOCK_REALTIME_COARSE: std::ffi::c_int = 5;
+        unsafe extern "C" {
+            fn clock_gettime(clk_id: std::ffi::c_int, tp: *mut Timespec) -> std::ffi::c_int;
+        }
+        let read_coarse = || -> i128 {
+            let mut ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid C `struct timespec`.
+            if unsafe { clock_gettime(CLOCK_REALTIME_COARSE, &mut ts) } == 0 {
+                i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec)
+            } else {
+                0
+            }
+        };
+        let t0 = read_coarse();
+        while read_coarse() <= t0 {
+            std::thread::yield_now();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
 fn copy_dir_recursive_preserving_mtime(src: &Path, dst: &Path) {
     let st = Command::new("cp")
         .args(["-a"])
@@ -121,6 +156,7 @@ fn copy_dir_recursive_preserving_mtime(src: &Path, dst: &Path) {
         .status()
         .expect("run cp -a");
     assert!(st.success(), "cp -a failed");
+    wait_one_coarse_tick();
 }
 
 fn backdate_tree(root: &Path, index_path: &Path, file_epoch: i64, index_epoch: i64) {
@@ -148,6 +184,7 @@ fn backdate_tree(root: &Path, index_path: &Path, file_epoch: i64, index_epoch: i
         set_mtime_sec(&d, file_epoch);
     }
     set_mtime_sec(index_path, index_epoch);
+    wait_one_coarse_tick();
 }
 
 #[test]
@@ -365,26 +402,47 @@ fn clean_blob_sidecar_racy_mtime_never_recorded_or_trusted() {
     let _xdg = XdgCacheGuard::set(&xdg);
 
     let src_dir = td.path().join("src");
-    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(src_dir.join("pkg_after_idx")).unwrap();
     let src = utf8(&src_dir);
     init_repo(&src);
     std::fs::write(src_dir.join("old.txt"), b"old content\n").unwrap();
-    std::fs::write(src_dir.join("racy_idx.txt"), b"racy idx!!\n").unwrap();
+    std::fs::write(src_dir.join("after_idx.txt"), b"after idx!!\n").unwrap();
+    std::fs::write(
+        src_dir.join("pkg_after_idx").join("mod.rs"),
+        b"pub fn f() -> u32 { 1 }\n",
+    )
+    .unwrap();
     std::fs::write(src_dir.join("racy_now.txt"), b"racy now!!\n").unwrap();
+    std::fs::write(src_dir.join("future.txt"), b"future!!!!\n").unwrap();
     git(&src, &["add", "."]);
     git(&src, &["commit", "-q", "-m", "init"]);
 
     let now = now_epoch_secs();
     let idx_epoch = now - 60;
     set_mtime_sec(&src_dir.join("old.txt"), now - 120);
-    // `racy_idx.txt` has mtime == index_mtime (racy against `.git/index`).
-    set_mtime_sec(&src_dir.join("racy_idx.txt"), idx_epoch);
-    // `racy_now.txt` has mtime == now (within 1s racy window of `now`).
-    set_mtime_sec(&src_dir.join("racy_now.txt"), now);
+    // `after_idx.txt` and `pkg_after_idx` have mtime >= index_mtime (typical
+    // of copied/checked-out repos) but strictly outside the 1-second racy
+    // window of `scan_start_ns`: because sidecar entries are keyed by exact
+    // `(repo_id, index_sha1)` and exact `(dev, ino, [size,] mtime, ctime, mode)`,
+    // both are safe to record and prune.
+    set_mtime_sec(&src_dir.join("after_idx.txt"), idx_epoch + 15);
+    set_mtime_sec(
+        &src_dir.join("pkg_after_idx").join("mod.rs"),
+        idx_epoch + 15,
+    );
+    set_mtime_sec(&src_dir.join("pkg_after_idx"), idx_epoch + 20);
+    // `racy_now.txt` has mtime in the current second (within 1s racy window);
+    // re-stamp it right after `cp -a` (before `wait_one_coarse_tick`) so its
+    // `ctime` passes the 4 ms coarse-tick guard while its sub-second `mtime` is
+    // strictly inside the 1-second racy window even across second rollovers.
+    // `future.txt` has mtime in the future relative to `now`.
+    set_mtime_sec(&src_dir.join("future.txt"), now + 60);
     set_mtime_sec(&src_dir.join(".git").join("index"), idx_epoch);
 
     let copy_dir = td.path().join("copy");
     copy_dir_recursive_preserving_mtime(&src_dir, &copy_dir);
+    std::fs::write(copy_dir.join("racy_now.txt"), b"racy now!!\n").unwrap();
+    wait_one_coarse_tick();
     let repo = Repo::discover(&utf8(&copy_dir)).unwrap();
     assert!(!repo.is_dirty().unwrap(), "clean initially");
 
@@ -393,26 +451,57 @@ fn clean_blob_sidecar_racy_mtime_never_recorded_or_trusted() {
     let raw = std::fs::read(&sidecars[0]).unwrap();
     assert!(
         raw.windows(b"old.txt".len()).any(|w| w == b"old.txt"),
-        "non-racy file should be recorded"
+        "non-racy file older than index should be recorded"
     );
     assert!(
-        !raw.windows(b"racy_idx.txt".len())
-            .any(|w| w == b"racy_idx.txt"),
-        "file with mtime >= index_mtime must NEVER be recorded"
+        raw.windows(b"after_idx.txt".len())
+            .any(|w| w == b"after_idx.txt"),
+        "file with mtime >= index_mtime (but < now - 1s) should be recorded"
+    );
+    assert!(
+        raw.windows(b"pkg_after_idx".len())
+            .any(|w| w == b"pkg_after_idx"),
+        "pure tracked dir with mtime >= index_mtime (but < now - 1s) should be recorded"
     );
     assert!(
         !raw.windows(b"racy_now.txt".len())
             .any(|w| w == b"racy_now.txt"),
         "file with mtime within 1s of now must NEVER be recorded"
     );
+    assert!(
+        !raw.windows(b"future.txt".len()).any(|w| w == b"future.txt"),
+        "file with future mtime must NEVER be recorded"
+    );
 
-    // Same-size edit on both racy files is immediately detected.
-    std::fs::write(copy_dir.join("racy_idx.txt"), b"RACY idx!!\n").unwrap();
-    set_mtime_sec(&copy_dir.join("racy_idx.txt"), idx_epoch);
-    assert!(repo.is_dirty().unwrap(), "dirty racy_idx detected");
-    std::fs::write(copy_dir.join("racy_idx.txt"), b"racy idx!!\n").unwrap();
-    set_mtime_sec(&copy_dir.join("racy_idx.txt"), idx_epoch);
+    // Warm clean re-check uses the recorded sidecar cleanly.
+    assert!(!repo.is_dirty().unwrap(), "warm clean hit");
 
+    // Adversarial same-size edit + backdated mtime on `after_idx.txt` advances
+    // kernel `ctime` and must be immediately detected despite being in sidecar.
+    std::fs::write(copy_dir.join("after_idx.txt"), b"AFTER idx!!\n").unwrap();
+    set_mtime_sec(&copy_dir.join("after_idx.txt"), idx_epoch + 15);
+    assert!(
+        repo.is_dirty().unwrap(),
+        "dirty after_idx with backdated mtime must be detected"
+    );
+    std::fs::write(copy_dir.join("after_idx.txt"), b"after idx!!\n").unwrap();
+    set_mtime_sec(&copy_dir.join("after_idx.txt"), idx_epoch + 15);
+    assert!(!repo.is_dirty().unwrap(), "clean after restore");
+
+    // Untracked file added inside pruned `pkg_after_idx` must be immediately
+    // detected (even if dir mtime is backdated, kernel advances dir `ctime`).
+    let untr = copy_dir.join("pkg_after_idx").join("stray.tmp");
+    std::fs::write(&untr, b"untracked\n").unwrap();
+    set_mtime_sec(&copy_dir.join("pkg_after_idx"), idx_epoch + 20);
+    assert!(
+        repo.is_dirty().unwrap(),
+        "untracked file inside pruned dir with backdated dir mtime must be detected"
+    );
+    std::fs::remove_file(&untr).unwrap();
+    set_mtime_sec(&copy_dir.join("pkg_after_idx"), idx_epoch + 20);
+    assert!(!repo.is_dirty().unwrap(), "clean after removing stray");
+
+    // Same-size edit on `racy_now.txt` is immediately detected.
     std::fs::write(copy_dir.join("racy_now.txt"), b"RACY now!!\n").unwrap();
     assert!(repo.is_dirty().unwrap(), "dirty racy_now detected");
 }
@@ -578,4 +667,89 @@ fn submodule_dirtiness_detected_under_warm_parent_sidecar() {
     std::fs::write(parent_dir.join("deps/sub/s.txt"), b"dirty sub\n").unwrap();
     assert_dirty_parity(&repo, "dirty submodule under warm parent sidecar");
     assert!(repo.is_dirty().unwrap());
+}
+
+#[test]
+fn same_coarse_tick_write_with_backdated_mtime_never_false_clean() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let td = tempfile::tempdir().unwrap();
+    let xdg = td.path().join("xdg");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let _xdg = XdgCacheGuard::set(&xdg);
+
+    let src_dir = td.path().join("src");
+    std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+    let src = utf8(&src_dir);
+    init_repo(&src);
+    std::fs::write(src_dir.join("sub/file.txt"), b"clean-bytes!\n").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-q", "-m", "init"]);
+
+    let now = now_epoch_secs();
+    let idx_epoch = now - 60;
+    let file_epoch = idx_epoch + 20;
+    set_mtime_sec(&src_dir.join("sub/file.txt"), file_epoch);
+    set_mtime_sec(&src_dir.join("sub"), file_epoch);
+    set_mtime_sec(&src_dir.join(".git/index"), idx_epoch);
+
+    let copy_dir = td.path().join("copy");
+    let st = Command::new("cp")
+        .args(["-a"])
+        .arg(&src_dir)
+        .arg(&copy_dir)
+        .status()
+        .expect("run cp -a");
+    assert!(st.success());
+    let repo = Repo::discover(&utf8(&copy_dir)).unwrap();
+    let target = copy_dir.join("sub/file.txt");
+
+    // Repeatedly clean-scan and immediately overwrite with the same length and
+    // backdated mtime (no tick wait) via in-process `utimensat` so writes land
+    // inside the same 4 ms `CLOCK_REALTIME_COARSE` kernel tick whenever possible.
+    let set_mtime_fast = |p: &Path, sec: i64| {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            #[repr(C)]
+            struct Timespec {
+                tv_sec: i64,
+                tv_nsec: i64,
+            }
+            unsafe extern "C" {
+                fn utimensat(
+                    dirfd: std::ffi::c_int,
+                    pathname: *const std::ffi::c_char,
+                    times: *const Timespec,
+                    flags: std::ffi::c_int,
+                ) -> std::ffi::c_int;
+            }
+            const AT_FDCWD: std::ffi::c_int = -100;
+            let cpath = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let times = [
+                Timespec {
+                    tv_sec: sec,
+                    tv_nsec: 0,
+                },
+                Timespec {
+                    tv_sec: sec,
+                    tv_nsec: 0,
+                },
+            ];
+            let rc = unsafe { utimensat(AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) };
+            assert_eq!(rc, 0);
+        }
+    };
+
+    for round in 0..20usize {
+        assert!(!repo.is_dirty().unwrap(), "round {round} clean before edit");
+        std::fs::write(&target, b"DIRTY-bytes!\n").unwrap();
+        set_mtime_fast(&target, file_epoch);
+        assert!(
+            repo.is_dirty().unwrap(),
+            "round {round} same-tick backdated edit must NEVER be false-clean"
+        );
+        std::fs::write(&target, b"clean-bytes!\n").unwrap();
+        set_mtime_fast(&target, file_epoch);
+    }
 }

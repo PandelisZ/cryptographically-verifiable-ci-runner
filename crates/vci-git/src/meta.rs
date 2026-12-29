@@ -115,7 +115,11 @@
 //! fetched tip no longer has (it could not publish it).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::gix_read::{
+    FxHashMap as HashMap, FxHashSet as HashSet, fx_map, fx_map_cap, fx_set, fx_set_cap,
+};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::str::FromStr;
 use std::time::Duration;
@@ -383,7 +387,7 @@ fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
                     stamp.extend_from_slice(bytes.as_slice());
                 }
                 None => {
-                    if path.as_std_path().exists() {
+                    if scoped_file_exists(path.as_std_path()) {
                         return None;
                     }
                     stamp.push(0);
@@ -641,10 +645,10 @@ fn sqlite_header_is_freelist_dominated(path: &Utf8Path) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
-    let Ok(meta) = f.metadata() else {
+    let Ok(st) = crate::gix_read::file_stamp_from_open_file(&f) else {
         return false;
     };
-    let db_len = meta.len();
+    let db_len = st.len;
     if !(2 * 1024 * 1024..=STAGED_WARM_BATCH_MAX_DB_BYTES).contains(&db_len) {
         return false;
     }
@@ -1684,8 +1688,8 @@ fn read_sqlite_change_counter_at(file: &mut std::fs::File) -> Option<u32> {
 }
 
 fn read_live_db_stamp_from_file(file: &mut std::fs::File) -> Option<LiveDbStamp> {
-    let meta = file.metadata().ok()?;
-    let db_len = meta.len();
+    let st = crate::gix_read::file_stamp_from_open_file(file).ok()?;
+    let db_len = st.len;
     if db_len < 28 {
         return None;
     }
@@ -1694,7 +1698,7 @@ fn read_live_db_stamp_from_file(file: &mut std::fs::File) -> Option<LiveDbStamp>
     #[cfg(not(unix))]
     let db_change_counter = read_sqlite_change_counter_at(file)?;
     Some(LiveDbStamp {
-        file_id: sqlite_file_id_from_meta(&meta),
+        file_id: sqlite_file_id_from_stamp(&st),
         db_len,
         db_change_counter,
     })
@@ -1731,14 +1735,30 @@ fn store_sync_mode() -> &'static str {
 }
 
 #[cfg(unix)]
-fn sqlite_file_id_from_meta(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-    Some((meta.dev(), meta.ino()))
+#[inline]
+fn sqlite_file_id_from_stamp(st: &crate::gix_read::FileStamp) -> Option<(u64, u64)> {
+    Some((st.dev, st.ino))
 }
 
 #[cfg(not(unix))]
-fn sqlite_file_id_from_meta(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+#[inline]
+fn sqlite_file_id_from_stamp(_st: &crate::gix_read::FileStamp) -> Option<(u64, u64)> {
     None
+}
+
+#[inline]
+fn live_file_len(path: impl AsRef<std::path::Path>) -> Option<u64> {
+    crate::gix_read::file_stamp_live_fast(path.as_ref()).map(|st| st.len)
+}
+
+#[inline]
+fn live_file_exists(path: impl AsRef<std::path::Path>) -> bool {
+    crate::gix_read::file_stamp_live_fast(path.as_ref()).is_some()
+}
+
+#[inline]
+fn scoped_file_exists(path: impl AsRef<std::path::Path>) -> bool {
+    crate::gix_read::file_stamp_scoped_for_meta(path.as_ref()).is_some()
 }
 
 /// Monotonic invalidation token for one SQLite store path:
@@ -1925,12 +1945,12 @@ fn hydrate_stamp_for_ro(db: &PooledRo) -> Option<(HydrateStamp, HydrateEpoch)> {
     let file = std::fs::File::open(db.path.as_std_path()).ok()?;
     #[cfg(not(unix))]
     let mut file = std::fs::File::open(db.path.as_std_path()).ok()?;
-    let meta = file.metadata().ok()?;
-    let file_id = sqlite_file_id_from_meta(&meta);
+    let st = crate::gix_read::file_stamp_from_open_file(&file).ok()?;
+    let file_id = sqlite_file_id_from_stamp(&st);
     if file_id != db.file_id {
         return None;
     }
-    let db_len = meta.len();
+    let db_len = st.len;
     if db_len < 28 {
         return None;
     }
@@ -4053,7 +4073,7 @@ fn remove_keys_batch(
                     ))
                 })
                 .map_err(write_err)?;
-            let mut set = HashSet::with_capacity(chunk.len());
+            let mut set = fx_set_cap(chunk.len());
             for row in rows {
                 set.insert(row.map_err(write_err)?);
             }
@@ -5270,7 +5290,7 @@ impl Reader {
         // Deduplicate valid hex roots while preserving deterministic first-seen
         // order so fallback error/side-effect ordering matches iterating `roots`.
         let mut unique_roots: Vec<&str> = Vec::with_capacity(roots.len());
-        let mut seen_roots: HashSet<&str> = HashSet::with_capacity(roots.len());
+        let mut seen_roots: HashSet<&str> = fx_set_cap(roots.len());
         for &root in roots {
             if validate::is_hex_id(root) && seen_roots.insert(root) {
                 unique_roots.push(root);
@@ -5286,7 +5306,7 @@ impl Reader {
 
         // Hold ONE RO connection borrow across all chunks, then drop it before
         // touching `gix_blobs` or `learn_present()`.
-        let mut rows_by_key: HashMap<String, Row> = HashMap::with_capacity(unique_keys.len());
+        let mut rows_by_key: HashMap<String, Row> = fx_map_cap(unique_keys.len());
         {
             let Some((path, db)) = self.borrow_db()? else {
                 return Ok(vec![None; roots.len()]);
@@ -5369,7 +5389,7 @@ impl Reader {
         // missing, or unreadable git-ref blobs through `self.value_bytes(row)`
         // to preserve exact error strings, `learn_present()`, and `CatFile`
         // fallback.
-        let mut decoded: HashMap<&str, StoredManifest> = HashMap::with_capacity(rows_by_key.len());
+        let mut decoded: HashMap<&str, StoredManifest> = fx_map_cap(rows_by_key.len());
         for (&root, key) in unique_roots.iter().zip(unique_keys.iter()) {
             let Some(row) = rows_by_key.remove(key.as_str()) else {
                 continue;
@@ -5938,8 +5958,8 @@ impl Reader {
             .iter()
             .map(|(hint, signer, _, _)| (*hint, *signer))
             .collect();
-        let mut delta_record_families: HashSet<(String, &str)> = HashSet::new();
-        let mut delta_record_hints: HashSet<String> = HashSet::new();
+        let mut delta_record_families: HashSet<(String, &str)> = fx_set();
+        let mut delta_record_hints: HashSet<String> = fx_set();
         for key in &delta_records {
             let Some((_, signer, _)) = parse_key(key) else {
                 return Ok(None);
@@ -5978,8 +5998,8 @@ impl Reader {
             let (issued, _) = seg.split_once('.')?;
             i64::from_str_radix(issued, 16).ok()
         };
-        let mut delta_named: HashSet<&str> = HashSet::new();
-        let mut delta_state_newest: HashMap<&str, i64> = HashMap::new();
+        let mut delta_named: HashSet<&str> = fx_set();
+        let mut delta_state_newest: HashMap<&str, i64> = fx_map();
         for (hint, signer, kind, id) in &delta_run_obj {
             if !delta_record_families.contains(&((*hint).to_owned(), *signer)) {
                 // Link not backed by a record in this delta (may rely on grace): fail closed.
@@ -6108,7 +6128,7 @@ impl Reader {
             };
             let _rtx = ReadTxGuard::new(&db);
             READER_QUERIES.with(|n| n.set(n.get() + 1));
-            let mut kinds: HashMap<&str, ObjectKind> = HashMap::with_capacity(ids.len());
+            let mut kinds: HashMap<&str, ObjectKind> = fx_map_cap(ids.len());
             for r in object_rows_on(path, &db)? {
                 if let Some(id) = asked.get(r.id.as_str()) {
                     kinds.entry(id).or_insert(r.kind);
@@ -7635,10 +7655,10 @@ fn snapshot_keys_is_all_clean(snap: &KeySnapshot) -> bool {
 fn listing_is_all_clean(listing: &[u8]) -> bool {
     let mut parts: Vec<&str> = Vec::with_capacity(8);
     let mut key_buf = String::with_capacity(96);
-    let mut target_base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+    let mut target_base_cache: HashMap<(TargetType, String), String> = fx_map();
     let mut cur_prefix: &[u8] = &[];
-    let mut cur_vals: HashSet<&[u8]> = HashSet::new();
-    let mut cur_tombs: HashSet<&[u8]> = HashSet::new();
+    let mut cur_vals: HashSet<&[u8]> = fx_set();
+    let mut cur_tombs: HashSet<&[u8]> = fx_set();
 
     for (mode, kind, oid, raw_path) in iter_ls_tree(listing) {
         if kind != b"blob" || mode != b"100644" {
@@ -7774,7 +7794,7 @@ fn verify_diff_clean(patched_listing: &[u8], diff_raw: &[u8]) -> bool {
     };
     let mut parts: Vec<&str> = Vec::with_capacity(8);
     let mut key_buf = String::with_capacity(96);
-    let mut target_base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+    let mut target_base_cache: HashMap<(TargetType, String), String> = fx_map();
     let mut peer_path = String::with_capacity(128);
 
     for ([status, _old_mode, new_mode, new_oid], raw_path) in changes {
@@ -8080,7 +8100,7 @@ impl<'a> MergedSnapOverlay<'a> {
         let mut removed_values: BTreeSet<Key> = BTreeSet::new();
         let mut added_tombstones: BTreeMap<Key, String> = BTreeMap::new();
         let mut removed_tombstones: BTreeSet<Key> = BTreeSet::new();
-        let mut target_base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+        let mut target_base_cache: HashMap<(TargetType, String), String> = fx_map();
         let mut parts: Vec<&str> = Vec::with_capacity(8);
 
         for (raw_path, entry) in ours_delta {
@@ -8232,7 +8252,7 @@ impl<'a> MergedView<'a> {
         held: &BTreeMap<Key, Tombstone>,
     ) -> BTreeMap<Key, String> {
         let mut out = BTreeMap::new();
-        let mut tomb_hash_memo: HashMap<(i64, &str), Option<String>> = HashMap::new();
+        let mut tomb_hash_memo: HashMap<(i64, &str), Option<String>> = fx_map();
         let mut matches_held = |k: &Key, oid: &str| -> bool {
             let Some(t) = held.get(k) else {
                 return false;
@@ -8698,47 +8718,47 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn parse_blob_ref_cache(data: &[u8]) -> HashMap<String, String> {
+fn parse_blob_ref_cache(data: &[u8]) -> std::collections::HashMap<String, String> {
     if data.len() < 20 || &data[..8] != BLOB_REF_MAGIC {
-        return HashMap::new();
+        return std::collections::HashMap::new();
     }
     let body_end = data.len() - 8;
     let stored_hash = u64::from_le_bytes(data[body_end..].try_into().unwrap_or([0; 8]));
     if fnv1a_64(&data[..body_end]) != stored_hash {
-        return HashMap::new();
+        return std::collections::HashMap::new();
     }
     let count = u32::from_le_bytes(data[8..12].try_into().unwrap_or([0; 4])) as usize;
     if count > MAX_BLOB_REF_ENTRIES {
-        return HashMap::new();
+        return std::collections::HashMap::new();
     }
-    let mut out = HashMap::with_capacity(count);
+    let mut out = std::collections::HashMap::with_capacity(count);
     let mut pos = 12;
     for _ in 0..count {
         if pos + 2 > body_end {
-            return HashMap::new();
+            return std::collections::HashMap::new();
         }
         let oid_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
         pos += 2;
         if pos + oid_len + 4 > body_end {
-            return HashMap::new();
+            return std::collections::HashMap::new();
         }
         let Ok(oid) = std::str::from_utf8(&data[pos..pos + oid_len]) else {
-            return HashMap::new();
+            return std::collections::HashMap::new();
         };
         pos += oid_len;
         let val_len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
         pos += 4;
         if pos + val_len > body_end {
-            return HashMap::new();
+            return std::collections::HashMap::new();
         }
         let Ok(val) = std::str::from_utf8(&data[pos..pos + val_len]) else {
-            return HashMap::new();
+            return std::collections::HashMap::new();
         };
         pos += val_len;
         out.insert(oid.to_owned(), val.to_owned());
     }
     if pos != body_end {
-        return HashMap::new();
+        return std::collections::HashMap::new();
     }
     out
 }
@@ -8771,25 +8791,31 @@ struct MemoFileStamp {
     mtime: Option<std::time::SystemTime>,
 }
 
-fn memo_file_stamp(meta: &std::fs::Metadata) -> MemoFileStamp {
+fn memo_file_stamp_from_file_stamp(st: &crate::gix_read::FileStamp) -> MemoFileStamp {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
+        let (mtime_sec, mtime_nsec) = match st.mtime {
+            Some(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, i64::from(d.subsec_nanos())),
+                Err(_) => (0, 0),
+            },
+            None => (0, 0),
+        };
         MemoFileStamp {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.len(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime_sec: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
+            dev: st.dev,
+            ino: st.ino,
+            size: st.len,
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec: st.ctime.0,
+            ctime_nsec: st.ctime.1,
         }
     }
     #[cfg(not(unix))]
     {
         MemoFileStamp {
-            size: meta.len(),
-            mtime: meta.modified().ok(),
+            size: st.len,
+            mtime: st.mtime,
         }
     }
 }
@@ -8806,7 +8832,7 @@ struct MemoCacheEntry {
 }
 
 static MEMO_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<Utf8PathBuf, MemoCacheEntry>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(fx_map()));
 
 enum MemoRead {
     Hit(Option<std::sync::Arc<MemoEntries>>),
@@ -8862,9 +8888,10 @@ fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
             return MemoRead::Hit(cached_entries);
         }
         if let Some(cached_stamp) = cached_stamp_opt {
-            let meta = match std::fs::metadata(path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let live_stamp = match crate::gix_read::file_stamp_live_fast_result(path.as_std_path())
+            {
+                Ok(Some(st)) => st,
+                Ok(None) => {
                     evict_memo_cache_path(path);
                     mark_global_ro_scope_memo_missing(path);
                     return MemoRead::Missing;
@@ -8874,7 +8901,7 @@ fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
                     return MemoRead::IoError;
                 }
             };
-            if cached_stamp == memo_file_stamp(&meta) {
+            if cached_stamp == memo_file_stamp_from_file_stamp(&live_stamp) {
                 set_global_ro_scope_memo_state(path, RoScopeMemoState::Trusted);
                 return MemoRead::Hit(cached_entries);
             }
@@ -8982,16 +9009,17 @@ fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
                 return MemoRead::IoError;
             }
         };
-        let Ok(fd_meta) = f.metadata() else {
+        let Ok((fd_file_stamp, is_reg)) = crate::gix_read::file_stamp_and_is_reg_from_open_file(&f)
+        else {
             evict_memo_cache_path(path);
             return MemoRead::IoError;
         };
-        if !fd_meta.is_file() {
+        if !is_reg {
             evict_memo_cache_path(path);
             return MemoRead::IoError;
         }
-        let fd_stamp = memo_file_stamp(&fd_meta);
-        let expected_len = fd_meta.len();
+        let fd_stamp = memo_file_stamp_from_file_stamp(&fd_file_stamp);
+        let expected_len = fd_file_stamp.len;
         let cap = (expected_len.min(4 * 1024 * 1024) as usize).saturating_add(1);
         let mut data = Vec::with_capacity(cap);
         if expected_len > 0 {
@@ -9664,7 +9692,7 @@ impl<'a> AttestStore<'a> {
             .lock()
             .map(|mut t| t.insert(own.clone()))
             .unwrap_or(false);
-        if first && !new.exists() {
+        if first && !live_file_exists(&new) {
             match self.adopt_worktree_store(&own, common) {
                 Ok(true) => {
                     store_note(format!(
@@ -9678,11 +9706,11 @@ impl<'a> AttestStore<'a> {
                 Ok(false) | Err(_) => return,
             }
         }
-        if !new.exists() {
+        if !live_file_exists(&new) {
             return;
         }
         let marker = own.join(format!("{STORE_FILE}.vci-unused"));
-        if marker.exists() {
+        if live_file_exists(&marker) {
             return;
         }
         let note = format!(
@@ -9702,7 +9730,7 @@ impl<'a> AttestStore<'a> {
         let _exchange = self.lock_file(common.join(EXCHANGE_LOCK))?;
         let _shared = self.lock_file(common.join(SESSION_LOCK))?;
         let _own = self.lock_file(own.join(SESSION_LOCK))?;
-        if new.exists() {
+        if live_file_exists(&new) {
             return Ok(false);
         }
         {
@@ -9732,7 +9760,7 @@ impl<'a> AttestStore<'a> {
             }
         }
         let wal = own.join(format!("{STORE_FILE}-wal"));
-        if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+        if live_file_len(&wal).is_some_and(|l| l > 0) {
             return Ok(false);
         }
         // Never over a store that appeared after all (a `git meta` command
@@ -9743,7 +9771,7 @@ impl<'a> AttestStore<'a> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
             Err(_) => {
-                if new.exists() {
+                if live_file_exists(&new) {
                     return Ok(false);
                 }
                 std::fs::rename(&old, &new)
@@ -9775,7 +9803,9 @@ impl<'a> AttestStore<'a> {
             }
         }
         let index = own.join(INDEX_STATE_FILE);
-        if index.exists() && std::fs::hard_link(&index, common.join(INDEX_STATE_FILE)).is_ok() {
+        if live_file_exists(&index)
+            && std::fs::hard_link(&index, common.join(INDEX_STATE_FILE)).is_ok()
+        {
             let _ = std::fs::remove_file(&index);
         }
         Ok(true)
@@ -10845,7 +10875,7 @@ impl<'a> AttestStore<'a> {
                     }
                     let mut stmt = db.prepare(&sql).map_err(write_err)?;
                     let mut rows = stmt.query(params.as_slice()).map_err(write_err)?;
-                    let mut found: HashMap<String, i64> = HashMap::with_capacity(sub.len());
+                    let mut found: HashMap<String, i64> = fx_map_cap(sub.len());
                     while let Some(row) = rows.next().map_err(write_err)? {
                         let k: String = row.get(0).map_err(write_err)?;
                         let at: i64 = row.get(1).map_err(write_err)?;
@@ -11285,8 +11315,7 @@ impl<'a> AttestStore<'a> {
         let landed_idx_paths: Vec<std::path::PathBuf> =
             verified_landed.map(|(_, paths)| paths).unwrap_or_default();
         let mut post_sig: Option<String> = None;
-        let mut post_stamps: HashMap<std::path::PathBuf, crate::gix_read::FileStamp> =
-            HashMap::new();
+        let mut post_stamps: HashMap<std::path::PathBuf, crate::gix_read::FileStamp> = fx_map();
         if !list.is_empty() {
             if let Ok(store_dir) = self.store_dir()
                 && let Some((sig, pack_count, stamps)) =
@@ -11476,7 +11505,7 @@ impl<'a> AttestStore<'a> {
             return;
         }
         let wal_path = format!("{path}-wal");
-        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let had_prior_wal = live_file_len(&wal_path).is_some_and(|l| l > 0);
         let committed = {
             if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
                 let pre_state = (!had_prior_wal)
@@ -11524,11 +11553,11 @@ impl<'a> AttestStore<'a> {
 
     fn stamp_gc_clean_at_path(pending: PendingGcClean) {
         let path = pending.db_path.clone();
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Some(st) = crate::gix_read::file_stamp_live_fast(path.as_std_path()) else {
             return;
         };
         Self::reclaim_ro_scope_rw();
-        let file_id = sqlite_file_id_from_meta(&meta);
+        let file_id = sqlite_file_id_from_stamp(&st);
         let cached = SHARED_RW
             .with(|cell| {
                 let mut slot = cell.borrow_mut();
@@ -11659,7 +11688,7 @@ impl<'a> AttestStore<'a> {
             return;
         }
         let wal_path = format!("{path}-wal");
-        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let had_prior_wal = live_file_len(&wal_path).is_some_and(|l| l > 0);
         let committed = {
             if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
                 let pre_state = (!had_prior_wal)
@@ -12066,7 +12095,7 @@ impl<'a> AttestStore<'a> {
         // chosen candidates' `(hint, signer)` families via `vci:run-object:`
         // links in SQLite so Round 1 fetches both envelopes AND their objects
         // in ONE coalesced promisor pack instead of two sequential fetches.
-        let mut predicted_objects: HashSet<String> = HashSet::new();
+        let mut predicted_objects: HashSet<String> = fx_set();
         let budget = BESIDE_COALESCE_MAX.saturating_sub(objects.len());
         if !prefetch_rest
             && budget > 0
@@ -12077,7 +12106,7 @@ impl<'a> AttestStore<'a> {
                 .any(|k| k.target_type == TargetType::Project && parse_object_key(&k.key).is_some())
             && let Ok(Some((_, db))) = reader.borrow_db()
         {
-            let mut families: HashSet<(String, &str)> = HashSet::new();
+            let mut families: HashSet<(String, &str)> = fx_set();
             for (_, _, k) in &chosen_keys {
                 if let Some((_, signer, _)) = parse_key(k)
                     && let Some(h) = parse_key_hint(k)
@@ -13026,7 +13055,7 @@ impl<'a> AttestStore<'a> {
                     db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
             }
             let wal_path = format!("{path}-wal");
-            let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+            let had_prior_wal = live_file_len(&wal_path).is_some_and(|l| l > 0);
             let tx = db.unchecked_transaction().map_err(|e| sql_err(&path, e))?;
             let pre_state = (!had_prior_wal)
                 .then(|| Self::sqlite_structural_state(&tx))
@@ -13186,9 +13215,8 @@ impl<'a> AttestStore<'a> {
                 }
             })
             .unwrap_or_else(|| {
-                std::fs::metadata(&path)
-                    .ok()
-                    .and_then(|m| sqlite_file_id_from_meta(&m))
+                crate::gix_read::file_stamp_live_fast(path.as_std_path())
+                    .and_then(|st| sqlite_file_id_from_stamp(&st))
             });
         if SHARED_RO_BORROW_DEPTH.with(|d| d.get()) == 0 {
             SHARED_RW.with(|cell| {
@@ -13401,8 +13429,7 @@ impl<'a> AttestStore<'a> {
         if ro_scope_known_missing(&path) {
             return None;
         }
-        let meta = std::fs::metadata(&path).ok()?;
-        let db_len = meta.len();
+        let db_len = live_file_len(&path)?;
         if db_len <= 8192
             || db_len > max_db_bytes
             || max_for_work.is_some_and(|limit| db_len > limit)
@@ -13410,7 +13437,7 @@ impl<'a> AttestStore<'a> {
             return None;
         }
         let wal_path = format!("{path}-wal");
-        if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
+        if live_file_len(&wal_path).is_some_and(|l| l > 0) {
             return None;
         }
         let lock = self.try_session_lock()?;
@@ -13450,11 +13477,11 @@ impl<'a> AttestStore<'a> {
         });
         evict_global_ro_pool(Some(&path), true);
         let shm_path = format!("{path}-shm");
-        let wal_meta = std::fs::metadata(&wal_path).ok();
-        let has_wal = wal_meta.is_some();
-        let has_shm = std::path::Path::new(&shm_path).exists();
+        let wal_len = live_file_len(&wal_path);
+        let has_wal = wal_len.is_some();
+        let has_shm = live_file_exists(&shm_path);
         if has_wal || has_shm {
-            if wal_meta.is_some_and(|m| m.len() > 0) {
+            if wal_len.is_some_and(|l| l > 0) {
                 return None;
             }
             // A prior process exiting with `NO_CKPT_ON_CLOSE = true` (or a
@@ -13469,8 +13496,7 @@ impl<'a> AttestStore<'a> {
                 let _ = probe.pragma_update(None, "synchronous", "OFF");
                 let _ = probe.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
             }
-            if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists()
-            {
+            if live_file_exists(&wal_path) || live_file_exists(&shm_path) {
                 return None;
             }
         }
@@ -13498,8 +13524,8 @@ impl<'a> AttestStore<'a> {
         let staged_stamp = StagedLiveStamp::from_open_file(pre_stamp, src);
         // Re-verify live DB was untouched during copy without reopening `path`.
         if !staged_stamp.matches(&path)
-            || std::path::Path::new(&wal_path).exists()
-            || std::path::Path::new(&shm_path).exists()
+            || live_file_exists(&wal_path)
+            || live_file_exists(&shm_path)
         {
             return None;
         }
@@ -13582,13 +13608,12 @@ impl<'a> AttestStore<'a> {
                 return Some(Err(meta_err(e)));
             }
         }
-        let meta = std::fs::metadata(&path).ok()?;
-        let db_len = meta.len();
+        let db_len = live_file_len(&path)?;
         if !(LIVE_ROW_REBUILD_MIN_DB_BYTES..=STAGED_WARM_BATCH_MAX_DB_BYTES).contains(&db_len) {
             return None;
         }
         let wal_path = format!("{path}-wal");
-        if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
+        if live_file_len(&wal_path).is_some_and(|l| l > 0) {
             return None;
         }
         let lock = self.try_session_lock()?;
@@ -13623,11 +13648,11 @@ impl<'a> AttestStore<'a> {
         });
         evict_global_ro_pool(Some(&path), true);
         let shm_path = format!("{path}-shm");
-        let wal_meta = std::fs::metadata(&wal_path).ok();
-        let has_wal = wal_meta.is_some();
-        let has_shm = std::path::Path::new(&shm_path).exists();
+        let wal_len = live_file_len(&wal_path);
+        let has_wal = wal_len.is_some();
+        let has_shm = live_file_exists(&shm_path);
         if has_wal || has_shm {
-            if wal_meta.is_some_and(|m| m.len() > 0) {
+            if wal_len.is_some_and(|l| l > 0) {
                 return None;
             }
             if let Ok(probe) = rusqlite::Connection::open(&path) {
@@ -13635,8 +13660,7 @@ impl<'a> AttestStore<'a> {
                 let _ = probe.pragma_update(None, "synchronous", "OFF");
                 let _ = probe.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
             }
-            if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists()
-            {
+            if live_file_exists(&wal_path) || live_file_exists(&shm_path) {
                 return None;
             }
         }
@@ -13838,8 +13862,7 @@ impl<'a> AttestStore<'a> {
             }
 
             // Build O(1) lookup preserving the earliest `orig_idx` on duplicates.
-            let mut rm_map: std::collections::HashMap<(&str, &str, &str), usize> =
-                std::collections::HashMap::with_capacity(items.len());
+            let mut rm_map: HashMap<(&str, &str, &str), usize> = fx_map_cap(items.len());
             for (idx, &(t, k)) in items.iter().enumerate() {
                 rm_map
                     .entry((t.target_type().as_str(), t.value().unwrap_or(""), k))
@@ -14266,10 +14289,9 @@ impl<'a> AttestStore<'a> {
         if !sqlite_header_is_freelist_dominated(&path) {
             return None;
         }
-        let meta = std::fs::metadata(&path).ok()?;
-        let db_len = meta.len();
+        let db_len = live_file_len(&path)?;
         let wal_path = format!("{path}-wal");
-        if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
+        if live_file_len(&wal_path).is_some_and(|l| l > 0) {
             return None;
         }
         let _lock = self.try_session_lock()?;
@@ -14304,11 +14326,11 @@ impl<'a> AttestStore<'a> {
         });
         evict_global_ro_pool(Some(&path), true);
         let shm_path = format!("{path}-shm");
-        let wal_meta = std::fs::metadata(&wal_path).ok();
-        let has_wal = wal_meta.is_some();
-        let has_shm = std::path::Path::new(&shm_path).exists();
+        let wal_len = live_file_len(&wal_path);
+        let has_wal = wal_len.is_some();
+        let has_shm = live_file_exists(&shm_path);
         if has_wal || has_shm {
-            if wal_meta.is_some_and(|m| m.len() > 0) {
+            if wal_len.is_some_and(|l| l > 0) {
                 return None;
             }
             if let Ok(probe) = rusqlite::Connection::open(&path) {
@@ -14316,8 +14338,7 @@ impl<'a> AttestStore<'a> {
                 let _ = probe.pragma_update(None, "synchronous", "OFF");
                 let _ = probe.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
             }
-            if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists()
-            {
+            if live_file_exists(&wal_path) || live_file_exists(&shm_path) {
                 return None;
             }
         }
@@ -14870,10 +14891,10 @@ impl<'a> AttestStore<'a> {
         let exists = if is_known_missing_db_settled(path) {
             false
         } else {
-            match std::fs::metadata(path) {
-                Ok(m) if m.len() > 8192 => return Ok(false),
-                Ok(_) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            match crate::gix_read::file_stamp_live_fast_result(path.as_std_path()) {
+                Ok(Some(st)) if st.len > 8192 => return Ok(false),
+                Ok(Some(_)) => true,
+                Ok(None) => false,
                 Err(_) => true,
             }
         };
@@ -14978,10 +14999,10 @@ impl<'a> AttestStore<'a> {
         Self::reclaim_ro_scope_rw();
         invalidate_hydrate_cache(Some(&path));
         if !known_missing
-            && let Ok(meta) = std::fs::metadata(&path)
-            && meta.len() > 8192
+            && let Some(st) = crate::gix_read::file_stamp_live_fast(path.as_std_path())
+            && st.len > 8192
         {
-            let file_id = sqlite_file_id_from_meta(&meta);
+            let file_id = sqlite_file_id_from_stamp(&st);
             LAST_RW_FILE_ID.with(|cell| {
                 *cell.borrow_mut() = Some((path.clone(), file_id));
             });
@@ -15043,7 +15064,7 @@ impl<'a> AttestStore<'a> {
 
         let lock = self.lock_file(self.store_dir()?.join(SESSION_LOCK))?;
         if allow_staged_tmp
-            && !path.exists()
+            && !live_file_exists(&path)
             && let Some(parent) = path.parent()
             && let Ok(tmp) = tempfile::Builder::new()
                 .prefix(".git-meta.sqlite.init.")
@@ -15363,7 +15384,7 @@ impl<'a> AttestStore<'a> {
             let _ = db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
         }
         let wal_path = format!("{path}-wal");
-        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let had_prior_wal = live_file_len(&wal_path).is_some_and(|l| l > 0);
         let res = match db.unchecked_transaction() {
             Ok(tx) => {
                 let pre_state = (!had_prior_wal)
@@ -15690,9 +15711,8 @@ impl<'a> AttestStore<'a> {
             f.write_all(&buf)?;
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt as _;
-                let m = f.metadata()?;
-                Ok(Some((m.dev(), m.ino())))
+                let st = crate::gix_read::file_stamp_from_open_file(&f)?;
+                Ok(Some((st.dev, st.ino)))
             }
             #[cfg(not(unix))]
             {
@@ -15715,19 +15735,16 @@ impl<'a> AttestStore<'a> {
         // Refresh the in-process cache only when the renamed file still holds
         // our exact inode and byte length (so a concurrent writer that won the
         // rename race is never shadowed by our stale entries).
-        if let Ok(post_meta) = std::fs::metadata(&path) {
+        if let Some(post_stamp) = crate::gix_read::file_stamp_live_fast(path.as_std_path()) {
             let same_inode = match written_id {
                 #[cfg(unix)]
-                Some((dev, ino)) => {
-                    use std::os::unix::fs::MetadataExt as _;
-                    post_meta.dev() == dev && post_meta.ino() == ino
-                }
+                Some((dev, ino)) => post_stamp.dev == dev && post_stamp.ino == ino,
                 _ => true,
             };
-            if same_inode && post_meta.len() == buf.len() as u64 {
+            if same_inode && post_stamp.len == buf.len() as u64 {
                 store_memo_cache(
                     &path,
-                    Some(memo_file_stamp(&post_meta)),
+                    Some(memo_file_stamp_from_file_stamp(&post_stamp)),
                     Some(std::sync::Arc::new(entries)),
                     true,
                 );
@@ -15854,7 +15871,7 @@ impl<'a> AttestStore<'a> {
         let mut had_prior_wal = true;
         let mut structural_unchanged = false;
         if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-            had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+            had_prior_wal = live_file_len(&wal_path).is_some_and(|l| l > 0);
             let pre_state = (!had_prior_wal)
                 .then(|| Self::sqlite_structural_state(&tx))
                 .flatten();
@@ -15941,9 +15958,9 @@ impl<'a> AttestStore<'a> {
     /// `<store_dir>/vci-blob-ref-<kind>.v1`. Kept outside `git-meta.sqlite`
     /// so read-only commands (such as `vci prune --dry-run`) never mutate or
     /// fsync the authoritative SQLite store.
-    pub(crate) fn blob_ref_map(&self, kind: &str) -> HashMap<String, String> {
+    pub(crate) fn blob_ref_map(&self, kind: &str) -> std::collections::HashMap<String, String> {
         let Some(path) = self.blob_ref_cache_path(kind) else {
-            return HashMap::new();
+            return std::collections::HashMap::new();
         };
         #[cfg(all(
             target_os = "linux",
@@ -15954,12 +15971,12 @@ impl<'a> AttestStore<'a> {
             use std::os::fd::AsRawFd as _;
 
             let Ok(f) = crate::gix_read::open_file_nonblock_linux(path.as_std_path()) else {
-                return HashMap::new();
+                return std::collections::HashMap::new();
             };
             let fd = f.as_raw_fd();
             let mut stack_buf = [MaybeUninit::<u8>::uninit(); 32_768];
             let Ok(n) = crate::gix_read::pread64_uninit_linux(fd, &mut stack_buf, 0) else {
-                return HashMap::new();
+                return std::collections::HashMap::new();
             };
             if n < stack_buf.len() {
                 // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
@@ -15968,7 +15985,7 @@ impl<'a> AttestStore<'a> {
                 return parse_blob_ref_cache(bytes);
             }
             let Ok(st) = crate::gix_read::fstat_regular_file_meta_linux(fd) else {
-                return HashMap::new();
+                return std::collections::HashMap::new();
             };
             let cap = (st.size.min(16 * 1024 * 1024) as usize)
                 .max(n)
@@ -15989,7 +16006,7 @@ impl<'a> AttestStore<'a> {
                         });
                         off += m as u64;
                     }
-                    Err(_) => return HashMap::new(),
+                    Err(_) => return std::collections::HashMap::new(),
                 }
             }
             parse_blob_ref_cache(&data)
@@ -16000,7 +16017,7 @@ impl<'a> AttestStore<'a> {
         )))]
         {
             let Ok(data) = std::fs::read(&path) else {
-                return HashMap::new();
+                return std::collections::HashMap::new();
             };
             parse_blob_ref_cache(&data)
         }
@@ -16036,7 +16053,7 @@ impl<'a> AttestStore<'a> {
     pub(crate) fn put_blob_refs_with_base(
         &self,
         kind: &str,
-        mut merged: HashMap<String, String>,
+        mut merged: std::collections::HashMap<String, String>,
         refs: &BTreeMap<String, String>,
     ) {
         if refs.is_empty() {
@@ -16060,8 +16077,9 @@ impl<'a> AttestStore<'a> {
         }
         if merged.len() + refs.len() > MAX_BLOB_REF_ENTRIES {
             let keep_old = MAX_BLOB_REF_ENTRIES.saturating_sub(refs.len());
-            let mut bounded =
-                HashMap::with_capacity(refs.len().min(MAX_BLOB_REF_ENTRIES) + keep_old);
+            let mut bounded = std::collections::HashMap::with_capacity(
+                refs.len().min(MAX_BLOB_REF_ENTRIES) + keep_old,
+            );
             for (o, r) in merged.into_iter().take(keep_old) {
                 bounded.insert(o, r);
             }
@@ -16597,8 +16615,7 @@ impl<'a> AttestStore<'a> {
         if stamps.is_empty() {
             return Vec::new();
         }
-        let mut dedup: HashMap<(&'s str, &'s str, &'s str), usize> =
-            HashMap::with_capacity(stamps.len());
+        let mut dedup: HashMap<(&'s str, &'s str, &'s str), usize> = fx_map_cap(stamps.len());
         for (i, s) in stamps.iter().enumerate() {
             let k = (
                 s.target.target_type().as_str(),
@@ -17017,7 +17034,7 @@ impl<'a> AttestStore<'a> {
         if let Ok(tx) =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
         {
-            had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+            had_prior_wal = live_file_len(&wal_path).is_some_and(|l| l > 0);
             let pre_state = (!had_prior_wal)
                 .then(|| Self::sqlite_structural_state(&tx))
                 .flatten();
@@ -17647,7 +17664,7 @@ impl<'a> AttestStore<'a> {
         packs_before: &mut Option<BTreeSet<Utf8PathBuf>>,
     ) -> Option<V2PrefetchResult> {
         if oids.is_empty() {
-            return Some(Some((HashSet::new(), Vec::new())));
+            return Some(Some((fx_set(), Vec::new())));
         }
         let Ok(Some(remote_url)) = self.remote_url(remote) else {
             return None;
@@ -17655,7 +17672,7 @@ impl<'a> AttestStore<'a> {
         let oid_strs: Vec<&str> = oids.iter().map(|o| o.as_str()).collect();
         let mut ensure_promisor = || self.ensure_no_lazy_fetch_remote();
         let state = std::sync::Mutex::new((
-            HashSet::<gix::ObjectId>::new(),
+            fx_set::<gix::ObjectId>(),
             Vec::<std::path::PathBuf>::new(),
             false,
             packs_before.take(),
@@ -17968,7 +17985,7 @@ impl<'a> AttestStore<'a> {
 
     fn merge_small_packs(&self) -> Result<usize, GitError> {
         let dir = self.pack_dir()?;
-        if dir.join("multi-pack-index").exists() {
+        if live_file_exists(dir.join("multi-pack-index")) {
             return Err(GitError::Meta(
                 "a multi-pack index exists; leaving the packs to `git repack`".to_owned(),
             ));
@@ -17978,13 +17995,13 @@ impl<'a> AttestStore<'a> {
             let Ok(path) = Utf8PathBuf::from_path_buf(e.path()) else {
                 continue;
             };
-            if path.extension() != Some("pack") || path.with_extension("keep").exists() {
+            if path.extension() != Some("pack") || live_file_exists(path.with_extension("keep")) {
                 continue;
             }
-            if !path.with_extension("idx").exists() {
+            if !live_file_exists(path.with_extension("idx")) {
                 continue;
             }
-            let size = e.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+            let size = live_file_len(&path).unwrap_or(u64::MAX);
             if size <= SMALL_PACK_BYTES {
                 packs.push((size, path));
             }
@@ -18013,7 +18030,7 @@ impl<'a> AttestStore<'a> {
                     oids.push('\n');
                 }
             }
-            promisor |= p.with_extension("promisor").exists();
+            promisor |= live_file_exists(p.with_extension("promisor"));
         }
         let out = self
             .repo
@@ -19327,10 +19344,7 @@ impl<'a> AttestStore<'a> {
         // Cache `TargetType -> value -> Option<base_path>` so target parsing
         // and SHA-1 sharding run once per unique target without per-entry key
         // clones on cache hit.
-        let mut target_base_cache: std::collections::HashMap<
-            TargetType,
-            std::collections::HashMap<String, Option<String>>,
-        > = std::collections::HashMap::new();
+        let mut target_base_cache: HashMap<TargetType, HashMap<String, Option<String>>> = fx_map();
         for (mode, _, oid, path) in &records {
             let reason = match std::str::from_utf8(path) {
                 Err(_) => Some("name is not UTF-8"),
@@ -19573,8 +19587,7 @@ impl<'a> AttestStore<'a> {
             return Some(listing.to_vec());
         }
         type EntryMeta<'a> = (&'a [u8], &'a [u8], &'a [u8]);
-        let mut updates: HashMap<&[u8], Option<EntryMeta<'_>>> =
-            HashMap::with_capacity(changes.len());
+        let mut updates: HashMap<&[u8], Option<EntryMeta<'_>>> = fx_map_cap(changes.len());
         let mut added: Vec<(&[u8], EntryMeta<'_>)> = Vec::new();
         for ([status, _, new_mode, oid], p) in changes {
             if status == "D" {
@@ -19824,7 +19837,7 @@ impl<'a> AttestStore<'a> {
             return;
         }
         let wal_path = format!("{path}-wal");
-        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let had_prior_wal = live_file_len(&wal_path).is_some_and(|l| l > 0);
         let committed = {
             if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
                 let pre_state = (!had_prior_wal)
@@ -21620,8 +21633,7 @@ impl<'a> AttestStore<'a> {
                     } else {
                         let mut parts: Vec<&str> = Vec::with_capacity(8);
                         let mut key_buf = String::with_capacity(96);
-                        let mut target_base_cache: HashMap<(TargetType, String), String> =
-                            HashMap::new();
+                        let mut target_base_cache: HashMap<(TargetType, String), String> = fx_map();
                         for (mode, kind, oid_bytes, raw_path) in iter_ls_tree(prev_listing) {
                             if kind != b"blob" || mode != b"100644" {
                                 return Ok(None);
@@ -21728,8 +21740,8 @@ impl<'a> AttestStore<'a> {
                     let mut path_buf = String::with_capacity(144);
                     let mut vpath_buf = String::with_capacity(144);
                     let mut raw_buf = Vec::with_capacity(1024);
-                    let mut tombstoned_vpaths: HashSet<String> = HashSet::new();
-                    let mut tomb_hash_memo: HashMap<(i64, String), Option<String>> = HashMap::new();
+                    let mut tombstoned_vpaths: HashSet<String> = fx_set();
+                    let mut tomb_hash_memo: HashMap<(i64, String), Option<String>> = fx_map();
 
                     let scan_rtx = rtx.take().unwrap_or_else(|| ReadTxGuard::new(&db));
                     {
@@ -23013,7 +23025,7 @@ impl<'a> AttestStore<'a> {
             None
         };
         let mut preloaded_listing: Option<(String, String, Vec<u8>)> = None;
-        let mut preloaded_tombstones: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut preloaded_tombstones: HashMap<String, Vec<u8>> = fx_map();
         let mut tip_complete = false;
         let mut fetched_tip: Option<String> = None;
         let found = match coalesced {
@@ -24223,8 +24235,8 @@ impl<'a> AttestStore<'a> {
             }
         }
         let mut chosen: BTreeSet<String> = BTreeSet::new();
-        let mut chosen_families: HashSet<(String, String)> = HashSet::new();
-        let mut chosen_hints: HashSet<String> = HashSet::new();
+        let mut chosen_families: HashSet<(String, String)> = fx_set();
+        let mut chosen_hints: HashSet<String> = fx_set();
         for (cands, (target_type, target_value, _)) in by_unit.values().zip(by_unit.keys()) {
             let target = if *target_type == TargetType::Project {
                 Target::project()
@@ -25044,14 +25056,14 @@ impl<'a> AttestStore<'a> {
         tip: Option<&str>,
         need_remove_paths: bool,
     ) -> Result<PublishedDeletions, GitError> {
-        let mut old_by_target: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut old_by_target: HashMap<(&str, &str), usize> = fx_map();
         let mut target_key_maps: Vec<HashMap<&str, usize>> = Vec::new();
         for (idx, k) in old.iter().enumerate() {
             let tid = *old_by_target
                 .entry((k.target_type.as_str(), k.target_value.as_str()))
                 .or_insert_with(|| {
                     let id = target_key_maps.len();
-                    target_key_maps.push(HashMap::new());
+                    target_key_maps.push(fx_map());
                     id
                 });
             target_key_maps[tid].insert(k.key.as_str(), idx);
@@ -25084,7 +25096,7 @@ impl<'a> AttestStore<'a> {
             }
             let listing = self.tree_listing_for_commit_on(db, c)?;
             let listing_base = listing.as_ptr() as usize;
-            let mut dir_index: HashMap<&[u8], usize> = HashMap::new();
+            let mut dir_index: HashMap<&[u8], usize> = fx_map();
             let mut parts: Vec<&str> = Vec::with_capacity(8);
             // Entries in `ls-tree` are sorted by path, so all entries under the
             // same `<type>/.../<target>/__target__/` prefix are contiguous.
@@ -25364,9 +25376,11 @@ impl<'a> AttestStore<'a> {
             let needs_vacuum = sqlite_vacuum_plan(&ro).map_err(e_ro)?.is_some();
             (has_old_log, needs_vacuum)
         };
-        let wal_empty = match std::fs::metadata(format!("{path}-wal")) {
-            Ok(m) => m.len() == 0,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        let wal_empty = match crate::gix_read::file_stamp_live_fast_result(std::path::Path::new(
+            &format!("{path}-wal"),
+        )) {
+            Ok(Some(st)) => st.len == 0,
+            Ok(None) => true,
             Err(_) => false,
         };
         drop(ro);
@@ -25383,8 +25397,8 @@ impl<'a> AttestStore<'a> {
         #[cfg(unix)]
         if needs_vacuum
             && wal_empty
-            && std::fs::metadata(&path).is_ok_and(|m| {
-                (2 * 1024 * 1024..=STAGED_WARM_BATCH_MAX_DB_BYTES).contains(&m.len())
+            && live_file_len(&path).is_some_and(|len| {
+                (2 * 1024 * 1024..=STAGED_WARM_BATCH_MAX_DB_BYTES).contains(&len)
             })
             && let Some((staged_path, mut staged_db, tmp, pre_stamp, _lock)) =
                 self.try_open_staged_warm_copy(STAGED_WARM_BATCH_MAX_DB_BYTES, None)
@@ -25778,8 +25792,8 @@ impl<'a> AttestStore<'a> {
     fn verify_zero_change_merge(listing: &[u8], held: &BTreeMap<Key, Tombstone>) -> bool {
         let mut parts: Vec<&str> = Vec::with_capacity(8);
         let mut key_buf = String::with_capacity(64);
-        let mut tomb_keys: HashSet<Key> = HashSet::new();
-        let mut tomb_targets: HashSet<(TargetType, String)> = HashSet::new();
+        let mut tomb_keys: HashSet<Key> = fx_set();
+        let mut tomb_targets: HashSet<(TargetType, String)> = fx_set();
 
         for (mode, kind, oid_bytes, path) in iter_ls_tree(listing) {
             if kind != b"blob" || mode != b"100644" {
@@ -25889,7 +25903,7 @@ impl<'a> AttestStore<'a> {
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(e)?;
-        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let had_prior_wal = live_file_len(&wal_path).is_some_and(|l| l > 0);
         let pre_state = (!had_prior_wal && !schema_init)
             .then(|| Self::sqlite_structural_state(&tx))
             .flatten();
@@ -26467,7 +26481,7 @@ impl<'a> AttestStore<'a> {
             };
             let values_mut = values.to_mut();
             let tombs_mut = changed_tombstones.to_mut();
-            let mut base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+            let mut base_cache: HashMap<(TargetType, String), String> = fx_map();
             for ([status, old_mode, new_mode, oid], path) in changes {
                 let (key, tombstone) = match Self::classify_change_cached(
                     status,
@@ -26687,12 +26701,12 @@ impl<'a> AttestStore<'a> {
             if oids.is_empty() {
                 inline_preloaded = Some((
                     Ok((BTreeSet::new(), 0usize, None)),
-                    Some(HashMap::new()),
+                    Some(fx_map()),
                     std::time::Duration::ZERO,
                 ));
             } else {
                 let t = std::time::Instant::now();
-                let mut parsed: HashMap<String, Tombstone> = HashMap::with_capacity(oids.len());
+                let mut parsed: HashMap<String, Tombstone> = fx_map_cap(oids.len());
                 let mut remaining: Vec<&str> = Vec::new();
                 for o in &oids {
                     if let Some(bytes) = preloaded_tombstones.get(o) {
@@ -26753,8 +26767,7 @@ impl<'a> AttestStore<'a> {
                         let t = std::time::Instant::now();
                         // Consume any tombstone blobs already decoded in memory by
                         // `fetch_v2` (zero ODB I/O, zero second decompression).
-                        let mut parsed: HashMap<String, Tombstone> =
-                            HashMap::with_capacity(oids_ref.len());
+                        let mut parsed: HashMap<String, Tombstone> = fx_map_cap(oids_ref.len());
                         let mut remaining: Vec<&str> = Vec::new();
                         for o in oids_ref {
                             if let Some(bytes) = preloaded_tombstones.get(o) {
@@ -28832,7 +28845,7 @@ impl<'a> AttestStore<'a> {
         new_mode: &str,
         path: &[u8],
     ) -> Result<Option<(Key, bool)>, String> {
-        let mut base_cache = HashMap::new();
+        let mut base_cache = fx_map();
         Self::classify_change_cached(status, old_mode, new_mode, path, &mut base_cache)
     }
 
@@ -30378,7 +30391,7 @@ impl<'a> AttestStore<'a> {
         let Some(changes) = Self::tree_changes(&raw) else {
             return Ok((false, None));
         };
-        let mut base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+        let mut base_cache: HashMap<(TargetType, String), String> = fx_map();
         for ([status, old_mode, new_mode, _new_oid], path) in changes {
             if (status == "A" || status == "M") && new_mode == "100644" {
                 continue;
@@ -30417,7 +30430,7 @@ impl<'a> AttestStore<'a> {
         let Some(changes) = Self::tree_changes(&raw) else {
             return Ok(false);
         };
-        let mut base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+        let mut base_cache: HashMap<(TargetType, String), String> = fx_map();
         let mut changed_oids: BTreeSet<String> = BTreeSet::new();
         for ([status, old_mode, new_mode, new_oid], path) in changes {
             if (status == "A" || status == "M") && new_mode == "100644" {
@@ -30496,7 +30509,7 @@ impl<'a> AttestStore<'a> {
         let scan_diff = |cur_local: &str| -> Option<(BTreeMap<Key, String>, BTreeSet<String>)> {
             let raw = crate::gix_read::diff_commits_raw(self.repo.root(), Some(tip), cur_local)?;
             let changes = Self::tree_changes_with_old(&raw)?;
-            let mut base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+            let mut base_cache: HashMap<(TargetType, String), String> = fx_map();
             let mut lost: BTreeMap<Key, String> = BTreeMap::new();
             let mut changed_new_oids: BTreeSet<String> = BTreeSet::new();
             for ([status, old_mode, new_mode, old_oid, new_oid], path) in changes {
@@ -31484,8 +31497,8 @@ mod tests {
                     })
                 })
                 .unwrap_or_else(|| {
-                    let meta = std::fs::metadata(&db_path).unwrap();
-                    let file_id = sqlite_file_id_from_meta(&meta);
+                    let st = crate::gix_read::file_stamp_live_fast(db_path.as_std_path()).unwrap();
+                    let file_id = sqlite_file_id_from_stamp(&st);
                     let cached = take_global_rw_for_upgrade(&db_path, file_id)
                         .expect("stashed RW conn in GLOBAL_RO_SHARED");
                     cached
@@ -32188,7 +32201,7 @@ mod tests {
                 None,
                 None,
                 false,
-                &HashMap::new(),
+                &fx_map(),
                 &[],
                 true,
                 Some((ser_commit.as_str(), r_ser)),
