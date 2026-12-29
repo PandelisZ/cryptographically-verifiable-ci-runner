@@ -80,7 +80,8 @@ use crate::rails_probe::{
     resolve_ruby_native_executable_with_roots, ruby_exec_warm_witness_batch_lstat_paths_folded,
     ruby_native_executable_is_in_flight, seed_warm_lstat_if_plan_wave,
     stat_fingerprints_batch_inflight, try_deposit_coalesced_probe_script_for_ruby,
-    verify_paths_exist_batched, verify_relocatable_tracked_files_parallel,
+    verify_paths_exist_batched_with_non_symlink, verify_relocatable_tracked_files_parallel,
+    verify_relocatable_tracked_files_parallel_with_non_symlink,
     verify_ruby_exec_warm_witness_with_lstats_folded, verify_ruby_exec_warm_witness_with_wave,
     warm_lstat_shared, write_rails_checked_cache,
 };
@@ -2817,7 +2818,7 @@ impl RailsAdapter {
         let preloaded_inputs = prepared.as_ref().map(|(_, p)| p);
         if let Some(key) = cache_key
             && let Some(roots) = cache_roots.as_ref()
-            && let Some((p, entry)) =
+            && let Some((p, entry, non_symlink_hint)) =
                 roots.read_bucket_with_lazy_fallback(RAILS_LIGHT_CACHE_BUCKET, |dirs| {
                     read_rails_light_cache_with_entry(
                         dirs,
@@ -2835,7 +2836,11 @@ impl RailsAdapter {
             {
                 self.spawn_cache_write(move || {
                     if let Some(ctx) = warm_ctx
-                        && let Some(env_entry) = build_rails_light_warm_envelope(&ctx, &entry, None)
+                        && let Some(env_entry) = build_rails_light_warm_envelope(
+                            &ctx,
+                            &entry,
+                            (!non_symlink_hint.is_empty()).then_some(&non_symlink_hint),
+                        )
                     {
                         write_rails_checked_cache(&ctx.dirs, &ctx.key, &env_entry);
                     }
@@ -6244,7 +6249,7 @@ fn shallowest_absent_parent_dir(path: &Path) -> Option<PathBuf> {
     // probing), jump straight to the shallowest cached `Absent` ancestor
     // instead of issuing redundant intermediate `ENOENT` `statx` calls.
     if rails_readonly_plan_snapshot_mode()
-        && let Some(wave) = RailsWarmStatWave::global_plan_wave()
+        && let Some(wave) = active_rails_warm_stat_wave()
     {
         let mut probe = path;
         while let Some(parent) = probe.parent() {
@@ -7567,7 +7572,7 @@ fn verify_rails_light_cache_entry(
     repo_root: &Utf8Path,
     gemfile: &Utf8Path,
     rails_app: bool,
-) -> Option<Probe> {
+) -> Option<(Probe, HashSet<String>)> {
     let same_clone = entry.origin_project_dir == project_dir.as_str();
     if !same_clone && !entry.from_direct_probe {
         return None;
@@ -7576,19 +7581,15 @@ fn verify_rails_light_cache_entry(
         return None;
     }
 
-    let verify_dirs_specs_zones = || -> bool {
+    let verify_dirs_specs_zones = || -> Option<HashSet<String>> {
         let mut batched_exist: Vec<(PathBuf, bool)> = Vec::new();
-        let mut ext_stat_checks: Vec<(PathBuf, &StatFingerprint)> = Vec::new();
+        let mut stat_checks: Vec<(PathBuf, &StatFingerprint)> = Vec::new();
         for (rp, expected) in &entry.gem_paths {
             let p = rp.resolve(project_dir, repo_root);
             if let Some(exp) = expected.as_ref()
                 && (same_clone || !rp.is_in_repo())
             {
-                if !rp.is_in_repo() {
-                    ext_stat_checks.push((p, exp));
-                } else if stat_fingerprint(&p).as_ref() != Some(exp) {
-                    return false;
-                }
+                stat_checks.push((p, exp));
             } else {
                 batched_exist.push((p, true));
             }
@@ -7598,58 +7599,50 @@ fn verify_rails_light_cache_entry(
             if let Some(exp) = expected.as_ref()
                 && (same_clone || !rp.is_in_repo())
             {
-                if !rp.is_in_repo() {
-                    ext_stat_checks.push((p, exp));
-                } else if stat_fingerprint(&p).as_ref() != Some(exp) {
-                    return false;
-                }
+                stat_checks.push((p, exp));
             } else {
                 batched_exist.push((p, false));
             }
         }
-        if !ext_stat_checks.is_empty() {
-            let paths: Vec<PathBuf> = ext_stat_checks.iter().map(|(p, _)| p.clone()).collect();
+        if !stat_checks.is_empty() {
+            let paths: Vec<PathBuf> = stat_checks.iter().map(|(p, _)| p.clone()).collect();
             let got = stat_fingerprints_batch_inflight(&paths);
-            for ((_, exp), st) in ext_stat_checks.into_iter().zip(got) {
+            for ((_, exp), st) in stat_checks.into_iter().zip(got) {
                 if st.as_ref() != Some(exp) {
-                    return false;
+                    return None;
                 }
             }
         }
-        if !verify_paths_exist_batched(&batched_exist) {
-            return false;
-        }
+        let proven_non_symlinks = verify_paths_exist_batched_with_non_symlink(&batched_exist)?;
+        let active_wave = active_rails_warm_stat_wave();
         for zf in &entry.zoneinfo_files {
             let p = Path::new(&zf.path);
             match zf.state.as_ref() {
                 None => {
-                    if p.exists() {
-                        return false;
+                    if !matches!(warm_lstat_shared(p), WarmLstatResult::Absent) {
+                        return None;
                     }
                 }
                 Some((expected_stat, expected_sha)) => {
-                    let Some(st) = stat_fingerprint(p) else {
-                        return false;
+                    let st = match active_wave.as_deref() {
+                        Some(w) => w.stat(p)?,
+                        None => stat_fingerprint(p)?,
                     };
                     if st == *expected_stat && !is_stat_racy(&st, entry.written_at_sec) {
                         continue;
                     }
-                    let Ok(bytes) = std::fs::read(p) else {
-                        return false;
-                    };
+                    let bytes = read_regular_file_bytes_follow_no_stat(p)?;
                     let got = hex::encode(Sha256::digest(&bytes));
                     if got != *expected_sha {
-                        return false;
+                        return None;
                     }
                 }
             }
         }
-        true
+        Some(proven_non_symlinks)
     };
 
-    if !verify_dirs_specs_zones() {
-        return None;
-    }
+    let mut proven_non_symlinks = verify_dirs_specs_zones()?;
     let ext_and_extra: Vec<(&RelocatableTrackedFile, bool)> = entry
         .ext_files
         .iter()
@@ -7677,19 +7670,21 @@ fn verify_rails_light_cache_entry(
         }))
         .map(|f| (f, false))
         .collect();
-    verify_relocatable_tracked_files_parallel(
+    verify_relocatable_tracked_files_parallel_with_non_symlink(
         &ext_and_extra,
         project_dir,
         repo_root,
         entry.written_at_sec,
         digest_dirs,
+        Some(&mut proven_non_symlinks),
     )?;
-    parse_probe(
+    let probe = parse_probe(
         &entry.probe_line,
         Utf8Path::new(&entry.origin_gemfile),
         rails_app,
     )
-    .ok()
+    .ok()?;
+    Some((probe, proven_non_symlinks))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -7702,7 +7697,7 @@ fn read_rails_light_cache(
     rails_app: bool,
 ) -> Option<Probe> {
     read_rails_light_cache_with_entry(dirs, key, project_dir, repo_root, gemfile, rails_app)
-        .map(|(p, _)| p)
+        .map(|(p, _, _)| p)
 }
 
 fn read_rails_light_cache_with_entry(
@@ -7712,10 +7707,10 @@ fn read_rails_light_cache_with_entry(
     repo_root: &Utf8Path,
     gemfile: &Utf8Path,
     rails_app: bool,
-) -> Option<(Probe, RailsLightCacheEntry)> {
+) -> Option<(Probe, RailsLightCacheEntry, HashSet<String>)> {
     let entry: RailsLightCacheEntry = read_rails_checked_cache_no_stat(dirs, key)?;
     let digest_dirs = inode_sha256_cache_dirs(dirs);
-    let probe = verify_rails_light_cache_entry(
+    let (probe, proven_non_symlinks) = verify_rails_light_cache_entry(
         &entry,
         &digest_dirs,
         project_dir,
@@ -7723,7 +7718,7 @@ fn read_rails_light_cache_with_entry(
         gemfile,
         rails_app,
     )?;
-    Some((probe, entry))
+    Some((probe, entry, proven_non_symlinks))
 }
 
 #[allow(clippy::too_many_arguments)]
