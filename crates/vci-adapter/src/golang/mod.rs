@@ -1700,17 +1700,51 @@ fn stat_fingerprint_no_follow(path: &Path) -> Option<StatFingerprint> {
 }
 
 #[cfg(target_os = "linux")]
+fn with_stack_cstr<R>(bytes: &[u8], f: impl FnOnce(&std::ffi::CStr) -> R) -> Option<R> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    const STACK_PATH_CAP: usize = 256;
+    if bytes.len() < STACK_PATH_CAP {
+        let mut buf = [0u8; STACK_PATH_CAP];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `bytes` contains no interior NUL and `buf[bytes.len()] == 0`.
+        let cstr = unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&buf[..=bytes.len()]) };
+        return Some(f(cstr));
+    }
+    let cstr = std::ffi::CString::new(bytes).ok()?;
+    Some(f(&cstr))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn readlink_proc_fd_linux(fd: std::os::fd::RawFd) -> Option<PathBuf> {
-    use std::ffi::{CString, OsStr};
+    use std::ffi::OsStr;
+    use std::io::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
 
-    let proc_fd = format!("/proc/self/fd/{fd}");
-    let c_proc = CString::new(proc_fd).ok()?;
-    let mut cap = 256usize;
+    let mut proc_buf = [0u8; 32];
+    let mut cur = std::io::Cursor::new(&mut proc_buf[..31]);
+    write!(cur, "/proc/self/fd/{fd}").ok()?;
+    let proc_len = cur.position() as usize;
+    proc_buf[proc_len] = 0;
+    let c_proc_ptr = proc_buf.as_ptr().cast::<libc::c_char>();
+
+    let mut stack_out = [0u8; 512];
+    // SAFETY: `c_proc_ptr` is NUL-terminated and `stack_out` has 512 writable bytes.
+    let n = unsafe { libc::readlink(c_proc_ptr, stack_out.as_mut_ptr().cast(), stack_out.len()) };
+    if n < 0 {
+        return None;
+    }
+    let n = usize::try_from(n).ok()?;
+    if n < stack_out.len() {
+        return Some(PathBuf::from(OsStr::from_bytes(&stack_out[..n])));
+    }
+
+    let mut cap = 1024usize;
     loop {
         let mut buf = vec![0u8; cap];
-        // SAFETY: `c_proc` is NUL-terminated and `buf` has `cap` writable bytes.
-        let n = unsafe { libc::readlink(c_proc.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        // SAFETY: `c_proc_ptr` is NUL-terminated and `buf` has `cap` writable bytes.
+        let n = unsafe { libc::readlink(c_proc_ptr, buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             return None;
         }
@@ -1927,101 +1961,33 @@ mod dirfd_scope {
     }
 }
 
+/// Linux fast path for reading a regular non-symlink file via a single 32 KiB
+/// uninitialized stack `pread(fd, buf, 32768, 0)`.
+///
+/// Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (atomically rejecting
+/// symlinks with `ELOOP`, Unix sockets with `ENXIO`, and avoiding blocking on
+/// FIFOs). `pread` atomically rejects directories (`EISDIR`) and non-seekable
+/// special files such as FIFOs/pipes/ttys (`ESPIPE`) even when a FIFO has an
+/// open writer with buffered bytes.
+///
+/// When `!need_stat` and `0 < first_n < 32 KiB`, returns immediately with zero
+/// `fstat` syscalls. Otherwise (caller requested `StatFingerprint`, or boundary
+/// `first_n == 0` / `first_n == 32 KiB` such as empty file, `/dev/null`,
+/// `>= 32 KiB` file, or `/dev/zero`), calls `fstat` to enforce `S_IFREG`,
+/// short-circuits exact `0 B` / `< 32 KiB` / `32 KiB` files in one `pread`,
+/// and drains any `> 32 KiB` tail via `pread` without `lseek`.
 #[cfg(target_os = "linux")]
 fn read_regular_non_symlink_at_fd_linux(
     dir_fd: libc::c_int,
     c_name: &std::ffi::CStr,
-) -> Result<(StatFingerprint, Vec<u8>), RegularReadErr> {
-    use std::io::Read as _;
-    use std::mem::MaybeUninit;
-    use std::os::fd::FromRawFd as _;
-
-    // SAFETY: `dir_fd` is either `AT_FDCWD` or a live open `O_DIRECTORY` fd,
-    // `c_name` is NUL-terminated, and `O_NOFOLLOW` rejects symlinks atomically
-    // with `ELOOP` without a preceding `lstat` syscall.
-    let fd = unsafe {
-        libc::openat(
-            dir_fd,
-            c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(match err.raw_os_error() {
-            Some(libc::ENOENT | libc::ENOTDIR) => RegularReadErr::NotFound,
-            Some(libc::ELOOP | libc::EISDIR | libc::ENXIO) => RegularReadErr::NotRegular,
-            _ => RegularReadErr::Io,
-        });
-    }
-    // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let st = fstat_fd_linux(fd).ok_or(RegularReadErr::Io)?;
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(RegularReadErr::NotRegular);
-    }
-    let stat = stat_fingerprint_from_libc_stat(&st);
-    let file_len = stat.size;
-
-    if file_len > 0 && (file_len as usize) < SMALL_STACK_CAP {
-        let req = (file_len as usize) + 1;
-        let mut stack_buf = MaybeUninit::<[u8; SMALL_STACK_CAP]>::uninit();
-        let buf_ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
-        let first_n = loop {
-            // SAFETY: `fd` is open for reading and `req <= SMALL_STACK_CAP`.
-            let n = unsafe { libc::read(fd, buf_ptr, req) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(RegularReadErr::Io);
-            }
-            break usize::try_from(n).map_err(|_| RegularReadErr::Io)?;
-        };
-        // SAFETY: kernel initialized the first `first_n` bytes of `stack_buf`.
-        let first_slice =
-            unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>().cast_const(), first_n) };
-        if first_n == file_len as usize {
-            return Ok((stat, first_slice.to_vec()));
-        }
-        let mut data = Vec::with_capacity((file_len as usize).max(first_n));
-        data.extend_from_slice(first_slice);
-        file.read_to_end(&mut data)
-            .map_err(|_| RegularReadErr::Io)?;
-        return Ok((stat, data));
-    }
-
-    let mut data = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0).min(1024 * 1024));
-    file.read_to_end(&mut data)
-        .map_err(|_| RegularReadErr::Io)?;
-    Ok((stat, data))
-}
-
-/// Stat-free fast path on Linux for callers that only need file bytes and do
-/// not record a [`StatFingerprint`].
-///
-/// Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (atomically rejecting
-/// symlinks with `ELOOP`, Unix sockets with `ENXIO`, and avoiding blocking on
-/// FIFOs) and performs a single 32 KiB stack `pread(fd, buf, 32768, 0)`.
-/// `pread` atomically rejects directories (`EISDIR`) and non-seekable special
-/// files such as FIFOs/pipes/ttys (`ESPIPE`) even when a FIFO has an open
-/// writer with buffered bytes. Any boundary result (`n == 0`, e.g. empty file
-/// or `/dev/null`; or `n == 32 KiB`, e.g. `>= 32 KiB` regular file or
-/// `/dev/zero`/`/dev/urandom`/block device) falls back to `fstat` to enforce
-/// `S_IFREG` and read any remaining tail.
-#[cfg(target_os = "linux")]
-fn read_regular_non_symlink_bytes_at_fd_linux(
-    dir_fd: libc::c_int,
-    c_name: &std::ffi::CStr,
-) -> Result<Vec<u8>, RegularReadErr> {
-    use std::io::Read as _;
+    need_stat: bool,
+) -> Result<(Option<StatFingerprint>, Vec<u8>), RegularReadErr> {
     use std::mem::MaybeUninit;
     use std::os::fd::FromRawFd as _;
 
     // SAFETY: `dir_fd` is `AT_FDCWD` or an open `O_DIRECTORY` fd, `c_name` is
-    // NUL-terminated, and `O_NOFOLLOW | O_NONBLOCK` avoids symlink following
-    // and FIFO open blocking.
+    // NUL-terminated, and `O_NOFOLLOW | O_NONBLOCK` rejects symlinks atomically
+    // and avoids blocking on FIFOs.
     let fd = unsafe {
         libc::openat(
             dir_fd,
@@ -2038,7 +2004,8 @@ fn read_regular_non_symlink_bytes_at_fd_linux(
         });
     }
     // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let _file = unsafe { std::fs::File::from_raw_fd(fd) };
+
     let mut stack_buf = MaybeUninit::<[u8; SMALL_STACK_CAP]>::uninit();
     let buf_ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
     let first_n = loop {
@@ -2060,41 +2027,91 @@ fn read_regular_non_symlink_bytes_at_fd_linux(
     let first_slice =
         unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>().cast_const(), first_n) };
 
-    if first_n > 0 && first_n < SMALL_STACK_CAP {
-        return Ok(first_slice.to_vec());
+    if !need_stat && first_n > 0 && first_n < SMALL_STACK_CAP {
+        return Ok((None, first_slice.to_vec()));
     }
 
     let st = fstat_fd_linux(fd).ok_or(RegularReadErr::Io)?;
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(RegularReadErr::NotRegular);
     }
-    if first_n == 0 {
-        return Ok(Vec::new());
-    }
+    let stat = need_stat.then(|| stat_fingerprint_from_libc_stat(&st));
     let file_len = u64::try_from(st.st_size).unwrap_or(0);
-    if file_len == SMALL_STACK_CAP as u64 {
-        return Ok(first_slice.to_vec());
+
+    if first_n < SMALL_STACK_CAP {
+        if first_n == 0 && file_len == 0 {
+            return Ok((stat, Vec::new()));
+        }
+        if first_n > 0 && (first_n as u64) >= file_len {
+            return Ok((stat, first_slice.to_vec()));
+        }
+    } else if file_len == SMALL_STACK_CAP as u64 {
+        return Ok((stat, first_slice.to_vec()));
     }
-    // `pread` does not advance the descriptor offset; seek past `first_n`
-    // before draining the remainder with `read_to_end`.
-    // SAFETY: `fd` is a verified `S_IFREG` descriptor.
-    let seek_res = unsafe { libc::lseek(fd, first_n as libc::off_t, libc::SEEK_SET) };
-    if seek_res < 0 {
-        return Err(RegularReadErr::Io);
-    }
-    let cap = usize::try_from(file_len)
+
+    const MAX_SINGLE_TAIL: u64 = 1024 * 1024;
+    let init_cap = usize::try_from(file_len)
         .unwrap_or(first_n)
         .max(first_n)
-        .min(1024 * 1024);
-    let mut data = Vec::with_capacity(cap);
+        .min(MAX_SINGLE_TAIL as usize);
+    let reserve = if file_len <= MAX_SINGLE_TAIL {
+        init_cap.saturating_add(1)
+    } else {
+        init_cap
+    };
+    let mut data = Vec::with_capacity(reserve);
     data.extend_from_slice(first_slice);
-    file.read_to_end(&mut data)
-        .map_err(|_| RegularReadErr::Io)?;
-    Ok(data)
+
+    let mut offset = first_n as u64;
+    loop {
+        let remaining_hint = file_len.saturating_sub(offset);
+        let chunk = if remaining_hint > 0 && remaining_hint <= MAX_SINGLE_TAIL {
+            (remaining_hint as usize).saturating_add(1)
+        } else {
+            64 * 1024
+        };
+        data.reserve(chunk);
+        let spare = data.spare_capacity_mut();
+        let req = chunk.min(spare.len());
+        let off = libc::off_t::try_from(offset).map_err(|_| RegularReadErr::Io)?;
+        let n = loop {
+            // SAFETY: `fd` is a verified `S_IFREG` descriptor and `spare[..req]` is writable.
+            let r = unsafe { libc::pread(fd, spare.as_mut_ptr().cast::<libc::c_void>(), req, off) };
+            if r < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(RegularReadErr::Io);
+            }
+            break usize::try_from(r).map_err(|_| RegularReadErr::Io)?;
+        };
+        if n == 0 {
+            break;
+        }
+        // SAFETY: kernel initialized the first `n` bytes of `spare`.
+        unsafe {
+            let new_len = data.len() + n;
+            data.set_len(new_len);
+        }
+        offset = offset.saturating_add(n as u64);
+        if remaining_hint > 0 && remaining_hint <= MAX_SINGLE_TAIL && n == remaining_hint as usize {
+            break;
+        }
+    }
+    Ok((stat, data))
 }
 
 #[cfg(target_os = "linux")]
-fn clean_single_entry_cstr(name: &std::ffi::OsStr) -> Option<std::ffi::CString> {
+fn read_regular_non_symlink_bytes_at_fd_linux(
+    dir_fd: libc::c_int,
+    c_name: &std::ffi::CStr,
+) -> Result<Vec<u8>, RegularReadErr> {
+    read_regular_non_symlink_at_fd_linux(dir_fd, c_name, false).map(|(_, bytes)| bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn clean_single_entry_bytes(name: &std::ffi::OsStr) -> Option<&[u8]> {
     use std::os::unix::ffi::OsStrExt as _;
     let bytes = name.as_bytes();
     if bytes.is_empty()
@@ -2105,25 +2122,30 @@ fn clean_single_entry_cstr(name: &std::ffi::OsStr) -> Option<std::ffi::CString> 
     {
         return None;
     }
-    std::ffi::CString::new(bytes).ok()
+    Some(bytes)
 }
 
 pub(crate) fn read_regular_non_symlink_bytes_err(path: &Path) -> Result<Vec<u8>, RegularReadErr> {
     #[cfg(target_os = "linux")]
     {
-        use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt as _;
 
         if let (Some(parent), Some(fname)) = (path.parent(), path.file_name())
-            && let Some(c_name) = clean_single_entry_cstr(fname)
+            && let Some(entry_bytes) = clean_single_entry_bytes(fname)
             && let Some(res) = dirfd_scope::with_parent_fd(parent, |fd_opt| {
-                fd_opt.map(|dir_fd| read_regular_non_symlink_bytes_at_fd_linux(dir_fd, &c_name))
+                fd_opt.and_then(|dir_fd| {
+                    with_stack_cstr(entry_bytes, |c_name| {
+                        read_regular_non_symlink_bytes_at_fd_linux(dir_fd, c_name)
+                    })
+                })
             })
         {
             return res;
         }
-        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| RegularReadErr::Io)?;
-        read_regular_non_symlink_bytes_at_fd_linux(libc::AT_FDCWD, &c_path)
+        with_stack_cstr(path.as_os_str().as_bytes(), |c_path| {
+            read_regular_non_symlink_bytes_at_fd_linux(libc::AT_FDCWD, c_path)
+        })
+        .ok_or(RegularReadErr::Io)?
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2136,23 +2158,30 @@ pub(crate) fn read_regular_non_symlink_with_stat(
 ) -> Result<(StatFingerprint, Vec<u8>), RegularReadErr> {
     #[cfg(target_os = "linux")]
     {
-        use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt as _;
 
         if dirfd_scope::stat_elided() {
             let bytes = read_regular_non_symlink_bytes_err(path)?;
             return Ok((ELIDED_STAT_FINGERPRINT, bytes));
         }
+        let read_with_stat = |dir_fd: libc::c_int, c_name: &std::ffi::CStr| {
+            read_regular_non_symlink_at_fd_linux(dir_fd, c_name, true)
+                .map(|(st, bytes)| (st.unwrap_or(ELIDED_STAT_FINGERPRINT), bytes))
+        };
         if let (Some(parent), Some(fname)) = (path.parent(), path.file_name())
-            && let Some(c_name) = clean_single_entry_cstr(fname)
+            && let Some(entry_bytes) = clean_single_entry_bytes(fname)
             && let Some(res) = dirfd_scope::with_parent_fd(parent, |fd_opt| {
-                fd_opt.map(|dir_fd| read_regular_non_symlink_at_fd_linux(dir_fd, &c_name))
+                fd_opt.and_then(|dir_fd| {
+                    with_stack_cstr(entry_bytes, |c_name| read_with_stat(dir_fd, c_name))
+                })
             })
         {
             return res;
         }
-        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| RegularReadErr::Io)?;
-        read_regular_non_symlink_at_fd_linux(libc::AT_FDCWD, &c_path)
+        with_stack_cstr(path.as_os_str().as_bytes(), |c_path| {
+            read_with_stat(libc::AT_FDCWD, c_path)
+        })
+        .ok_or(RegularReadErr::Io)?
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2194,7 +2223,6 @@ fn open_dir_entries_fast_linux(
     dir: &Utf8Path,
     need_stat: bool,
 ) -> Result<OpenDirEntriesFast, &'static str> {
-    use std::ffi::CString;
     use std::mem::MaybeUninit;
     use std::os::fd::FromRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
@@ -2202,21 +2230,25 @@ fn open_dir_entries_fast_linux(
     let std_dir = dir.as_std_path();
     let dir_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
     let fd = if let (Some(parent), Some(fname)) = (std_dir.parent(), std_dir.file_name())
-        && let Some(c_name) = clean_single_entry_cstr(fname)
+        && let Some(entry_bytes) = clean_single_entry_bytes(fname)
         && let Some(opened) = dirfd_scope::with_parent_fd(parent, |fd_opt| {
-            fd_opt.map(|parent_fd| {
-                // SAFETY: `parent_fd` is an open `O_DIRECTORY` fd and `c_name`
-                // is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` rejects
-                // symlinks and non-directories atomically.
-                unsafe { libc::openat(parent_fd, c_name.as_ptr(), dir_flags) }
+            fd_opt.and_then(|parent_fd| {
+                with_stack_cstr(entry_bytes, |c_name| {
+                    // SAFETY: `parent_fd` is an open `O_DIRECTORY` fd and `c_name`
+                    // is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` rejects
+                    // symlinks and non-directories atomically.
+                    unsafe { libc::openat(parent_fd, c_name.as_ptr(), dir_flags) }
+                })
             })
         }) {
         opened
     } else {
-        let c_path = CString::new(std_dir.as_os_str().as_bytes()).map_err(|_| "read_dir failed")?;
-        // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` rejects
-        // symlinks and non-directories atomically without a separate `stat`.
-        unsafe { libc::open(c_path.as_ptr(), dir_flags) }
+        with_stack_cstr(std_dir.as_os_str().as_bytes(), |c_path| {
+            // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` rejects
+            // symlinks and non-directories atomically without a separate `stat`.
+            unsafe { libc::open(c_path.as_ptr(), dir_flags) }
+        })
+        .ok_or("read_dir failed")?
     };
     if fd < 0 {
         return Err("read_dir failed");
@@ -2293,22 +2325,21 @@ fn open_dir_entries_fast_linux(
                 libc::DT_DIR => DirEntryKind::Dir,
                 libc::DT_LNK => DirEntryKind::Symlink,
                 libc::DT_UNKNOWN => {
-                    let Ok(c_name) = CString::new(raw_name) else {
-                        drop(dir_file);
-                        return Err("file_type error");
-                    };
                     let mut entry_st = MaybeUninit::<libc::stat>::uninit();
-                    // SAFETY: `fd` is an open `O_NOFOLLOW | O_DIRECTORY` dirfd,
-                    // `c_name` is NUL-terminated, and `entry_st` is writable.
-                    if unsafe {
-                        libc::fstatat(
-                            fd,
-                            c_name.as_ptr(),
-                            entry_st.as_mut_ptr(),
-                            libc::AT_SYMLINK_NOFOLLOW,
-                        )
-                    } != 0
-                    {
+                    let ok = with_stack_cstr(raw_name, |c_name| {
+                        // SAFETY: `fd` is an open `O_NOFOLLOW | O_DIRECTORY` dirfd,
+                        // `c_name` is NUL-terminated, and `entry_st` is writable.
+                        unsafe {
+                            libc::fstatat(
+                                fd,
+                                c_name.as_ptr(),
+                                entry_st.as_mut_ptr(),
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            ) == 0
+                        }
+                    })
+                    .unwrap_or(false);
+                    if !ok {
                         drop(dir_file);
                         return Err("file_type error");
                     }
@@ -2971,8 +3002,8 @@ type TreeDigestWithStamps = (
 /// C/asm source file (catching build tags, `//go:embed` directives, package
 /// names, nested module edits, and syntax errors). Returns `None` on symlinks
 /// or oversized trees to fall back to live `go list`.
-fn go_module_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStamps> {
-    let _dirfd_scope = dirfd_scope::GoDirFdScope::enter();
+fn go_module_tree_digest_inner(root: &Utf8Path, need_stamps: bool) -> Option<TreeDigestWithStamps> {
+    let _dirfd_scope = dirfd_scope::GoDirFdScope::enter_with_stat_elision(!need_stamps);
     let mut h = Sha256::new();
     h.update(b"vci-go-tree-v2\0");
     let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
@@ -2990,8 +3021,13 @@ fn go_module_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithSt
         let rel = scan_cache::rel_to_root(root, &dir)?;
         hash_str(&mut h, "dir", &rel);
 
-        let (dir_stat, raw_entries) = read_dir_entries_fast_with_stat(&dir).ok()?;
-        dir_stamps.push((rel.clone(), dir_stat));
+        let raw_entries = if need_stamps {
+            let (dir_stat, entries) = read_dir_entries_fast_with_stat(&dir).ok()?;
+            dir_stamps.push((rel.clone(), dir_stat));
+            entries
+        } else {
+            read_dir_entries_fast(&dir).ok()?
+        };
 
         let mut entries: Vec<(String, Utf8PathBuf, u8)> = Vec::with_capacity(raw_entries.len());
         for (name, dk) in raw_entries {
@@ -3021,17 +3057,25 @@ fn go_module_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithSt
                 if go_files > GO_LIST_MAX_GO_FILES {
                     return None;
                 }
-                let (file_stat, bytes) =
-                    read_regular_non_symlink_with_stat(path.as_std_path()).ok()?;
-                let file_rel = if rel.is_empty() {
-                    name.clone()
+                let bytes = if need_stamps {
+                    let (file_stat, bytes) =
+                        read_regular_non_symlink_with_stat(path.as_std_path()).ok()?;
+                    let file_rel = if rel.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{rel}/{name}")
+                    };
+                    if !scan_cache::is_clean_cache_rel_path(&file_rel) {
+                        return None;
+                    }
+                    file_stamps.push((file_rel, file_stat));
+                    bytes
                 } else {
-                    format!("{rel}/{name}")
+                    if name.contains('\\') || rel.contains('\\') {
+                        return None;
+                    }
+                    read_regular_non_symlink_bytes_err(path.as_std_path()).ok()?
                 };
-                if !scan_cache::is_clean_cache_rel_path(&file_rel) {
-                    return None;
-                }
-                file_stamps.push((file_rel, file_stat));
 
                 go_bytes = go_bytes.saturating_add(bytes.len() as u64);
                 if go_bytes > GO_LIST_MAX_GO_BYTES {
@@ -3052,8 +3096,13 @@ fn go_module_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithSt
 }
 
 #[cfg(test)]
+fn go_module_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStamps> {
+    go_module_tree_digest_inner(root, true)
+}
+
+#[cfg(test)]
 fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
-    go_module_tree_digest_with_stamps(root).map(|(d, _, _)| d)
+    go_module_tree_digest_inner(root, false).map(|(d, _, _)| d)
 }
 
 /// Fail-closed structural digest of a Go module tree for `go-deps-v2`:
@@ -3066,8 +3115,8 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
 /// or non-trivial header syntax hashes its full bytes fail-closed; any
 /// non-`testdata` `.go` file using `import "C"` / `#cgo`, any symlink, or an
 /// oversized tree returns `None` to fall back to live `go list`.
-fn go_deps_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStamps> {
-    let _dirfd_scope = dirfd_scope::GoDirFdScope::enter();
+fn go_deps_tree_digest_inner(root: &Utf8Path, need_stamps: bool) -> Option<TreeDigestWithStamps> {
+    let _dirfd_scope = dirfd_scope::GoDirFdScope::enter_with_stat_elision(!need_stamps);
     let mut h = Sha256::new();
     h.update(b"vci-go-deps-tree-v2\0");
     let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
@@ -3086,8 +3135,13 @@ fn go_deps_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStam
         let in_testdata = rel.split('/').any(|seg| seg == "testdata");
         hash_str(&mut h, "dir", &rel);
 
-        let (dir_stat, raw_entries) = read_dir_entries_fast_with_stat(&dir).ok()?;
-        dir_stamps.push((rel.clone(), dir_stat));
+        let raw_entries = if need_stamps {
+            let (dir_stat, entries) = read_dir_entries_fast_with_stat(&dir).ok()?;
+            dir_stamps.push((rel.clone(), dir_stat));
+            entries
+        } else {
+            read_dir_entries_fast(&dir).ok()?
+        };
 
         let mut entries: Vec<(String, Utf8PathBuf, u8)> = Vec::with_capacity(raw_entries.len());
         for (name, dk) in raw_entries {
@@ -3117,17 +3171,25 @@ fn go_deps_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStam
                 if go_files > GO_LIST_MAX_GO_FILES {
                     return None;
                 }
-                let (file_stat, bytes) =
-                    read_regular_non_symlink_with_stat(path.as_std_path()).ok()?;
-                let file_rel = if rel.is_empty() {
-                    name.clone()
+                let bytes = if need_stamps {
+                    let (file_stat, bytes) =
+                        read_regular_non_symlink_with_stat(path.as_std_path()).ok()?;
+                    let file_rel = if rel.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{rel}/{name}")
+                    };
+                    if !scan_cache::is_clean_cache_rel_path(&file_rel) {
+                        return None;
+                    }
+                    file_stamps.push((file_rel, file_stat));
+                    bytes
                 } else {
-                    format!("{rel}/{name}")
+                    if name.contains('\\') || rel.contains('\\') {
+                        return None;
+                    }
+                    read_regular_non_symlink_bytes_err(path.as_std_path()).ok()?
                 };
-                if !scan_cache::is_clean_cache_rel_path(&file_rel) {
-                    return None;
-                }
-                file_stamps.push((file_rel, file_stat));
 
                 go_bytes = go_bytes.saturating_add(bytes.len() as u64);
                 if go_bytes > GO_LIST_MAX_GO_BYTES {
@@ -3183,8 +3245,13 @@ fn go_deps_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStam
     Some((hex::encode(h.finalize()), dir_stamps, file_stamps))
 }
 
+#[cfg(test)]
+fn go_deps_tree_digest_with_stamps(root: &Utf8Path) -> Option<TreeDigestWithStamps> {
+    go_deps_tree_digest_inner(root, true)
+}
+
 fn go_deps_tree_digest(root: &Utf8Path) -> Option<String> {
-    go_deps_tree_digest_with_stamps(root).map(|(d, _, _)| d)
+    go_deps_tree_digest_inner(root, false).map(|(d, _, _)| d)
 }
 
 impl GoAdapter {
@@ -3280,11 +3347,7 @@ impl GoAdapter {
         let repo_root = self.repo_root().to_owned();
 
         let go_mod_path = self.project_dir.join("go.mod");
-        let go_mod_meta = std::fs::symlink_metadata(&go_mod_path).ok()?;
-        if !go_mod_meta.is_file() || go_mod_meta.file_type().is_symlink() {
-            return None;
-        }
-        let go_mod_bytes = std::fs::read(&go_mod_path).ok()?;
+        let go_mod_bytes = read_regular_non_symlink_bytes_err(go_mod_path.as_std_path()).ok()?;
 
         let mut portable = self.project_dir.is_absolute()
             && self.project_dir_is_canonical
@@ -3462,8 +3525,17 @@ impl GoAdapter {
             }
         }
         if let Some(goenv_path) = user_go_env_path(env) {
-            match std::fs::read(&goenv_path) {
-                Ok(bytes) => {
+            let env_bytes = match wave::probe_user_go_env_shared(&goenv_path) {
+                wave::WaveUserGoEnv::Absent => Ok(None),
+                wave::WaveUserGoEnv::EmptyRegular(_) => Ok(Some(Vec::new())),
+                wave::WaveUserGoEnv::Invalid => match std::fs::read(&goenv_path) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(_) => Err(()),
+                },
+            };
+            match env_bytes {
+                Ok(Some(bytes)) => {
                     if is_inside_clone(
                         &goenv_path,
                         &self.project_dir,
@@ -3474,7 +3546,7 @@ impl GoAdapter {
                     }
                     hash_opt_bytes(&mut h, "user-go-env", Some(&bytes));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None) => {
                     if is_inside_clone_canonical(
                         &goenv_path,
                         &self.project_dir,
@@ -3485,7 +3557,7 @@ impl GoAdapter {
                     }
                     hash_opt_bytes(&mut h, "user-go-env", None);
                 }
-                Err(_) => return None,
+                Err(()) => return None,
             }
         } else {
             h.update(b"user-go-env=off\0");
@@ -3765,15 +3837,16 @@ impl GoAdapter {
         ) {
             return Some(hit);
         }
+        let need_stamps = !scan_cache::caches_disabled(env);
         let (digest, dir_stamps, file_stamps) = match kind {
             scan_cache::GoTreeDigestKind::ModuleList => {
-                go_module_tree_digest_with_stamps(&self.project_dir)?
+                go_module_tree_digest_inner(&self.project_dir, need_stamps)?
             }
             scan_cache::GoTreeDigestKind::Deps => {
-                go_deps_tree_digest_with_stamps(&self.project_dir)?
+                go_deps_tree_digest_inner(&self.project_dir, need_stamps)?
             }
         };
-        if !scan_cache::caches_disabled(env) {
+        if need_stamps {
             let dirs = self.cache_dirs_for(env, scan_cache::GO_TREE_DIGEST_CACHE_BUCKET, true);
             scan_cache::write_tree_digest_cache(
                 &dirs,
@@ -4099,12 +4172,13 @@ impl GoAdapter {
             Some(p) => std::str::from_utf8(&p.go_mod_bytes).map_err(|_| "non-utf8 go.mod")?,
             None => {
                 let go_mod_path = self.project_dir.join("go.mod");
-                let meta = std::fs::symlink_metadata(&go_mod_path).map_err(|_| "missing go.mod")?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err("go.mod is not regular file");
-                }
-                owned_go_mod =
-                    std::fs::read_to_string(&go_mod_path).map_err(|_| "unreadable go.mod")?;
+                let bytes = match read_regular_non_symlink_bytes_err(go_mod_path.as_std_path()) {
+                    Ok(b) => b,
+                    Err(RegularReadErr::NotFound) => return Err("missing go.mod"),
+                    Err(RegularReadErr::NotRegular) => return Err("go.mod is not regular file"),
+                    Err(RegularReadErr::Io) => return Err("unreadable go.mod"),
+                };
+                owned_go_mod = String::from_utf8(bytes).map_err(|_| "unreadable go.mod")?;
                 owned_go_mod.as_str()
             }
         };
@@ -6099,8 +6173,10 @@ impl GoAdapter {
                 .cloned()
                 .map(|g| (g, self.cached_env_section_in_mem(env)));
         }
-        let _stat_scope =
-            scan_cache::caches_disabled(env).then(dirfd_scope::GoDirFdScope::enter_stat_elided);
+        let elide_stats = scan_cache::caches_disabled(env)
+            || !self.project_dir.is_absolute()
+            || !self.project_dir_is_canonical;
+        let _stat_scope = elide_stats.then(dirfd_scope::GoDirFdScope::enter_stat_elided);
         let cached_go_mod = if preloaded_go_mod.is_none() {
             self.direct_go_mod_with_stat()
         } else {
@@ -6183,8 +6259,10 @@ impl GoAdapter {
         {
             return Some(ext.modules);
         }
-        let _stat_scope =
-            scan_cache::caches_disabled(env).then(dirfd_scope::GoDirFdScope::enter_stat_elided);
+        let elide_stats = scan_cache::caches_disabled(env)
+            || !self.project_dir.is_absolute()
+            || !self.project_dir_is_canonical;
+        let _stat_scope = elide_stats.then(dirfd_scope::GoDirFdScope::enter_stat_elided);
         self.fast_list_env_ok_cached(env).ok()?;
         let (go_mod_stat, go_mod_bytes) = self.direct_go_mod_with_stat()?;
         let go_mod_text = std::str::from_utf8(&go_mod_bytes).ok()?;
@@ -6328,8 +6406,10 @@ impl Adapter for GoAdapter {
         }
 
         let _coalesce = DirectPlanCoalesceGuard::enter(self, env);
-        let caches_off = scan_cache::caches_disabled(env);
-        let _dirfd_scope = dirfd_scope::GoDirFdScope::enter_with_stat_elision(caches_off);
+        let elide_stats = scan_cache::caches_disabled(env)
+            || !self.project_dir.is_absolute()
+            || !self.project_dir_is_canonical;
+        let _dirfd_scope = dirfd_scope::GoDirFdScope::enter_with_stat_elision(elide_stats);
         let mut pre_fast_dirs: Option<Vec<Utf8PathBuf>> = None;
         let fast_env_ok_direct = self.fast_list_env_ok_cached(env).is_ok();
         if fast_env_ok_direct
@@ -6686,8 +6766,10 @@ impl Adapter for GoAdapter {
             let tctx_ref = &tctx;
             let analysis_handle = sc.spawn(move || {
                 let _e = tctx_ref.enter();
+                let known_no_go_work = self.ancestor_go_work.get() == Some(&false);
+                let known_no_vendor = self.vendor_present.get() == Some(&false);
                 let deps_key = self
-                    .go_cache_key_parts(env)
+                    .go_cache_key_parts_with_hints(env, known_no_go_work, known_no_vendor)
                     .map(|p| p.finish_deps(self, go_ref));
                 let deps_key_ref = &deps_key;
                 let pre_tree_digest = deps_key_ref
@@ -11303,5 +11385,162 @@ replace ( example.com/inline => ./inline )
             a.is_cache_dir_inside_clone(&sym_xdg.join("vci/go-direct-plan-v1")),
             "non-existent cache dir behind symlink into repo must be rejected"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pread64_with_stat_and_bytes_cover_all_size_boundaries_and_non_regular_edges() {
+        use std::io::Write as _;
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("zero.go", Vec::new()),
+            ("small.go", b"package small\n".to_vec()),
+            ("just_under_32k.go", vec![b'a'; SMALL_STACK_CAP - 1]),
+            ("exact_32k.go", vec![b'b'; SMALL_STACK_CAP]),
+            ("just_over_32k.go", vec![b'c'; SMALL_STACK_CAP + 1]),
+            ("multi_chunk.go", vec![b'd'; SMALL_STACK_CAP * 2 + 137]),
+            ("over_1mib.go", vec![b'e'; 1024 * 1024 + 4096]),
+        ];
+
+        for (name, expected) in &cases {
+            let p = root.join(name);
+            std::fs::write(&p, expected).unwrap();
+            let meta_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&p).unwrap());
+
+            let (st, got) = read_regular_non_symlink_with_stat(p.as_std_path()).unwrap();
+            assert_eq!(st, meta_fp, "AT_FDCWD stat mismatch for {name}");
+            assert_eq!(&got, expected, "AT_FDCWD bytes mismatch for {name}");
+
+            let bytes_only = read_regular_non_symlink_bytes_err(p.as_std_path()).unwrap();
+            assert_eq!(&bytes_only, expected, "bytes-only mismatch for {name}");
+
+            // Repeat inside a cached parent `GoDirFdScope` (`openat(dirfd, ...)`).
+            let _scope = dirfd_scope::GoDirFdScope::enter();
+            let _ = read_dir_entries_fast_with_stat(&root).unwrap();
+            let (st2, got2) = read_regular_non_symlink_with_stat(p.as_std_path()).unwrap();
+            assert_eq!(st2, meta_fp, "dirfd stat mismatch for {name}");
+            assert_eq!(&got2, expected, "dirfd bytes mismatch for {name}");
+            let bytes_only2 = read_regular_non_symlink_bytes_err(p.as_std_path()).unwrap();
+            assert_eq!(
+                &bytes_only2, expected,
+                "dirfd bytes-only mismatch for {name}"
+            );
+        }
+
+        // Missing file -> NotFound.
+        let missing = root.join("does_not_exist.go");
+        assert_eq!(
+            read_regular_non_symlink_with_stat(missing.as_std_path()).unwrap_err(),
+            RegularReadErr::NotFound
+        );
+        assert_eq!(
+            read_regular_non_symlink_bytes_err(missing.as_std_path()).unwrap_err(),
+            RegularReadErr::NotFound
+        );
+
+        // Symlink -> NotRegular.
+        let link = root.join("sym.go");
+        symlink(root.join("small.go").as_std_path(), link.as_std_path()).unwrap();
+        assert_eq!(
+            read_regular_non_symlink_with_stat(link.as_std_path()).unwrap_err(),
+            RegularReadErr::NotRegular
+        );
+
+        // Directory -> NotRegular.
+        let sub = root.join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(
+            read_regular_non_symlink_with_stat(sub.as_std_path()).unwrap_err(),
+            RegularReadErr::NotRegular
+        );
+
+        // FIFO with open writer and buffered bytes -> NotRegular via ESPIPE.
+        let fifo = root.join("pipe.go");
+        let c_fifo = std::ffi::CString::new(fifo.as_str()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let rd_fd = unsafe {
+            libc::open(
+                c_fifo.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(rd_fd >= 0);
+        let wr_fd = unsafe {
+            libc::open(
+                c_fifo.as_ptr(),
+                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(wr_fd >= 0);
+        let mut wr = unsafe { std::fs::File::from_raw_fd(wr_fd) };
+        wr.write_all(b"package pipe\n").unwrap();
+        assert_eq!(
+            read_regular_non_symlink_with_stat(fifo.as_std_path()).unwrap_err(),
+            RegularReadErr::NotRegular
+        );
+        drop(wr);
+        unsafe { libc::close(rd_fd) };
+
+        // Special character devices -> NotRegular.
+        for dev in ["/dev/null", "/dev/zero"] {
+            assert_eq!(
+                read_regular_non_symlink_with_stat(Path::new(dev)).unwrap_err(),
+                RegularReadErr::NotRegular
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_elided_tree_digests_match_stamped_digests_and_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("go.mod"), "module example.com/m\n\ngo 1.25.0\n").unwrap();
+        std::fs::write(root.join("go.sum"), "").unwrap();
+        std::fs::write(
+            root.join("pkg/a_test.go"),
+            "package pkg\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+        let mut big = String::from("package pkg\n\n// ");
+        big.push_str(&"x".repeat(SMALL_STACK_CAP + 256));
+        big.push('\n');
+        std::fs::write(root.join("pkg/big.go"), &big).unwrap();
+
+        let (stamped_mod, dir_stamps, file_stamps) =
+            go_module_tree_digest_with_stamps(&root).unwrap();
+        assert!(!dir_stamps.is_empty());
+        assert!(!file_stamps.is_empty());
+        assert_eq!(
+            go_module_tree_digest(&root).as_deref(),
+            Some(stamped_mod.as_str())
+        );
+
+        let (stamped_deps, deps_dirs, deps_files) = go_deps_tree_digest_with_stamps(&root).unwrap();
+        assert!(!deps_dirs.is_empty());
+        assert!(!deps_files.is_empty());
+        assert_eq!(
+            go_deps_tree_digest(&root).as_deref(),
+            Some(stamped_deps.as_str())
+        );
+
+        // Symlink anywhere in the tree must fail closed in both modes.
+        symlink(
+            root.join("go.mod").as_std_path(),
+            root.join("pkg/link.go").as_std_path(),
+        )
+        .unwrap();
+        assert!(go_module_tree_digest(&root).is_none());
+        assert!(go_module_tree_digest_with_stamps(&root).is_none());
+        assert!(go_deps_tree_digest(&root).is_none());
+        assert!(go_deps_tree_digest_with_stamps(&root).is_none());
     }
 }
