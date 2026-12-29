@@ -451,6 +451,22 @@ fn verify_project_dir_under_known_root(
                 }
             }
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(res) = crate::global::lstat_under_cached_dir_fd(cur.as_std_path()) {
+            match res {
+                Ok(st) if st.is_dir => {
+                    verified_dirs.insert(cur.clone());
+                    if is_last {
+                        return ProjectDirFast::Dir(cur);
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return ProjectDirFast::Missing;
+                }
+                _ => return ProjectDirFast::Fallback,
+            }
+        }
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_dir() => {
                 verified_dirs.insert(cur.clone());
@@ -492,16 +508,46 @@ pub fn open_repo() -> Result<(Repo, Utf8PathBuf)> {
 
 /// Read `vci.toml` from the working tree (defaults if missing).
 pub fn working_tree_config(root: &Utf8Path) -> Result<Config> {
+    #[cfg(unix)]
+    let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
+    #[cfg(not(unix))]
+    let snapshot_mode = false;
+    working_tree_config_mode(root, snapshot_mode)
+}
+
+fn working_tree_config_mode(root: &Utf8Path, snapshot_mode: bool) -> Result<Config> {
     let p = root.join(CONFIG_FILE);
     #[cfg(unix)]
-    let read_res = match crate::externals::file_cache::read_regular_file_direct_fp(p.as_std_path())
-    {
-        Ok((_, text)) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
-        Err(_) => std::fs::read_to_string(&p),
+    let read_res = if snapshot_mode {
+        if let Some((_, text)) =
+            crate::externals::file_cache::lookup_shared_utf8_snapshot(p.as_std_path())
+        {
+            Ok((*text).to_owned())
+        } else {
+            match crate::externals::file_cache::read_regular_file_direct_no_stat(p.as_std_path()) {
+                Ok(text) => {
+                    crate::externals::file_cache::store_shared_utf8_snapshot_no_fp(
+                        p.as_std_path(),
+                        std::sync::Arc::from(text.as_str()),
+                    );
+                    Ok(text)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
+                Err(_) => std::fs::read_to_string(&p),
+            }
+        }
+    } else {
+        match crate::externals::file_cache::read_regular_file_direct_fp(p.as_std_path()) {
+            Ok((_, text)) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
+            Err(_) => std::fs::read_to_string(&p),
+        }
     };
     #[cfg(not(unix))]
-    let read_res = std::fs::read_to_string(&p);
+    let read_res = {
+        let _ = snapshot_mode;
+        std::fs::read_to_string(&p)
+    };
     let text = match read_res {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -770,6 +816,7 @@ pub struct Ctx {
     pub repo: Repo,
     pub root: Utf8PathBuf,
     pub projects: Vec<Project>,
+    _dir_fd_scope: crate::global::ScopedDirFdGuard,
 }
 
 impl Ctx {
@@ -781,6 +828,14 @@ impl Ctx {
             || root.canonicalize_utf8().ok().as_deref() == Some(root.as_path());
         #[cfg(target_os = "linux")]
         let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
+        #[cfg(target_os = "linux")]
+        let dir_fd_scope = if root_is_canonical && !snapshot_mode {
+            crate::global::register_scoped_dir_fd(root.as_std_path())
+        } else {
+            crate::global::ScopedDirFdGuard::empty()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let dir_fd_scope = crate::global::ScopedDirFdGuard::empty();
         #[cfg(target_os = "linux")]
         let mut verified_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
         #[cfg(target_os = "linux")]
@@ -899,6 +954,7 @@ impl Ctx {
             repo,
             root,
             projects,
+            _dir_fd_scope: dir_fd_scope,
         })
     }
 }
@@ -1596,5 +1652,30 @@ adapter = "pytest"
         // Missing path and non-dir intermediate fail closed with I/O errors.
         assert!(canonicalize_under_known_root(&root, &app.join("missing.txt")).is_err());
         assert!(canonicalize_under_known_root(&root, &regular.join("child")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_config_mode_reuses_snapshot_cache_and_stays_live_in_run_mode() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cfg_path = root.join(CONFIG_FILE);
+        std::fs::write(&cfg_path, "adapter = \"pytest\"\n").unwrap();
+
+        // Warm `shared_utf8_cache` as `config::working_tree_store_mode` does in snapshot mode.
+        let _ = crate::externals::file_cache::read_file_to_string_no_stat_mode(
+            cfg_path.as_std_path(),
+            true,
+        )
+        .unwrap();
+        let snap_cfg = working_tree_config_mode(&root, true).unwrap();
+        assert_eq!(snap_cfg.project_specs()[0].adapter, "pytest");
+
+        // Mutate `vci.toml`: snapshot mode keeps the cached snapshot; live mode sees the update.
+        std::fs::write(&cfg_path, "adapter = \"go\"\n").unwrap();
+        let snap_cfg2 = working_tree_config_mode(&root, true).unwrap();
+        assert_eq!(snap_cfg2.project_specs()[0].adapter, "pytest");
+        let live_cfg = working_tree_config_mode(&root, false).unwrap();
+        assert_eq!(live_cfg.project_specs()[0].adapter, "go");
     }
 }

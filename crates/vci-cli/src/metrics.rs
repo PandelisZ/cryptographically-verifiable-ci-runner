@@ -11,11 +11,11 @@
 //! `<git common dir>/vci-metrics.jsonl`, or the file `VCI_METRICS` names;
 //! `VCI_METRICS=0` writes nothing. It keeps about the last 4 MB.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
@@ -62,9 +62,9 @@ fn has_git_discovery_env() -> bool {
         || std::env::var_os("GIT_CEILING_DIRECTORIES").is_some()
 }
 
-fn common_dir_cache() -> &'static RwLock<HashMap<PathBuf, Utf8PathBuf>> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, Utf8PathBuf>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn common_dir_cache() -> &'static RwLock<Vec<(PathBuf, Utf8PathBuf)>> {
+    static CACHE: RwLock<Vec<(PathBuf, Utf8PathBuf)>> = RwLock::new(Vec::new());
+    &CACHE
 }
 
 fn clean_utf8_path(path: &Path) -> Option<Utf8PathBuf> {
@@ -87,10 +87,14 @@ pub(crate) fn cache_git_common_dir(repo_dir: &Path, common_dir: &Path) {
         return;
     };
     if let Ok(mut g) = common_dir_cache().write() {
-        if g.len() >= MAX_COMMON_DIR_CACHE_ENTRIES && !g.contains_key(repo_dir) {
+        if let Some((_, existing)) = g.iter_mut().find(|(k, _)| k.as_path() == repo_dir) {
+            *existing = common;
+            return;
+        }
+        if g.len() >= MAX_COMMON_DIR_CACHE_ENTRIES {
             g.clear();
         }
-        g.insert(repo_dir.to_path_buf(), common);
+        g.push((repo_dir.to_path_buf(), common));
     }
 }
 
@@ -383,12 +387,14 @@ fn lookup_cached_git_common_dir(cwd: &Path, env: &GitEnv) -> Option<Utf8PathBuf>
     }
     let ancestor_hit = {
         let g = common_dir_cache().read().ok()?;
-        if let Some(hit) = g.get(cwd) {
+        if let Some((_, hit)) = g.iter().find(|(k, _)| k.as_path() == cwd) {
             return Some(hit.clone());
         }
-        cwd.ancestors()
-            .skip(1)
-            .find_map(|anc| g.get(anc).map(|hit| (anc.to_path_buf(), hit.clone())))
+        cwd.ancestors().skip(1).find_map(|anc| {
+            g.iter()
+                .find(|(k, _)| k.as_path() == anc)
+                .map(|(_, hit)| (anc.to_path_buf(), hit.clone()))
+        })
     };
     let (anc, common) = ancestor_hit?;
     #[cfg(unix)]
@@ -436,16 +442,38 @@ pub(crate) fn lookup_cached_git_common_dir_for_test(cwd: &Path) -> Option<Utf8Pa
     lookup_cached_git_common_dir(cwd, &GitEnv::default())
 }
 
+fn log_path_from_env(
+    vci_metrics: Option<&OsStr>,
+    cwd: impl FnOnce() -> Option<PathBuf>,
+    git_env: impl FnOnce() -> GitEnv,
+) -> Option<Utf8PathBuf> {
+    if let Some(raw) = vci_metrics
+        && let Some(val) = raw.to_str()
+    {
+        match val {
+            "0" | "off" | "false" => return None,
+            p if !p.is_empty() && p != "1" && p != "on" => return Some(Utf8PathBuf::from(p)),
+            _ => {}
+        }
+    }
+    let cwd = cwd()?;
+    let dir = resolve_git_common_dir_cached(&cwd, &git_env())?;
+    Some(dir.join("vci-metrics.jsonl"))
+}
+
 /// Where the log is, or `None` when it is off or there is no repository.
 pub fn log_path() -> Option<Utf8PathBuf> {
-    match std::env::var("VCI_METRICS").as_deref() {
-        Ok("0") | Ok("off") | Ok("false") => return None,
-        Ok(p) if !p.is_empty() && p != "1" && p != "on" => return Some(Utf8PathBuf::from(p)),
-        _ => {}
-    }
-    let cwd = std::env::current_dir().ok()?;
-    let dir = resolve_git_common_dir_cached(&cwd, &GitEnv::from_process())?;
-    Some(dir.join("vci-metrics.jsonl"))
+    let raw = std::env::var_os("VCI_METRICS");
+    log_path_from_env(
+        raw.as_deref(),
+        || {
+            crate::ctx::cwd()
+                .map(Utf8PathBuf::into_std_path_buf)
+                .or_else(|_| std::env::current_dir())
+                .ok()
+        },
+        GitEnv::from_process,
+    )
 }
 
 /// Append this command's line (best effort: the log never fails a command).
@@ -517,19 +545,47 @@ fn step_summary(lines: &[String], secs: f64) {
     }
 }
 
-fn append(path: &Utf8PathBuf, line: &str) -> std::io::Result<()> {
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_BYTES) {
-        // Keep the newer half.
-        let text = std::fs::read_to_string(path)?;
-        let all: Vec<&str> = text.lines().collect();
-        let keep = all[all.len() / 2..].join("\n");
-        std::fs::write(path, format!("{keep}\n"))?;
+fn write_jsonl_line(f: &mut std::fs::File, line: &str) -> std::io::Result<()> {
+    let bytes = line.as_bytes();
+    const STACK_CAP: usize = 4096;
+    if bytes.len() < STACK_CAP {
+        let mut stack = std::mem::MaybeUninit::<[u8; STACK_CAP]>::uninit();
+        let ptr = stack.as_mut_ptr().cast::<u8>();
+        let total = bytes.len() + 1;
+        // SAFETY: `bytes.len() < STACK_CAP`, so copying `bytes` and trailing `\n`
+        // stays strictly inside `stack` and initializes `stack[..total]`.
+        let slice = unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            *ptr.add(bytes.len()) = b'\n';
+            std::slice::from_raw_parts(ptr.cast_const(), total)
+        };
+        return f.write_all(slice);
     }
+    let mut owned = Vec::with_capacity(bytes.len() + 1);
+    owned.extend_from_slice(bytes);
+    owned.push(b'\n');
+    f.write_all(&owned)
+}
+
+fn append_with_limit(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
-    f.write_all(format!("{line}\n").as_bytes())
+    let len = f.seek(SeekFrom::End(0)).unwrap_or(0);
+    if len > max_bytes {
+        drop(f);
+        // Keep the newer half.
+        let text = std::fs::read_to_string(path)?;
+        let all: Vec<&str> = text.lines().collect();
+        let keep = all[all.len() / 2..].join("\n");
+        return std::fs::write(path, format!("{keep}\n{line}\n"));
+    }
+    write_jsonl_line(&mut f, line)
+}
+
+fn append(path: &Utf8PathBuf, line: &str) -> std::io::Result<()> {
+    append_with_limit(path.as_std_path(), line, MAX_BYTES)
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -1243,5 +1299,116 @@ mod tests {
                 h.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn append_with_limit_preserves_exact_rotation_and_jsonl_parity() {
+        fn append_reference(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+            if std::fs::metadata(path).is_ok_and(|m| m.len() > max_bytes) {
+                let text = std::fs::read_to_string(path)?;
+                let all: Vec<&str> = text.lines().collect();
+                let keep = all[all.len() / 2..].join("\n");
+                std::fs::write(path, format!("{keep}\n"))?;
+            }
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            f.write_all(format!("{line}\n").as_bytes())
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        let actual = t.path().join("actual.jsonl");
+        let expected = t.path().join("expected.jsonl");
+
+        // Exercise creation, below-limit appends, exact boundary (`len == limit`),
+        // `len == limit + 1` rotation, and repeated post-rotation appends.
+        let lines: Vec<String> = (0..12)
+            .map(|i| format!(r#"{{"v":1,"cmd":"plan","seq":{i}}}"#))
+            .collect();
+        let boundary = (lines[0].len() + 1 + lines[1].len() + 1) as u64;
+
+        for (i, line) in lines.iter().enumerate() {
+            append_with_limit(&actual, line, boundary).unwrap();
+            append_reference(&expected, line, boundary).unwrap();
+            assert_eq!(
+                std::fs::read(&actual).unwrap(),
+                std::fs::read(&expected).unwrap(),
+                "byte mismatch at step {i}"
+            );
+        }
+
+        // Verify valid JSONL on every surviving line.
+        let final_text = std::fs::read_to_string(&actual).unwrap();
+        assert!(!final_text.is_empty());
+        for line in final_text.lines() {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["v"], 1);
+            assert_eq!(v["cmd"], "plan");
+        }
+
+        // Exercise heap-fallback path for lines >= 4096 bytes.
+        let long_path = t.path().join("long.jsonl");
+        let long_line = format!(r#"{{"pad":"{}"}}"#, "x".repeat(5000));
+        append_with_limit(&long_path, &long_line, MAX_BYTES).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&long_path).unwrap(),
+            format!("{long_line}\n")
+        );
+    }
+
+    #[test]
+    fn log_path_respects_vci_metrics_disabled_custom_and_enabled_modes() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let canon = repo.canonicalize().unwrap();
+        let expected = Utf8PathBuf::from_path_buf(canon.join(".git/vci-metrics.jsonl")).unwrap();
+
+        for off in ["0", "off", "false"] {
+            let mut cwd_called = false;
+            let got = log_path_from_env(
+                Some(OsStr::new(off)),
+                || {
+                    cwd_called = true;
+                    Some(canon.clone())
+                },
+                GitEnv::default,
+            );
+            assert_eq!(got, None, "VCI_METRICS={off} must disable logging");
+            assert!(!cwd_called, "VCI_METRICS={off} must not resolve cwd");
+        }
+
+        let custom = t.path().join("custom-metrics.jsonl");
+        let mut cwd_called = false;
+        let got_custom = log_path_from_env(
+            Some(custom.as_os_str()),
+            || {
+                cwd_called = true;
+                Some(canon.clone())
+            },
+            GitEnv::default,
+        );
+        assert_eq!(
+            got_custom,
+            Some(Utf8PathBuf::from_path_buf(custom).unwrap())
+        );
+        assert!(!cwd_called, "custom VCI_METRICS must not resolve cwd");
+
+        for enabled in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("1")),
+            Some(OsStr::new("on")),
+        ] {
+            let got = log_path_from_env(enabled, || Some(canon.clone()), GitEnv::default);
+            assert_eq!(got, Some(expected.clone()), "VCI_METRICS={enabled:?}");
+        }
     }
 }
