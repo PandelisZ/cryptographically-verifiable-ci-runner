@@ -401,6 +401,10 @@ impl GoProbeWaveState {
         if snapshot_wave_active() {
             return;
         }
+        #[cfg(test)]
+        if crate::cache_util::any_test_plan_snapshot_wave_active() {
+            return;
+        }
         if self.active_scopes.is_empty() {
             self.clear_all();
             return;
@@ -1189,6 +1193,30 @@ pub(super) fn record_ancestor_dir_snapshot(
 }
 
 #[cfg(test)]
+pub(super) struct WaveTestLockGuard {
+    _plan_snap_lock: crate::cache_util::TestPlanSnapshotLockGuard,
+    _wave_lock: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Process-wide serialization guard for tests that mutate or evict process-global
+/// `GoProbeWave` / `TestPlanSnapshotWaveGuard` state. Acquires `WAVE_TEST_LOCK`
+/// before `PLAN_SNAPSHOT_TEST_LOCK` (strictly acyclic lock order) and recovers
+/// cleanly from poisoned mutexes.
+#[cfg(test)]
+pub(super) fn lock_wave_test() -> WaveTestLockGuard {
+    static WAVE_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let wave_lock = WAVE_TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let plan_snap_lock = crate::cache_util::lock_plan_snapshot_test();
+    WaveTestLockGuard {
+        _plan_snap_lock: plan_snap_lock,
+        _wave_lock: wave_lock,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn evict_unowned_for_test() {
     go_probe_wave().write().evict_unowned();
 }
@@ -1276,6 +1304,7 @@ mod tests {
 
     #[test]
     fn go_wave_coalesces_concurrent_lstats_evicts_on_drop_and_bypasses_on_recheck() {
+        let _wave_test_lock = lock_wave_test();
         let tmp = tempfile::tempdir().unwrap();
         let root = utf8_canon(tmp.path());
         let proj_a = root.join("proj_a");
@@ -1378,6 +1407,7 @@ mod tests {
 
     #[test]
     fn go_wave_coalesces_toolchain_bundle_and_evicts_on_scope_drop() {
+        let _wave_test_lock = lock_wave_test();
         let tmp = tempfile::tempdir().unwrap();
         let root = utf8_canon(tmp.path());
         let proj_a = root.join("proj_a");
@@ -1470,6 +1500,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ancestor_probe_folds_open_dir_go_work_snapshot_and_bypasses_on_recheck() {
+        let _wave_test_lock = lock_wave_test();
         let tmp = tempfile::tempdir().unwrap();
         let root = utf8_canon(tmp.path());
         let parent = root.join("ws");
@@ -1542,6 +1573,7 @@ mod tests {
     fn plan_snapshot_wave_shares_canonical_non_symlink_lstat_and_ignores_symlinks_and_recheck() {
         use std::os::unix::fs::symlink;
 
+        let _wave_test_lock = lock_wave_test();
         let tmp = tempfile::tempdir().unwrap();
         let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
         let real_dir = base.join("real");
@@ -1585,6 +1617,7 @@ mod tests {
     #[test]
     fn snapshot_wave_retains_warm_env_and_ancestors_across_sequential_projects_and_respects_recheck()
      {
+        let _wave_test_lock = lock_wave_test();
         let tmp = tempfile::tempdir().unwrap();
         let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
         let proj_a = base.join("ws-a");
@@ -1671,6 +1704,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn snapshot_wave_lstat_fallback_shares_enoent_and_seeds_cache_util() {
+        let _wave_test_lock = lock_wave_test();
         let tmp = tempfile::tempdir().unwrap();
         let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
         let proj = base.join("app");
@@ -1705,6 +1739,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn probe_cached_mod_file_shared_coalesces_across_siblings_and_bypasses_recheck() {
+        let _wave_test_lock = lock_wave_test();
         let tmp = tempfile::tempdir().unwrap();
         let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
         let proj_a = base.join("go-app-a");
@@ -1765,5 +1800,45 @@ mod tests {
             bytes_after.as_slice(),
             b"module example.com/dep\n\ngo 1.25\n"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_wave_cached_mod_file_survives_cross_thread_evict_unowned() {
+        let _wave_test_lock = lock_wave_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let proj_a = base.join("go-app-a");
+        let proj_b = base.join("go-app-b");
+        let modcache = base.join("gomodcache/cache/download/example.com/dep/@v");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(&modcache).unwrap();
+        let mod_file = modcache.join("v1.0.0.mod");
+        let original = b"module example.com/dep\n\ngo 1.24\n";
+        std::fs::write(&mod_file, original).unwrap();
+
+        let env: ChildEnv = Some(vec![(OsString::from("PATH"), base.as_str().into())]);
+        {
+            let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+            let (fp1, bytes1) = {
+                let _ga = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &env);
+                register_wave_gomodcache(&proj_a, base.join("gomodcache").as_std_path());
+                probe_cached_mod_file_shared(mod_file.as_std_path()).unwrap()
+            };
+            assert_eq!(bytes1.as_slice(), original);
+
+            // Simulate an unrelated test thread dropping a GoWaveGuard / calling
+            // `evict_unowned` where the thread-local snapshot flag is false.
+            std::thread::spawn(evict_unowned_for_test).join().unwrap();
+
+            let updated = b"module example.com/dep\n\ngo 1.25\n";
+            std::fs::write(&mod_file, updated).unwrap();
+            let _gb = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &env);
+            let (fp2, bytes2) = probe_cached_mod_file_shared(mod_file.as_std_path()).unwrap();
+            assert_eq!(fp2, fp1);
+            assert_eq!(bytes2.as_slice(), original);
+        }
+        evict_unowned_for_test();
     }
 }

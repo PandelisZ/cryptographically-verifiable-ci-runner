@@ -21,7 +21,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use sha2::{Digest as _, Sha256};
 
 use crate::ChildEnv;
-use crate::cache_util::{FxHashSet, StatFingerprint, stat_fingerprint_from_meta};
+#[cfg(not(target_os = "linux"))]
+use crate::cache_util::stat_fingerprint_from_meta;
+use crate::cache_util::{FxHashSet, StatFingerprint};
 
 use super::scan_cache::{
     AncestorCheckOutcome, DirectEnvStamps, ZDefaultCcStamp,
@@ -222,22 +224,33 @@ fn find_cc_on_path_with_raw_stamps(
         let cand = dir.join(cc);
         let found_fp = match wave_lstat_shared(&cand) {
             GoWaveLstat::RegularFile { fp, exec } if exec => Some(fp),
-            GoWaveLstat::Symlink => std::fs::metadata(&cand)
-                .ok()
-                .filter(|meta| {
-                    meta.is_file() && {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt as _;
-                            meta.permissions().mode() & 0o111 != 0
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            false
-                        }
-                    }
-                })
-                .map(|meta| stat_fingerprint_from_meta(&meta)),
+            GoWaveLstat::Symlink => {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::cache_util::stat_fingerprint(&cand).filter(|fp| {
+                        (fp.mode & libc::S_IFMT) == libc::S_IFREG && (fp.mode & 0o111) != 0
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    std::fs::metadata(&cand)
+                        .ok()
+                        .filter(|meta| {
+                            meta.is_file() && {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt as _;
+                                    meta.permissions().mode() & 0o111 != 0
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    false
+                                }
+                            }
+                        })
+                        .map(|meta| stat_fingerprint_from_meta(&meta))
+                }
+            }
             _ => None,
         };
         if let Some(fp) = found_fp {
@@ -807,14 +820,11 @@ pub(crate) fn try_direct_go_env(
     prechecked_ancestor_go_work: Option<bool>,
 ) -> Result<DirectGoEnv, &'static str> {
     let preloaded = match preloaded_go_mod {
-        Some(bytes) => {
-            let meta =
-                std::fs::symlink_metadata(project_dir.join("go.mod")).map_err(|_| "stat failed")?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("not a regular non-symlink file");
-            }
-            Some((stat_fingerprint_from_meta(&meta), bytes))
-        }
+        Some(bytes) => match GoWaveLstat::probe_live(project_dir.join("go.mod").as_std_path()) {
+            GoWaveLstat::RegularFile { fp, .. } => Some((fp, bytes)),
+            GoWaveLstat::NotFound => return Err("stat failed"),
+            _ => return Err("not a regular non-symlink file"),
+        },
         None => None,
     };
     try_direct_go_env_with_stamps(
@@ -933,12 +943,24 @@ fn resolve_go_toolchain_bundle_live(
     let tool_dir_stat = match wave_lstat_shared(&tool_dir) {
         GoWaveLstat::Dir(fp) => fp,
         GoWaveLstat::Symlink => {
-            let tool_meta =
-                std::fs::metadata(&tool_dir).map_err(|_| "missing GOROOT/pkg/tool/<os>_<arch>")?;
-            if !tool_meta.is_dir() {
-                return Err("missing GOROOT/pkg/tool/<os>_<arch>");
+            #[cfg(target_os = "linux")]
+            {
+                let fp = crate::cache_util::stat_fingerprint(&tool_dir)
+                    .ok_or("missing GOROOT/pkg/tool/<os>_<arch>")?;
+                if (fp.mode & libc::S_IFMT) != libc::S_IFDIR {
+                    return Err("missing GOROOT/pkg/tool/<os>_<arch>");
+                }
+                fp
             }
-            stat_fingerprint_from_meta(&tool_meta)
+            #[cfg(not(target_os = "linux"))]
+            {
+                let tool_meta = std::fs::metadata(&tool_dir)
+                    .map_err(|_| "missing GOROOT/pkg/tool/<os>_<arch>")?;
+                if !tool_meta.is_dir() {
+                    return Err("missing GOROOT/pkg/tool/<os>_<arch>");
+                }
+                stat_fingerprint_from_meta(&tool_meta)
+            }
         }
         _ => return Err("missing GOROOT/pkg/tool/<os>_<arch>"),
     };

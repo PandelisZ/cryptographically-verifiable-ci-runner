@@ -238,6 +238,10 @@ mod fs_cache {
             if plan_snapshot_wave_active() {
                 return;
             }
+            #[cfg(test)]
+            if any_test_plan_snapshot_wave_active() {
+                return;
+            }
             if self.scopes.is_empty() {
                 self.prefixes.clear();
                 self.enoent.clear();
@@ -264,6 +268,22 @@ mod fs_cache {
                 self.follow_stat.clear();
             }
             self.exec_resolve.clear();
+        }
+
+        #[cfg(test)]
+        fn evict_removed_roots(&mut self, removed_roots: &[PathBuf]) {
+            let scopes = &self.scopes;
+            let keep = |k: &Path| {
+                !removed_roots.iter().any(|r| k.starts_with(r))
+                    || scopes.iter().any(|s| s.owns_path(k))
+            };
+            self.prefixes.retain(|k, _| keep(k));
+            self.enoent.retain(|k| keep(k));
+            #[cfg(target_os = "linux")]
+            {
+                self.stat_canon.retain(|k, _| keep(k));
+                self.non_symlink_lstat.retain(|k, _| keep(k));
+            }
         }
 
         fn path_owned_by_active_scope(&self, path: &Path) -> bool {
@@ -485,8 +505,54 @@ mod fs_cache {
     }
 
     #[cfg(test)]
+    static TEST_PLAN_SNAPSHOT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(test)]
+    fn plan_snapshot_test_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[cfg(test)]
     thread_local! {
         static TL_TEST_PLAN_SNAPSHOT_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static TL_PLAN_SNAPSHOT_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn any_test_plan_snapshot_wave_active() -> bool {
+        TEST_PLAN_SNAPSHOT_ACTIVE.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) struct TestPlanSnapshotLockGuard {
+        _guard: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    #[cfg(test)]
+    impl Drop for TestPlanSnapshotLockGuard {
+        fn drop(&mut self) {
+            TL_PLAN_SNAPSHOT_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_plan_snapshot_test() -> TestPlanSnapshotLockGuard {
+        let first = TL_PLAN_SNAPSHOT_LOCK_DEPTH.with(|d| {
+            let cur = d.get();
+            d.set(cur + 1);
+            cur == 0
+        });
+        let guard = if first {
+            Some(
+                plan_snapshot_test_lock()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            )
+        } else {
+            None
+        };
+        TestPlanSnapshotLockGuard { _guard: guard }
     }
 
     /// True during single-shot, read-only `vci plan` / `vci explain` CLI runs
@@ -516,13 +582,17 @@ mod fs_cache {
     }
 
     #[cfg(test)]
-    pub(super) struct TestPlanSnapshotGuard;
+    pub(super) struct TestPlanSnapshotGuard {
+        _lock: TestPlanSnapshotLockGuard,
+    }
 
     #[cfg(test)]
     impl TestPlanSnapshotGuard {
         pub(super) fn enter() -> Self {
+            let lock = lock_plan_snapshot_test();
+            TEST_PLAN_SNAPSHOT_ACTIVE.fetch_add(1, Ordering::AcqRel);
             TL_TEST_PLAN_SNAPSHOT_WAVE.with(|f| f.set(true));
-            Self
+            Self { _lock: lock }
         }
     }
 
@@ -530,6 +600,7 @@ mod fs_cache {
     impl Drop for TestPlanSnapshotGuard {
         fn drop(&mut self) {
             TL_TEST_PLAN_SNAPSHOT_WAVE.with(|f| f.set(false));
+            TEST_PLAN_SNAPSHOT_ACTIVE.fetch_sub(1, Ordering::AcqRel);
             if let Ok(mut st) = canon_wave().write() {
                 st.evict_unowned();
             }
@@ -589,14 +660,25 @@ mod fs_cache {
     }
 
     #[cfg(test)]
-    pub(super) struct TestRunCanonWaveGuard;
+    fn run_canon_wave_test_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[cfg(test)]
+    pub(super) struct TestRunCanonWaveGuard {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
 
     #[cfg(test)]
     impl TestRunCanonWaveGuard {
         pub(super) fn enter() -> Self {
+            let guard = run_canon_wave_test_lock()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             clear_run_canon_wave();
             TL_TEST_RUN_CANON_WAVE.with(|f| f.set(true));
-            Self
+            Self { _guard: guard }
         }
     }
 
@@ -818,9 +900,20 @@ mod fs_cache {
             }
             if let Some(id) = self.id {
                 let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = st.scopes.iter().position(|s| s.id == id) {
-                    st.scopes.swap_remove(pos);
+                let removed_roots = st
+                    .scopes
+                    .iter()
+                    .position(|s| s.id == id)
+                    .map(|pos| st.scopes.swap_remove(pos).roots);
+                #[cfg(test)]
+                if any_test_plan_snapshot_wave_active() {
+                    if let Some(roots) = removed_roots {
+                        st.evict_removed_roots(&roots);
+                    }
+                    ACTIVE_WAVE_SCOPES.fetch_sub(1, Ordering::AcqRel);
+                    return;
                 }
+                let _ = removed_roots;
                 st.evict_unowned();
                 ACTIVE_WAVE_SCOPES.fetch_sub(1, Ordering::AcqRel);
             }
@@ -922,8 +1015,11 @@ mod fs_cache {
         st.follow_stat.remove(path);
     }
 
-    #[cfg(target_os = "linux")]
-    fn with_stack_cstr<R>(bytes: &[u8], f: impl FnOnce(&std::ffi::CStr) -> R) -> Option<R> {
+    #[cfg(unix)]
+    pub(super) fn with_stack_cstr<R>(
+        bytes: &[u8],
+        f: impl FnOnce(&std::ffi::CStr) -> R,
+    ) -> Option<R> {
         use std::ffi::{CStr, CString};
         use std::mem::MaybeUninit;
 
@@ -1400,17 +1496,44 @@ mod fs_cache {
                                     break;
                                 }
                                 if let Some(canon_anc) = st.prefixes.get(anc) {
+                                    let mut cur = canon_anc.clone();
                                     let mut suffix = Vec::new();
                                     if let Ok(rel) = path.strip_prefix(anc) {
-                                        for comp in rel.components() {
-                                            if let Component::Normal(seg) = comp {
-                                                suffix.push(seg.to_os_string());
+                                        let mut comps: Vec<OsString> = rel
+                                            .components()
+                                            .filter_map(|c| match c {
+                                                Component::Normal(seg) => Some(seg.to_os_string()),
+                                                _ => None,
+                                            })
+                                            .collect();
+                                        if is_snapshot && comps.len() > 1 {
+                                            let mut consumed = 0usize;
+                                            let mut probe = cur.clone();
+                                            for seg in &comps[..comps.len() - 1] {
+                                                probe.push(seg);
+                                                if st.enoent.contains(&probe) {
+                                                    hit = Some(StatWaveLookup::Enoent);
+                                                    consumed = comps.len();
+                                                    break;
+                                                }
+                                                if let Some(fp) = st.non_symlink_lstat.get(&probe)
+                                                    && (fp.mode & libc::S_IFMT) == libc::S_IFDIR
+                                                {
+                                                    cur = probe.clone();
+                                                    consumed += 1;
+                                                } else {
+                                                    break;
+                                                }
                                             }
+                                            if consumed < comps.len() {
+                                                suffix = comps.split_off(consumed);
+                                            }
+                                        } else {
+                                            suffix = comps;
                                         }
                                     }
-                                    if !suffix.is_empty() && suffix.len() <= 2 {
-                                        hit =
-                                            Some(StatWaveLookup::Suffix(canon_anc.clone(), suffix));
+                                    if hit.is_none() && !suffix.is_empty() && suffix.len() <= 2 {
+                                        hit = Some(StatWaveLookup::Suffix(cur, suffix));
                                     }
                                     break;
                                 }
@@ -1669,7 +1792,6 @@ mod fs_cache {
     /// direct `libc::fstat(fd)` (no `std::fs::File` conversion, no `statx`),
     /// with full `canon_wave` and `run_canon_wave` fast paths.
     #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
     pub(super) fn stat_fp_and_canonicalize_path_linux(
         path: &Path,
     ) -> std::io::Result<(StatFingerprint, PathBuf)> {
@@ -1711,16 +1833,53 @@ mod fs_cache {
                                     break;
                                 }
                                 if let Some(canon_anc) = st.prefixes.get(anc) {
+                                    let mut cur = canon_anc.clone();
                                     let mut suffix = Vec::new();
                                     if let Ok(rel) = path.strip_prefix(anc) {
-                                        for comp in rel.components() {
-                                            if let Component::Normal(seg) = comp {
-                                                suffix.push(seg.to_os_string());
+                                        let mut comps: Vec<OsString> = rel
+                                            .components()
+                                            .filter_map(|c| match c {
+                                                Component::Normal(seg) => Some(seg.to_os_string()),
+                                                _ => None,
+                                            })
+                                            .collect();
+                                        if is_snapshot && !comps.is_empty() {
+                                            let mut consumed = 0usize;
+                                            let mut probe = cur.clone();
+                                            let last_idx = comps.len() - 1;
+                                            for (i, seg) in comps.iter().enumerate() {
+                                                probe.push(seg);
+                                                if st.enoent.contains(&probe) {
+                                                    hit = Some(Ok(None));
+                                                    consumed = comps.len();
+                                                    break;
+                                                }
+                                                if let Some(fp) = st.non_symlink_lstat.get(&probe) {
+                                                    if i == last_idx {
+                                                        hit = Some(Ok(Some((
+                                                            fp.clone(),
+                                                            probe.clone(),
+                                                        ))));
+                                                        consumed = comps.len();
+                                                        break;
+                                                    }
+                                                    if (fp.mode & libc::S_IFMT) == libc::S_IFDIR {
+                                                        cur = probe.clone();
+                                                        consumed += 1;
+                                                        continue;
+                                                    }
+                                                }
+                                                break;
                                             }
+                                            if consumed < comps.len() {
+                                                suffix = comps.split_off(consumed);
+                                            }
+                                        } else {
+                                            suffix = comps;
                                         }
                                     }
-                                    if !suffix.is_empty() && suffix.len() <= 2 {
-                                        hit = Some(Err((canon_anc.clone(), suffix)));
+                                    if hit.is_none() && !suffix.is_empty() && suffix.len() <= 2 {
+                                        hit = Some(Err((cur, suffix)));
                                     }
                                     break;
                                 }
@@ -2482,6 +2641,62 @@ mod fs_cache {
         None
     }
 
+    /// Zero-`statx` reader for small UTF-8 git metadata files (`.git`, `commondir`).
+    /// Follows symlinks just like `std::fs::read_to_string`, uses a single 4 KiB
+    /// stack `read(2)` on the common path, and drains larger files cleanly.
+    pub(super) fn read_small_utf8_file_unix(path: &Path) -> std::io::Result<String> {
+        use std::io::Read as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::io::FromRawFd as _;
+
+        let bytes = path.as_os_str().as_bytes();
+        let fd = fs_cache::with_stack_cstr(bytes, |c_path| {
+            // SAFETY: `c_path` is NUL-terminated.
+            unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            }
+        })
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a freshly opened owned descriptor.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut buf = [0u8; 4096];
+        let mut len = 0usize;
+        while len < buf.len() {
+            let n = loop {
+                // SAFETY: `fd` is open and `&mut buf[len..]` is valid writable memory.
+                let r = unsafe {
+                    libc::read(
+                        fd,
+                        buf[len..].as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len() - len,
+                    )
+                };
+                if r < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                break r as usize;
+            };
+            if n == 0 {
+                return String::from_utf8(buf[..len].to_vec())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+            }
+            len += n;
+        }
+        let mut out = buf.to_vec();
+        file.read_to_end(&mut out)?;
+        String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
     fn probe_commondir_live(
         git_dir: &Utf8Path,
         known_git_dir: Option<KnownDirStat>,
@@ -2489,7 +2704,7 @@ mod fs_cache {
         can_cache: bool,
     ) -> Option<Utf8PathBuf> {
         let commondir_path = git_dir.join("commondir");
-        match std::fs::read_to_string(&commondir_path) {
+        match read_small_utf8_file_unix(commondir_path.as_std_path()) {
             Ok(s) => {
                 let target = if !s.trim().is_empty() {
                     let c = Utf8Path::new(s.trim());
@@ -3398,7 +3613,7 @@ mod fs_cache {
         let (git_dir, dot_git_is_real_dir) = if lstat_is_dir {
             (dot_git.clone(), true)
         } else if lstat_is_file || sym_is_file {
-            let Ok(content) = std::fs::read_to_string(&dot_git) else {
+            let Ok(content) = read_small_utf8_file_unix(dot_git.as_std_path()) else {
                 return DirProbeOutcome::InvalidDotGit(dir.to_owned());
             };
             let Some(raw) = content
@@ -3705,13 +3920,39 @@ pub(crate) fn seed_active_canon_from_fd(original: &Path, canon: &Path, stat: &St
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) struct TestPlanSnapshotWaveGuard(fs_cache::TestPlanSnapshotGuard);
+pub(crate) struct TestPlanSnapshotWaveGuard(#[allow(dead_code)] fs_cache::TestPlanSnapshotGuard);
 
 #[cfg(all(test, target_os = "linux"))]
 impl TestPlanSnapshotWaveGuard {
     pub(crate) fn enter() -> Self {
         Self(fs_cache::TestPlanSnapshotGuard::enter())
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn any_test_plan_snapshot_wave_active() -> bool {
+    fs_cache::any_test_plan_snapshot_wave_active()
+}
+
+#[cfg(all(test, not(unix)))]
+pub(crate) fn any_test_plan_snapshot_wave_active() -> bool {
+    false
+}
+
+#[cfg(all(test, unix))]
+pub(crate) type TestPlanSnapshotLockGuard = fs_cache::TestPlanSnapshotLockGuard;
+
+#[cfg(all(test, unix))]
+pub(crate) fn lock_plan_snapshot_test() -> TestPlanSnapshotLockGuard {
+    fs_cache::lock_plan_snapshot_test()
+}
+
+#[cfg(all(test, not(unix)))]
+pub(crate) struct TestPlanSnapshotLockGuard;
+
+#[cfg(all(test, not(unix)))]
+pub(crate) fn lock_plan_snapshot_test() -> TestPlanSnapshotLockGuard {
+    TestPlanSnapshotLockGuard
 }
 
 #[cfg(not(unix))]
@@ -5103,21 +5344,45 @@ pub(crate) fn write_checked_cache_returning_path<T: Serialize>(
     let fname = format!("{key}.json");
     for dir in dirs {
         let was_memoized = cache_dir_is_memoized(dir);
-        if !was_memoized {
+        #[cfg(target_os = "linux")]
+        let known_missing = !was_memoized
+            && matches!(
+                fs_cache::lookup_snapshot_wave_lstat(dir.as_std_path()),
+                PlanSnapshotLstat::Enoent
+            );
+        #[cfg(not(target_os = "linux"))]
+        let known_missing = false;
+
+        let dest = dir.join(&fname);
+        if known_missing {
             if std::fs::create_dir_all(dir).is_err() {
                 continue;
             }
             #[cfg(unix)]
             fs_cache::evict_wave_enoent_ancestors(dir.as_std_path());
             memoize_created_cache_dir(dir);
+            if write_atomic_temp_file_in(dir, "tmp-cache", &bytes, &dest).is_ok() {
+                return Some(dest);
+            }
+            evict_memoized_cache_dir(dir);
+            continue;
         }
-        let dest = dir.join(&fname);
+
+        // Optimistically attempt atomic temp-file creation without calling
+        // `create_dir_all` first so existing cache directories emit zero
+        // `mkdir -> EEXIST` + `statx(is_dir)` syscalls; fall back to
+        // `create_dir_all` only on `ENOENT`.
         match write_atomic_temp_file_in(dir, "tmp-cache", &bytes, &dest) {
-            Ok(()) => return Some(dest),
-            Err(err) if was_memoized && err.kind() == std::io::ErrorKind::NotFound => {
-                // Directory was removed externally after being memoized; evict,
-                // recreate, and retry once cleanly.
-                evict_memoized_cache_dir(dir);
+            Ok(()) => {
+                if !was_memoized {
+                    memoize_created_cache_dir(dir);
+                }
+                return Some(dest);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if was_memoized {
+                    evict_memoized_cache_dir(dir);
+                }
                 if std::fs::create_dir_all(dir).is_err() {
                     continue;
                 }
@@ -5127,6 +5392,7 @@ pub(crate) fn write_checked_cache_returning_path<T: Serialize>(
                 if write_atomic_temp_file_in(dir, "tmp-cache", &bytes, &dest).is_ok() {
                     return Some(dest);
                 }
+                evict_memoized_cache_dir(dir);
             }
             Err(_) => {
                 if was_memoized {
@@ -7100,5 +7366,131 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         symlink(&alt, &file).unwrap();
         assert_eq!(canonicalize_path_cached(&file).unwrap(), alt);
+    }
+
+    #[test]
+    fn write_checked_cache_skips_mkdir_on_existing_dir_and_recovers_if_dir_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cold_dir = camino::Utf8PathBuf::from_path_buf(tmp.path().join("cold-bucket")).unwrap();
+        let cold_dirs = vec![cold_dir.clone()];
+
+        // 1. Cold directory does not exist yet: optimistic open fails with
+        //    ENOENT, falls back to `create_dir_all`, and persists the entry.
+        let p1 = write_checked_cache_returning_path(&cold_dirs, "k1", &"v1".to_owned())
+            .expect("cold write must create missing bucket dir and succeed");
+        assert!(p1.is_file());
+        assert_eq!(
+            read_checked_cache::<String>(&cold_dirs, "k1"),
+            Some("v1".to_owned())
+        );
+
+        // 2. Existing directory in a separate bucket (not yet in DIR_CACHE):
+        //    optimistic write succeeds directly without needing `mkdir`.
+        let pre_dir =
+            camino::Utf8PathBuf::from_path_buf(tmp.path().join("preexisting-bucket")).unwrap();
+        std::fs::create_dir_all(&pre_dir).unwrap();
+        let pre_dirs = vec![pre_dir.clone()];
+        let p2 = write_checked_cache_returning_path(&pre_dirs, "k2", &"v2".to_owned())
+            .expect("write into pre-existing bucket dir must succeed");
+        assert!(p2.is_file());
+        assert_eq!(
+            read_checked_cache::<String>(&pre_dirs, "k2"),
+            Some("v2".to_owned())
+        );
+
+        // 3. Delete the directory out from under `DIR_CACHE`: next write must
+        //    recover via `NotFound` fallback and recreate it cleanly.
+        std::fs::remove_dir_all(&pre_dir).unwrap();
+        let p3 = write_checked_cache_returning_path(&pre_dirs, "k3", &"v3".to_owned())
+            .expect("write after external bucket dir deletion must recreate dir and succeed");
+        assert!(p3.is_file());
+        assert_eq!(
+            read_checked_cache::<String>(&pre_dirs, "k3"),
+            Some("v3".to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_fp_and_canonicalize_path_linux_advances_proven_non_symlink_prefix_and_rejects_symlink_escape()
+     {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let deep = root.join("a").join("b").join("c");
+        std::fs::create_dir_all(&deep).unwrap();
+        let f1 = deep.join("one.txt");
+        let f2 = deep.join("two.txt");
+        std::fs::write(&f1, b"first").unwrap();
+        std::fs::write(&f2, b"second").unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_f2 = outside.join("two.txt");
+        std::fs::write(&outside_f2, b"escaped-target").unwrap();
+
+        {
+            let _snap = TestPlanSnapshotWaveGuard::enter();
+            // First call seeds `a`, `a/b`, `a/b/c` into `non_symlink_lstat`.
+            let (fp1, c1) = stat_fp_and_canonicalize_path_linux(&f1).unwrap();
+            assert_eq!(c1, f1);
+            assert_eq!(fp1.size, 5);
+
+            // Sibling under the same directory advances past proven `a/b/c`
+            // directly to `two.txt` with exact StatFingerprint.
+            let (fp2, c2) = stat_fp_and_canonicalize_path_linux(&f2).unwrap();
+            assert_eq!(c2, f2);
+            assert_eq!(fp2.size, 6);
+        }
+
+        // After snapshot wave drops, replacing `a/b/c` with a symlink to `outside`
+        // must be observed immediately and resolve to `outside/two.txt`.
+        std::fs::remove_dir_all(&deep).unwrap();
+        symlink(&outside, &deep).unwrap();
+        let (fp_esc, c_esc) = stat_fp_and_canonicalize_path_linux(&f2).unwrap();
+        assert_eq!(c_esc, outside_f2);
+        assert_eq!(fp_esc.size, b"escaped-target".len() as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_small_utf8_file_unix_handles_regular_file_missing_and_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let small = tmp.path().join("small.txt");
+        std::fs::write(&small, "gitdir: ../.git/worktrees/wt\n").unwrap();
+        assert_eq!(
+            fs_cache::read_small_utf8_file_unix(&small).unwrap(),
+            "gitdir: ../.git/worktrees/wt\n"
+        );
+
+        let link = tmp.path().join("link.txt");
+        symlink(&small, &link).unwrap();
+        assert_eq!(
+            fs_cache::read_small_utf8_file_unix(&link).unwrap(),
+            "gitdir: ../.git/worktrees/wt\n"
+        );
+
+        let big = tmp.path().join("big.txt");
+        let big_str = "x".repeat(9000);
+        std::fs::write(&big, &big_str).unwrap();
+        assert_eq!(fs_cache::read_small_utf8_file_unix(&big).unwrap(), big_str);
+
+        let bad_utf8 = tmp.path().join("bad.bin");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        assert_eq!(
+            fs_cache::read_small_utf8_file_unix(&bad_utf8)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        assert_eq!(
+            fs_cache::read_small_utf8_file_unix(&tmp.path().join("missing"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 }
