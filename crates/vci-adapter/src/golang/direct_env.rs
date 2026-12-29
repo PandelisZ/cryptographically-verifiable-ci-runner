@@ -894,6 +894,7 @@ fn resolve_go_toolchain_bundle_live(
     if !goroot_utf8.is_absolute() {
         return Err("relative GOROOT");
     }
+    super::wave::register_wave_goroot_all_active(goroot_std);
 
     // On non-Linux (e.g. macOS), os.Executable() does not resolve symlinks before
     // cmd/go's findGOROOT checks `../..`. Bail out if the unresolved path also
