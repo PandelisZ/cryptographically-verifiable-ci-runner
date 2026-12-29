@@ -508,20 +508,29 @@ mod linux_x86_64 {
         open_regular_file_no_symlink_with_prestat(path, false, pre_stat)
     }
 
-    /// Open a regular non-symlink direct child of an already-open directory fd
-    /// (`dir_fd`) via `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`,
-    /// forwarding an optional wave-cached `pre_stat` to elide `fstat`.
-    fn open_regular_file_at_no_symlink_with_prestat(
+    /// Open a regular non-symlink relative path under an already-open
+    /// directory fd (`dir_fd`) via
+    /// `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, forwarding an
+    /// optional wave-cached `pre_stat` to elide `fstat`. Callers must verify
+    /// every intermediate directory component is a non-symlink directory
+    /// beforehand (`O_NOFOLLOW` protects the final component).
+    fn open_regular_rel_at_no_symlink_with_prestat(
         dir_fd: std::os::unix::io::RawFd,
-        name: &str,
+        rel: &str,
         full_path: &Path,
         random_access: bool,
         pre_stat: Option<StatFingerprint>,
     ) -> Option<(File, StatFingerprint)> {
         use std::os::unix::io::FromRawFd as _;
 
-        let raw = name.as_bytes();
-        if raw.is_empty() || raw.contains(&0) || raw.contains(&b'/') {
+        let raw = rel.as_bytes();
+        if raw.is_empty()
+            || raw[0] == b'/'
+            || raw.contains(&0)
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
             return None;
         }
         let open_cstr = |c: &std::ffi::CStr| -> Option<File> {
@@ -583,6 +592,28 @@ mod linux_x86_64 {
             fadvise_random(&file);
         }
         Some((file, stat))
+    }
+
+    /// Open a regular non-symlink direct child of an already-open directory fd
+    /// (`dir_fd`) via `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`,
+    /// forwarding an optional wave-cached `pre_stat` to elide `fstat`.
+    fn open_regular_file_at_no_symlink_with_prestat(
+        dir_fd: std::os::unix::io::RawFd,
+        name: &str,
+        full_path: &Path,
+        random_access: bool,
+        pre_stat: Option<StatFingerprint>,
+    ) -> Option<(File, StatFingerprint)> {
+        if name.as_bytes().contains(&b'/') {
+            return None;
+        }
+        open_regular_rel_at_no_symlink_with_prestat(
+            dir_fd,
+            name,
+            full_path,
+            random_access,
+            pre_stat,
+        )
     }
 
     #[cfg(test)]
@@ -3310,19 +3341,40 @@ mod linux_x86_64 {
 
         // Inline single-thread inspection across all 5 toolchain files,
         // avoiding two short-lived OS thread spawns (`2× clone3` + `2× getrandom`
-        // + `ManifestLatch` futex/condvar), reusing the open `lib/` dir-fd for
-        // both `librustc_driver` and `libLLVM` via relative `openat`, and
-        // coalescing same/adjacent-page ELF slices while staying strictly
-        // within the 15-page (`[3, 5, 7, 0]`) `mincore(2)` budget:
-        // 1) `multirust-channel-manifest.toml` (2p)
+        // + `ManifestLatch` futex/condvar), reusing one open `lib/` dir-fd for
+        // `rustlib` verification, `rustlib/multirust-channel-manifest.toml`,
+        // `librustc_driver`, `libLLVM`, and the three trailing `rustlib/` stat
+        // proofs while staying strictly within the 18-page (`[3, 5, 7, 3]`)
+        // `mincore(2)` budget:
+        // 1) `lib/` (`open` + wave-shared `fstat`) + `rustlib` non-symlink proof
+        //    + `rustlib/multirust-channel-manifest.toml` (`openat(lib_fd)`, 2p)
         // 2) `bin/rustc` (3p) -> `driver_name`
-        // 3) `lib/` (`open+fstat+getdents64`) -> `librustc_driver` (7p, `openat(lib_fd)`)
-        //    + `libLLVM` (3p, `openat(lib_fd)`)
-        // 4) `bin/cargo` (5p)
-        // 5) remaining `stat` proofs (reusing `PrecomputedDirStats` & wave cache).
+        // 3) `librustc_driver` (7p, `openat(lib_fd)`) + `libLLVM` (3p, `openat(lib_fd)`)
+        // 4) trailing `rustlib/*` `fstatat(lib_fd)` proofs (wave-shared)
+        // 5) `bin/cargo` (5p)
+        let (lib_dir_stat, lib_dir_file) = open_lib_dir_and_stat(lib_dir.as_std_path())?;
+        let rustlib_dir_stat = match precomputed {
+            Some(p) => p.rustlib_dir_stat.clone(),
+            None => match super::super::stat_stamp_path_shared_at_fd(
+                lib_dir_file.as_raw_fd(),
+                "rustlib",
+                rustlib.as_std_path(),
+            ) {
+                super::super::WaveStampLstat::Dir(fp) => fp,
+                _ => return None,
+            },
+        };
+
         let (m, manifest_stat) = {
-            let (manifest_file, manifest_open_stat) =
-                open_regular_file_no_symlink_no_fadvise(manifest_path.as_std_path())?;
+            let manifest_pre_stat =
+                super::super::lookup_wave_stamp_regular_file(manifest_path.as_std_path());
+            let (manifest_file, manifest_open_stat) = open_regular_rel_at_no_symlink_with_prestat(
+                lib_dir_file.as_raw_fd(),
+                "rustlib/multirust-channel-manifest.toml",
+                manifest_path.as_std_path(),
+                false,
+                manifest_pre_stat,
+            )?;
             let ((cver, cshort, cdate, rver, rshort, rdate), manifest_stat, _) =
                 read_manifest_versions_from_open(&manifest_file, manifest_open_stat)?;
             drop(manifest_file);
@@ -3366,8 +3418,6 @@ mod linux_x86_64 {
         }
         let rustc_stat = rustc_elf.stat;
         drop(rustc_elf.file);
-
-        let (lib_dir_stat, lib_dir_file) = open_lib_dir_and_stat(lib_dir.as_std_path())?;
 
         let driver_path = lib_dir.join(&driver_name);
         let driver_pre_stat =
@@ -3462,6 +3512,34 @@ mod linux_x86_64 {
         }
         let llvm_stat = llvm_elf.stat;
         drop(llvm_elf.file);
+
+        let manifest_rustc_rel = format!("rustlib/manifest-rustc-{host}");
+        let manifest_rustc_stat = match super::super::stat_stamp_path_shared_at_fd(
+            lib_dir_file.as_raw_fd(),
+            &manifest_rustc_rel,
+            rustlib.join(format!("manifest-rustc-{host}")).as_std_path(),
+        ) {
+            super::super::WaveStampLstat::RegularFile(fp) => fp,
+            _ => return None,
+        };
+        let manifest_cargo_rel = format!("rustlib/manifest-cargo-{host}");
+        let manifest_cargo_stat = match super::super::stat_stamp_path_shared_at_fd(
+            lib_dir_file.as_raw_fd(),
+            &manifest_cargo_rel,
+            rustlib.join(format!("manifest-cargo-{host}")).as_std_path(),
+        ) {
+            super::super::WaveStampLstat::RegularFile(fp) => fp,
+            _ => return None,
+        };
+        let rustlib_host_lib_rel = format!("rustlib/{host}/lib");
+        let rustlib_host_lib_stat = match super::super::stat_stamp_path_shared_at_fd(
+            lib_dir_file.as_raw_fd(),
+            &rustlib_host_lib_rel,
+            rustlib.join(host).join("lib").as_std_path(),
+        ) {
+            super::super::WaveStampLstat::Dir(fp) => Some(fp),
+            _ => None,
+        };
         drop(lib_dir_file);
 
         let (cargo_commit_hash, cargo_stat) = {
@@ -3527,18 +3605,6 @@ mod linux_x86_64 {
             Some(p) => p.bin_dir_stat.clone(),
             None => stat_dir_no_symlink(bin_dir.as_std_path())?,
         };
-        let rustlib_dir_stat = match precomputed {
-            Some(p) => p.rustlib_dir_stat.clone(),
-            None => stat_dir_no_symlink(rustlib.as_std_path())?,
-        };
-        let manifest_rustc_stat = stat_regular_file_no_symlink(
-            rustlib.join(format!("manifest-rustc-{host}")).as_std_path(),
-        )?;
-        let manifest_cargo_stat = stat_regular_file_no_symlink(
-            rustlib.join(format!("manifest-cargo-{host}")).as_std_path(),
-        )?;
-        let rustlib_host_lib_stat =
-            stat_dir_no_symlink(rustlib.join(host).join("lib").as_std_path());
 
         let plain_cfg = if rustlib_host_lib_stat.is_some() {
             verified_linux_x86_64_plain_cfg(host, &m.rver, &rustc_commit_hash)
@@ -6256,6 +6322,82 @@ mod linux_x86_64 {
                 .is_none(),
                 "symlinked ELF under lib_dir must fail closed via O_NOFOLLOW"
             );
+        }
+
+        #[test]
+        fn open_regular_rel_at_no_symlink_with_prestat_validates_rel_paths_and_reuses_lib_fd() {
+            use std::os::unix::io::AsRawFd as _;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let lib_dir = tmp.path().join("lib");
+            let rustlib = lib_dir.join("rustlib");
+            std::fs::create_dir_all(&rustlib).unwrap();
+            let manifest = rustlib.join("multirust-channel-manifest.toml");
+            std::fs::write(&manifest, b"manifest-version = \"2\"\n").unwrap();
+            let sym_manifest = rustlib.join("manifest-sym.toml");
+            std::os::unix::fs::symlink(&manifest, &sym_manifest).unwrap();
+
+            let (_, lib_file) = open_lib_dir_and_stat(&lib_dir).unwrap();
+            let expected_fp = crate::cache_util::stat_fingerprint_from_meta(
+                &std::fs::symlink_metadata(&manifest).unwrap(),
+            );
+
+            // Relative path under open lib dir succeeds with and without pre_stat.
+            let (f1, s1) = open_regular_rel_at_no_symlink_with_prestat(
+                lib_file.as_raw_fd(),
+                "rustlib/multirust-channel-manifest.toml",
+                &manifest,
+                false,
+                None,
+            )
+            .expect("relative manifest open without pre_stat must succeed");
+            assert_eq!(s1, expected_fp);
+            drop(f1);
+
+            let (f2, s2) = open_regular_rel_at_no_symlink_with_prestat(
+                lib_file.as_raw_fd(),
+                "rustlib/multirust-channel-manifest.toml",
+                &manifest,
+                false,
+                Some(expected_fp.clone()),
+            )
+            .expect("relative manifest open with pre_stat must succeed");
+            assert_eq!(s2, expected_fp);
+            drop(f2);
+
+            // Symlink final component fails closed via O_NOFOLLOW.
+            assert!(
+                open_regular_rel_at_no_symlink_with_prestat(
+                    lib_file.as_raw_fd(),
+                    "rustlib/manifest-sym.toml",
+                    &sym_manifest,
+                    false,
+                    None,
+                )
+                .is_none()
+            );
+
+            // Unsafe relative paths fail closed before any openat.
+            for bad in [
+                "",
+                "/etc/passwd",
+                "rustlib/../rustlib/multirust-channel-manifest.toml",
+                "./rustlib/multirust-channel-manifest.toml",
+                "rustlib//multirust-channel-manifest.toml",
+                "rustlib/bad\0name",
+            ] {
+                assert!(
+                    open_regular_rel_at_no_symlink_with_prestat(
+                        lib_file.as_raw_fd(),
+                        bad,
+                        &manifest,
+                        false,
+                        None,
+                    )
+                    .is_none(),
+                    "bad rel path {bad:?} must fail closed"
+                );
+            }
         }
 
         use camino::Utf8PathBuf;
