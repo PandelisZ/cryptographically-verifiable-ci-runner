@@ -57,10 +57,64 @@ pub(crate) type PyprojectTableLoader<'a> =
 pub(crate) struct ListTrace {
     pub(crate) cacheable: bool,
     pub(crate) scanned_dirs: BTreeSet<Utf8PathBuf>,
+    #[cfg(unix)]
+    pub(crate) dir_stats: HashMap<Utf8PathBuf, crate::cache_util::StatFingerprint>,
+    #[cfg(not(unix))]
     pub(crate) dir_stats: HashMap<Utf8PathBuf, std::fs::Metadata>,
     pub(crate) read_files: BTreeSet<Utf8PathBuf>,
     pub(crate) absent_paths: BTreeSet<Utf8PathBuf>,
 }
+
+#[derive(Clone, Debug)]
+struct LstatInfo {
+    is_symlink: bool,
+    is_dir: bool,
+    is_file: bool,
+    #[cfg(unix)]
+    fp: crate::cache_util::StatFingerprint,
+    #[cfg(not(unix))]
+    meta: std::fs::Metadata,
+}
+
+fn lstat_info(path: &std::path::Path) -> std::io::Result<LstatInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        let (fp, is_symlink, is_dir, is_file) = crate::pytest::lstat_meta_via_wave_linux(path)?;
+        Ok(LstatInfo {
+            is_symlink,
+            is_dir,
+            is_file,
+            fp,
+        })
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        let ft = meta.file_type();
+        Ok(LstatInfo {
+            is_symlink: ft.is_symlink(),
+            is_dir: ft.is_dir(),
+            is_file: ft.is_file(),
+            fp: crate::cache_util::stat_fingerprint_from_meta(&meta),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        let ft = meta.file_type();
+        Ok(LstatInfo {
+            is_symlink: ft.is_symlink(),
+            is_dir: ft.is_dir(),
+            is_file: ft.is_file(),
+            meta,
+        })
+    }
+}
+
+#[cfg(unix)]
+type DirStatsMap = HashMap<Utf8PathBuf, crate::cache_util::StatFingerprint>;
+#[cfg(not(unix))]
+type DirStatsMap = HashMap<Utf8PathBuf, std::fs::Metadata>;
 
 impl ListTrace {
     fn new() -> Self {
@@ -109,9 +163,9 @@ impl ReadDirCache {
         ) else {
             return Vec::new();
         };
-        let mut aligned_buf = [0u64; 2048];
+        let mut aligned_buf = std::mem::MaybeUninit::<[u64; 4096]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-        let buf_len = aligned_buf.len() * std::mem::size_of::<u64>();
+        let buf_len = 4096 * std::mem::size_of::<u64>();
         let mut entries = Vec::new();
 
         loop {
@@ -162,10 +216,10 @@ impl ReadDirCache {
                     libc::DT_DIR => DirEntryKind::Dir,
                     libc::DT_REG => DirEntryKind::File,
                     libc::DT_LNK => DirEntryKind::SymlinkOrUnknown,
-                    libc::DT_UNKNOWN => match std::fs::symlink_metadata(dir.join(name)) {
-                        Ok(m) if m.file_type().is_symlink() => DirEntryKind::SymlinkOrUnknown,
-                        Ok(m) if m.file_type().is_dir() => DirEntryKind::Dir,
-                        Ok(m) if m.file_type().is_file() => DirEntryKind::File,
+                    libc::DT_UNKNOWN => match lstat_info(dir.join(name).as_std_path()) {
+                        Ok(m) if m.is_symlink => DirEntryKind::SymlinkOrUnknown,
+                        Ok(m) if m.is_dir => DirEntryKind::Dir,
+                        Ok(m) if m.is_file => DirEntryKind::File,
                         _ => DirEntryKind::SymlinkOrUnknown,
                     },
                     _ => DirEntryKind::SymlinkOrUnknown,
@@ -215,31 +269,34 @@ impl ReadDirCache {
 /// `project_dir` and every component from `project_dir` down to `path` is a
 /// non-symlink. When `known_leaf_lmeta` is provided (for example from a
 /// non-glob `py_glob` or `addopts` existence check), the leaf component reuses
-/// that `symlink_metadata` instead of issuing a duplicate `statx`.
+/// that `lstat_info` instead of issuing a duplicate `statx`.
 fn canonical_lmeta_under(
     project_dir: &Utf8Path,
     path: &Utf8Path,
-    known_leaf_lmeta: Option<std::fs::Metadata>,
-    mut dir_stats: Option<&mut HashMap<Utf8PathBuf, std::fs::Metadata>>,
-) -> (bool, Option<std::fs::Metadata>) {
+    known_leaf_lmeta: Option<LstatInfo>,
+    mut dir_stats: Option<&mut DirStatsMap>,
+) -> (bool, Option<LstatInfo>) {
     let Ok(rel) = path.strip_prefix(project_dir) else {
         return (false, None);
     };
     let mut comps = rel.components().peekable();
     if comps.peek().is_none() {
-        let leaf = known_leaf_lmeta.or_else(|| std::fs::symlink_metadata(path.as_std_path()).ok());
+        let leaf = known_leaf_lmeta.or_else(|| lstat_info(path.as_std_path()).ok());
         if let Some(ref m) = leaf
-            && m.file_type().is_dir()
+            && m.is_dir
             && let Some(ref mut stats) = dir_stats
         {
-            stats.insert(path.to_owned(), m.clone());
+            #[cfg(unix)]
+            stats.insert(path.to_owned(), m.fp.clone());
+            #[cfg(not(unix))]
+            stats.insert(path.to_owned(), m.meta.clone());
         }
         return (true, leaf);
     }
     let mut known_leaf_lmeta = known_leaf_lmeta;
     let mut cur = project_dir.to_owned();
     let mut last_meta = None;
-    let mut seen_dirs: Vec<(Utf8PathBuf, std::fs::Metadata)> = Vec::new();
+    let mut seen_dirs: Vec<(Utf8PathBuf, LstatInfo)> = Vec::new();
     while let Some(comp) = comps.next() {
         let camino::Utf8Component::Normal(name) = comp else {
             return (false, None);
@@ -249,21 +306,21 @@ fn canonical_lmeta_under(
         let meta = if is_last {
             match known_leaf_lmeta.take() {
                 Some(m) => m,
-                None => match std::fs::symlink_metadata(cur.as_std_path()) {
+                None => match lstat_info(cur.as_std_path()) {
                     Ok(m) => m,
                     Err(_) => return (false, None),
                 },
             }
         } else {
-            match std::fs::symlink_metadata(cur.as_std_path()) {
+            match lstat_info(cur.as_std_path()) {
                 Ok(m) => m,
                 Err(_) => return (false, None),
             }
         };
-        if meta.file_type().is_symlink() {
+        if meta.is_symlink {
             return (false, None);
         }
-        if dir_stats.is_some() && meta.file_type().is_dir() {
+        if dir_stats.is_some() && meta.is_dir {
             seen_dirs.push((cur.clone(), meta.clone()));
         }
         if is_last {
@@ -272,7 +329,10 @@ fn canonical_lmeta_under(
     }
     if let Some(stats) = dir_stats {
         for (dir, m) in seen_dirs {
-            stats.insert(dir, m);
+            #[cfg(unix)]
+            stats.insert(dir, m.fp);
+            #[cfg(not(unix))]
+            stats.insert(dir, m.meta);
         }
     }
     (true, last_meta)
@@ -617,12 +677,12 @@ pub(crate) fn list_with_loaders_traced(
     let mut dir_cache = ReadDirCache::default();
 
     // The starting points (`Config._decide_args`).
-    let mut args: Vec<(Utf8PathBuf, Option<std::fs::Metadata>)> = Vec::new();
+    let mut args: Vec<(Utf8PathBuf, Option<LstatInfo>)> = Vec::new();
     if !opts.paths.is_empty() {
         for p in &opts.paths {
             let file_part = p.split("::").next().unwrap_or(p);
             let abs = absolute(project_dir, file_part);
-            let lmeta = std::fs::symlink_metadata(&abs)
+            let lmeta = lstat_info(abs.as_std_path())
                 .map_err(|_| format!("addopts: file or directory not found: {p}"))?;
             args.push((abs, Some(lmeta)));
         }
@@ -687,14 +747,16 @@ pub(crate) fn list_with_loaders_traced(
         } else {
             w.trace.cacheable = false;
         }
-        let meta = if a_is_canonical {
-            canon_meta
+        let target_kind: Option<(bool, bool)> = if a_is_canonical {
+            canon_meta.map(|m| (m.is_dir, m.is_file))
         } else {
-            std::fs::metadata(a.as_std_path()).ok()
+            std::fs::metadata(a.as_std_path())
+                .ok()
+                .map(|m| (m.is_dir(), m.is_file()))
         };
-        match meta {
-            Some(m) if m.is_dir() => w.walk(&a, a_is_canonical)?,
-            Some(m) if m.is_file() => {
+        match target_kind {
+            Some((true, _)) => w.walk(&a, a_is_canonical)?,
+            Some((_, true)) => {
                 if a_is_canonical {
                     w.trace.read_files.insert(a.clone());
                     if let Some(parent) = a.parent() {
@@ -713,7 +775,7 @@ pub(crate) fn list_with_loaders_traced(
             f
         } else {
             w.trace.cacheable = false;
-            f.canonicalize_utf8()
+            crate::cache_util::canonicalize_utf8_cached(&f)
                 .map_err(|e| format!("collected file {f}: {e}"))?
         };
         if !abs.starts_with(project_dir) {
@@ -756,7 +818,7 @@ impl Walker<'_> {
         let real = if dir_is_canonical {
             dir.to_owned()
         } else {
-            dir.canonicalize_utf8().unwrap_or_else(|_| dir.to_owned())
+            crate::cache_util::canonicalize_utf8_cached(dir).unwrap_or_else(|_| dir.to_owned())
         };
         if self.walking.contains(&real) {
             return Ok(());
@@ -937,7 +999,7 @@ fn parse_opts(toks: &[String], cwd: &Utf8Path, what: &str) -> Result<Opts, Strin
         match next {
             Some(n) if !n.starts_with('-') => {
                 *checked = true;
-                if std::fs::symlink_metadata(absolute(cwd, n.split("::").next().unwrap_or(n)))
+                if lstat_info(absolute(cwd, n.split("::").next().unwrap_or(n)).as_std_path())
                     .is_ok()
                 {
                     Err(format!(
@@ -1084,12 +1146,12 @@ fn locate_config(
                         p.is_file()
                     }
                 },
-                None => match std::fs::symlink_metadata(&p) {
-                    Ok(m) if m.file_type().is_symlink() => {
+                None => match lstat_info(p.as_std_path()) {
+                    Ok(m) if m.is_symlink => {
                         trace.cacheable = false;
                         p.is_file()
                     }
-                    Ok(m) => m.is_file(),
+                    Ok(m) => m.is_file,
                     Err(_) => false,
                 },
             };
@@ -1491,11 +1553,11 @@ fn py_glob_with_lmeta(
     pattern: &str,
     dir_cache: &mut ReadDirCache,
     trace: &mut ListTrace,
-) -> Vec<(Utf8PathBuf, Option<std::fs::Metadata>)> {
+) -> Vec<(Utf8PathBuf, Option<LstatInfo>)> {
     let has_magic = |s: &str| s.contains(['*', '?', '[']);
     if !has_magic(pattern) {
         let p = absolute(cwd, pattern);
-        return match std::fs::symlink_metadata(&p) {
+        return match lstat_info(p.as_std_path()) {
             Ok(meta) => vec![(p, Some(meta))],
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 trace.absent_paths.insert(p);
@@ -1565,7 +1627,7 @@ fn glob_rec(
             let real = if d_canon {
                 d.clone()
             } else {
-                d.canonicalize_utf8().unwrap_or_else(|_| d.clone())
+                crate::cache_util::canonicalize_utf8_cached(&d).unwrap_or_else(|_| d.clone())
             };
             if seen.contains(&real) {
                 continue;
@@ -1622,9 +1684,9 @@ fn glob_rec(
     } else {
         let p = base.join(c);
         if rest.is_empty() {
-            match std::fs::symlink_metadata(&p) {
+            match lstat_info(p.as_std_path()) {
                 Ok(m) => {
-                    if m.file_type().is_symlink() {
+                    if m.is_symlink {
                         trace.cacheable = false;
                     }
                     out.push(p);
@@ -1637,9 +1699,9 @@ fn glob_rec(
                 }
             }
         } else {
-            match std::fs::symlink_metadata(&p) {
+            match lstat_info(p.as_std_path()) {
                 Ok(lmeta) => {
-                    if lmeta.file_type().is_dir() {
+                    if lmeta.is_dir {
                         trace.scanned_dirs.insert(p.clone());
                         glob_rec(
                             &p,
@@ -1650,7 +1712,7 @@ fn glob_rec(
                             dir_cache,
                             trace,
                         );
-                    } else if lmeta.file_type().is_symlink() && p.is_dir() {
+                    } else if lmeta.is_symlink && p.is_dir() {
                         trace.cacheable = false;
                         glob_rec(&p, false, rest, out, has_magic, dir_cache, trace);
                     }
@@ -2216,5 +2278,34 @@ mod tests {
             .map(|p| p.strip_prefix(&d).unwrap().to_string())
             .collect();
         assert_eq!(found, vec!["tests/test_ok.py"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_trace_dir_stats_matches_symlink_metadata_fingerprint() {
+        let (_t, d) = project(&[
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\ntestpaths = [\"tests\", \"missing_dir\"]\n",
+            ),
+            ("tests/test_one.py", T),
+            ("tests/sub/test_two.py", T),
+        ]);
+        let canon = d.canonicalize_utf8().unwrap();
+        let (files, trace) = list_with_loaders_traced(&canon, None, None, None).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                canon.join("tests/sub/test_two.py"),
+                canon.join("tests/test_one.py"),
+            ]
+        );
+        assert!(trace.cacheable);
+        assert!(trace.absent_paths.contains(&canon.join("missing_dir")));
+        let tests_dir = canon.join("tests");
+        let expected_fp = crate::cache_util::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(tests_dir.as_std_path()).unwrap(),
+        );
+        assert_eq!(trace.dir_stats.get(&tests_dir), Some(&expected_fp));
     }
 }
