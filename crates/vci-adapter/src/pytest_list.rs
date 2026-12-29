@@ -43,7 +43,10 @@ use std::sync::Arc;
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::cache_util::FxHashMap;
-use crate::pytest::{ConfigDirLookup, ConfigEntryPresence, PYTEST_CONFIG_NAMES as CONFIG_NAMES};
+use crate::pytest::{
+    ConfigDirEntriesLookup, ConfigDirLookup, ConfigEntryPresence,
+    PYTEST_CONFIG_NAMES as CONFIG_NAMES,
+};
 
 /// Optional hook for sharing a pre-parsed `pyproject.toml` TOML table with the
 /// caller (e.g. `PytestAdapter`) so `list_test_files` and `probe_cache_keys`
@@ -263,6 +266,31 @@ impl ReadDirCache {
             }
         }
         Some(entries)
+    }
+
+    fn seed_from_config_entries(
+        &mut self,
+        dir: &Utf8Path,
+        raw_entries: &[(String, ConfigEntryPresence)],
+    ) {
+        let entries: Arc<[CachedDirEntry]> = raw_entries
+            .iter()
+            .map(|(name, state)| CachedDirEntry {
+                name: name.clone(),
+                kind: match state {
+                    ConfigEntryPresence::Dir => DirEntryKind::Dir,
+                    ConfigEntryPresence::RegularFile => DirEntryKind::File,
+                    ConfigEntryPresence::SymlinkOrOther => DirEntryKind::SymlinkOrUnknown,
+                },
+            })
+            .collect();
+        self.dirs.insert(
+            dir.to_owned(),
+            CachedDir {
+                entries,
+                readable: true,
+            },
+        );
     }
 
     fn try_entries(&mut self, dir: &Utf8Path) -> Option<Arc<[CachedDirEntry]>> {
@@ -659,11 +687,28 @@ pub(crate) fn list_with_loaders(
     .map(|(files, _)| files)
 }
 
+#[cfg(test)]
 pub(crate) fn list_with_loaders_traced(
     project_dir: &Utf8Path,
     pytest_addopts: Option<&str>,
     pyproject_loader: Option<PyprojectTableLoader<'_>>,
     config_dir_lookup: Option<ConfigDirLookup<'_>>,
+) -> Result<(Vec<Utf8PathBuf>, ListTrace), String> {
+    list_with_loaders_traced_with_entries(
+        project_dir,
+        pytest_addopts,
+        pyproject_loader,
+        config_dir_lookup,
+        None,
+    )
+}
+
+pub(crate) fn list_with_loaders_traced_with_entries(
+    project_dir: &Utf8Path,
+    pytest_addopts: Option<&str>,
+    pyproject_loader: Option<PyprojectTableLoader<'_>>,
+    config_dir_lookup: Option<ConfigDirLookup<'_>>,
+    dir_entries_lookup: Option<ConfigDirEntriesLookup<'_>>,
 ) -> Result<(Vec<Utf8PathBuf>, ListTrace), String> {
     let mut trace = ListTrace::new();
     let env = match pytest_addopts.filter(|s| !s.is_empty()) {
@@ -725,6 +770,11 @@ pub(crate) fn list_with_loaders_traced(
     let testpaths = config.args("testpaths")?.unwrap_or_default();
 
     let mut dir_cache = ReadDirCache::default();
+    if let Some(lookup) = dir_entries_lookup
+        && let Some(entries) = lookup(project_dir)
+    {
+        dir_cache.seed_from_config_entries(project_dir, &entries);
+    }
 
     // The starting points (`Config._decide_args`).
     let mut args: Vec<(Utf8PathBuf, Option<LstatInfo>)> = Vec::new();
@@ -2451,5 +2501,37 @@ mod tests {
             !trace.cacheable,
             "skipping a virtualenv directory must mark list trace non-cacheable"
         );
+    }
+
+    #[test]
+    fn list_with_loaders_traced_with_entries_reuses_config_entries_and_matches_live() {
+        let (_t, d) = project(&[
+            ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+            ("tests/test_alpha.py", T),
+            ("tests/test_beta.py", T),
+            ("src/helper.py", "def f(): return 1\n"),
+            ("test_root.py", T),
+        ]);
+        let (expected_files, expected_trace) =
+            list_with_loaders_traced(&d, None, None, None).unwrap();
+
+        let seeded = crate::pytest::scan_config_dir_entries_for_test(&d)
+            .expect("project dir must produce config dir entries");
+        let entries_lookup = |dir: &Utf8Path| {
+            if dir == d.as_path() {
+                Some(Arc::clone(&seeded))
+            } else {
+                None
+            }
+        };
+        let (actual_files, actual_trace) =
+            list_with_loaders_traced_with_entries(&d, None, None, None, Some(&entries_lookup))
+                .unwrap();
+
+        assert_eq!(actual_files, expected_files);
+        assert_eq!(actual_trace.cacheable, expected_trace.cacheable);
+        assert_eq!(actual_trace.scanned_dirs, expected_trace.scanned_dirs);
+        assert_eq!(actual_trace.read_files, expected_trace.read_files);
+        assert_eq!(actual_trace.absent_paths, expected_trace.absent_paths);
     }
 }
