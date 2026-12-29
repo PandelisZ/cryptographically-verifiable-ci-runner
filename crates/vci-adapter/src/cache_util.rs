@@ -2,12 +2,13 @@
 //! process helpers used across adapters (`golang`, `pytest`, `vitest`, `cargo`,
 //! `rails`, `nodetest`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::hash::Hash;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 #[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -93,33 +94,93 @@ mod fs_cache {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum WaveOwnerToken {
+        PlanSnapshot,
+        ScopeId(u64),
+    }
+
     #[derive(Debug, Default)]
     struct CanonWaveState {
         next_id: u64,
         scopes: Vec<CanonWaveScope>,
         /// Verified canonical prefix table active only for the duration of a
-        /// wave (`CanonWaveGuard`), mapping clean absolute paths (and every
-        /// verified canonical prefix) to their canonical `PathBuf`.
-        prefixes: std::collections::BTreeMap<PathBuf, PathBuf>,
+        /// wave (`CanonWaveGuard` or read-only `vci plan` snapshot), mapping
+        /// clean absolute paths (and every verified canonical prefix) to their
+        /// canonical `PathBuf`.
+        prefixes: HashMap<PathBuf, PathBuf>,
+        /// Confirmed `ENOENT` clean absolute paths owned by at least one active
+        /// wave scope; evicted when unowned and cleared when all scopes drop.
+        enoent: HashSet<PathBuf>,
+        /// Verified `(canonical_path, target_stat_fp)` entries populated by
+        /// `stat_and_canonicalize_path_linux` for active wave scopes so repeat
+        /// calls confirm freshness in 1 `statx` syscall instead of 4.
+        #[cfg(target_os = "linux")]
+        stat_canon: HashMap<PathBuf, (PathBuf, EntryStatFp)>,
     }
 
     impl CanonWaveState {
         fn evict_unowned(&mut self) {
+            if plan_snapshot_wave_active() {
+                return;
+            }
             if self.scopes.is_empty() {
                 self.prefixes.clear();
+                self.enoent.clear();
+                #[cfg(target_os = "linux")]
+                self.stat_canon.clear();
                 return;
             }
             let scopes = &self.scopes;
             self.prefixes
                 .retain(|k, _| scopes.iter().any(|s| s.owns_path(k)));
+            self.enoent
+                .retain(|k| scopes.iter().any(|s| s.owns_path(k)));
+            #[cfg(target_os = "linux")]
+            self.stat_canon
+                .retain(|k, _| scopes.iter().any(|s| s.owns_path(k)));
         }
 
         fn path_owned_by_active_scope(&self, path: &Path) -> bool {
-            self.scopes.iter().any(|s| s.owns_path(path))
+            plan_snapshot_wave_active() || self.scopes.iter().any(|s| s.owns_path(path))
+        }
+
+        /// Return the owning token for `path` (preferring an explicit root
+        /// match over a generic system-prefix match so unrelated concurrent
+        /// scope drops never invalidate writes belonging to `path`'s own wave).
+        fn owner_token_for_path(&self, path: &Path) -> Option<WaveOwnerToken> {
+            if plan_snapshot_wave_active() {
+                return Some(WaveOwnerToken::PlanSnapshot);
+            }
+            if let Some(s) = self.scopes.iter().find(|s| {
+                s.roots
+                    .iter()
+                    .any(|r| path.starts_with(r) || r.starts_with(path))
+            }) {
+                return Some(WaveOwnerToken::ScopeId(s.id));
+            }
+            self.scopes
+                .iter()
+                .find(|s| s.owns_path(path))
+                .map(|s| WaveOwnerToken::ScopeId(s.id))
+        }
+
+        fn any_active_owner_token(&self) -> Option<WaveOwnerToken> {
+            if plan_snapshot_wave_active() {
+                return Some(WaveOwnerToken::PlanSnapshot);
+            }
+            self.scopes.first().map(|s| WaveOwnerToken::ScopeId(s.id))
+        }
+
+        fn is_token_still_active(&self, token: WaveOwnerToken) -> bool {
+            match token {
+                WaveOwnerToken::PlanSnapshot => plan_snapshot_wave_active(),
+                WaveOwnerToken::ScopeId(id) => self.scopes.iter().any(|s| s.id == id),
+            }
         }
 
         fn record_canonical_chain(&mut self, original: Option<&Path>, canon: &Path) {
-            if self.scopes.is_empty() {
+            if self.scopes.is_empty() && !plan_snapshot_wave_active() {
                 return;
             }
             if !is_clean_abs_path(canon) {
@@ -132,17 +193,22 @@ mod fs_cache {
                 && is_clean_abs_path(orig)
                 && self.path_owned_by_active_scope(orig)
             {
+                self.enoent.remove(orig);
                 self.prefixes
                     .insert(orig.to_path_buf(), canon.to_path_buf());
             }
-            // Every prefix of a verified canonical path is itself canonical.
+            // Every non-root prefix of a verified canonical path is itself canonical.
+            // Stop before `/` so unrelated 1-2 component absolute paths such as
+            // `/lib/x86_64-linux-gnu` or `/lib64/ld-linux-x86-64.so.2` do not match
+            // `/` as a suffix base and issue wasted `symlink_metadata` probes.
             for anc in canon.ancestors() {
-                if anc.as_os_str().is_empty() {
+                if anc.as_os_str().is_empty() || anc.parent().is_none() {
                     break;
                 }
                 if !self.path_owned_by_active_scope(anc) {
                     continue;
                 }
+                self.enoent.remove(anc);
                 if self.prefixes.len() >= MAX_WAVE_CANON_ENTRIES {
                     break;
                 }
@@ -151,6 +217,46 @@ mod fs_cache {
                     .or_insert_with(|| anc.to_path_buf());
             }
         }
+
+        fn record_enoent(&mut self, path: &Path) {
+            if self.scopes.is_empty() && !plan_snapshot_wave_active() {
+                return;
+            }
+            if !is_clean_abs_path(path) || has_trailing_slash(path) {
+                return;
+            }
+            if !self.path_owned_by_active_scope(path) {
+                return;
+            }
+            if self.enoent.len() >= MAX_WAVE_CANON_ENTRIES && !self.enoent.contains(path) {
+                self.enoent.clear();
+            }
+            self.prefixes.remove(path);
+            #[cfg(target_os = "linux")]
+            self.stat_canon.remove(path);
+            self.enoent.insert(path.to_path_buf());
+        }
+
+        #[cfg(target_os = "linux")]
+        fn record_stat_canon(&mut self, original: &Path, canon: &Path, target_fp: EntryStatFp) {
+            if self.scopes.is_empty() && !plan_snapshot_wave_active() {
+                return;
+            }
+            if !is_clean_abs_path(original) || has_trailing_slash(original) {
+                return;
+            }
+            if !self.path_owned_by_active_scope(original) {
+                return;
+            }
+            if self.stat_canon.len() >= MAX_WAVE_CANON_ENTRIES
+                && !self.stat_canon.contains_key(original)
+            {
+                self.stat_canon.clear();
+            }
+            self.enoent.remove(original);
+            self.stat_canon
+                .insert(original.to_path_buf(), (canon.to_path_buf(), target_fp));
+        }
     }
 
     fn canon_wave() -> &'static RwLock<CanonWaveState> {
@@ -158,13 +264,59 @@ mod fs_cache {
         WAVE.get_or_init(|| RwLock::new(CanonWaveState::default()))
     }
 
+    /// Process-wide count of active `CanonWaveGuard::enter` scopes so Rayon and
+    /// other worker threads spawned under an active wave share prefix, stat,
+    /// and negative `ENOENT` memoization without thread-local misses.
+    static ACTIVE_WAVE_SCOPES: AtomicUsize = AtomicUsize::new(0);
+
     std::thread_local! {
-        static TL_CANON_WAVE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         static TL_CANON_WAVE_RECHECK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
-    fn canon_wave_active_on_thread() -> bool {
-        TL_CANON_WAVE_DEPTH.with(|d| d.get() > 0) && TL_CANON_WAVE_RECHECK.with(|r| r.get() == 0)
+    fn plan_recheck_env_active() -> bool {
+        #[cfg(test)]
+        {
+            std::env::var_os("VCI_PLAN_RECHECK")
+                .is_some_and(|v| !v.is_empty() && v != OsStr::new("0"))
+        }
+        #[cfg(not(test))]
+        {
+            static RECHECK: OnceLock<bool> = OnceLock::new();
+            *RECHECK.get_or_init(|| {
+                std::env::var_os("VCI_PLAN_RECHECK")
+                    .is_some_and(|v| !v.is_empty() && v != OsStr::new("0"))
+            })
+        }
+    }
+
+    /// True during single-shot, read-only `vci plan` / `vci explain` CLI runs
+    /// when `VCI_PLAN_RECHECK` is unset. Always `false` in `#[cfg(test)]`,
+    /// `vci run`, and `vci ci`.
+    fn plan_snapshot_wave_active() -> bool {
+        #[cfg(test)]
+        {
+            false
+        }
+        #[cfg(not(test))]
+        {
+            static MODE: OnceLock<bool> = OnceLock::new();
+            *MODE.get_or_init(|| {
+                if plan_recheck_env_active() {
+                    return false;
+                }
+                matches!(
+                    std::env::args_os().nth(1).as_deref(),
+                    Some(cmd) if cmd == OsStr::new("plan") || cmd == OsStr::new("explain")
+                )
+            })
+        }
+    }
+
+    fn wave_potentially_active() -> bool {
+        if plan_recheck_env_active() || TL_CANON_WAVE_RECHECK.with(|r| r.get() > 0) {
+            return false;
+        }
+        ACTIVE_WAVE_SCOPES.load(Ordering::Acquire) > 0 || plan_snapshot_wave_active()
     }
 
     pub(super) struct CanonWaveGuardInner {
@@ -178,8 +330,8 @@ mod fs_cache {
             st.next_id = st.next_id.wrapping_add(1);
             let id = st.next_id;
             st.scopes.push(CanonWaveScope { id, roots });
+            ACTIVE_WAVE_SCOPES.fetch_add(1, Ordering::Release);
             drop(st);
-            TL_CANON_WAVE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
             Self {
                 id: Some(id),
                 recheck: false,
@@ -201,26 +353,103 @@ mod fs_cache {
                 TL_CANON_WAVE_RECHECK.with(|r| r.set(r.get().saturating_sub(1)));
             }
             if let Some(id) = self.id {
-                TL_CANON_WAVE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
                 let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
                 if let Some(pos) = st.scopes.iter().position(|s| s.id == id) {
                     st.scopes.swap_remove(pos);
                 }
                 st.evict_unowned();
+                ACTIVE_WAVE_SCOPES.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
 
-    pub(super) fn record_wave_canonical_prefixes(original: Option<&Path>, canon: &Path) {
-        if !canon_wave_active_on_thread() {
+    pub(super) fn record_wave_canonical_prefixes(
+        original: Option<&Path>,
+        canon: &Path,
+        owner_token: Option<WaveOwnerToken>,
+    ) {
+        let Some(token) = owner_token else {
+            return;
+        };
+        if !wave_potentially_active() {
             return;
         }
         let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        if !st.is_token_still_active(token) {
+            return;
+        }
         st.record_canonical_chain(original, canon);
     }
 
+    fn record_wave_enoent(path: &Path, owner_token: Option<WaveOwnerToken>) {
+        let Some(token) = owner_token else {
+            return;
+        };
+        if !wave_potentially_active() {
+            return;
+        }
+        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        if !st.is_token_still_active(token) {
+            return;
+        }
+        st.record_enoent(path);
+    }
+
     #[cfg(target_os = "linux")]
-    struct OwnedRawFd(libc::c_int);
+    fn record_wave_stat_canon(
+        original: &Path,
+        canon: &Path,
+        target_fp: EntryStatFp,
+        owner_token: Option<WaveOwnerToken>,
+    ) {
+        let Some(token) = owner_token else {
+            return;
+        };
+        if !wave_potentially_active() {
+            return;
+        }
+        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        if !st.is_token_still_active(token) {
+            return;
+        }
+        st.record_canonical_chain(Some(original), canon);
+        st.record_stat_canon(original, canon, target_fp);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn evict_wave_path_on_disappear(path: &Path, owner_token: Option<WaveOwnerToken>) {
+        let Some(token) = owner_token else {
+            return;
+        };
+        if !wave_potentially_active() {
+            return;
+        }
+        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        if !st.is_token_still_active(token) {
+            return;
+        }
+        st.prefixes.remove(path);
+        st.stat_canon.remove(path);
+    }
+
+    pub(super) fn evict_wave_enoent_ancestors(dir: &Path) {
+        if !wave_potentially_active() {
+            return;
+        }
+        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        if st.enoent.is_empty() {
+            return;
+        }
+        for anc in dir.ancestors() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            st.enoent.remove(anc);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) struct OwnedRawFd(pub(super) libc::c_int);
 
     #[cfg(target_os = "linux")]
     impl Drop for OwnedRawFd {
@@ -233,7 +462,7 @@ mod fs_cache {
     }
 
     #[cfg(target_os = "linux")]
-    fn readlink_proc_self_fd(fd: libc::c_int) -> Option<PathBuf> {
+    pub(super) fn readlink_proc_self_fd(fd: libc::c_int) -> Option<PathBuf> {
         use std::os::unix::ffi::OsStringExt as _;
 
         // Format `/proc/self/fd/<fd>\0` on the stack with zero heap allocations.
@@ -260,24 +489,25 @@ mod fs_cache {
         }
         proc_path[pos] = 0;
 
-        let mut out = [0u8; 4096];
+        let mut out = std::mem::MaybeUninit::<[u8; 4096]>::uninit();
         // SAFETY: `proc_path` is NUL-terminated and `out` is a valid writable
-        // buffer of length `out.len()`.
+        // buffer of length 4096.
         let n = unsafe {
             libc::readlink(
                 proc_path.as_ptr().cast::<libc::c_char>(),
                 out.as_mut_ptr().cast::<libc::c_char>(),
-                out.len(),
+                4096,
             )
         };
         if n <= 0 {
             return None;
         }
         let len = usize::try_from(n).ok()?;
-        if len >= out.len() {
+        if len >= 4096 {
             return None;
         }
-        let slice = &out[..len];
+        // SAFETY: `readlink` initialized the first `len` bytes of `out`.
+        let slice = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), len) };
         if slice[0] != b'/' || slice.ends_with(b" (deleted)") {
             return None;
         }
@@ -285,17 +515,14 @@ mod fs_cache {
     }
 
     #[cfg(target_os = "linux")]
-    fn open_opath_linux(path: &Path) -> Result<OwnedRawFd, Option<std::io::Error>> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt as _;
+    pub(super) const OPATH_STACK_BUF_LEN: usize = 512;
 
-        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-            return Err(None);
-        };
-        // SAFETY: `c_path` is a valid NUL-terminated C string. `O_PATH`
-        // resolves all path components and symlinks in-kernel without opening
-        // file contents or requiring read permission on the target.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    #[cfg(target_os = "linux")]
+    fn open_opath_cptr(c_ptr: *const libc::c_char) -> Result<OwnedRawFd, Option<std::io::Error>> {
+        // SAFETY: caller guarantees `c_ptr` points to a valid NUL-terminated C
+        // string. `O_PATH` resolves all path components and symlinks in-kernel
+        // without opening file contents or requiring read permission on the target.
+        let fd = unsafe { libc::open(c_ptr, libc::O_PATH | libc::O_CLOEXEC) };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
             let raw = err.raw_os_error();
@@ -308,6 +535,32 @@ mod fs_cache {
             return Err(Some(err));
         }
         Ok(OwnedRawFd(fd))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn open_opath_linux(path: &Path) -> Result<OwnedRawFd, Option<std::io::Error>> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.contains(&0) {
+            return Err(None);
+        }
+        if bytes.len() < OPATH_STACK_BUF_LEN {
+            let mut stack = std::mem::MaybeUninit::<[u8; OPATH_STACK_BUF_LEN]>::uninit();
+            let ptr = stack.as_mut_ptr().cast::<u8>();
+            // SAFETY: `bytes.len() < OPATH_STACK_BUF_LEN`, so writing `bytes`
+            // and the trailing NUL stays strictly inside `stack`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                *ptr.add(bytes.len()) = 0;
+            }
+            return open_opath_cptr(ptr.cast::<libc::c_char>());
+        }
+        let Ok(c_path) = CString::new(bytes) else {
+            return Err(None);
+        };
+        open_opath_cptr(c_path.as_ptr())
     }
 
     /// Resolve a path to its kernel-exact canonical path in 3 syscalls
@@ -327,19 +580,174 @@ mod fs_cache {
         std::fs::canonicalize(path)
     }
 
+    #[cfg(target_os = "linux")]
+    enum StatWaveLookup {
+        Enoent,
+        StatCanon(PathBuf, EntryStatFp),
+        ExactSelf(PathBuf),
+        Suffix(PathBuf, Vec<OsString>),
+    }
+
     /// Open `path` once with `O_PATH | O_CLOEXEC` and extract both its
     /// `stat` metadata (via `fstat` on the open fd) and its canonical path
     /// (via `readlink("/proc/self/fd/<fd>")`), saving a separate `statx` +
     /// ancestor `readlink` walk for symlinked binaries such as `cargo -> rustup`.
+    /// When an active `CanonWaveScope` already knows the canonical path or
+    /// parent prefix, confirms live metadata in 1 `statx`/`lstat` syscall
+    /// instead of 4 (`open(O_PATH) + readlink + fstat + close`), falling back
+    /// to live resolution on any symlink swap or target stat mismatch.
     #[cfg(target_os = "linux")]
     pub(super) fn stat_and_canonicalize_path_linux(
         path: &Path,
     ) -> std::io::Result<(std::fs::Metadata, PathBuf)> {
         use std::os::unix::io::FromRawFd as _;
 
+        let clean = is_clean_abs_path(path) && !has_trailing_slash(path);
+        let mut wave_gen: Option<WaveOwnerToken> = None;
+
+        if wave_potentially_active() {
+            if clean {
+                let lookup = {
+                    let st = canon_wave().read().unwrap_or_else(|e| e.into_inner());
+                    if let Some(tok) = st.owner_token_for_path(path) {
+                        wave_gen = Some(tok);
+                        if st.enoent.contains(path) {
+                            Some(StatWaveLookup::Enoent)
+                        } else if let Some((canon, fp)) = st.stat_canon.get(path) {
+                            Some(StatWaveLookup::StatCanon(canon.clone(), *fp))
+                        } else if let Some(exact) = st.prefixes.get(path)
+                            && exact.as_path() == path
+                        {
+                            Some(StatWaveLookup::ExactSelf(exact.clone()))
+                        } else {
+                            let mut hit = None;
+                            for anc in path.ancestors().skip(1) {
+                                if st.enoent.contains(anc) {
+                                    hit = Some(StatWaveLookup::Enoent);
+                                    break;
+                                }
+                                if let Some(canon_anc) = st.prefixes.get(anc) {
+                                    let mut suffix = Vec::new();
+                                    if let Ok(rel) = path.strip_prefix(anc) {
+                                        for comp in rel.components() {
+                                            if let Component::Normal(seg) = comp {
+                                                suffix.push(seg.to_os_string());
+                                            }
+                                        }
+                                    }
+                                    if !suffix.is_empty() && suffix.len() <= 2 {
+                                        hit =
+                                            Some(StatWaveLookup::Suffix(canon_anc.clone(), suffix));
+                                    }
+                                    break;
+                                }
+                            }
+                            hit
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                match lookup {
+                    Some(StatWaveLookup::Enoent) => {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+                    }
+                    Some(StatWaveLookup::StatCanon(canon, expected_fp)) => {
+                        if canon.as_path() == path {
+                            match std::fs::symlink_metadata(path) {
+                                Ok(lmeta) if !lmeta.file_type().is_symlink() => {
+                                    return Ok((lmeta, canon));
+                                }
+                                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                                    evict_wave_path_on_disappear(path, wave_gen);
+                                    return Err(e);
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            match std::fs::metadata(path) {
+                                Ok(meta) if EntryStatFp::from_meta(&meta) == expected_fp => {
+                                    return Ok((meta, canon));
+                                }
+                                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                                    evict_wave_path_on_disappear(path, wave_gen);
+                                    return Err(e);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(StatWaveLookup::ExactSelf(canon)) => {
+                        match std::fs::symlink_metadata(path) {
+                            Ok(lmeta) if !lmeta.file_type().is_symlink() => {
+                                record_wave_stat_canon(
+                                    path,
+                                    &canon,
+                                    EntryStatFp::from_meta(&lmeta),
+                                    wave_gen,
+                                );
+                                return Ok((lmeta, canon));
+                            }
+                            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                                evict_wave_path_on_disappear(path, wave_gen);
+                                return Err(e);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(StatWaveLookup::Suffix(mut cur, suffix)) => {
+                        let mut hit_symlink = false;
+                        let mut last_meta: Option<std::fs::Metadata> = None;
+                        let total = suffix.len();
+                        for (idx, seg) in suffix.iter().enumerate() {
+                            cur.push(seg);
+                            let lmeta = match std::fs::symlink_metadata(&cur) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    if e.raw_os_error() == Some(libc::ENOENT) {
+                                        record_wave_enoent(path, wave_gen);
+                                        if cur.as_path() != path {
+                                            record_wave_enoent(&cur, wave_gen);
+                                        }
+                                    }
+                                    return Err(e);
+                                }
+                            };
+                            if lmeta.file_type().is_symlink() {
+                                hit_symlink = true;
+                                break;
+                            }
+                            if idx + 1 < total && !lmeta.file_type().is_dir() {
+                                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                            }
+                            last_meta = Some(lmeta);
+                        }
+                        if !hit_symlink && let Some(meta) = last_meta {
+                            record_wave_stat_canon(
+                                path,
+                                &cur,
+                                EntryStatFp::from_meta(&meta),
+                                wave_gen,
+                            );
+                            return Ok((meta, cur));
+                        }
+                    }
+                    None => {}
+                }
+            } else if let Ok(st) = canon_wave().read() {
+                wave_gen = st.any_active_owner_token();
+            }
+        }
+
         let fd = match open_opath_linux(path) {
             Ok(fd) => fd,
-            Err(Some(err)) => return Err(err),
+            Err(Some(err)) => {
+                if clean && err.raw_os_error() == Some(libc::ENOENT) {
+                    record_wave_enoent(path, wave_gen);
+                }
+                return Err(err);
+            }
             Err(None) => {
                 let meta = std::fs::metadata(path)?;
                 let canon = std::fs::canonicalize(path)?;
@@ -358,7 +766,11 @@ mod fs_cache {
             Some(c) => c,
             None => std::fs::canonicalize(path)?,
         };
-        record_wave_canonical_prefixes(Some(path), &canon);
+        if clean {
+            record_wave_stat_canon(path, &canon, EntryStatFp::from_meta(&meta), wave_gen);
+        } else {
+            record_wave_canonical_prefixes(None, &canon, wave_gen);
+        }
         Ok((meta, canon))
     }
 
@@ -384,26 +796,39 @@ mod fs_cache {
         let mut remaining: Vec<OsString> = Vec::new();
         let mut resolved = PathBuf::from("/");
         let mut seeded_from_wave = false;
+        let clean_abs = is_clean_abs_path(&abs) && !has_trailing_slash(path);
+        let mut wave_gen: Option<WaveOwnerToken> = None;
 
-        if use_wave && is_clean_abs_path(&abs) {
+        if use_wave {
             let st = canon_wave().read().unwrap_or_else(|e| e.into_inner());
-            if let Some(exact) = st.prefixes.get(&abs) {
-                return Ok(exact.clone());
-            }
-            for anc in abs.ancestors().skip(1) {
-                if let Some(canon_anc) = st.prefixes.get(anc) {
-                    resolved = canon_anc.clone();
-                    if let Ok(rel) = abs.strip_prefix(anc) {
-                        for comp in rel.components() {
-                            if let Component::Normal(seg) = comp {
-                                remaining.push(seg.to_os_string());
-                            }
-                        }
-                        remaining.reverse();
-                        seeded_from_wave = true;
-                    }
-                    break;
+            if clean_abs && let Some(tok) = st.owner_token_for_path(&abs) {
+                wave_gen = Some(tok);
+                if st.enoent.contains(&abs) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
                 }
+                if let Some(exact) = st.prefixes.get(&abs) {
+                    return Ok(exact.clone());
+                }
+                for anc in abs.ancestors().skip(1) {
+                    if st.enoent.contains(anc) {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+                    }
+                    if let Some(canon_anc) = st.prefixes.get(anc) {
+                        resolved = canon_anc.clone();
+                        if let Ok(rel) = abs.strip_prefix(anc) {
+                            for comp in rel.components() {
+                                if let Component::Normal(seg) = comp {
+                                    remaining.push(seg.to_os_string());
+                                }
+                            }
+                            remaining.reverse();
+                            seeded_from_wave = true;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                wave_gen = st.any_active_owner_token();
             }
         }
 
@@ -443,17 +868,26 @@ mod fs_cache {
                 continue;
             }
             if use_wave {
-                let wave_hit = canon_wave()
-                    .read()
-                    .ok()
-                    .and_then(|st| st.prefixes.get(&candidate).cloned());
+                let wave_hit = canon_wave().read().ok().and_then(|st| {
+                    st.path_owned_by_active_scope(&candidate)
+                        .then(|| st.prefixes.get(&candidate).cloned())
+                        .flatten()
+                });
                 if let Some(hit) = wave_hit {
                     local_memo.insert(candidate, hit.clone());
                     resolved = hit;
                     continue;
                 }
             }
-            let lmeta = std::fs::symlink_metadata(&candidate)?;
+            let lmeta = match std::fs::symlink_metadata(&candidate) {
+                Ok(m) => m,
+                Err(e) => {
+                    if use_wave && clean_abs && e.raw_os_error() == Some(libc::ENOENT) {
+                        record_wave_enoent(&abs, wave_gen);
+                    }
+                    return Err(e);
+                }
+            };
             if lmeta.file_type().is_symlink() {
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
@@ -498,7 +932,7 @@ mod fs_cache {
         }
 
         if use_wave {
-            record_wave_canonical_prefixes(Some(&abs), &resolved);
+            record_wave_canonical_prefixes(clean_abs.then_some(&abs), &resolved, wave_gen);
         }
         Ok(resolved)
     }
@@ -1006,80 +1440,132 @@ mod fs_cache {
         b.len() > 1 && b.ends_with(b"/")
     }
 
+    enum CanonWaveLookup {
+        Enoent,
+        Exact(PathBuf),
+        Suffix(PathBuf, Vec<OsString>),
+    }
+
     pub(super) fn canonicalize_path_at(path: &Path, now_sec: i64) -> std::io::Result<PathBuf> {
         let _ = now_sec;
-        let use_wave = canon_wave_active_on_thread();
+        let use_wave = wave_potentially_active();
         let clean = is_clean_abs_path(path) && !has_trailing_slash(path);
+        let mut wave_gen: Option<WaveOwnerToken> = None;
 
-        if use_wave && clean {
-            let wave_lookup = {
-                let st = canon_wave().read().unwrap_or_else(|e| e.into_inner());
-                if let Some(exact) = st.prefixes.get(path) {
-                    Some((exact.clone(), Vec::new()))
-                } else {
-                    let mut best: Option<(PathBuf, Vec<OsString>)> = None;
-                    for anc in path.ancestors().skip(1) {
-                        if let Some(canon_anc) = st.prefixes.get(anc) {
-                            let mut suffix = Vec::new();
-                            if let Ok(rel) = path.strip_prefix(anc) {
-                                for comp in rel.components() {
-                                    if let Component::Normal(seg) = comp {
-                                        suffix.push(seg.to_os_string());
+        if use_wave {
+            if clean {
+                let wave_lookup = {
+                    let st = canon_wave().read().unwrap_or_else(|e| e.into_inner());
+                    if let Some(tok) = st.owner_token_for_path(path) {
+                        wave_gen = Some(tok);
+                        if st.enoent.contains(path) {
+                            Some(CanonWaveLookup::Enoent)
+                        } else if let Some(exact) = st.prefixes.get(path) {
+                            Some(CanonWaveLookup::Exact(exact.clone()))
+                        } else {
+                            let mut best: Option<CanonWaveLookup> = None;
+                            for anc in path.ancestors().skip(1) {
+                                if st.enoent.contains(anc) {
+                                    best = Some(CanonWaveLookup::Enoent);
+                                    break;
+                                }
+                                if let Some(canon_anc) = st.prefixes.get(anc) {
+                                    let mut suffix = Vec::new();
+                                    if let Ok(rel) = path.strip_prefix(anc) {
+                                        for comp in rel.components() {
+                                            if let Component::Normal(seg) = comp {
+                                                suffix.push(seg.to_os_string());
+                                            }
+                                        }
                                     }
+                                    best = Some(CanonWaveLookup::Suffix(canon_anc.clone(), suffix));
+                                    break;
                                 }
                             }
-                            best = Some((canon_anc.clone(), suffix));
-                            break;
+                            best
                         }
+                    } else {
+                        None
                     }
-                    best
-                }
-            };
+                };
 
-            if let Some((mut cur, suffix)) = wave_lookup {
-                if suffix.is_empty() {
-                    return Ok(cur);
-                }
-                // On Linux, walking <= 2 remaining suffix components via
-                // `lstat` (1..2 syscalls) beats `O_PATH` + `readlink(/proc/self/fd)`
-                // + `close` (3 syscalls). For deeper suffixes, fall through to
-                // `O_PATH` (3 syscalls) and seed all verified prefixes.
-                #[cfg(target_os = "linux")]
-                let walk_suffix = suffix.len() <= 2;
-                #[cfg(not(target_os = "linux"))]
-                let walk_suffix = true;
+                match wave_lookup {
+                    Some(CanonWaveLookup::Enoent) => {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+                    }
+                    Some(CanonWaveLookup::Exact(exact)) => {
+                        return Ok(exact);
+                    }
+                    Some(CanonWaveLookup::Suffix(mut cur, suffix)) => {
+                        if suffix.is_empty() {
+                            return Ok(cur);
+                        }
+                        // On Linux, walking <= 2 remaining suffix components via
+                        // `lstat` (1..2 syscalls) beats `O_PATH` + `readlink(/proc/self/fd)`
+                        // + `close` (3 syscalls). For deeper suffixes, fall through to
+                        // `O_PATH` (3 syscalls) and seed all verified prefixes.
+                        #[cfg(target_os = "linux")]
+                        let walk_suffix = suffix.len() <= 2;
+                        #[cfg(not(target_os = "linux"))]
+                        let walk_suffix = true;
 
-                if walk_suffix {
-                    let mut hit_symlink = false;
-                    let total = suffix.len();
-                    for (idx, seg) in suffix.iter().enumerate() {
-                        cur.push(seg);
-                        let lmeta = std::fs::symlink_metadata(&cur)?;
-                        if lmeta.file_type().is_symlink() {
-                            hit_symlink = true;
-                            break;
-                        }
-                        if idx + 1 < total && !lmeta.file_type().is_dir() {
-                            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                        if walk_suffix {
+                            let mut hit_symlink = false;
+                            let total = suffix.len();
+                            for (idx, seg) in suffix.iter().enumerate() {
+                                cur.push(seg);
+                                let lmeta = match std::fs::symlink_metadata(&cur) {
+                                    Ok(m) => m,
+                                    Err(e) => {
+                                        if e.raw_os_error() == Some(libc::ENOENT) {
+                                            record_wave_enoent(path, wave_gen);
+                                            if cur.as_path() != path {
+                                                record_wave_enoent(&cur, wave_gen);
+                                            }
+                                        }
+                                        return Err(e);
+                                    }
+                                };
+                                if lmeta.file_type().is_symlink() {
+                                    hit_symlink = true;
+                                    break;
+                                }
+                                if idx + 1 < total && !lmeta.file_type().is_dir() {
+                                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                                }
+                            }
+                            if !hit_symlink {
+                                record_wave_canonical_prefixes(Some(path), &cur, wave_gen);
+                                return Ok(cur);
+                            }
                         }
                     }
-                    if !hit_symlink {
-                        record_wave_canonical_prefixes(Some(path), &cur);
-                        return Ok(cur);
-                    }
+                    None => {}
                 }
+            } else if let Ok(st) = canon_wave().read() {
+                wave_gen = st.any_active_owner_token();
             }
         }
 
         #[cfg(target_os = "linux")]
-        let canon = resolve_canonical_via_proc_self_fd(path)?;
+        let res = resolve_canonical_via_proc_self_fd(path);
         #[cfg(not(target_os = "linux"))]
-        let canon = resolve_canonical_componentwise(path, use_wave)?;
+        let res = resolve_canonical_componentwise(path, wave_gen.is_some());
 
-        if use_wave {
-            record_wave_canonical_prefixes(clean.then_some(path), &canon);
+        match res {
+            Ok(canon) => {
+                if wave_gen.is_some() {
+                    record_wave_canonical_prefixes(clean.then_some(path), &canon, wave_gen);
+                }
+                Ok(canon)
+            }
+            Err(err) => {
+                if clean && wave_gen.is_some() && err.raw_os_error() == Some(libc::ENOENT) {
+                    record_wave_enoent(path, wave_gen);
+                }
+                Err(err)
+            }
         }
-        Ok(canon)
     }
 
     pub(super) fn canonicalize_utf8_at(
@@ -1405,6 +1891,26 @@ mod fs_cache {
         canon_wave()
             .read()
             .is_ok_and(|g| g.prefixes.contains_key(path))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_wave_enoent_cached(path: &Path) -> bool {
+        canon_wave().read().is_ok_and(|g| g.enoent.contains(path))
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn is_wave_stat_canon_cached(path: &Path) -> bool {
+        canon_wave()
+            .read()
+            .is_ok_and(|g| g.stat_canon.contains_key(path))
+    }
+
+    #[cfg(test)]
+    pub(super) fn wave_owner_token_for(path: &Path) -> Option<WaveOwnerToken> {
+        canon_wave()
+            .read()
+            .ok()
+            .and_then(|g| g.owner_token_for_path(path))
     }
 
     #[cfg(test)]
@@ -2401,6 +2907,8 @@ pub(crate) fn write_checked_cache_returning_path<T: Serialize>(
         if std::fs::create_dir_all(dir).is_err() {
             continue;
         }
+        #[cfg(unix)]
+        fs_cache::evict_wave_enoent_ancestors(dir.as_std_path());
         let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else {
             continue;
         };
@@ -3208,5 +3716,412 @@ mod tests {
         assert_eq!(env_var_pub(&env, "FOO"), Some(OsString::from("bar")));
         assert_eq!(env_var_pub(&env, "EMPTY"), Some(OsString::from("")));
         assert_eq!(env_var_pub(&env, "MISSING_VCI_KEY_XYZ"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canon_wave_cross_thread_sharing_and_drop_eviction() {
+        let tmp_owned = tempfile::tempdir().unwrap();
+        let tmp_unowned = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp_owned.path().canonicalize().unwrap()).unwrap();
+        let unowned_base =
+            Utf8PathBuf::from_path_buf(tmp_unowned.path().canonicalize().unwrap()).unwrap();
+
+        let demo = base.join("demo");
+        let other = base.join("other");
+        std::fs::create_dir_all(&demo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let subdirs: Vec<Utf8PathBuf> = (0..6)
+            .map(|i| {
+                let d = demo.join(format!("pkg-{i}"));
+                std::fs::create_dir_all(&d).unwrap();
+                d
+            })
+            .collect();
+        let unowned_dir = unowned_base.join("isolated");
+        std::fs::create_dir_all(&unowned_dir).unwrap();
+
+        {
+            let _guard = CanonWaveGuard::enter(vec![base.as_std_path().to_path_buf()]);
+            let barrier = std::sync::Barrier::new(subdirs.len());
+            std::thread::scope(|sc| {
+                let mut handles = Vec::new();
+                for dir in &subdirs {
+                    let b = &barrier;
+                    let unowned = &unowned_dir;
+                    handles.push(sc.spawn(move || {
+                        b.wait();
+                        let c = canonicalize_utf8_cached(dir).unwrap();
+                        assert_eq!(&c, dir);
+                        #[cfg(target_os = "linux")]
+                        {
+                            let (meta, sc_path) =
+                                stat_and_canonicalize_path_linux(dir.as_std_path()).unwrap();
+                            assert!(meta.is_dir());
+                            assert_eq!(sc_path, dir.as_std_path());
+                        }
+                        // Unowned tempdir outside the wave root must never be cached.
+                        assert_eq!(canonicalize_utf8_cached(unowned).unwrap(), *unowned);
+                        assert!(!fs_cache::is_wave_canon_cached(unowned.as_std_path()));
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+
+            // Worker threads populated the wave cache shared with the main thread.
+            assert!(fs_cache::is_wave_canon_cached(demo.as_std_path()));
+            for dir in &subdirs {
+                assert!(fs_cache::is_wave_canon_cached(dir.as_std_path()));
+                #[cfg(target_os = "linux")]
+                assert!(fs_cache::is_wave_stat_canon_cached(dir.as_std_path()));
+            }
+            assert!(!fs_cache::is_wave_canon_cached(unowned_dir.as_std_path()));
+        }
+
+        // Guard drop immediately evicts all owned entries across prefixes and stat_canon.
+        assert!(!fs_cache::is_wave_canon_cached(demo.as_std_path()));
+        for dir in &subdirs {
+            assert!(!fs_cache::is_wave_canon_cached(dir.as_std_path()));
+            #[cfg(target_os = "linux")]
+            assert!(!fs_cache::is_wave_stat_canon_cached(dir.as_std_path()));
+        }
+
+        // Post-drop symlink swap is observed immediately.
+        std::fs::remove_dir(&subdirs[0]).unwrap();
+        std::os::unix::fs::symlink(&other, &subdirs[0]).unwrap();
+        assert_eq!(canonicalize_utf8_cached(&subdirs[0]).unwrap(), other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canon_wave_nested_scope_drop_generation_isolation_and_symlink_swap() {
+        let tmp_outer = tempfile::tempdir().unwrap();
+        let tmp_inner = tempfile::tempdir().unwrap();
+        let outer_base = tmp_outer.path().canonicalize().unwrap();
+        let inner_base = tmp_inner.path().canonicalize().unwrap();
+
+        let outer_dir = outer_base.join("outer_pkg");
+        let inner_dir = inner_base.join("inner_pkg");
+        let swap_target = outer_base.join("swap_target");
+        std::fs::create_dir_all(&outer_dir).unwrap();
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        std::fs::create_dir_all(&swap_target).unwrap();
+
+        let wave1_token = {
+            let _outer = CanonWaveGuard::enter(vec![outer_base.clone()]);
+            assert_eq!(canonicalize_path_cached(&outer_dir).unwrap(), outer_dir);
+            assert!(fs_cache::is_wave_canon_cached(&outer_dir));
+
+            {
+                let _inner = CanonWaveGuard::enter(vec![inner_base.clone()]);
+                assert_eq!(canonicalize_path_cached(&inner_dir).unwrap(), inner_dir);
+                assert!(fs_cache::is_wave_canon_cached(&inner_dir));
+                assert!(fs_cache::is_wave_canon_cached(&outer_dir));
+            }
+
+            // Inner scope drop evicts inner_base while preserving outer_base.
+            assert!(!fs_cache::is_wave_canon_cached(&inner_dir));
+            assert!(fs_cache::is_wave_canon_cached(&outer_dir));
+            fs_cache::wave_owner_token_for(&outer_dir).unwrap()
+        };
+
+        // Outer scope drop evicts outer_base and invalidates Wave 1's owner token.
+        assert!(!fs_cache::is_wave_canon_cached(&outer_dir));
+        assert_eq!(fs_cache::wave_owner_token_for(&outer_dir), None);
+
+        // Swap outer_dir to a symlink before starting Wave 2.
+        std::fs::remove_dir(&outer_dir).unwrap();
+        std::os::unix::fs::symlink(&swap_target, &outer_dir).unwrap();
+
+        let _wave2 = CanonWaveGuard::enter(vec![outer_base]);
+        assert_ne!(
+            fs_cache::wave_owner_token_for(&outer_dir),
+            Some(wave1_token)
+        );
+        // A stale write carrying Wave 1's owner token must be rejected.
+        fs_cache::record_wave_canonical_prefixes(Some(&outer_dir), &outer_dir, Some(wave1_token));
+        assert!(!fs_cache::is_wave_canon_cached(&outer_dir));
+
+        // Wave 2 resolves the swapped symlink cleanly and caches the new target.
+        assert_eq!(canonicalize_path_cached(&outer_dir).unwrap(), swap_target);
+        assert!(fs_cache::is_wave_canon_cached(&outer_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canon_wave_negative_enoent_memoization_and_post_drop_reprobe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_unowned = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let unowned_base = tmp_unowned.path().canonicalize().unwrap();
+
+        let missing_dir = base.join("missing_dir");
+        let missing_leaf = missing_dir.join("leaf.txt");
+        let missing_sibling = missing_dir.join("other.txt");
+        let unowned_missing = unowned_base.join("absent.txt");
+        let cache_dir = base.join("xdg_vci_bkt");
+
+        {
+            let _guard = CanonWaveGuard::enter(vec![base.clone()]);
+
+            // Worker thread probes absent paths -> memoized in wave enoent set.
+            std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    assert_eq!(
+                        canonicalize_path_cached(&missing_dir).unwrap_err().kind(),
+                        std::io::ErrorKind::NotFound
+                    );
+                    assert_eq!(
+                        canonicalize_path_cached(&cache_dir).unwrap_err().kind(),
+                        std::io::ErrorKind::NotFound
+                    );
+                    assert_eq!(
+                        canonicalize_path_cached(&unowned_missing)
+                            .unwrap_err()
+                            .kind(),
+                        std::io::ErrorKind::NotFound
+                    );
+                })
+                .join()
+                .unwrap();
+            });
+
+            assert!(fs_cache::is_wave_enoent_cached(&missing_dir));
+            assert!(fs_cache::is_wave_enoent_cached(&cache_dir));
+            assert!(!fs_cache::is_wave_enoent_cached(&unowned_missing));
+
+            // Create `missing_dir/leaf.txt` while the wave is still active.
+            std::fs::create_dir_all(&missing_dir).unwrap();
+            std::fs::write(&missing_leaf, b"created").unwrap();
+
+            // Active wave serves negative ENOENT for the cached dir and its descendants
+            // across worker threads without re-probing.
+            std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    assert_eq!(
+                        canonicalize_path_cached(&missing_dir).unwrap_err().kind(),
+                        std::io::ErrorKind::NotFound
+                    );
+                    assert_eq!(
+                        canonicalize_path_cached(&missing_leaf).unwrap_err().kind(),
+                        std::io::ErrorKind::NotFound
+                    );
+                    assert_eq!(
+                        canonicalize_path_cached(&missing_sibling)
+                            .unwrap_err()
+                            .kind(),
+                        std::io::ErrorKind::NotFound
+                    );
+                })
+                .join()
+                .unwrap();
+            });
+
+            // `recheck_bypass` strictly bypasses negative ENOENT memoization.
+            {
+                let _recheck = CanonWaveGuard::recheck_bypass();
+                assert_eq!(
+                    canonicalize_path_cached(&missing_leaf).unwrap(),
+                    missing_leaf
+                );
+            }
+
+            // `write_checked_cache` evicts wave ENOENT entries for newly created cache dirs.
+            let utf8_cache_dir = Utf8PathBuf::from_path_buf(cache_dir.clone()).unwrap();
+            let entry = SampleEntry {
+                value: "ok".into(),
+                count: 1,
+            };
+            write_checked_cache(&[utf8_cache_dir], "k", &entry);
+            assert!(!fs_cache::is_wave_enoent_cached(&cache_dir));
+            assert_eq!(canonicalize_path_cached(&cache_dir).unwrap(), cache_dir);
+        }
+
+        // Guard drop clears ENOENT memoization so post-drop re-probe sees the created file.
+        assert!(!fs_cache::is_wave_enoent_cached(&missing_dir));
+        assert_eq!(
+            canonicalize_path_cached(&missing_leaf).unwrap(),
+            missing_leaf
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_and_canonicalize_path_linux_wave_hit_symlink_retarget_and_enoent() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let dir = base.join("bin");
+        let file_a = dir.join("a.bin");
+        let file_b = dir.join("b.bin");
+        let target_1 = base.join("target_1");
+        let target_2 = base.join("target_2");
+        let link = dir.join("tool_link");
+        let absent = dir.join("absent.bin");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta-longer").unwrap();
+        std::fs::write(&target_1, b"target-one").unwrap();
+        std::fs::write(&target_2, b"target-two-longer").unwrap();
+        std::os::unix::fs::symlink(&target_1, &link).unwrap();
+
+        {
+            let _guard = CanonWaveGuard::enter(vec![base.clone()]);
+
+            // First call populates `prefixes` and `stat_canon`.
+            let (m1, c1) = stat_and_canonicalize_path_linux(&file_a).unwrap();
+            assert_eq!(c1, file_a);
+            assert_eq!(m1.len(), 5);
+            assert!(fs_cache::is_wave_stat_canon_cached(&file_a));
+            assert!(fs_cache::is_wave_canon_cached(&dir));
+
+            // Repeat call hits 1-syscall wave fast path and matches metadata.
+            let (m2, c2) = stat_and_canonicalize_path_linux(&file_a).unwrap();
+            assert_eq!(c2, file_a);
+            assert_eq!(m2.ino(), m1.ino());
+            assert_eq!(m2.len(), m1.len());
+
+            // Sibling hits cached parent `dir` (1-syscall suffix fast path) from a worker thread.
+            std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    let (mb, cb) = stat_and_canonicalize_path_linux(&file_b).unwrap();
+                    assert_eq!(cb, file_b);
+                    assert_eq!(mb.len(), 11);
+                })
+                .join()
+                .unwrap();
+            });
+            assert!(fs_cache::is_wave_stat_canon_cached(&file_b));
+
+            // Symlink resolution caches `(target_1, target_fp)` and confirms live stat on hit.
+            let (ml1, cl1) = stat_and_canonicalize_path_linux(&link).unwrap();
+            assert_eq!(cl1, target_1);
+            assert_eq!(ml1.len(), 10);
+            let (ml2, cl2) = stat_and_canonicalize_path_linux(&link).unwrap();
+            assert_eq!(cl2, target_1);
+            assert_eq!(ml2.ino(), ml1.ino());
+
+            // Mid-wave symlink retarget to a different target inode is detected immediately.
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&target_2, &link).unwrap();
+            let (ml3, cl3) = stat_and_canonicalize_path_linux(&link).unwrap();
+            assert_eq!(cl3, target_2);
+            assert_eq!(ml3.len(), 17);
+
+            // Mid-wave regular-file-to-symlink swap is detected immediately via lstat.
+            std::fs::remove_file(&file_a).unwrap();
+            std::os::unix::fs::symlink(&target_2, &file_a).unwrap();
+            let (ma_swapped, ca_swapped) = stat_and_canonicalize_path_linux(&file_a).unwrap();
+            assert_eq!(ca_swapped, target_2);
+            assert_eq!(ma_swapped.ino(), ml3.ino());
+
+            // Missing path is negatively memoized in the wave and bypassed under recheck.
+            assert_eq!(
+                stat_and_canonicalize_path_linux(&absent)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert!(fs_cache::is_wave_enoent_cached(&absent));
+
+            std::fs::write(&absent, b"now-present").unwrap();
+            assert_eq!(
+                stat_and_canonicalize_path_linux(&absent)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+            {
+                let _recheck = CanonWaveGuard::recheck_bypass();
+                let (m_recheck, c_recheck) = stat_and_canonicalize_path_linux(&absent).unwrap();
+                assert_eq!(c_recheck, absent);
+                assert_eq!(m_recheck.len(), 11);
+            }
+        }
+
+        // Post-drop re-probe immediately sees the newly created file and evicts `stat_canon`.
+        assert!(!fs_cache::is_wave_stat_canon_cached(&file_b));
+        assert!(!fs_cache::is_wave_enoent_cached(&absent));
+        let (m_post, c_post) = stat_and_canonicalize_path_linux(&absent).unwrap();
+        assert_eq!(c_post, absent);
+        assert_eq!(m_post.len(), 11);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_opath_linux_stack_fast_path_long_path_heap_fallback_and_nul_rejection() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+
+        // 1. Short path (< OPATH_STACK_BUF_LEN): stack buffer fast path.
+        let short_file = base.join("short.txt");
+        std::fs::write(&short_file, b"ok").unwrap();
+        assert!(short_file.as_os_str().as_bytes().len() < fs_cache::OPATH_STACK_BUF_LEN);
+        let fd_short = fs_cache::open_opath_linux(&short_file).unwrap();
+        assert_eq!(
+            fs_cache::readlink_proc_self_fd(fd_short.0).as_deref(),
+            Some(short_file.as_path())
+        );
+
+        // 2. Long path (> OPATH_STACK_BUF_LEN, < PATH_MAX): heap CString fallback.
+        let mut long_dir = base.clone();
+        while long_dir.as_os_str().as_bytes().len() <= fs_cache::OPATH_STACK_BUF_LEN + 64 {
+            long_dir.push("seg_0123456789abcdef0123456789abcdef");
+        }
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let long_file = long_dir.join("deep_leaf.txt");
+        std::fs::write(&long_file, b"deep").unwrap();
+        assert!(long_file.as_os_str().as_bytes().len() > fs_cache::OPATH_STACK_BUF_LEN);
+
+        let fd_long = fs_cache::open_opath_linux(&long_file).unwrap();
+        assert_eq!(
+            fs_cache::readlink_proc_self_fd(fd_long.0).as_deref(),
+            Some(long_file.as_path())
+        );
+        assert_eq!(canonicalize_path_cached(&long_file).unwrap(), long_file);
+        let (long_meta, long_canon) = stat_and_canonicalize_path_linux(&long_file).unwrap();
+        assert_eq!(long_canon, long_file);
+        assert_eq!(long_meta.len(), 4);
+
+        // 3. Exact stack boundary lengths (OPATH_STACK_BUF_LEN - 1 and OPATH_STACK_BUF_LEN),
+        //    using multi-component paths so every filename stays well under NAME_MAX (255).
+        for target_len in [
+            fs_cache::OPATH_STACK_BUF_LEN - 1,
+            fs_cache::OPATH_STACK_BUF_LEN,
+        ] {
+            let mut p = base.to_string_lossy().into_owned();
+            while p.len() < target_len {
+                p.push('/');
+                let rem = target_len - p.len();
+                let seg_len = rem.min(32);
+                for _ in 0..seg_len {
+                    p.push('a');
+                }
+            }
+            assert_eq!(p.len(), target_len);
+            let err = fs_cache::open_opath_linux(Path::new(&p))
+                .err()
+                .flatten()
+                .expect("boundary missing path must return OS error, not None");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        }
+
+        // 4. Interior NUL byte returns Err(None); empty path returns Err(Some(ENOENT)).
+        let with_nul = OsStr::from_bytes(b"/tmp/bad\0path");
+        assert!(matches!(
+            fs_cache::open_opath_linux(Path::new(with_nul)),
+            Err(None)
+        ));
+        let empty_err = fs_cache::open_opath_linux(Path::new(""))
+            .err()
+            .flatten()
+            .expect("empty path must return ENOENT");
+        assert_eq!(empty_err.kind(), std::io::ErrorKind::NotFound);
     }
 }
