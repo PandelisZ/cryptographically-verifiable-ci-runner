@@ -104,17 +104,18 @@ else
   ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
 fi
 
-# Keep CFS priority tiers tight (nice 0 / 1 / 2) so no shard gets starved into
-# a multi-second tail while the two serial critical paths (go_deps_ tail and
-# doc_receipt_ in cargo::receipt::) still run uncontended at Tier 0.
-nice -n 1 "$adapter_bin" nodetest:: rails_probe:: --test-threads=6 >"$out_nodetest" 2>&1 &
+# Keep CFS priority tiers calibrated (nice 0 / 2 / 3) so the two serial
+# critical paths (go_deps_ tail and doc_receipt_ in cargo::receipt::) run with
+# 1.56x CFS share over Tier 1 and 1.95x over adapter_rest, pulling all 8 shards
+# into a tight < 2.5 s spread without starving any bucket.
+nice -n 2 "$adapter_bin" nodetest:: rails_probe:: --test-threads=5 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
-GOMAXPROCS=3 "$adapter_bin" \
+GOMAXPROCS=2 "$adapter_bin" \
   golang::tests::go_deps_cache_fail_closed_invalidations \
   golang::tests::go_deps_cache_partial_hit_ \
   --skip nodetest:: --skip rails_probe:: --test-threads=2 >"$out_golang_deps" 2>&1 &
 p_golang_deps=$!
-GOMAXPROCS=2 nice -n 1 "$adapter_bin" golang:: \
+GOMAXPROCS=2 nice -n 2 "$adapter_bin" golang:: \
   --skip nodetest:: --skip rails_probe:: \
   --skip golang::tests::go_deps_cache_fail_closed_invalidations \
   --skip golang::tests::go_deps_cache_partial_hit_ \
@@ -135,15 +136,15 @@ CARGO_BUILD_JOBS=2 nice -n 2 "$adapter_bin" \
   --skip nodetest:: --skip rails_probe:: --skip golang:: \
   --test-threads=6 >"$out_cargo_workspace" 2>&1 &
 p_cargo_workspace=$!
-CARGO_BUILD_JOBS=2 nice -n 1 "$adapter_bin" cargo:: \
+CARGO_BUILD_JOBS=2 nice -n 2 "$adapter_bin" cargo:: \
   --skip nodetest:: --skip rails_probe:: --skip golang:: \
   --skip cargo::receipt:: --skip cargo::workspace:: \
   --skip cargo::tests::fast_clean_ \
   --test-threads=4 >"$out_cargo_rest" 2>&1 &
 p_cargo_rest=$!
-nice -n 1 "$adapter_bin" --skip nodetest:: --skip rails_probe:: --skip golang:: --skip cargo:: --test-threads=6 >"$out_adapter_rest" 2>&1 &
+nice -n 3 "$adapter_bin" --skip nodetest:: --skip rails_probe:: --skip golang:: --skip cargo:: --test-threads=5 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
-nice -n 1 "$core_bin" --test-threads=3 >"$out_core" 2>&1 &
+nice -n 2 "$core_bin" --test-threads=3 >"$out_core" 2>&1 &
 p_core=$!
 
 if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
@@ -175,8 +176,8 @@ if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
       sleep 0.10
     done
     boost_tree -6 "$p_golang_deps" "$p_cargo_receipt"
-    boost_tree -5 "$p_nodetest" "$p_golang_rest" "$p_cargo_rest" "$p_adapter_rest" "$p_core"
-    boost_tree -4 "$p_cargo_workspace"
+    boost_tree -4 "$p_nodetest" "$p_golang_rest" "$p_cargo_workspace" "$p_cargo_rest" "$p_core"
+    boost_tree -3 "$p_adapter_rest"
   ) &
   p_boost=$!
 fi
