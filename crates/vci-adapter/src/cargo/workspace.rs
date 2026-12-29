@@ -83,7 +83,7 @@ pub(super) enum RootTargetHint {
 }
 
 #[cfg(target_os = "linux")]
-const GETDENTS64_BUF_U64S: usize = 4096;
+const GETDENTS64_BUF_U64S: usize = 8192;
 
 /// Resolve Cargo's effective `target_directory` from env and Cargo configs
 /// without spawning `cargo metadata`. Returns `None` when config files are
@@ -1216,11 +1216,15 @@ fn scan_ws_root_dir_no_symlink(root: &Path, need_dir_fp: bool) -> Option<RootDir
         .ok()?;
     let fd = dir_file.as_raw_fd();
     let dir_fp = if need_dir_fp {
-        let (fp, ftype) = fstat_fd_with_mode(fd)?;
-        if ftype != libc::S_IFDIR {
-            return None;
+        if let Some(fp) = lookup_wave_stamp_dir(root) {
+            Some(fp)
+        } else {
+            let (fp, ftype) = fstat_fd_with_mode(fd)?;
+            if ftype != libc::S_IFDIR {
+                return None;
+            }
+            Some(fp)
         }
-        Some(fp)
     } else {
         None
     };
@@ -1239,7 +1243,7 @@ fn scan_ws_root_dir_no_symlink(root: &Path, need_dir_fp: bool) -> Option<RootDir
     let buf_len = std::mem::size_of::<[u64; GETDENTS64_BUF_U64S]>();
     loop {
         // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-        // `[buf_ptr, buf_ptr + buf_len)` is a writable 32 KiB buffer.
+        // `[buf_ptr, buf_ptr + buf_len)` is a writable 64 KiB buffer.
         let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
@@ -1355,12 +1359,29 @@ fn seed_ctx_from_cold_root_scan(
                 );
             }
             (Some(EntryKind::Regular), None) => {
-                if let Ok((bytes, stat)) = read_file_at_no_symlink_with_stat(
-                    scan.dir_file.as_raw_fd(),
-                    c"rust-toolchain.toml",
-                    need_stat,
-                    true,
-                ) {
+                let pre_stat = need_stat
+                    .then(|| {
+                        lookup_wave_stamp_regular_file(
+                            ctx.project_dir.join("rust-toolchain.toml").as_std_path(),
+                        )
+                    })
+                    .flatten();
+                let res = if pre_stat.is_some() {
+                    read_file_at_no_symlink_with_prestat(
+                        scan.dir_file.as_raw_fd(),
+                        c"rust-toolchain.toml",
+                        need_stat,
+                        pre_stat,
+                    )
+                } else {
+                    read_file_at_no_symlink_with_stat(
+                        scan.dir_file.as_raw_fd(),
+                        c"rust-toolchain.toml",
+                        need_stat,
+                        true,
+                    )
+                };
+                if let Ok((bytes, stat)) = res {
                     ctx.seed_root_toolchain_files_with_wave(
                         SharedToolchainDirFiles {
                             toml_bytes: Some(bytes),
@@ -2118,7 +2139,7 @@ fn scan_opened_pkg_dir_no_symlink(
     let buf_len = std::mem::size_of::<[u64; GETDENTS64_BUF_U64S]>();
     loop {
         // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 32 KiB buffer.
+        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 64 KiB buffer.
         let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
@@ -2400,7 +2421,7 @@ fn scan_src_dir_at_no_symlink(
     let buf_len = std::mem::size_of::<[u64; GETDENTS64_BUF_U64S]>();
     loop {
         // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 32 KiB buffer.
+        // `[buf_ptr, buf_ptr + buf_len)` is a valid writable 64 KiB buffer.
         let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
@@ -2770,7 +2791,7 @@ fn resolve_workspace_members(
                     let mut rel_cstr_buf: Vec<u8> = Vec::with_capacity(64);
                     loop {
                         // SAFETY: `fd` is a valid open directory fd owned by `dir_file`
-                        // and `[buf_ptr, buf_ptr + buf_len)` is a writable 32 KiB buffer.
+                        // and `[buf_ptr, buf_ptr + buf_len)` is a writable 64 KiB buffer.
                         let n =
                             unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
                         if n < 0 {
@@ -4783,7 +4804,7 @@ fn scan_auto_target_dir(
         let buf_len = std::mem::size_of::<[u64; GETDENTS64_BUF_U64S]>();
         loop {
             // SAFETY: `fd` is a valid open directory fd owned by `dir_file`
-            // and `[buf_ptr, buf_ptr + buf_len)` is a writable 32 KiB buffer.
+            // and `[buf_ptr, buf_ptr + buf_len)` is a writable 64 KiB buffer.
             let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
@@ -8269,6 +8290,41 @@ path = "tests/integration/run.rs"
         assert!(
             lookup_wave_stamp_dir(ws.join("crates").as_std_path()).is_some(),
             "cold direct workspace scan must seed glob base_dir into WaveStampState"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn getdents64_64k_buffer_handles_large_dir_and_reuses_wave_root_dir_fp() {
+        assert_eq!(GETDENTS64_BUF_U64S, 8192);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("large-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        // > 2200 entries (> 70 KiB dirents) exercises multi-batch 64 KiB `getdents64`.
+        for i in 0..2200u32 {
+            std::fs::write(ws.join(format!("entry_{i:04}_padding_name.txt")), b"").unwrap();
+        }
+        std::fs::create_dir_all(ws.join("z_last_member")).unwrap();
+
+        let env = ChildEnv::default();
+        let _wave = crate::cargo::CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+        let expected_fp =
+            crate::cache_util::stat_fingerprint_from_meta(&std::fs::symlink_metadata(&ws).unwrap());
+        crate::cargo::seed_wave_stamp_lstat(
+            ws.as_std_path(),
+            crate::cargo::WaveStampLstat::Dir(expected_fp.clone()),
+        );
+        let scan = scan_ws_root_dir_no_symlink(ws.as_std_path(), true)
+            .expect("64 KiB multi-batch root scan must succeed");
+        assert_eq!(scan.dir_fp, Some(expected_fp));
+        assert_eq!(scan.pkg_entries.cargo_toml, Some(EntryKind::Regular));
+        assert!(
+            scan.child_entries
+                .iter()
+                .any(|(name, kind)| name == "z_last_member" && *kind == EntryKind::Dir),
+            "64 KiB multi-batch getdents64 must preserve trailing member directory"
         );
     }
 }

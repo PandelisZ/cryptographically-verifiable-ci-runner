@@ -214,7 +214,6 @@ pub(super) fn direct_versions_proof_check_count(dir: &Utf8Path) -> usize {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
-    use std::collections::HashMap;
     use std::fs::{File, OpenOptions};
     use std::os::unix::fs::{FileExt, OpenOptionsExt as _};
     use std::os::unix::io::AsRawFd as _;
@@ -222,6 +221,8 @@ mod linux_x86_64 {
     use std::sync::{Condvar, Mutex, OnceLock};
 
     use camino::{Utf8Path, Utf8PathBuf};
+
+    use crate::cache_util::FxHashMap;
 
     use super::{
         DirectVersions, DirectVersionsCacheEntry, DirectVersionsProof, PrecomputedDirStats,
@@ -448,31 +449,51 @@ mod linux_x86_64 {
 
     /// Open a regular non-symlink file and apply `POSIX_FADV_RANDOM` when
     /// `random_access` is requested and the file exceeds
-    /// [`FADVISE_RANDOM_MIN_BYTES`].
-    fn open_regular_file_no_symlink_with_fadvise(
+    /// [`FADVISE_RANDOM_MIN_BYTES`]. When `pre_stat` is supplied (from a
+    /// wave-owned `lstat` captured earlier in the same command, outside
+    /// `VCI_PLAN_RECHECK=1`), skips the redundant `fstat` syscall while
+    /// `O_NOFOLLOW | O_NONBLOCK` + subsequent ELF bounds/magic validation
+    /// enforce fail-closed soundness.
+    fn open_regular_file_no_symlink_with_prestat(
         path: &Path,
         random_access: bool,
+        pre_stat: Option<StatFingerprint>,
     ) -> Option<(File, StatFingerprint)> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .ok()?;
-        let (stat, ftype) = super::super::fstat_fd_with_mode(file.as_raw_fd())?;
-        if ftype != libc::S_IFREG {
-            return None;
-        }
-        super::super::seed_wave_stamp_lstat(
-            path,
-            super::super::WaveStampLstat::RegularFile(stat.clone()),
-        );
+        let stat = if let Some(st) = pre_stat
+            && st.size >= 64
+            && !super::super::cargo_wave_recheck_active()
+        {
+            st
+        } else {
+            let (st, ftype) = super::super::fstat_fd_with_mode(file.as_raw_fd())?;
+            if ftype != libc::S_IFREG {
+                return None;
+            }
+            super::super::seed_wave_stamp_lstat(
+                path,
+                super::super::WaveStampLstat::RegularFile(st.clone()),
+            );
+            st
+        };
         if random_access && stat.size > FADVISE_RANDOM_MIN_BYTES {
             fadvise_random(&file);
         }
         Some((file, stat))
     }
 
-    /// kernel sequential read-ahead pages on evicted toolchain ELFs.
+    fn open_regular_file_no_symlink_with_fadvise(
+        path: &Path,
+        random_access: bool,
+    ) -> Option<(File, StatFingerprint)> {
+        open_regular_file_no_symlink_with_prestat(path, random_access, None)
+    }
+
+    #[cfg(test)]
     fn open_regular_file_no_symlink(path: &Path) -> Option<(File, StatFingerprint)> {
         open_regular_file_no_symlink_with_fadvise(path, true)
     }
@@ -636,6 +657,48 @@ mod linux_x86_64 {
         Some(buf)
     }
 
+    /// Read two ELF slices, coalescing them into a single `pread64` whenever
+    /// their 4 KiB page ranges overlap or strictly abut (and span at most
+    /// [`MAX_SHDR_COALESCE_BYTES`]), faulting strictly zero extra pages on
+    /// evicted ELFs.
+    fn pread_two_coalesced_if_same_pages(
+        file: &File,
+        file_len: u64,
+        off1: u64,
+        len1: usize,
+        off2: u64,
+        len2: usize,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let end1 = off1.checked_add(len1 as u64)?;
+        let end2 = off2.checked_add(len2 as u64)?;
+        if end1 > file_len || end2 > file_len {
+            return None;
+        }
+        if len1 > 0 && len2 > 0 {
+            let p1_start = off1 / ELF_PAGE_SIZE;
+            let p1_end = (end1 - 1) / ELF_PAGE_SIZE;
+            let p2_start = off2 / ELF_PAGE_SIZE;
+            let p2_end = (end2 - 1) / ELF_PAGE_SIZE;
+            let contiguous_or_overlapping =
+                p1_end.saturating_add(1) >= p2_start && p2_end.saturating_add(1) >= p1_start;
+            if contiguous_or_overlapping {
+                let win_start = off1.min(off2);
+                let win_end = end1.max(end2);
+                if let Ok(win_len) = usize::try_from(win_end - win_start)
+                    && win_len <= MAX_SHDR_COALESCE_BYTES
+                {
+                    let win = pread_vec(file, file_len, win_start, win_len)?;
+                    let s1 = slice_in_window(win_start, &win, off1, len1)?.to_vec();
+                    let s2 = slice_in_window(win_start, &win, off2, len2)?.to_vec();
+                    return Some((s1, s2));
+                }
+            }
+        }
+        let b1 = pread_vec(file, file_len, off1, len1)?;
+        let b2 = pread_vec(file, file_len, off2, len2)?;
+        Some((b1, b2))
+    }
+
     fn u16_le(b: &[u8], off: usize) -> Option<u16> {
         Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
     }
@@ -739,11 +802,23 @@ mod linux_x86_64 {
             })
         }
 
-        fn finish_shdrs(file: File, stat: StatFingerprint, plan: ElfShdrPlan) -> Option<Self> {
+        fn finish_shdrs_with_head(
+            file: File,
+            stat: StatFingerprint,
+            plan: ElfShdrPlan,
+            head: Option<&[u8]>,
+        ) -> Option<Self> {
             let file_len = stat.size;
-            let buf = pread_vec(&file, file_len, plan.read_off, plan.read_len)?;
-            let sh_rel = usize::try_from(plan.shoff - plan.read_off).ok()?;
-            let sh_bytes = buf.get(sh_rel..sh_rel + plan.sh_len)?;
+            let owned_buf: Vec<u8>;
+            let (win_off, buf): (u64, &[u8]) = if let Some(h) = head
+                && slice_in_window(0, h, plan.read_off, plan.read_len).is_some()
+            {
+                (0, h)
+            } else {
+                owned_buf = pread_vec(&file, file_len, plan.read_off, plan.read_len)?;
+                (plan.read_off, &owned_buf)
+            };
+            let sh_bytes = slice_in_window(win_off, buf, plan.shoff, plan.sh_len)?;
             let mut shdrs = Vec::with_capacity(usize::from(plan.shnum));
             for chunk in sh_bytes.as_chunks::<ELF64_SHDR_SIZE>().0 {
                 shdrs.push(Shdr {
@@ -763,7 +838,7 @@ mod linux_x86_64 {
                 return None;
             }
             let shstrtab = OnceLock::new();
-            if let Some(slice) = slice_in_window(plan.read_off, &buf, shstr.offset, shstr_len) {
+            if let Some(slice) = slice_in_window(win_off, buf, shstr.offset, shstr_len) {
                 let _ = shstrtab.set(Some(slice.to_vec()));
             }
             Some(Self {
@@ -785,16 +860,32 @@ mod linux_x86_64 {
             })
         }
 
-        fn open_shdrs(path: &Path, coalesce_shstrtab: bool) -> Option<Self> {
-            let (file, stat) = open_regular_file_no_symlink(path)?;
+        fn open_shdrs_with_prestat(
+            path: &Path,
+            coalesce_shstrtab: bool,
+            pre_stat: Option<StatFingerprint>,
+        ) -> Option<Self> {
+            let (file, stat) = open_regular_file_no_symlink_with_prestat(path, true, pre_stat)?;
             let file_len = stat.size;
             if file_len < 64 {
                 return None;
             }
+            // Compact ELFs that fit inside page 0 coalesce `ehdr` + `shdrs`
+            // (+ `shstrtab`) into a single `pread64` with zero extra pages.
+            if file_len <= ELF_PAGE_SIZE {
+                let head = pread_vec(&file, file_len, 0, usize::try_from(file_len).ok()?)?;
+                let ehdr: [u8; 64] = head[..64].try_into().ok()?;
+                let plan = Self::plan_shdrs(file_len, &ehdr, coalesce_shstrtab)?;
+                return Self::finish_shdrs_with_head(file, stat, plan, Some(&head));
+            }
             let mut ehdr = [0u8; 64];
             pread_exact(&file, 0, &mut ehdr)?;
             let plan = Self::plan_shdrs(file_len, &ehdr, coalesce_shstrtab)?;
-            Self::finish_shdrs(file, stat, plan)
+            Self::finish_shdrs_with_head(file, stat, plan, None)
+        }
+
+        fn open_shdrs(path: &Path, coalesce_shstrtab: bool) -> Option<Self> {
+            Self::open_shdrs_with_prestat(path, coalesce_shstrtab, None)
         }
 
         #[cfg_attr(not(test), allow(dead_code))]
@@ -892,10 +983,19 @@ mod linux_x86_64 {
         /// `head_bytes` caps the initial offset-0 read so callers control exact
         /// page residency (e.g. `8192` for `bin/rustc` whose `.dynstr` lives on
         /// pages `0..1`, `4096` for `libLLVM.so`).
-        fn open_phdrs(path: &Path, head_bytes: usize) -> Option<Self> {
-            let (file, stat) = open_regular_file_no_symlink(path)?;
+        fn open_phdrs_with_prestat(
+            path: &Path,
+            head_bytes: usize,
+            pre_stat: Option<StatFingerprint>,
+        ) -> Option<Self> {
+            let (file, stat) = open_regular_file_no_symlink_with_prestat(path, true, pre_stat)?;
             let plan = Self::plan_phdrs_from_open(&file, stat.size, head_bytes)?;
             Self::finish_phdrs(file, stat, plan)
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        fn open_phdrs(path: &Path, head_bytes: usize) -> Option<Self> {
+            Self::open_phdrs_with_prestat(path, head_bytes, None)
         }
 
         fn open_phdrs_at(
@@ -2773,23 +2873,28 @@ mod linux_x86_64 {
             .open(lib_dir)
             .ok()?;
         let fd = dir_file.as_raw_fd();
-        let (lib_dir_stat, ftype) = super::super::fstat_fd_with_mode(fd)?;
-        if ftype != libc::S_IFDIR {
-            return None;
-        }
-        super::super::seed_wave_stamp_lstat(
-            lib_dir,
-            super::super::WaveStampLstat::Dir(lib_dir_stat.clone()),
-        );
+        let lib_dir_stat = if let Some(fp) = super::super::lookup_wave_stamp_dir(lib_dir) {
+            fp
+        } else {
+            let (st, ftype) = super::super::fstat_fd_with_mode(fd)?;
+            if ftype != libc::S_IFDIR {
+                return None;
+            }
+            super::super::seed_wave_stamp_lstat(
+                lib_dir,
+                super::super::WaveStampLstat::Dir(st.clone()),
+            );
+            st
+        };
 
         let mut llvm_cand: Option<(u32, u32, String)> = None;
         let mut multiple = false;
-        let mut aligned_buf = std::mem::MaybeUninit::<[u64; 4096]>::uninit();
+        let mut aligned_buf = std::mem::MaybeUninit::<[u64; 8192]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-        let buf_len = std::mem::size_of::<[u64; 4096]>();
+        let buf_len = std::mem::size_of::<[u64; 8192]>();
         loop {
             // SAFETY: `fd` is a valid open directory fd owned by `dir_file` and
-            // `[buf_ptr, buf_ptr + buf_len)` is a writable 32 KiB buffer.
+            // `[buf_ptr, buf_ptr + buf_len)` is a writable 64 KiB buffer.
             let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf_ptr, buf_len) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
@@ -2895,10 +3000,10 @@ mod linux_x86_64 {
     type InspectDirectKey = (Utf8PathBuf, String, String);
 
     fn inspected_direct_versions_cache()
-    -> &'static Mutex<HashMap<InspectDirectKey, DirectVersionsCacheEntry>> {
-        static CACHE: OnceLock<Mutex<HashMap<InspectDirectKey, DirectVersionsCacheEntry>>> =
+    -> &'static Mutex<FxHashMap<InspectDirectKey, DirectVersionsCacheEntry>> {
+        static CACHE: OnceLock<Mutex<FxHashMap<InspectDirectKey, DirectVersionsCacheEntry>>> =
             OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+        CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     fn proof_is_stable_for_cache(p: &DirectVersionsProof, now: (i64, u32)) -> bool {
@@ -2927,13 +3032,13 @@ mod linux_x86_64 {
     type InspectFlightSlot = std::sync::Arc<(Mutex<InspectFlightState>, Condvar)>;
 
     struct InspectSingleFlight {
-        inflight: Mutex<HashMap<InspectDirectKey, InspectFlightSlot>>,
+        inflight: Mutex<FxHashMap<InspectDirectKey, InspectFlightSlot>>,
     }
 
     impl InspectSingleFlight {
         fn new() -> Self {
             Self {
-                inflight: Mutex::new(HashMap::new()),
+                inflight: Mutex::new(FxHashMap::default()),
             }
         }
 
@@ -3076,7 +3181,14 @@ mod linux_x86_64 {
 
         let (cargo_res, rustc_res, main_res) = std::thread::scope(|s| {
             let cargo_handle = s.spawn(|| -> Option<(String, StatFingerprint)> {
-                let cargo_elf = Elf64::open_shdrs(cargo_path.as_std_path(), false)?;
+                let cargo_pre_stat = precomputed.and_then(|p| p.cargo_stat.clone()).or_else(|| {
+                    super::super::lookup_wave_stamp_regular_file(cargo_path.as_std_path())
+                });
+                let cargo_elf = Elf64::open_shdrs_with_prestat(
+                    cargo_path.as_std_path(),
+                    false,
+                    cargo_pre_stat,
+                )?;
                 let (comment_sh, rodata, used_fast) =
                     match cargo_elf.find_cargo_comment_and_rodata_fast() {
                         Some((c, r)) => (c, r, true),
@@ -3089,8 +3201,18 @@ mod linux_x86_64 {
                 let (band_start, band_len) =
                     cargo_rodata_step1_band_for_offset(rodata.offset, rodata.size)?;
                 let band_off = rodata.offset.checked_add(band_start)?;
-                let cargo_comment = cargo_elf.read_section(comment_sh, MAX_COMMENT_BYTES)?;
-                let band_buf = pread_vec(&cargo_elf.file, cargo_elf.file_len, band_off, band_len)?;
+                let comment_len = usize::try_from(comment_sh.size).ok()?;
+                if comment_len > MAX_COMMENT_BYTES {
+                    return None;
+                }
+                let (cargo_comment, band_buf) = pread_two_coalesced_if_same_pages(
+                    &cargo_elf.file,
+                    cargo_elf.file_len,
+                    comment_sh.offset,
+                    comment_len,
+                    band_off,
+                    band_len,
+                )?;
                 let m = latch.wait()?;
                 if bytes_contain(&cargo_comment, m.rustc_stamp.as_bytes())
                     && let Some((hash, _)) = find_unique_cargo_commit_hash_with_band(
@@ -3117,7 +3239,14 @@ mod linux_x86_64 {
             });
 
             let rustc_handle = s.spawn(|| -> Option<RustcOut> {
-                let rustc_elf = Elf64::open_phdrs(rustc_path.as_std_path(), RUSTC_HEAD_BYTES)?;
+                let rustc_pre_stat = precomputed.and_then(|p| p.rustc_stat.clone()).or_else(|| {
+                    super::super::lookup_wave_stamp_regular_file(rustc_path.as_std_path())
+                });
+                let rustc_elf = Elf64::open_phdrs_with_prestat(
+                    rustc_path.as_std_path(),
+                    RUSTC_HEAD_BYTES,
+                    rustc_pre_stat,
+                )?;
                 let (rustc_needed, rustc_runpath) = rustc_elf.read_dynamic_from_phdrs()?;
                 if rustc_runpath.as_deref() != Some("$ORIGIN/../lib") {
                     return None;
@@ -3132,7 +3261,14 @@ mod linux_x86_64 {
                 let rustc_stat = rustc_elf.stat;
                 drop(rustc_elf.file);
 
-                let driver_elf = Elf64::open_shdrs(lib_dir.join(&driver_name).as_std_path(), true)?;
+                let driver_path = lib_dir.join(&driver_name);
+                let driver_pre_stat =
+                    super::super::lookup_wave_stamp_regular_file(driver_path.as_std_path());
+                let driver_elf = Elf64::open_shdrs_with_prestat(
+                    driver_path.as_std_path(),
+                    true,
+                    driver_pre_stat,
+                )?;
                 let comment_sh = driver_elf.find_section_by_name(".comment")?;
                 let rodata_sh = driver_elf
                     .find_section_by_name(".bolt.org.rodata")
@@ -3149,10 +3285,15 @@ mod linux_x86_64 {
                 if driver_runpath.as_deref() != Some("$ORIGIN/../lib") {
                     return None;
                 }
-                let driver_comment = driver_elf.read_section(comment_sh, MAX_COMMENT_BYTES)?;
-                let step1_buf = pread_vec(
+                let comment_len = usize::try_from(comment_sh.size).ok()?;
+                if comment_len > MAX_COMMENT_BYTES {
+                    return None;
+                }
+                let (driver_comment, step1_buf) = pread_two_coalesced_if_same_pages(
                     &driver_elf.file,
                     driver_elf.file_len,
+                    comment_sh.offset,
+                    comment_len,
                     rodata_sh.offset,
                     step1_len,
                 )?;
@@ -3426,10 +3567,10 @@ mod linux_x86_64 {
     type MemDirectVersionsKey = (Vec<Utf8PathBuf>, String);
 
     fn mem_direct_versions_cache()
-    -> &'static Mutex<HashMap<MemDirectVersionsKey, MemDirectVersionsEntry>> {
-        static CACHE: OnceLock<Mutex<HashMap<MemDirectVersionsKey, MemDirectVersionsEntry>>> =
+    -> &'static Mutex<FxHashMap<MemDirectVersionsKey, MemDirectVersionsEntry>> {
+        static CACHE: OnceLock<Mutex<FxHashMap<MemDirectVersionsKey, MemDirectVersionsEntry>>> =
             OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+        CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     fn verify_direct_versions_proof(
@@ -3585,15 +3726,15 @@ mod linux_x86_64 {
     }
 
     #[cfg(test)]
-    fn direct_versions_disk_opens_map() -> &'static Mutex<HashMap<Utf8PathBuf, usize>> {
-        static MAP: OnceLock<Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    fn direct_versions_disk_opens_map() -> &'static Mutex<FxHashMap<Utf8PathBuf, usize>> {
+        static MAP: OnceLock<Mutex<FxHashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
-    fn direct_versions_proof_checks_map() -> &'static Mutex<HashMap<Utf8PathBuf, usize>> {
-        static MAP: OnceLock<Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    fn direct_versions_proof_checks_map() -> &'static Mutex<FxHashMap<Utf8PathBuf, usize>> {
+        static MAP: OnceLock<Mutex<FxHashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -3672,9 +3813,12 @@ mod linux_x86_64 {
                 }
                 Err(_) => continue,
             };
-            let Ok((bytes, stat)) =
-                super::super::read_opened_regular_fd_fast(&mut file, need_stat, false)
-            else {
+            let pre_stat = need_stat
+                .then(|| super::super::lookup_wave_stamp_regular_file(path.as_std_path()))
+                .flatten();
+            let Ok((bytes, stat)) = super::super::read_opened_regular_fd_fast_with_prestat(
+                &mut file, need_stat, pre_stat,
+            ) else {
                 continue;
             };
             let Ok(env) = serde_json::from_slice::<DirectVersionsEnvelope>(&bytes) else {
@@ -5862,6 +6006,86 @@ mod linux_x86_64 {
                 )
                 .is_none()
             );
+        }
+
+        #[test]
+        fn elf_pread_two_coalesced_same_and_adjacent_pages_preserves_disjoint_pages() {
+            let tmp = tempfile::tempdir().unwrap();
+            let p = tmp.path().join("blob.elf");
+            let mut data = vec![0u8; 16_384];
+            data[100..112].copy_from_slice(b"HELLO_PAGE_0");
+            data[2000..2012].copy_from_slice(b"ALSO__PAGE_0");
+            data[4100..4112].copy_from_slice(b"ADJAC_PAGE_1");
+            data[12300..12312].copy_from_slice(b"FAR___PAGE_3");
+            std::fs::write(&p, &data).unwrap();
+            let file = File::open(&p).unwrap();
+            let flen = data.len() as u64;
+
+            // Same 4 KiB page -> coalesced into 1 pread64.
+            ELF_PREAD_STATS.with(|s| s.set(ElfPreadStats::default()));
+            let (a, b) = pread_two_coalesced_if_same_pages(&file, flen, 100, 12, 2000, 12).unwrap();
+            assert_eq!(a, b"HELLO_PAGE_0");
+            assert_eq!(b, b"ALSO__PAGE_0");
+            assert_eq!(ELF_PREAD_STATS.with(|s| s.get().pread_calls), 1);
+
+            // Strictly contiguous pages (page 0 + page 1) -> coalesced into 1 pread64.
+            ELF_PREAD_STATS.with(|s| s.set(ElfPreadStats::default()));
+            let (a, b) =
+                pread_two_coalesced_if_same_pages(&file, flen, 2000, 12, 4100, 12).unwrap();
+            assert_eq!(a, b"ALSO__PAGE_0");
+            assert_eq!(b, b"ADJAC_PAGE_1");
+            assert_eq!(ELF_PREAD_STATS.with(|s| s.get().pread_calls), 1);
+
+            // Disjoint non-adjacent pages (page 0 + page 3) -> 2 pread64s, never faulting pages 1..2.
+            ELF_PREAD_STATS.with(|s| s.set(ElfPreadStats::default()));
+            let (a, b) =
+                pread_two_coalesced_if_same_pages(&file, flen, 100, 12, 12300, 12).unwrap();
+            assert_eq!(a, b"HELLO_PAGE_0");
+            assert_eq!(b, b"FAR___PAGE_3");
+            assert_eq!(ELF_PREAD_STATS.with(|s| s.get().pread_calls), 2);
+
+            // Out-of-bounds fails closed.
+            assert!(pread_two_coalesced_if_same_pages(&file, flen, 100, 12, flen, 4).is_none());
+        }
+
+        #[test]
+        fn elf_open_shdrs_compact_page0_coalesces_into_single_pread_and_accepts_prestat() {
+            let tmp = tempfile::tempdir().unwrap();
+            let p = tmp.path().join("compact.elf");
+            // Build a valid minimal 64-bit x86_64 ELF fitting inside page 0 (<= 4096 B):
+            // [0..64): ehdr, [64..80): .shstrtab, [80..208): 2 shdrs (NULL + .shstrtab).
+            let shstrtab = b"\0.shstrtab\0";
+            let shoff: u64 = 80;
+            let mut elf = vec![0u8; 80 + 2 * ELF64_SHDR_SIZE];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2; // ELFCLASS64
+            elf[5] = 1; // ELFDATA2LSB
+            elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            elf[40..48].copy_from_slice(&shoff.to_le_bytes());
+            elf[58..60].copy_from_slice(&(ELF64_SHDR_SIZE as u16).to_le_bytes());
+            elf[60..62].copy_from_slice(&2u16.to_le_bytes()); // shnum = 2
+            elf[62..64].copy_from_slice(&1u16.to_le_bytes()); // shstrndx = 1
+            elf[64..64 + shstrtab.len()].copy_from_slice(shstrtab);
+            // Section 1 (.shstrtab) header at offset 80 + 64 = 144.
+            let s1 = 80 + ELF64_SHDR_SIZE;
+            elf[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes()); // name_off = 1
+            elf[s1 + 24..s1 + 32].copy_from_slice(&64u64.to_le_bytes()); // offset = 64
+            elf[s1 + 32..s1 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+            std::fs::write(&p, &elf).unwrap();
+
+            let pre_fp = crate::cache_util::stat_fingerprint_from_meta(
+                &std::fs::symlink_metadata(&p).unwrap(),
+            );
+            ELF_PREAD_STATS.with(|s| s.set(ElfPreadStats::default()));
+            let parsed = Elf64::open_shdrs_with_prestat(&p, true, Some(pre_fp.clone()))
+                .expect("compact page-0 ELF must parse cleanly");
+            assert_eq!(parsed.stat, pre_fp);
+            assert_eq!(
+                ELF_PREAD_STATS.with(|s| s.get().pread_calls),
+                1,
+                "compact <=4 KiB ELF must coalesce ehdr + shdrs + shstrtab into 1 pread64"
+            );
+            assert!(parsed.find_section_by_name(".shstrtab").is_some());
         }
 
         use camino::Utf8PathBuf;
