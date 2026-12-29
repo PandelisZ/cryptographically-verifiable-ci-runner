@@ -44,11 +44,152 @@ use crate::pytest::{
 use crate::rails::{RailsLightDeps, gemfile_is_dynamic};
 use crate::vitest::apply_env;
 
-#[derive(Serialize)]
-struct RailsCheckedCacheEnvelope<'a> {
-    version: u32,
-    sha256: String,
-    payload: &'a str,
+/// Maximum retained capacity (bytes) of each thread-local scratch buffer used
+/// by [`write_rails_checked_cache`]. Capping retention at `64 KiB` keeps the
+/// common cold-write payloads (`0.6–26 KiB`) reallocation-free without letting
+/// outlier 1,200-gem envelopes pin large thread-local buffers or trigger
+/// `madvise` churn.
+const RAILS_CACHE_WRITE_TLS_CAP: usize = 64 * 1024;
+
+thread_local! {
+    static RAILS_CACHE_PAYLOAD_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static RAILS_CACHE_ENVELOPE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct RailsCacheTlsVecGuard {
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    buf: Vec<u8>,
+}
+
+impl RailsCacheTlsVecGuard {
+    fn take(
+        slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+        min_cap: usize,
+    ) -> Self {
+        let mut buf = slot
+            .try_with(|c| c.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).ok())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        buf.clear();
+        if buf.capacity() < min_cap {
+            buf.reserve(min_cap);
+        }
+        Self { slot, buf }
+    }
+}
+
+impl Drop for RailsCacheTlsVecGuard {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        if buf.capacity() > RAILS_CACHE_WRITE_TLS_CAP {
+            buf.shrink_to(RAILS_CACHE_WRITE_TLS_CAP);
+        }
+        let _ = self.slot.try_with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut()
+                && slot.capacity() < buf.capacity()
+            {
+                *slot = buf;
+            }
+        });
+    }
+}
+
+#[inline]
+fn encode_sha256_lower_hex(digest: &[u8]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().take(32).enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
+/// Append `src` (valid UTF-8 bytes) to `dst` using RFC 8259 JSON string
+/// escaping byte-for-byte identical to `serde_json::to_vec` for string values.
+fn write_json_escaped_str_bytes(src: &[u8], dst: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut run_start = 0usize;
+    for (i, &b) in src.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                if run_start < i {
+                    dst.extend_from_slice(&src[run_start..i]);
+                }
+                let u = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                dst.extend_from_slice(&u);
+                run_start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if run_start < i {
+            dst.extend_from_slice(&src[run_start..i]);
+        }
+        dst.extend_from_slice(esc);
+        run_start = i + 1;
+    }
+    if run_start < src.len() {
+        dst.extend_from_slice(&src[run_start..]);
+    }
+}
+
+/// Serialize `entry` into the checked-cache JSON envelope
+/// `{"version":1,"sha256":"<64-hex>","payload":"<escaped-json>"}` inside
+/// `envelope_buf` using `payload_buf` as reusable scratch (zero intermediate
+/// `String` or `serde_json` envelope allocations).
+fn serialize_rails_checked_cache_envelope_into<T: Serialize>(
+    entry: &T,
+    payload_buf: &mut Vec<u8>,
+    envelope_buf: &mut Vec<u8>,
+) -> bool {
+    use std::io::Write as _;
+
+    payload_buf.clear();
+    if serde_json::to_writer(&mut *payload_buf, entry).is_err() {
+        return false;
+    }
+    let digest = Sha256::digest(payload_buf.as_slice());
+    let hex_sha = encode_sha256_lower_hex(digest.as_slice());
+
+    envelope_buf.clear();
+    // Reserve header + payload + ~25% headroom for JSON quote escaping so the
+    // common path completes in zero reallocations.
+    let needed = 128 + payload_buf.len() + (payload_buf.len() >> 2);
+    if envelope_buf.capacity() < needed {
+        envelope_buf.reserve(needed - envelope_buf.len());
+    }
+    if write!(
+        envelope_buf,
+        "{{\"version\":{PROBE_CACHE_ENVELOPE_VERSION},\"sha256\":\""
+    )
+    .is_err()
+    {
+        return false;
+    }
+    envelope_buf.extend_from_slice(&hex_sha);
+    envelope_buf.extend_from_slice(b"\",\"payload\":\"");
+    write_json_escaped_str_bytes(payload_buf.as_slice(), envelope_buf);
+    envelope_buf.extend_from_slice(b"\"}");
+    true
 }
 
 struct RailsCacheTempGuard {
@@ -69,17 +210,23 @@ impl Drop for RailsCacheTempGuard {
     }
 }
 
+static RAILS_CACHE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static RAILS_CACHE_CACHED_PID: OnceLock<u32> = OnceLock::new();
+
+#[inline]
+fn rails_cache_pid() -> u32 {
+    *RAILS_CACHE_CACHED_PID.get_or_init(std::process::id)
+}
+
 /// Open a unique exclusive temporary file inside `dir` without invoking
 /// `tempfile`'s `getrandom(2)` RNG seeding. Retries deterministically on
 /// `AlreadyExists` with `(pid, monotonic_seq)` and `0o600` permissions on Unix.
 fn create_rails_cache_temp_file(
     dir: &Utf8Path,
 ) -> std::io::Result<(std::fs::File, Utf8PathBuf, RailsCacheTempGuard)> {
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    static CACHED_PID: OnceLock<u32> = OnceLock::new();
-    let pid = *CACHED_PID.get_or_init(std::process::id);
+    let pid = rails_cache_pid();
     for _ in 0..16u32 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = RAILS_CACHE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(".vci-tmp-{pid}-{seq:x}"));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -105,66 +252,778 @@ fn create_rails_cache_temp_file(
     ))
 }
 
-/// Process-wide cache of already-created Rails XDG bucket directories so repeat
-/// cold/warm writes to the same bucket (`rails-walk-v1`, `rails-light-v3`,
-/// `rails-light-warm-v1`) skip redundant `mkdir(EEXIST) + statx` calls. Retries
-/// `create_dir_all` fail-closed if a cached directory was deleted externally.
-pub(crate) fn write_rails_checked_cache<T: Serialize>(dirs: &[Utf8PathBuf], key: &str, entry: &T) {
+#[cfg(unix)]
+struct StackTempUnlinkGuard<'a> {
+    c_path: Option<&'a [u8]>,
+}
+
+#[cfg(unix)]
+impl StackTempUnlinkGuard<'_> {
+    fn disarm(&mut self) {
+        self.c_path = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StackTempUnlinkGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.c_path.take() {
+            // SAFETY: `p` is NUL-terminated for the lifetime of this guard.
+            unsafe {
+                libc::unlink(p.as_ptr().cast::<libc::c_char>());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn mkdir_single_fast_unix(dir: &Utf8Path) -> Result<(), std::io::Error> {
+    let bytes = dir.as_str().as_bytes();
+    if bytes.is_empty() || bytes.len() >= 512 || bytes.contains(&0) {
+        return std::fs::create_dir_all(dir);
+    }
+    let mut cbuf = [0u8; 512];
+    cbuf[..bytes.len()].copy_from_slice(bytes);
+    cbuf[bytes.len()] = 0;
+    // SAFETY: `cbuf` is NUL-terminated.
+    let rc = unsafe { libc::mkdir(cbuf.as_ptr().cast::<libc::c_char>(), 0o755) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST) => Ok(()),
+        Some(libc::ENOENT) => std::fs::create_dir_all(dir),
+        _ => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn write_all_fd_unix(fd: libc::c_int, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        // SAFETY: `fd` is a valid open writable file descriptor and `data` is readable.
+        let n = unsafe { libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "zero-byte write to rails cache temp file",
+            ));
+        }
+        data = &data[n as usize..];
+    }
+    Ok(())
+}
+
+/// Stack-buffered Unix fast path for atomic temp-file write + rename inside
+/// `dir` (zero `Utf8PathBuf` / `String` / `OpenOptions` allocations and zero
+/// `getrandom`). Falls back to [`create_rails_cache_temp_file`] for paths
+/// exceeding 512 bytes.
+#[cfg(unix)]
+fn write_rails_cache_file_atomic_unix(
+    dir: &Utf8Path,
+    key: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    let dir_bytes = dir.as_str().as_bytes();
+    let key_bytes = key.as_bytes();
+    let need_sep = !dir_bytes.ends_with(b"/");
+    let sep_len = usize::from(need_sep);
+    // Max temp name: ".vci-tmp-" (9) + u32 (10) + "-" (1) + u64 hex (16) + NUL (1) = 37
+    // Dest name: key + ".json\0" = key.len() + 6
+    if dir_bytes.is_empty()
+        || dir_bytes.len() + sep_len + 37 > 512
+        || dir_bytes.len() + sep_len + key_bytes.len() + 6 > 512
+        || dir_bytes.contains(&0)
+        || key_bytes.contains(&0)
+    {
+        return write_rails_cache_file_atomic_fallback(dir, key, bytes);
+    }
+
+    let pid = rails_cache_pid();
+    let mut tmp_buf = [0u8; 512];
+    let mut tmp_len = 0usize;
+    let mut open_fd: Option<OwnedFd> = None;
+    for _ in 0..16u32 {
+        let seq = RAILS_CACHE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut cursor = std::io::Cursor::new(&mut tmp_buf[..511]);
+        if cursor.write_all(dir_bytes).is_err() {
+            return write_rails_cache_file_atomic_fallback(dir, key, bytes);
+        }
+        if need_sep && cursor.write_all(b"/").is_err() {
+            return write_rails_cache_file_atomic_fallback(dir, key, bytes);
+        }
+        if write!(cursor, ".vci-tmp-{pid}-{seq:x}").is_err() {
+            return write_rails_cache_file_atomic_fallback(dir, key, bytes);
+        }
+        let n = cursor.position() as usize;
+        tmp_buf[n] = 0;
+        // SAFETY: `tmp_buf[..=n]` is NUL-terminated.
+        let raw_fd = unsafe {
+            libc::openat(
+                libc::AT_FDCWD,
+                tmp_buf.as_ptr().cast::<libc::c_char>(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd >= 0 {
+            tmp_len = n;
+            // SAFETY: `raw_fd` was just returned by `openat`.
+            open_fd = Some(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        return Err(err);
+    }
+    let Some(fd) = open_fd else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted deterministic rails cache temp file attempts",
+        ));
+    };
+    let mut guard = StackTempUnlinkGuard {
+        c_path: Some(&tmp_buf[..=tmp_len]),
+    };
+    write_all_fd_unix(fd.as_raw_fd(), bytes)?;
+    drop(fd);
+
+    let mut dest_buf = [0u8; 512];
+    let mut pos = 0usize;
+    dest_buf[pos..pos + dir_bytes.len()].copy_from_slice(dir_bytes);
+    pos += dir_bytes.len();
+    if need_sep {
+        dest_buf[pos] = b'/';
+        pos += 1;
+    }
+    dest_buf[pos..pos + key_bytes.len()].copy_from_slice(key_bytes);
+    pos += key_bytes.len();
+    dest_buf[pos..pos + 5].copy_from_slice(b".json");
+    pos += 5;
+    dest_buf[pos] = 0;
+
+    // SAFETY: both `tmp_buf` and `dest_buf` are NUL-terminated.
+    let rc = unsafe {
+        libc::rename(
+            tmp_buf.as_ptr().cast::<libc::c_char>(),
+            dest_buf.as_ptr().cast::<libc::c_char>(),
+        )
+    };
+    if rc == 0 {
+        guard.disarm();
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn write_rails_cache_file_atomic_fallback(
+    dir: &Utf8Path,
+    key: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
     use std::io::Write as _;
 
+    let (mut tmp_file, tmp_path, mut guard) = create_rails_cache_temp_file(dir)?;
+    tmp_file.write_all(bytes)?;
+    drop(tmp_file);
+    let dest = dir.join(format!("{key}.json"));
+    std::fs::rename(&tmp_path, &dest)?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Pending asynchronous cache write buffers owned by a [`crate::RailsAdapter`]
+/// and drained in `Drop` (or `flush_pending_cache_writes` in tests) only after
+/// the raw-POSIX flusher thread confirms `completed_seq >= max_seq`.
+#[derive(Debug, Default)]
+pub(crate) struct PendingRailsCacheWrites {
+    #[cfg(target_os = "linux")]
+    max_seq: u64,
+    #[cfg(target_os = "linux")]
+    bufs: Vec<Box<[u8]>>,
+}
+
+impl PendingRailsCacheWrites {
+    pub(crate) fn flush(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let target = self.max_seq;
+            self.max_seq = 0;
+            if target > 0 {
+                wait_for_rails_async_flush_linux(target);
+            }
+            self.bufs.clear();
+        }
+    }
+}
+
+impl Drop for PendingRailsCacheWrites {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod rails_async_flusher_linux {
+    use super::{RAILS_CACHE_TEMP_SEQ, rails_cache_pid};
+    use camino::Utf8PathBuf;
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::Ordering;
+
+    const RING_CAP: usize = 32;
+    const DIR_CAP: usize = 448;
+    const KEY_CAP: usize = 128;
+    const TMP_CAP: usize = 48;
+
+    #[derive(Clone, Copy)]
+    struct FlushJob {
+        seq: u64,
+        dir_count: u8,
+        need_mkdir: [bool; 2],
+        dir_lens: [u16; 2],
+        dirs: [[u8; DIR_CAP]; 2],
+        key_len: u16,
+        key: [u8; KEY_CAP],
+        tmp_len: u16,
+        tmp: [u8; TMP_CAP],
+        data_ptr: *const u8,
+        data_len: usize,
+    }
+
+    impl FlushJob {
+        const EMPTY: Self = Self {
+            seq: 0,
+            dir_count: 0,
+            need_mkdir: [false; 2],
+            dir_lens: [0; 2],
+            dirs: [[0u8; DIR_CAP]; 2],
+            key_len: 0,
+            key: [0u8; KEY_CAP],
+            tmp_len: 0,
+            tmp: [0u8; TMP_CAP],
+            data_ptr: std::ptr::null(),
+            data_len: 0,
+        };
+    }
+
+    struct FlusherState {
+        mu: libc::pthread_mutex_t,
+        work_cv: libc::pthread_cond_t,
+        done_cv: libc::pthread_cond_t,
+        worker_started: bool,
+        worker_failed: bool,
+        head: usize,
+        tail: usize,
+        len: usize,
+        next_seq: u64,
+        completed_seq: u64,
+        ring: [FlushJob; RING_CAP],
+    }
+
+    struct SyncFlusher(UnsafeCell<FlusherState>);
+    // SAFETY: All accesses to `FlusherState` are serialized by `mu`.
+    unsafe impl Sync for SyncFlusher {}
+
+    static FLUSHER: SyncFlusher = SyncFlusher(UnsafeCell::new(FlusherState {
+        mu: libc::PTHREAD_MUTEX_INITIALIZER,
+        work_cv: libc::PTHREAD_COND_INITIALIZER,
+        done_cv: libc::PTHREAD_COND_INITIALIZER,
+        worker_started: false,
+        worker_failed: false,
+        head: 0,
+        tail: 0,
+        len: 0,
+        next_seq: 0,
+        completed_seq: 0,
+        ring: [FlushJob::EMPTY; RING_CAP],
+    }));
+
+    #[inline]
+    unsafe fn last_errno() -> libc::c_int {
+        unsafe { *libc::__errno_location() }
+    }
+
+    /// Stack-only `mkdir -p` using zero heap allocations so the raw POSIX
+    /// flusher thread never initializes a `mimalloc` thread heap.
+    unsafe fn mkdir_all_stack(dir: &[u8], dir_len: usize) -> bool {
+        if dir_len == 0 || dir_len >= DIR_CAP {
+            return false;
+        }
+        let mut buf = [0u8; DIR_CAP];
+        buf[..dir_len].copy_from_slice(&dir[..dir_len]);
+        buf[dir_len] = 0;
+
+        let rc = unsafe { libc::mkdir(buf.as_ptr().cast::<libc::c_char>(), 0o777) };
+        if rc == 0 || unsafe { last_errno() } == libc::EEXIST {
+            return true;
+        }
+        if unsafe { last_errno() } != libc::ENOENT {
+            return false;
+        }
+        let mut i = 1usize;
+        while i < dir_len {
+            if buf[i] == b'/' {
+                buf[i] = 0;
+                let r = unsafe { libc::mkdir(buf.as_ptr().cast::<libc::c_char>(), 0o777) };
+                if r != 0 {
+                    let e = unsafe { last_errno() };
+                    if e != libc::EEXIST && e != libc::EISDIR {
+                        return false;
+                    }
+                }
+                buf[i] = b'/';
+            }
+            i += 1;
+        }
+        let r = unsafe { libc::mkdir(buf.as_ptr().cast::<libc::c_char>(), 0o777) };
+        r == 0 || unsafe { last_errno() } == libc::EEXIST
+    }
+
+    unsafe fn write_all_raw(fd: libc::c_int, ptr: *const u8, len: usize) -> bool {
+        let mut off = 0usize;
+        while off < len {
+            let n = unsafe { libc::write(fd, ptr.add(off).cast::<libc::c_void>(), len - off) };
+            if n > 0 {
+                off += n as usize;
+            } else if n < 0 && unsafe { last_errno() } == libc::EINTR {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    unsafe fn try_write_one_dir(job: &FlushJob, dir_idx: usize) -> bool {
+        let dir = &job.dirs[dir_idx];
+        let dir_len = usize::from(job.dir_lens[dir_idx]);
+        let need_mkdir = job.need_mkdir[dir_idx];
+        let key = &job.key;
+        let key_len = usize::from(job.key_len);
+        let tmp = &job.tmp;
+        let tmp_len = usize::from(job.tmp_len);
+        let data_ptr = job.data_ptr;
+        let data_len = job.data_len;
+        let need_sep = dir_len > 0 && dir[dir_len - 1] != b'/';
+        let sep = usize::from(need_sep);
+        if dir_len + sep + tmp_len >= 512 || dir_len + sep + key_len + 5 >= 512 {
+            return false;
+        }
+        if need_mkdir && !unsafe { mkdir_all_stack(dir, dir_len) } {
+            return false;
+        }
+
+        let mut tmp_path = [0u8; 512];
+        let mut pos = 0usize;
+        tmp_path[pos..pos + dir_len].copy_from_slice(&dir[..dir_len]);
+        pos += dir_len;
+        if need_sep {
+            tmp_path[pos] = b'/';
+            pos += 1;
+        }
+        tmp_path[pos..pos + tmp_len].copy_from_slice(&tmp[..tmp_len]);
+        pos += tmp_len;
+        tmp_path[pos] = 0;
+
+        let mut fd = unsafe {
+            libc::openat(
+                libc::AT_FDCWD,
+                tmp_path.as_ptr().cast::<libc::c_char>(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 && !need_mkdir && unsafe { last_errno() } == libc::ENOENT {
+            if !unsafe { mkdir_all_stack(dir, dir_len) } {
+                return false;
+            }
+            fd = unsafe {
+                libc::openat(
+                    libc::AT_FDCWD,
+                    tmp_path.as_ptr().cast::<libc::c_char>(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+        }
+        if fd < 0 {
+            return false;
+        }
+
+        let ok = unsafe { write_all_raw(fd, data_ptr, data_len) };
+        let close_rc = unsafe { libc::close(fd) };
+        if !ok || close_rc != 0 {
+            unsafe { libc::unlink(tmp_path.as_ptr().cast::<libc::c_char>()) };
+            return false;
+        }
+
+        let mut dest_path = [0u8; 512];
+        let mut dpos = 0usize;
+        dest_path[dpos..dpos + dir_len].copy_from_slice(&dir[..dir_len]);
+        dpos += dir_len;
+        if need_sep {
+            dest_path[dpos] = b'/';
+            dpos += 1;
+        }
+        dest_path[dpos..dpos + key_len].copy_from_slice(&key[..key_len]);
+        dpos += key_len;
+        dest_path[dpos..dpos + 5].copy_from_slice(b".json");
+        dpos += 5;
+        dest_path[dpos] = 0;
+
+        let ren_rc = unsafe {
+            libc::rename(
+                tmp_path.as_ptr().cast::<libc::c_char>(),
+                dest_path.as_ptr().cast::<libc::c_char>(),
+            )
+        };
+        if ren_rc == 0 {
+            true
+        } else {
+            unsafe { libc::unlink(tmp_path.as_ptr().cast::<libc::c_char>()) };
+            false
+        }
+    }
+
+    extern "C" fn flusher_thread_main(_: *mut libc::c_void) -> *mut libc::c_void {
+        // Name the worker thread with zero heap allocations.
+        unsafe {
+            libc::prctl(
+                libc::PR_SET_NAME,
+                c"vci-rails-io".as_ptr() as libc::c_ulong,
+                0,
+                0,
+                0,
+            );
+        }
+        let st = FLUSHER.0.get();
+        loop {
+            let job = unsafe {
+                libc::pthread_mutex_lock(&raw mut (*st).mu);
+                while (*st).len == 0 {
+                    libc::pthread_cond_wait(&raw mut (*st).work_cv, &raw mut (*st).mu);
+                }
+                let idx = (*st).head;
+                let j = (*st).ring[idx];
+                (*st).head = (idx + 1) % RING_CAP;
+                (*st).len -= 1;
+                libc::pthread_mutex_unlock(&raw mut (*st).mu);
+                j
+            };
+
+            let mut i = 0usize;
+            let n = usize::from(job.dir_count);
+            while i < n {
+                if unsafe { try_write_one_dir(&job, i) } {
+                    break;
+                }
+                i += 1;
+            }
+
+            unsafe {
+                libc::pthread_mutex_lock(&raw mut (*st).mu);
+                if job.seq > (*st).completed_seq {
+                    (*st).completed_seq = job.seq;
+                }
+                libc::pthread_cond_broadcast(&raw mut (*st).done_cv);
+                libc::pthread_mutex_unlock(&raw mut (*st).mu);
+            }
+        }
+    }
+
+    fn format_tmp_name(dst: &mut [u8; TMP_CAP]) -> Option<usize> {
+        use std::io::Write as _;
+        let pid = rails_cache_pid();
+        let seq = RAILS_CACHE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut cursor = std::io::Cursor::new(&mut dst[..TMP_CAP - 1]);
+        write!(cursor, ".vci-tmp-{pid}-{seq:x}").ok()?;
+        let n = cursor.position() as usize;
+        dst[n] = 0;
+        Some(n)
+    }
+
+    /// Try to enqueue an atomic cache write onto the zero-allocation raw POSIX
+    /// flusher thread. Returns `Some(seq)` on success; caller MUST keep
+    /// `data_ptr[..data_len]` alive until `wait(seq)` returns.
+    pub(super) fn try_enqueue(
+        dirs: &[Utf8PathBuf],
+        need_mkdir: &[bool; 2],
+        key: &str,
+        data_ptr: *const u8,
+        data_len: usize,
+    ) -> Option<u64> {
+        if dirs.is_empty() || dirs.len() > 2 {
+            return None;
+        }
+        let key_bytes = key.as_bytes();
+        if key_bytes.is_empty() || key_bytes.len() >= KEY_CAP || key_bytes.contains(&0) {
+            return None;
+        }
+        let mut job = FlushJob::EMPTY;
+        job.dir_count = dirs.len() as u8;
+        for (i, d) in dirs.iter().enumerate() {
+            let db = d.as_str().as_bytes();
+            if db.is_empty() || db.len() >= DIR_CAP || db.contains(&0) {
+                return None;
+            }
+            job.dirs[i][..db.len()].copy_from_slice(db);
+            job.dir_lens[i] = db.len() as u16;
+            job.need_mkdir[i] = need_mkdir[i];
+        }
+        job.key[..key_bytes.len()].copy_from_slice(key_bytes);
+        job.key_len = key_bytes.len() as u16;
+        job.tmp_len = format_tmp_name(&mut job.tmp)? as u16;
+        job.data_ptr = data_ptr;
+        job.data_len = data_len;
+
+        let st = FLUSHER.0.get();
+        unsafe {
+            libc::pthread_mutex_lock(&raw mut (*st).mu);
+            if !(*st).worker_started && !(*st).worker_failed {
+                let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+                let mut spawned = false;
+                if libc::pthread_attr_init(&mut attr) == 0 {
+                    let _ =
+                        libc::pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_DETACHED);
+                    let stack_sz = std::cmp::max(libc::PTHREAD_STACK_MIN, 128 * 1024);
+                    let _ = libc::pthread_attr_setstacksize(&mut attr, stack_sz);
+                    let mut tid: libc::pthread_t = std::mem::zeroed();
+                    if libc::pthread_create(
+                        &mut tid,
+                        &attr,
+                        flusher_thread_main,
+                        std::ptr::null_mut(),
+                    ) == 0
+                    {
+                        spawned = true;
+                    }
+                    let _ = libc::pthread_attr_destroy(&mut attr);
+                }
+                if spawned {
+                    (*st).worker_started = true;
+                } else {
+                    (*st).worker_failed = true;
+                }
+            }
+            if !(*st).worker_started || (*st).len >= RING_CAP {
+                libc::pthread_mutex_unlock(&raw mut (*st).mu);
+                return None;
+            }
+            (*st).next_seq = (*st).next_seq.saturating_add(1);
+            let seq = (*st).next_seq;
+            job.seq = seq;
+            let tail = (*st).tail;
+            (*st).ring[tail] = job;
+            (*st).tail = (tail + 1) % RING_CAP;
+            (*st).len += 1;
+            libc::pthread_cond_signal(&raw mut (*st).work_cv);
+            libc::pthread_mutex_unlock(&raw mut (*st).mu);
+            Some(seq)
+        }
+    }
+
+    pub(super) fn wait(target_seq: u64) {
+        if target_seq == 0 {
+            return;
+        }
+        let st = FLUSHER.0.get();
+        unsafe {
+            libc::pthread_mutex_lock(&raw mut (*st).mu);
+            while (*st).completed_seq < target_seq {
+                libc::pthread_cond_wait(&raw mut (*st).done_cv, &raw mut (*st).mu);
+            }
+            libc::pthread_mutex_unlock(&raw mut (*st).mu);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_rails_async_flush_linux(target_seq: u64) {
+    rails_async_flusher_linux::wait(target_seq);
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static ACTIVE_RAILS_ASYNC_FLUSH: std::cell::Cell<*const Mutex<PendingRailsCacheWrites>> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+pub(crate) struct RailsAsyncFlushScopeGuard {
+    #[cfg(target_os = "linux")]
+    prev: *const Mutex<PendingRailsCacheWrites>,
+}
+
+impl Drop for RailsAsyncFlushScopeGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        ACTIVE_RAILS_ASYNC_FLUSH.with(|c| c.set(self.prev));
+    }
+}
+
+/// Bind `pending` as the thread-local target for asynchronous raw-POSIX cache
+/// file flushes during the returned guard's lifetime.
+pub(crate) fn enter_rails_async_flush_scope(
+    pending: &Mutex<PendingRailsCacheWrites>,
+) -> RailsAsyncFlushScopeGuard {
+    #[cfg(target_os = "linux")]
+    {
+        let ptr: *const Mutex<PendingRailsCacheWrites> = std::ptr::from_ref(pending);
+        let prev = ACTIVE_RAILS_ASYNC_FLUSH.with(|c| {
+            let p = c.get();
+            c.set(ptr);
+            p
+        });
+        RailsAsyncFlushScopeGuard { prev }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pending;
+        RailsAsyncFlushScopeGuard {}
+    }
+}
+
+/// Process-wide cache of already-created Rails XDG bucket directories so repeat
+/// cold/warm writes to the same bucket (`rails-walk-v1`, `rails-light-v3`,
+/// `rails-light-warm-v1`) skip redundant `mkdir(EEXIST) + statx` calls.
+/// Releases the `CREATED_DIRS` lock before issuing any filesystem syscall so
+/// concurrent `rails` + `rspec` cold writes never serialize on directory
+/// creation, and retries `create_dir_all` fail-closed if a cached directory
+/// was deleted externally.
+pub(crate) fn write_rails_checked_cache<T: Serialize>(dirs: &[Utf8PathBuf], key: &str, entry: &T) {
     static CREATED_DIRS: OnceLock<Mutex<BTreeSet<Utf8PathBuf>>> = OnceLock::new();
     let created = CREATED_DIRS.get_or_init(|| Mutex::new(BTreeSet::new()));
 
-    let Ok(payload) = serde_json::to_string(entry) else {
+    let mut payload_guard = RailsCacheTlsVecGuard::take(&RAILS_CACHE_PAYLOAD_SCRATCH, 4096);
+
+    #[cfg(target_os = "linux")]
+    {
+        let target_ptr = ACTIVE_RAILS_ASYNC_FLUSH.with(|c| c.get());
+        if !target_ptr.is_null() && !dirs.is_empty() && dirs.len() <= 2 {
+            let mut owned_envelope = Vec::with_capacity(8192);
+            if !serialize_rails_checked_cache_envelope_into(
+                entry,
+                &mut payload_guard.buf,
+                &mut owned_envelope,
+            ) {
+                return;
+            }
+            let boxed: Box<[u8]> = owned_envelope.into_boxed_slice();
+            let mut need_mkdir = [false; 2];
+            {
+                let mut g = created.lock().unwrap_or_else(|e| e.into_inner());
+                for (i, dir) in dirs.iter().enumerate() {
+                    if !g.contains(dir) {
+                        need_mkdir[i] = true;
+                        if g.len() >= 128 {
+                            g.clear();
+                        }
+                        g.insert(dir.clone());
+                    }
+                }
+            }
+            // Pin `boxed` inside `PendingRailsCacheWrites::bufs` BEFORE
+            // enqueueing so its heap address stays valid and `Drop` always
+            // awaits `completed_seq >= max_seq` before freeing it.
+            // SAFETY: `target_ptr` is alive for the duration of
+            // `RailsAsyncFlushScopeGuard` on this thread.
+            let target = unsafe { &*target_ptr };
+            let enqueued = {
+                let mut st = target.lock().unwrap_or_else(|e| e.into_inner());
+                st.bufs.push(boxed);
+                let slice = st.bufs.last().unwrap();
+                let data_ptr = slice.as_ptr();
+                let data_len = slice.len();
+                if let Some(seq) = rails_async_flusher_linux::try_enqueue(
+                    dirs,
+                    &need_mkdir,
+                    key,
+                    data_ptr,
+                    data_len,
+                ) {
+                    if seq > st.max_seq {
+                        st.max_seq = seq;
+                    }
+                    None
+                } else {
+                    st.bufs.pop()
+                }
+            };
+            let Some(fallback_buf) = enqueued else {
+                return;
+            };
+            write_rails_checked_cache_sync_bytes(created, dirs, key, &fallback_buf);
+            return;
+        }
+    }
+
+    let mut envelope_guard = RailsCacheTlsVecGuard::take(&RAILS_CACHE_ENVELOPE_SCRATCH, 8192);
+    if !serialize_rails_checked_cache_envelope_into(
+        entry,
+        &mut payload_guard.buf,
+        &mut envelope_guard.buf,
+    ) {
         return;
-    };
-    let sha256 = hex::encode(Sha256::digest(payload.as_bytes()));
-    let envelope = RailsCheckedCacheEnvelope {
-        version: PROBE_CACHE_ENVELOPE_VERSION,
-        sha256,
-        payload: &payload,
-    };
-    let Ok(bytes) = serde_json::to_vec(&envelope) else {
-        return;
-    };
-    let fname = format!("{key}.json");
+    }
+    write_rails_checked_cache_sync_bytes(created, dirs, key, envelope_guard.buf.as_slice());
+}
+
+fn write_rails_checked_cache_sync_bytes(
+    created: &Mutex<BTreeSet<Utf8PathBuf>>,
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    bytes: &[u8],
+) {
     for dir in dirs {
         let already_known = {
-            let mut g = created.lock().unwrap_or_else(|e| e.into_inner());
-            if g.contains(dir) {
-                true
-            } else {
-                if std::fs::create_dir_all(dir).is_err() {
-                    continue;
-                }
-                if g.len() >= 128 {
-                    g.clear();
-                }
-                g.insert(dir.clone());
-                false
-            }
+            let g = created.lock().unwrap_or_else(|e| e.into_inner());
+            g.contains(dir)
         };
-        let (mut tmp_file, tmp_path, mut guard) = match create_rails_cache_temp_file(dir) {
-            Ok(t) => t,
+        if !already_known {
+            #[cfg(unix)]
+            let mk_res = mkdir_single_fast_unix(dir);
+            #[cfg(not(unix))]
+            let mk_res = std::fs::create_dir_all(dir);
+            if mk_res.is_err() {
+                continue;
+            }
+            let mut g = created.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() >= 128 {
+                g.clear();
+            }
+            g.insert(dir.clone());
+        }
+        #[cfg(unix)]
+        let write_res = write_rails_cache_file_atomic_unix(dir, key, bytes);
+        #[cfg(not(unix))]
+        let write_res = write_rails_cache_file_atomic_fallback(dir, key, bytes);
+        match write_res {
+            Ok(()) => return,
             Err(e) if already_known && e.kind() == std::io::ErrorKind::NotFound => {
                 if std::fs::create_dir_all(dir).is_err() {
                     continue;
                 }
-                let Ok(t) = create_rails_cache_temp_file(dir) else {
-                    continue;
-                };
-                t
+                #[cfg(unix)]
+                let retry = write_rails_cache_file_atomic_unix(dir, key, bytes);
+                #[cfg(not(unix))]
+                let retry = write_rails_cache_file_atomic_fallback(dir, key, bytes);
+                if retry.is_ok() {
+                    return;
+                }
             }
             Err(_) => continue,
-        };
-        if tmp_file.write_all(&bytes).is_err() {
-            continue;
-        }
-        drop(tmp_file);
-        let dest = dir.join(&fname);
-        if std::fs::rename(&tmp_path, &dest).is_ok() {
-            guard.disarm();
-            return;
         }
     }
 }
@@ -8347,6 +9206,21 @@ impl RailsWarmStatWave {
         slot.and_then(|s| s.get_if_ready())
     }
 
+    /// Return a completed, non-racy cached `stat(2)` fingerprint from this
+    /// wave (e.g. a symlinked external library already verified by a sibling
+    /// project in the same wave). Always returns `None` when `self.bypass`.
+    pub(crate) fn lookup_cached_stat(&self, path: &Path) -> Option<StatFingerprint> {
+        if self.bypass {
+            return None;
+        }
+        let slot = {
+            let g = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(path).cloned()
+        };
+        let st = slot.and_then(|s| s.get_if_ready()).flatten()?;
+        (!is_stat_racy(&st, current_unix_secs())).then_some(st)
+    }
+
     /// Returns `true` iff `path`'s direct parent equals `expected_parent.0`
     /// and that parent was already verified in this wave with fingerprint
     /// `expected_parent.1` (`bypass == false`).
@@ -11560,10 +12434,15 @@ fn memoized_dir_lstat(
             return res;
         }
     }
-    let res = std::fs::symlink_metadata(dir).ok().map(|meta| {
-        let ft = meta.file_type();
-        (stat_fingerprint_from_meta(&meta), ft.is_dir())
-    });
+    let res = match warm_lstat_live(dir) {
+        WarmLstatResult::Dir(st) => Some((st, true)),
+        WarmLstatResult::RegularFile(st) => Some((st, false)),
+        WarmLstatResult::Absent => None,
+        WarmLstatResult::Other => std::fs::symlink_metadata(dir).ok().map(|meta| {
+            let ft = meta.file_type();
+            (stat_fingerprint_from_meta(&meta), ft.is_dir())
+        }),
+    };
     memo.insert(dir.to_path_buf(), res.clone());
     res
 }
@@ -23972,11 +24851,33 @@ mod native_ruby_elf {
                 (f, st, len)
             }
             None => {
+                use std::os::unix::fs::OpenOptionsExt as _;
                 use std::os::unix::io::AsRawFd as _;
-                let f = std::fs::File::open(so_canon).map_err(|_| "sqlite_so_elf_parse")?;
-                let st = fstat_fingerprint_fd(f.as_raw_fd()).map_err(|_| "sqlite_so_elf_parse")?;
-                let len = usize::try_from(st.size).map_err(|_| "sqlite_so_elf_parse")?;
-                (f, st, len)
+                let wave_st = (!bypass)
+                    .then(active_rails_warm_stat_wave)
+                    .flatten()
+                    .and_then(|w| w.get_verified_regular_file_fp(so_canon));
+                if let Some(st) = wave_st
+                    && let Ok(f) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(so_canon)
+                {
+                    let len = usize::try_from(st.size).map_err(|_| "sqlite_so_elf_parse")?;
+                    (f, st, len)
+                } else {
+                    let f = std::fs::File::open(so_canon).map_err(|_| "sqlite_so_elf_parse")?;
+                    let st =
+                        fstat_fingerprint_fd(f.as_raw_fd()).map_err(|_| "sqlite_so_elf_parse")?;
+                    if !bypass && fstat_is_regular_file(&st) {
+                        seed_warm_lstat_if_plan_wave(
+                            so_canon,
+                            WarmLstatResult::RegularFile(st.clone()),
+                        );
+                    }
+                    let len = usize::try_from(st.size).map_err(|_| "sqlite_so_elf_parse")?;
+                    (f, st, len)
+                }
             }
         };
         if file_len < 64 {
@@ -40486,5 +41387,170 @@ end
         assert!(is_non_sym2);
         assert_eq!(got_st2, st2);
         assert_eq!(got_bytes2, grown);
+    }
+
+    #[test]
+    fn write_rails_checked_cache_tls_envelope_matches_serde_json_and_recovers_deleted_dir() {
+        #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+        struct TrickyPayload {
+            quotes_and_slashes: String,
+            controls: String,
+            unicode: String,
+            large: String,
+        }
+
+        #[derive(Serialize)]
+        struct ReferenceEnvelope<'a> {
+            version: u32,
+            sha256: String,
+            payload: &'a str,
+        }
+
+        let mut controls = String::new();
+        for b in 0u8..0x20u8 {
+            controls.push(b as char);
+        }
+        let sample = TrickyPayload {
+            quotes_and_slashes: "a\"b\\c\"\"\\\\d".to_owned(),
+            controls,
+            unicode: "ruby-3.4.9/λ/日本語/🚀".to_owned(),
+            large: "k=v;".repeat(2500),
+        };
+
+        let ref_payload = serde_json::to_string(&sample).unwrap();
+        let ref_sha = hex::encode(Sha256::digest(ref_payload.as_bytes()));
+        let ref_bytes = serde_json::to_vec(&ReferenceEnvelope {
+            version: PROBE_CACHE_ENVELOPE_VERSION,
+            sha256: ref_sha,
+            payload: &ref_payload,
+        })
+        .unwrap();
+
+        let mut payload_buf = Vec::new();
+        let mut envelope_buf = Vec::new();
+        assert!(serialize_rails_checked_cache_envelope_into(
+            &sample,
+            &mut payload_buf,
+            &mut envelope_buf,
+        ));
+        assert_eq!(
+            envelope_buf, ref_bytes,
+            "TLS envelope serializer must match serde_json wire format byte-for-byte"
+        );
+
+        let td = tempfile::tempdir().unwrap();
+        let bucket = Utf8PathBuf::from_path_buf(td.path().join("vci/rails-tls-test")).unwrap();
+        let dirs = vec![bucket.clone()];
+        write_rails_checked_cache(&dirs, "entry-a", &sample);
+        let read_back: TrickyPayload =
+            read_rails_checked_cache_no_stat(&dirs, "entry-a").expect("roundtrip read");
+        assert_eq!(read_back, sample);
+        assert_eq!(
+            std::fs::read(bucket.join("entry-a.json")).unwrap(),
+            ref_bytes
+        );
+
+        // External deletion of cached bucket dir must recover fail-closed on next write.
+        std::fs::remove_dir_all(&bucket).unwrap();
+        write_rails_checked_cache(&dirs, "entry-b", &sample);
+        let read_back_b: TrickyPayload =
+            read_rails_checked_cache_no_stat(&dirs, "entry-b").expect("recovered roundtrip read");
+        assert_eq!(read_back_b, sample);
+        for ent in std::fs::read_dir(&bucket).unwrap() {
+            let name = ent.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(".vci-tmp-"), "leaked temp file: {name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memoized_dir_lstat_recheck_bypass_matches_symlink_metadata() {
+        let td = tempfile::tempdir().unwrap();
+        let sub = td.path().join("dir");
+        std::fs::create_dir(&sub).unwrap();
+        let reg = td.path().join("file.rb");
+        std::fs::write(&reg, b"puts 1\n").unwrap();
+        let link = td.path().join("link_dir");
+        std::os::unix::fs::symlink(&sub, &link).unwrap();
+        let absent = td.path().join("missing");
+
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        let _guard = enter_rails_warm_stat_wave(&recheck_env);
+        assert!(active_rails_warm_stat_wave().is_none());
+
+        let mut memo = FxHashMap::default();
+        let expect = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .map(|m| (stat_fingerprint_from_meta(&m), m.file_type().is_dir()))
+        };
+        assert_eq!(memoized_dir_lstat(&sub, &mut memo), expect(&sub));
+        assert_eq!(memoized_dir_lstat(&reg, &mut memo), expect(&reg));
+        assert_eq!(memoized_dir_lstat(&link, &mut memo), expect(&link));
+        assert_eq!(memoized_dir_lstat(&absent, &mut memo), None);
+    }
+
+    #[test]
+    fn async_posix_flusher_roundtrip_fallback_and_deleted_dir_recovery() {
+        #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+        struct AsyncSample {
+            label: String,
+            items: Vec<u32>,
+        }
+
+        let td = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(td.path().to_path_buf()).unwrap();
+        let nested_bucket = root.join("deep/nested/rails-async-test-v1");
+        let fallback_bucket = root.join("fallback/rails-async-test-v1");
+        let blocker_file = root.join("not-a-dir");
+        std::fs::write(&blocker_file, b"x").unwrap();
+        let invalid_primary = blocker_file.join("child");
+
+        let pending = Mutex::new(PendingRailsCacheWrites::default());
+        let sample = AsyncSample {
+            label: "quote\"slash\\nl\n".to_owned(),
+            items: vec![1, 2, 3, 42],
+        };
+
+        {
+            let _scope = enter_rails_async_flush_scope(&pending);
+            // 1. Nested non-existent parent dir (`mkdir -p` stack walk).
+            write_rails_checked_cache(std::slice::from_ref(&nested_bucket), "k1", &sample);
+            // 2. Unwritable/non-dir primary falls back to second dir.
+            let pair = vec![invalid_primary.clone(), fallback_bucket.clone()];
+            write_rails_checked_cache(&pair, "k2", &sample);
+        }
+        pending.lock().unwrap().flush();
+
+        let got1: AsyncSample =
+            read_rails_checked_cache_no_stat(std::slice::from_ref(&nested_bucket), "k1")
+                .expect("async k1 read");
+        assert_eq!(got1, sample);
+        let got2: AsyncSample =
+            read_rails_checked_cache_no_stat(std::slice::from_ref(&fallback_bucket), "k2")
+                .expect("async k2 fallback read");
+        assert_eq!(got2, sample);
+
+        // 3. External deletion of cached bucket dir recovers fail-closed.
+        std::fs::remove_dir_all(&nested_bucket).unwrap();
+        {
+            let _scope = enter_rails_async_flush_scope(&pending);
+            write_rails_checked_cache(std::slice::from_ref(&nested_bucket), "k3", &sample);
+        }
+        pending.lock().unwrap().flush();
+        let got3: AsyncSample =
+            read_rails_checked_cache_no_stat(std::slice::from_ref(&nested_bucket), "k3")
+                .expect("async k3 recovered read");
+        assert_eq!(got3, sample);
+
+        for dir in [&nested_bucket, &fallback_bucket] {
+            for ent in std::fs::read_dir(dir).unwrap() {
+                let name = ent.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.starts_with(".vci-tmp-"), "leaked temp file: {name}");
+            }
+        }
     }
 }
