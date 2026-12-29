@@ -496,31 +496,27 @@ pub(crate) fn direct_plan_cache_key(
 }
 
 fn verify_regular_non_symlink(path: &Path, expected: &StatFingerprint, now: (i64, u32)) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
+    match super::wave::GoWaveLstat::probe_live(path) {
+        super::wave::GoWaveLstat::RegularFile { fp, .. } => {
+            fp == *expected && stat_is_stable_for_cache(&fp, now)
+        }
+        _ => false,
     }
-    let cur = stat_fingerprint_from_meta(&meta);
-    cur == *expected && stat_is_stable_for_cache(&cur, now)
 }
 
 fn verify_dir_non_symlink(path: &Path, expected: &StatFingerprint, now: (i64, u32)) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
+    match super::wave::GoWaveLstat::probe_live(path) {
+        super::wave::GoWaveLstat::Dir(cur) => {
+            cur == *expected && stat_is_stable_for_cache(&cur, now)
+        }
+        _ => false,
     }
-    let cur = stat_fingerprint_from_meta(&meta);
-    cur == *expected && stat_is_stable_for_cache(&cur, now)
 }
 
 fn verify_absent_non_symlink(path: &Path) -> bool {
     matches!(
-        std::fs::symlink_metadata(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        super::wave::GoWaveLstat::probe_live(path),
+        super::wave::GoWaveLstat::NotFound
     )
 }
 
@@ -643,13 +639,11 @@ fn verify_regular_non_symlink_live(
     expected: &StatFingerprint,
     stab: &mut super::wave::WarmStampStability,
 ) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let super::wave::GoWaveLstat::RegularFile { fp: cur, .. } =
+        super::wave::wave_lstat_shared(path)
+    else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    let cur = stat_fingerprint_from_meta(&meta);
     if cur != *expected {
         return false;
     }
@@ -670,13 +664,9 @@ fn verify_dir_without_child_live(
     now: (i64, u32),
     stab: &mut super::wave::WarmStampStability,
 ) -> Result<bool, ()> {
-    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+    let super::wave::GoWaveLstat::Dir(cur) = super::wave::wave_lstat_shared(dir) else {
         return Err(());
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(());
-    }
-    let cur = stat_fingerprint_from_meta(&meta);
     if let Some(exp) = expected_dir_fp
         && cur == *exp
         && stat_is_stable_for_cache(&cur, now)
@@ -701,16 +691,15 @@ fn verify_path_dir_without_binary_live(
     now: (i64, u32),
     stab: &mut super::wave::WarmStampStability,
 ) -> bool {
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => expected_dir_fp.is_none(),
-        Ok(meta) if meta.file_type().is_symlink() => {
+    match super::wave::wave_lstat_shared(dir) {
+        super::wave::GoWaveLstat::NotFound => expected_dir_fp.is_none(),
+        super::wave::GoWaveLstat::Symlink => {
             // Symlinked PATH entries (e.g. /bin -> /usr/bin) are common on
             // Linux; verify the target binary directly via symlink_metadata
             // on `dir/bin_name` (fail closed if anything exists there).
             verify_absent_non_symlink(&dir.join(bin_name))
         }
-        Ok(meta) if meta.is_dir() => {
-            let cur = stat_fingerprint_from_meta(&meta);
+        super::wave::GoWaveLstat::Dir(cur) => {
             if let Some(exp) = expected_dir_fp
                 && cur == *exp
                 && stat_is_stable_for_cache(&cur, now)
@@ -752,20 +741,34 @@ fn verify_zdefaultcc_stamp_live(
         }
     }
     if let Some((cc_path, cc_stat)) = &stamp.found_cc {
-        let Ok(meta) = std::fs::metadata(cc_path) else {
-            return false;
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if (meta.permissions().mode() & 0o111) == 0 {
-                return false;
+        let cur = match super::wave::wave_lstat_shared(Path::new(cc_path)) {
+            super::wave::GoWaveLstat::RegularFile { fp, exec } => {
+                #[cfg(unix)]
+                if !exec {
+                    return false;
+                }
+                #[cfg(not(unix))]
+                let _ = exec;
+                fp
             }
-        }
-        let cur = stat_fingerprint_from_meta(&meta);
+            super::wave::GoWaveLstat::Symlink => {
+                let Ok(meta) = std::fs::metadata(cc_path) else {
+                    return false;
+                };
+                if !meta.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if (meta.permissions().mode() & 0o111) == 0 {
+                        return false;
+                    }
+                }
+                stat_fingerprint_from_meta(&meta)
+            }
+            _ => return false,
+        };
         if cur != *cc_stat {
             return false;
         }
@@ -787,18 +790,18 @@ fn validate_shared_toolchain_env_stamps_live(
 
     // 1. Validate canonical Go binary (non-symlink regular executable) WITHOUT
     //    opening or reading any bytes from the ELF/Mach-O image (`mincore == 0`).
-    let canon_meta = std::fs::symlink_metadata(&stamps.canon_bin).ok()?;
-    if canon_meta.file_type().is_symlink() || !canon_meta.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if (canon_meta.permissions().mode() & 0o111) == 0 {
-            return None;
+    let cur_canon_fp = match super::wave::wave_lstat_shared(Path::new(&stamps.canon_bin)) {
+        super::wave::GoWaveLstat::RegularFile { fp, exec } => {
+            #[cfg(unix)]
+            if !exec {
+                return None;
+            }
+            #[cfg(not(unix))]
+            let _ = exec;
+            fp
         }
-    }
-    let cur_canon_fp = stat_fingerprint_from_meta(&canon_meta);
+        _ => return None,
+    };
     if cur_canon_fp != stamps.canon_bin_stat {
         return None;
     }
@@ -855,9 +858,10 @@ fn validate_shared_toolchain_env_stamps_live(
 
     // 4. Guard against `/usr/local/go` newly appearing as a symlink to GOROOT.
     if section.goroot != "/usr/local/go"
-        && std::fs::symlink_metadata("/usr/local/go")
-            .ok()
-            .is_some_and(|m| m.file_type().is_symlink())
+        && matches!(
+            super::wave::wave_lstat_shared(Path::new("/usr/local/go")),
+            super::wave::GoWaveLstat::Symlink
+        )
     {
         return None;
     }
@@ -868,11 +872,17 @@ fn validate_shared_toolchain_env_stamps_live(
         .join("pkg")
         .join("tool")
         .join(format!("{host_goos}_{host_goarch}"));
-    let tool_meta = std::fs::metadata(&tool_dir).ok()?;
-    if !tool_meta.is_dir() {
-        return None;
-    }
-    let cur_tool_fp = stat_fingerprint_from_meta(&tool_meta);
+    let cur_tool_fp = match super::wave::wave_lstat_shared(&tool_dir) {
+        super::wave::GoWaveLstat::Dir(fp) => fp,
+        super::wave::GoWaveLstat::Symlink => {
+            let tool_meta = std::fs::metadata(&tool_dir).ok()?;
+            if !tool_meta.is_dir() {
+                return None;
+            }
+            stat_fingerprint_from_meta(&tool_meta)
+        }
+        _ => return None,
+    };
     if cur_tool_fp != stamps.tool_dir_stat {
         return None;
     }
@@ -930,6 +940,7 @@ fn validate_env_section(
     }
     let host_goos = section.vars.get("GOOS")?.as_str();
     let host_goarch = section.vars.get("GOARCH")?.as_str();
+    super::wave::register_wave_goroot(project_dir, goroot);
 
     // Steps 1–5 are project-independent; coalesce across concurrent Go projects
     // in the same wave into a single coarse singleflight (1 wakeup, zero
@@ -1127,6 +1138,8 @@ pub(crate) fn validate_direct_plan_entry(
         return None;
     }
     let now = now_unix_timespec()?;
+    let _dirfd_scope = super::dirfd_scope::GoDirFdScope::enter();
+    let _root_fp = super::dirfd_scope::open_and_store_root_dir(project_dir.as_std_path())?;
     let go_bin_name = Path::new(go_bin)
         .file_name()
         .and_then(OsStr::to_str)
@@ -1415,6 +1428,11 @@ pub(crate) fn validate_tree_digest_entry(
         return false;
     }
     let Some(now) = now_unix_timespec() else {
+        return false;
+    };
+    let _dirfd_scope = super::dirfd_scope::GoDirFdScope::enter();
+    let Some(_root_fp) = super::dirfd_scope::open_and_store_root_dir(project_dir.as_std_path())
+    else {
         return false;
     };
     let mut saw_root = false;
@@ -2563,6 +2581,168 @@ mod tests {
             files_recheck.len(),
             4,
             "VCI_PLAN_RECHECK=1 must bypass GoProbeWave and XDG cache to observe newly added package"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dirfd_scope_and_wave_lstat_verify_positive_negative_symlink_and_mutation() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_dir(&tmp);
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let reg = sub.join("a.go");
+        std::fs::write(&reg, b"package sub\n").unwrap();
+        let absent = sub.join("absent.go");
+        let link = sub.join("link.go");
+        symlink(reg.as_std_path(), link.as_std_path()).unwrap();
+
+        let root_fp = super::super::stat_non_symlink_dir(root.as_std_path()).unwrap();
+        let sub_fp = super::super::stat_non_symlink_dir(sub.as_std_path()).unwrap();
+        let reg_fp = super::super::stat_fingerprint_no_follow(reg.as_std_path()).unwrap();
+        let future_now = (
+            root_fp
+                .mtime_sec
+                .max(sub_fp.mtime_sec)
+                .max(reg_fp.mtime_sec)
+                + 10,
+            0u32,
+        );
+
+        let env: ChildEnv = Some(Vec::new());
+        {
+            let _wg =
+                super::super::wave::GoWaveGuard::enter(&root, std::ffi::OsStr::new("go"), &env);
+            let _scope = super::super::dirfd_scope::GoDirFdScope::enter();
+            let opened_fp =
+                super::super::dirfd_scope::open_and_store_root_dir(root.as_std_path()).unwrap();
+            assert_eq!(opened_fp, root_fp);
+
+            assert!(verify_dir_non_symlink(
+                root.as_std_path(),
+                &root_fp,
+                future_now
+            ));
+            assert!(verify_dir_non_symlink(
+                sub.as_std_path(),
+                &sub_fp,
+                future_now
+            ));
+            assert!(verify_regular_non_symlink(
+                reg.as_std_path(),
+                &reg_fp,
+                future_now
+            ));
+            assert!(verify_absent_non_symlink(absent.as_std_path()));
+            let mut stab = super::super::wave::WarmStampStability::default();
+            assert_eq!(
+                verify_dir_without_child_live(
+                    sub.as_std_path(),
+                    Some(&sub_fp),
+                    "absent.go",
+                    future_now,
+                    &mut stab,
+                ),
+                Ok(true)
+            );
+            assert_eq!(
+                verify_dir_without_child_live(
+                    sub.as_std_path(),
+                    None,
+                    "absent.go",
+                    future_now,
+                    &mut stab,
+                ),
+                Ok(false)
+            );
+
+            // Symlinks must be rejected by every non-symlink verifier.
+            assert!(!verify_regular_non_symlink(
+                link.as_std_path(),
+                &reg_fp,
+                future_now
+            ));
+            assert!(!verify_dir_non_symlink(
+                link.as_std_path(),
+                &sub_fp,
+                future_now
+            ));
+            assert!(!verify_absent_non_symlink(link.as_std_path()));
+            assert_eq!(
+                verify_dir_without_child_live(
+                    sub.as_std_path(),
+                    None,
+                    "link.go",
+                    future_now,
+                    &mut stab,
+                ),
+                Err(())
+            );
+            assert_eq!(
+                verify_dir_without_child_live(
+                    sub.as_std_path(),
+                    None,
+                    "a.go",
+                    future_now,
+                    &mut stab,
+                ),
+                Err(())
+            );
+        }
+
+        // Mutate after wave drop: new scope must observe every mutation immediately.
+        std::fs::write(&reg, b"package sub\n// mutated\n").unwrap();
+        std::fs::write(&absent, b"package sub\n").unwrap();
+        let live_now = now_unix_timespec().unwrap();
+        let mut stale_sub_fp = sub_fp.clone();
+        stale_sub_fp.mtime_sec = stale_sub_fp.mtime_sec.saturating_sub(1);
+        {
+            let _wg =
+                super::super::wave::GoWaveGuard::enter(&root, std::ffi::OsStr::new("go"), &env);
+            let _scope = super::super::dirfd_scope::GoDirFdScope::enter();
+            assert!(
+                super::super::dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some()
+            );
+
+            assert!(!verify_regular_non_symlink(
+                reg.as_std_path(),
+                &reg_fp,
+                future_now
+            ));
+            assert!(!verify_absent_non_symlink(absent.as_std_path()));
+            let mut stab = super::super::wave::WarmStampStability::default();
+            // Same-tick creation is caught by the racy-mtime guard (`live_now`).
+            assert_eq!(
+                verify_dir_without_child_live(
+                    sub.as_std_path(),
+                    Some(&sub_fp),
+                    "absent.go",
+                    live_now,
+                    &mut stab,
+                ),
+                Err(())
+            );
+            // Distinct dir mtime also falls through to the live child probe.
+            assert_eq!(
+                verify_dir_without_child_live(
+                    sub.as_std_path(),
+                    Some(&stale_sub_fp),
+                    "absent.go",
+                    future_now,
+                    &mut stab,
+                ),
+                Err(())
+            );
+        }
+
+        // Replace project root with a symlink: open_and_store_root_dir must fail closed.
+        let sym_root = root.join("sym_proj");
+        symlink(sub.as_std_path(), sym_root.as_std_path()).unwrap();
+        let _scope = super::super::dirfd_scope::GoDirFdScope::enter();
+        assert!(
+            super::super::dirfd_scope::open_and_store_root_dir(sym_root.as_std_path()).is_none()
         );
     }
 }
