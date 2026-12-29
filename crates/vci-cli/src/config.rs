@@ -1789,18 +1789,38 @@ fn in_store_table(text: &str, n: usize) -> bool {
 /// Errors never print the file's values (a refused `password` may hold
 /// one): only the line, and the key of an unknown one.
 pub fn working_tree_store(root: &Utf8Path) -> Result<Option<StoreSettings>, StoreError> {
+    #[cfg(unix)]
+    {
+        working_tree_store_mode(
+            root,
+            crate::externals::file_cache::now_unix_secs(),
+            crate::global::readonly_plan_snapshot_mode(),
+            crate::store::command_is("push"),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let path = root.join(CONFIG_FILE);
+        let text =
+            match crate::externals::file_cache::read_file_to_string_no_stat(path.as_std_path()) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(StoreError::Config(format!("reading {path}: {e}"))),
+            };
+        parse_working_tree_store(&path, &text)
+    }
+}
+
+fn parse_working_tree_store(
+    path: &Utf8Path,
+    text: &str,
+) -> Result<Option<StoreSettings>, StoreError> {
     #[derive(Deserialize)]
     struct OnlyStore {
         #[serde(default)]
         store: Option<StoreSettings>,
     }
-    let path = root.join(CONFIG_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(StoreError::Config(format!("reading {path}: {e}"))),
-    };
-    toml::from_str::<OnlyStore>(&text)
+    toml::from_str::<OnlyStore>(text)
         .map(|o| o.store)
         .map_err(|e| {
             let line = e
@@ -1819,6 +1839,316 @@ pub fn working_tree_store(root: &Utf8Path) -> Result<Option<StoreSettings>, Stor
             ))
         })
 }
+
+/// Stat-free 32 KiB stack `pread64` reader for tiny config/metadata files.
+pub(crate) fn read_small_file_to_string(path: &std::path::Path) -> std::io::Result<String> {
+    crate::externals::file_cache::read_file_to_string_no_stat(path)
+}
+
+/// Read the raw bytes of the working tree's `vci.toml` in `root` for
+/// `cmds::drop_superseded`: `Some(Some(bytes))` when present, `Some(None)`
+/// when absent, `None` when unreadable. Reuses the stamped `vci.toml` cache
+/// populated by `working_tree_store` / `working_tree_config` when valid, and
+/// otherwise reads via stat-free 32 KiB stack `pread64`.
+pub(crate) fn read_working_tree_toml_bytes(root: &Utf8Path) -> Option<Option<Vec<u8>>> {
+    #[cfg(unix)]
+    {
+        read_working_tree_toml_bytes_mode(
+            root,
+            crate::externals::file_cache::now_unix_secs(),
+            crate::global::readonly_plan_snapshot_mode(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let path = root.join(CONFIG_FILE);
+        match crate::externals::file_cache::read_file_bytes_no_stat(path.as_std_path()) {
+            Ok(bytes) => Some(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        }
+    }
+}
+
+#[cfg(unix)]
+mod wt_cache {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    use camino::Utf8Path;
+    use vci_store::StoreError;
+    use vci_store::select::StoreSettings;
+
+    use super::{CONFIG_FILE, parse_working_tree_store};
+    use crate::externals::file_cache::{
+        FileFingerprint, normalized_path_cow, now_unix_secs, read_file_bytes_no_stat,
+        read_file_to_string_no_stat, read_regular_file_direct_fp,
+    };
+
+    const MAX_ENTRIES: usize = 64;
+
+    #[derive(Clone)]
+    struct Entry {
+        live_fp: Option<FileFingerprint>,
+        raw: Option<Arc<str>>,
+        parsed_store: Option<Option<StoreSettings>>,
+    }
+
+    fn cache() -> &'static RwLock<HashMap<PathBuf, Entry>> {
+        static CACHE: OnceLock<RwLock<HashMap<PathBuf, Entry>>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn store_entry(path: &Path, entry: Entry) {
+        if let Ok(mut g) = cache().write() {
+            if g.len() >= MAX_ENTRIES && !g.contains_key(path) {
+                g.clear();
+            }
+            g.insert(path.to_path_buf(), entry);
+        }
+    }
+
+    fn evict(path: &Path) {
+        let has = cache()
+            .read()
+            .ok()
+            .is_some_and(|g| !g.is_empty() && g.contains_key(path));
+        if has && let Ok(mut g) = cache().write() {
+            g.remove(path);
+        }
+    }
+
+    pub(crate) fn record_working_tree_toml(path: &Path, fp: FileFingerprint, text: &str) {
+        record_working_tree_toml_at(path, fp, text, now_unix_secs());
+    }
+
+    pub(super) fn record_working_tree_toml_at(
+        path: &Path,
+        fp: FileFingerprint,
+        text: &str,
+        now_sec: i64,
+    ) {
+        let norm = normalized_path_cow(path);
+        if fp.is_racy(now_sec) {
+            evict(norm.as_ref());
+            return;
+        }
+        store_entry(
+            norm.as_ref(),
+            Entry {
+                live_fp: Some(fp),
+                raw: Some(Arc::from(text)),
+                parsed_store: None,
+            },
+        );
+    }
+
+    /// Validate a live stamped cache entry for `std_path`. Returns:
+    /// - `Some(Ok(entry))` on non-racy fingerprint hit
+    /// - `Some(Err(()))` when `std_path` does not exist (`NotFound`, evicted)
+    /// - `None` on miss, modification, symlink, or racy mtime (evicted if stale)
+    fn lookup_live_validated(
+        std_path: &Path,
+        norm: &Path,
+        now_sec: i64,
+    ) -> Option<Result<Entry, ()>> {
+        let cached = cache()
+            .read()
+            .ok()
+            .and_then(|g| g.get(norm).filter(|e| e.live_fp.is_some()).cloned())?;
+        let cached_fp = cached.live_fp?;
+        match std::fs::symlink_metadata(std_path) {
+            Ok(lmeta) if lmeta.file_type().is_file() => {
+                let live_fp = FileFingerprint::from_meta(&lmeta);
+                if live_fp == cached_fp && !live_fp.is_racy(now_sec) {
+                    Some(Ok(cached))
+                } else {
+                    evict(norm);
+                    None
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                evict(norm);
+                Some(Err(()))
+            }
+            _ => {
+                evict(norm);
+                None
+            }
+        }
+    }
+
+    pub(super) fn working_tree_store_mode(
+        root: &Utf8Path,
+        now_sec: i64,
+        snapshot_mode: bool,
+        want_stamp: bool,
+    ) -> Result<Option<StoreSettings>, StoreError> {
+        let path = root.join(CONFIG_FILE);
+        let std_path = path.as_std_path();
+        let norm = normalized_path_cow(std_path);
+
+        if snapshot_mode {
+            if let Some(hit) = cache()
+                .read()
+                .ok()
+                .and_then(|g| g.get(norm.as_ref()).cloned())
+            {
+                if let Some(parsed) = hit.parsed_store {
+                    return Ok(parsed);
+                }
+                return match hit.raw {
+                    Some(raw) => parse_working_tree_store(&path, &raw),
+                    None => Ok(None),
+                };
+            }
+            let text = match read_file_to_string_no_stat(std_path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    store_entry(
+                        norm.as_ref(),
+                        Entry {
+                            live_fp: None,
+                            raw: None,
+                            parsed_store: Some(None),
+                        },
+                    );
+                    return Ok(None);
+                }
+                Err(e) => return Err(StoreError::Config(format!("reading {path}: {e}"))),
+            };
+            let parsed = parse_working_tree_store(&path, &text)?;
+            store_entry(
+                norm.as_ref(),
+                Entry {
+                    live_fp: None,
+                    raw: Some(Arc::from(text)),
+                    parsed_store: Some(parsed.clone()),
+                },
+            );
+            return Ok(parsed);
+        }
+
+        if let Some(res) = lookup_live_validated(std_path, norm.as_ref(), now_sec) {
+            return match res {
+                Err(()) => Ok(None),
+                Ok(entry) => {
+                    if let Some(parsed) = entry.parsed_store {
+                        return Ok(parsed);
+                    }
+                    let Some(raw) = entry.raw else {
+                        return Ok(None);
+                    };
+                    let parsed = parse_working_tree_store(&path, &raw)?;
+                    if let Some(fp) = entry.live_fp {
+                        store_entry(
+                            norm.as_ref(),
+                            Entry {
+                                live_fp: Some(fp),
+                                raw: Some(raw),
+                                parsed_store: Some(parsed.clone()),
+                            },
+                        );
+                    }
+                    Ok(parsed)
+                }
+            };
+        }
+
+        if want_stamp {
+            match read_regular_file_direct_fp(std_path) {
+                Ok((open_fp, text)) => {
+                    let parsed = parse_working_tree_store(&path, &text)?;
+                    if !open_fp.is_racy(now_sec) {
+                        store_entry(
+                            norm.as_ref(),
+                            Entry {
+                                live_fp: Some(open_fp),
+                                raw: Some(Arc::from(text)),
+                                parsed_store: Some(parsed.clone()),
+                            },
+                        );
+                    } else {
+                        evict(norm.as_ref());
+                    }
+                    return Ok(parsed);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict(norm.as_ref());
+                    return Ok(None);
+                }
+                Err(_) => {
+                    evict(norm.as_ref());
+                }
+            }
+        }
+
+        let text = match read_file_to_string_no_stat(std_path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StoreError::Config(format!("reading {path}: {e}"))),
+        };
+        parse_working_tree_store(&path, &text)
+    }
+
+    pub(super) fn read_working_tree_toml_bytes_mode(
+        root: &Utf8Path,
+        now_sec: i64,
+        snapshot_mode: bool,
+    ) -> Option<Option<Vec<u8>>> {
+        let path = root.join(CONFIG_FILE);
+        let std_path = path.as_std_path();
+        let norm = normalized_path_cow(std_path);
+
+        if snapshot_mode
+            && let Some(hit) = cache()
+                .read()
+                .ok()
+                .and_then(|g| g.get(norm.as_ref()).cloned())
+        {
+            return Some(hit.raw.map(|s| s.as_bytes().to_vec()));
+        }
+        if !snapshot_mode && let Some(res) = lookup_live_validated(std_path, norm.as_ref(), now_sec)
+        {
+            return match res {
+                Err(()) => Some(None),
+                Ok(entry) => Some(entry.raw.map(|s| s.as_bytes().to_vec())),
+            };
+        }
+
+        match read_file_bytes_no_stat(std_path) {
+            Ok(bytes) => Some(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cached(root: &Utf8Path) -> bool {
+        let path = root.join(CONFIG_FILE);
+        let norm = normalized_path_cow(path.as_std_path());
+        cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_snapshot_cached(root: &Utf8Path) -> bool {
+        let path = root.join(CONFIG_FILE);
+        let norm = normalized_path_cow(path.as_std_path());
+        cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
+    }
+}
+
+#[cfg(unix)]
+pub(crate) use wt_cache::record_working_tree_toml;
+#[cfg(unix)]
+use wt_cache::{read_working_tree_toml_bytes_mode, working_tree_store_mode};
 
 #[cfg(test)]
 mod tests {
@@ -2943,5 +3273,192 @@ libraries = "exact"
             let on = t.replace("\n# libraries = \"any\"\n", "\nlibraries = \"any\"\n");
             assert_eq!(Config::parse(&on).unwrap().policy.libraries, Libraries::Any);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_store_cache_soundness_modify_delete_racy_symlink_and_large_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().canonicalize().unwrap()).unwrap();
+        let cfg = root.join(CONFIG_FILE);
+        let now = crate::externals::file_cache::now_unix_secs();
+        let future = now + 3600;
+
+        // 1. Missing file returns Ok(None) and does not populate live cache.
+        assert_eq!(
+            working_tree_store_mode(&root, future, false, true).unwrap(),
+            None
+        );
+        assert!(!wt_cache::is_cached(&root));
+        assert_eq!(
+            read_working_tree_toml_bytes_mode(&root, future, false),
+            Some(None)
+        );
+
+        // 2. Regular file populates stamped cache when non-racy; repeat call
+        //    and `read_working_tree_toml_bytes_mode` both reuse it.
+        let v1 = "[store]\nbackend = \"sqlite\"\nrecord_format = 1\n";
+        std::fs::write(&cfg, v1).unwrap();
+        let s1 = working_tree_store_mode(&root, future, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s1.backend.as_deref(), Some("sqlite"));
+        assert_eq!(s1.record_format, Some(1));
+        assert!(wt_cache::is_cached(&root));
+        let s1_hit = working_tree_store_mode(&root, future, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s1_hit, s1);
+        assert_eq!(
+            read_working_tree_toml_bytes_mode(&root, future, false),
+            Some(Some(v1.as_bytes().to_vec()))
+        );
+
+        // 3. Modifying vci.toml (different size / atomic replace) invalidates immediately.
+        let v2 = "[store]\nbackend = \"postgres\"\nrecord_format = 3\nexplain_hashes_days = 9\n";
+        let tmp = root.join("vci.toml.tmp");
+        std::fs::write(&tmp, v2).unwrap();
+        std::fs::rename(&tmp, &cfg).unwrap();
+        let s2 = working_tree_store_mode(&root, future, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s2.backend.as_deref(), Some("postgres"));
+        assert_eq!(s2.record_format, Some(3));
+        assert_eq!(s2.explain_hashes_days, Some(9));
+        assert_eq!(
+            read_working_tree_toml_bytes_mode(&root, future, false),
+            Some(Some(v2.as_bytes().to_vec()))
+        );
+
+        // 4. Racy mtime (`racy_now` == mtime) bypasses cache and evicts stale entry.
+        let v3 = "[store]\nbackend = \"git-meta\"\nrecord_format = 1\n";
+        std::fs::write(&cfg, v3).unwrap();
+        let racy_now =
+            std::os::unix::fs::MetadataExt::mtime(&std::fs::symlink_metadata(&cfg).unwrap());
+        let s3 = working_tree_store_mode(&root, racy_now, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s3.backend.as_deref(), Some("git-meta"));
+        assert!(!wt_cache::is_cached(&root));
+
+        // 5. Deletion invalidates cache and returns Ok(None) / Some(None).
+        let _ = working_tree_store_mode(&root, future, false, true).unwrap();
+        assert!(wt_cache::is_cached(&root));
+        std::fs::remove_file(&cfg).unwrap();
+        assert_eq!(
+            working_tree_store_mode(&root, future, false, true).unwrap(),
+            None
+        );
+        assert!(!wt_cache::is_cached(&root));
+        assert_eq!(
+            read_working_tree_toml_bytes_mode(&root, future, false),
+            Some(None)
+        );
+
+        // 6. Boundary sizes: 0 B, 32 KiB - 1, exact 32 KiB, 32 KiB + 1, > 64 KiB.
+        std::fs::write(&cfg, "").unwrap();
+        assert_eq!(working_tree_store(&root).unwrap(), None);
+        for target_len in [32_767usize, 32_768, 32_769, 70_000] {
+            let tail = "\n[store]\nbackend = \"sqlite\"\nexplain_hashes_days = 11\n";
+            let pad_len = target_len.saturating_sub(tail.len());
+            let mut body = String::with_capacity(target_len);
+            body.push('#');
+            for _ in 1..pad_len {
+                body.push('a');
+            }
+            body.push_str(tail);
+            assert_eq!(body.len(), target_len);
+            std::fs::write(&cfg, &body).unwrap();
+            let s = working_tree_store_mode(&root, future, false, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(s.backend.as_deref(), Some("sqlite"), "len={target_len}");
+            assert_eq!(s.explain_hashes_days, Some(11), "len={target_len}");
+            assert_eq!(
+                read_working_tree_toml_bytes_mode(&root, future, false),
+                Some(Some(body.into_bytes())),
+                "len={target_len}"
+            );
+        }
+
+        // 7. Symlinked vci.toml follows symlink and observes retargeting.
+        let target_a = root.join("a.toml");
+        let target_b = root.join("b.toml");
+        std::fs::write(&target_a, "[store]\nbackend = \"sqlite\"\n").unwrap();
+        std::fs::write(&target_b, "[store]\nbackend = \"libsql\"\n").unwrap();
+        std::fs::remove_file(&cfg).unwrap();
+        symlink(&target_a, &cfg).unwrap();
+        assert_eq!(
+            working_tree_store_mode(&root, future, false, true)
+                .unwrap()
+                .unwrap()
+                .backend
+                .as_deref(),
+            Some("sqlite")
+        );
+        assert!(!wt_cache::is_cached(&root));
+        std::fs::remove_file(&cfg).unwrap();
+        symlink(&target_b, &cfg).unwrap();
+        assert_eq!(
+            working_tree_store_mode(&root, future, false, true)
+                .unwrap()
+                .unwrap()
+                .backend
+                .as_deref(),
+            Some("libsql")
+        );
+
+        // 8. Non-UTF-8 and directory fail cleanly as StoreError::Config.
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::write(&cfg, [0xffu8, 0xfe, 0x00]).unwrap();
+        assert!(working_tree_store(&root).is_err());
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::create_dir(&cfg).unwrap();
+        assert!(working_tree_store(&root).is_err());
+        std::fs::remove_dir(&cfg).unwrap();
+
+        // 9. Snapshot mode caches present and absent entries cleanly.
+        let snap_dir = tempfile::tempdir().unwrap();
+        let snap_root =
+            camino::Utf8PathBuf::from_path_buf(snap_dir.path().canonicalize().unwrap()).unwrap();
+        assert_eq!(
+            working_tree_store_mode(&snap_root, now, true, false).unwrap(),
+            None
+        );
+        assert!(wt_cache::is_snapshot_cached(&snap_root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_store_reuses_seeded_entry_from_direct_fp_and_invalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().canonicalize().unwrap()).unwrap();
+        let cfg = root.join(CONFIG_FILE);
+        let v1 = "adapter = \"go\"\n\n[store]\nbackend = \"sqlite\"\nrecord_format = 3\n";
+        std::fs::write(&cfg, v1).unwrap();
+
+        let (fp, text) =
+            crate::externals::file_cache::read_regular_file_direct_fp(cfg.as_std_path()).unwrap();
+        let future = crate::externals::file_cache::now_unix_secs() + 3600;
+        wt_cache::record_working_tree_toml_at(cfg.as_std_path(), fp, &text, future);
+        assert!(wt_cache::is_cached(&root));
+
+        let s1 = working_tree_store_mode(&root, future, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s1.backend.as_deref(), Some("sqlite"));
+        assert_eq!(s1.record_format, Some(3));
+
+        // Modifying the file invalidates the seeded entry immediately.
+        let tmp = root.join("vci.toml.next");
+        std::fs::write(&tmp, "[store]\nbackend = \"git-meta\"\n").unwrap();
+        std::fs::rename(&tmp, &cfg).unwrap();
+        let s2 = working_tree_store_mode(&root, future, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s2.backend.as_deref(), Some("git-meta"));
+        assert!(!wt_cache::is_cached(&root));
     }
 }

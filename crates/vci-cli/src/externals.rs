@@ -1545,6 +1545,59 @@ fn parse_hidden_lock_packages(text: &str) -> Option<HiddenLockIndex> {
     Some(HiddenLockIndex { by_name })
 }
 
+/// Indexed directory listing of a pnpm virtual store (`node_modules/.pnpm`).
+///
+/// Entries are grouped by the prefix before the first `@` after byte 0
+/// (matching `<name_with_plus>@<version>[_<peers>|(<peers>)]`), giving O(1)
+/// lookups while preserving exact prefix-and-delimiter matching for every
+/// package name and version string.
+pub(crate) struct PnpmStoreIndex {
+    by_pkg: HashMap<Box<str>, Vec<Arc<str>>>,
+}
+
+impl PnpmStoreIndex {
+    fn bucket_key(entry: &str) -> Option<&str> {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 2 {
+            return None;
+        }
+        // `b'@'` (0x40) is ASCII and can never be a UTF-8 continuation byte,
+        // so `1 + pos` is always a valid UTF-8 char boundary.
+        let pos = bytes[1..].iter().position(|&b| b == b'@')?;
+        Some(&entry[..1 + pos])
+    }
+
+    fn lookup_key(pkg_key: &str) -> &str {
+        let bytes = pkg_key.as_bytes();
+        if bytes.len() < 2 {
+            return pkg_key;
+        }
+        match bytes[1..].iter().position(|&b| b == b'@') {
+            Some(pos) => &pkg_key[..1 + pos],
+            None => pkg_key,
+        }
+    }
+
+    pub(crate) fn from_names<I>(names: I) -> Self
+    where
+        I: IntoIterator<Item = Arc<str>>,
+    {
+        let mut by_pkg: HashMap<Box<str>, Vec<Arc<str>>> = HashMap::new();
+        for name in names {
+            if let Some(bucket) = Self::bucket_key(&name) {
+                by_pkg.entry(Box::from(bucket)).or_default().push(name);
+            }
+        }
+        Self { by_pkg }
+    }
+
+    pub(crate) fn candidates(&self, pkg_key: &str) -> Option<&[Arc<str>]> {
+        self.by_pkg
+            .get(Self::lookup_key(pkg_key))
+            .map(Vec::as_slice)
+    }
+}
+
 #[cfg(unix)]
 pub(crate) mod file_cache {
     use std::borrow::Cow;
@@ -1561,8 +1614,8 @@ pub(crate) mod file_cache {
     use sha2::{Digest as _, Sha256};
 
     use super::{
-        HiddenLockIndex, LockedPackages, parse_hidden_lock_packages, parse_package_json_version,
-        parse_uv_lock,
+        HiddenLockIndex, LockedPackages, PnpmStoreIndex, parse_hidden_lock_packages,
+        parse_package_json_version, parse_uv_lock,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1636,10 +1689,17 @@ pub(crate) mod file_cache {
         }
     }
 
-    type Slot<V> = Arc<(Mutex<Option<Option<V>>>, Condvar)>;
+    struct SfState<V> {
+        result: Option<Option<V>>,
+        waiters: usize,
+    }
+
+    type Slot<V> = Arc<(Mutex<SfState<V>>, Condvar)>;
 
     /// Panic-safe singleflight coalescing concurrent cold misses for identical
     /// `(normalized_path, live_fingerprint)` pairs across worker threads.
+    /// Tracks active waiters so uncontended calls skip `Condvar::notify_all()`
+    /// (`futex(FUTEX_WAKE_PRIVATE)`).
     pub(crate) struct Singleflight<K, V> {
         inflight: Mutex<HashMap<K, Slot<V>>>,
     }
@@ -1665,12 +1725,22 @@ pub(crate) mod file_cache {
                     let wait_slot = Arc::clone(existing);
                     drop(g);
                     let mut st = wait_slot.0.lock().unwrap_or_else(|p| p.into_inner());
-                    while st.is_none() {
-                        st = wait_slot.1.wait(st).unwrap_or_else(|p| p.into_inner());
+                    if st.result.is_none() {
+                        st.waiters += 1;
+                        while st.result.is_none() {
+                            st = wait_slot.1.wait(st).unwrap_or_else(|p| p.into_inner());
+                        }
+                        st.waiters -= 1;
                     }
-                    return st.clone().flatten();
+                    return st.result.clone().flatten();
                 }
-                let s: Slot<V> = Arc::new((Mutex::new(None), Condvar::new()));
+                let s: Slot<V> = Arc::new((
+                    Mutex::new(SfState {
+                        result: None,
+                        waiters: 0,
+                    }),
+                    Condvar::new(),
+                ));
                 g.insert(key.clone(), Arc::clone(&s));
                 s
             };
@@ -1692,8 +1762,16 @@ pub(crate) mod file_cache {
                                 .unwrap_or_else(|p| p.into_inner())
                                 .remove(&k);
                         }
-                        *self.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(None);
-                        self.slot.1.notify_all();
+                        if Arc::strong_count(&self.slot) > 1 {
+                            let had_waiters = {
+                                let mut st = self.slot.0.lock().unwrap_or_else(|p| p.into_inner());
+                                st.result = Some(None);
+                                st.waiters > 0
+                            };
+                            if had_waiters {
+                                self.slot.1.notify_all();
+                            }
+                        }
                     }
                 }
             }
@@ -1711,8 +1789,19 @@ pub(crate) mod file_cache {
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&k);
             }
-            *guard.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
-            guard.slot.1.notify_all();
+            // Once removed from `inflight`, no new waiter can clone `guard.slot`.
+            // When `Arc::get_mut` succeeds (refcount == 1 with Acquire sync),
+            // zero waiters exist so we skip locking, cloning, and `futex(WAKE)`.
+            if Arc::get_mut(&mut guard.slot).is_none() {
+                let had_waiters = {
+                    let mut st = guard.slot.0.lock().unwrap_or_else(|p| p.into_inner());
+                    st.result = Some(result.clone());
+                    st.waiters > 0
+                };
+                if had_waiters {
+                    guard.slot.1.notify_all();
+                }
+            }
             guard.done = true;
             result
         }
@@ -1741,6 +1830,12 @@ pub(crate) mod file_cache {
     }
 
     #[derive(Clone)]
+    struct PnpmStoreEntry {
+        live_fp: Option<DirFingerprint>,
+        val: Option<Arc<PnpmStoreIndex>>,
+    }
+
+    #[derive(Clone)]
     struct SharedUtf8Entry {
         live_fp: Option<FileFingerprint>,
         text: Arc<str>,
@@ -1750,20 +1845,24 @@ pub(crate) mod file_cache {
     type UvLockFpCacheMap = HashMap<FileFingerprint, Arc<LockedPackages>>;
     type PkgJsonCacheMap = HashMap<PathBuf, PkgJsonEntry>;
     type HiddenLockCacheMap = HashMap<PathBuf, HiddenLockEntry>;
+    type PnpmStoreCacheMap = HashMap<PathBuf, PnpmStoreEntry>;
     type SharedUtf8CacheMap = HashMap<PathBuf, SharedUtf8Entry>;
 
     type UvLockSf = Singleflight<(PathBuf, FileFingerprint), Arc<LockedPackages>>;
     type UvLockFpSf = Singleflight<FileFingerprint, Arc<LockedPackages>>;
     type PkgJsonSf = Singleflight<(PathBuf, FileFingerprint), Option<Arc<str>>>;
     type HiddenLockSf = Singleflight<(PathBuf, FileFingerprint), Arc<HiddenLockIndex>>;
+    type PnpmStoreSf = Singleflight<(PathBuf, DirFingerprint), Arc<PnpmStoreIndex>>;
     type SharedUtf8Sf = Singleflight<(PathBuf, FileFingerprint), Arc<str>>;
 
     type PlanUvLockSf = Singleflight<PathBuf, Option<Arc<LockedPackages>>>;
     type PlanPkgJsonSf = Singleflight<PathBuf, Option<Option<Arc<str>>>>;
     type PlanHiddenLockSf = Singleflight<PathBuf, Option<Arc<HiddenLockIndex>>>;
+    type PlanPnpmStoreSf = Singleflight<PathBuf, Option<Arc<PnpmStoreIndex>>>;
     type PlanSharedUtf8Sf = Singleflight<PathBuf, Arc<str>>;
 
     const MAX_LOCK_CACHE_ENTRIES: usize = 128;
+    const MAX_PNPM_STORE_CACHE_ENTRIES: usize = 128;
     const MAX_PKG_JSON_CACHE_ENTRIES: usize = 1024;
     const MAX_SHARED_UTF8_ENTRIES: usize = 512;
     const MAX_SHARED_UTF8_BYTES: usize = 2 * 1024 * 1024;
@@ -1772,7 +1871,17 @@ pub(crate) mod file_cache {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
-            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .and_then(|d| {
+                // Guard against Linux coarse filesystem timestamps
+                // (`CLOCK_REALTIME_COARSE`, ~4 ms jiffy granularity) lagging
+                // behind `CLOCK_REALTIME` right after a second boundary.
+                let secs = if d.subsec_nanos() < 50_000_000 {
+                    d.as_secs().saturating_sub(1)
+                } else {
+                    d.as_secs()
+                };
+                i64::try_from(secs).ok()
+            })
             .unwrap_or(0)
     }
 
@@ -1855,6 +1964,30 @@ pub(crate) mod file_cache {
     fn plan_hidden_lock_sf() -> &'static PlanHiddenLockSf {
         static SF: OnceLock<PlanHiddenLockSf> = OnceLock::new();
         SF.get_or_init(Singleflight::new)
+    }
+
+    fn pnpm_store_cache() -> &'static RwLock<PnpmStoreCacheMap> {
+        static CACHE: OnceLock<RwLock<PnpmStoreCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn pnpm_store_sf() -> &'static PnpmStoreSf {
+        static SF: OnceLock<PnpmStoreSf> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn plan_pnpm_store_sf() -> &'static PlanPnpmStoreSf {
+        static SF: OnceLock<PlanPnpmStoreSf> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn store_pnpm_store_entry(path: &Path, entry: PnpmStoreEntry) {
+        if let Ok(mut g) = pnpm_store_cache().write() {
+            if g.len() >= MAX_PNPM_STORE_CACHE_ENTRIES && !g.contains_key(path) {
+                g.clear();
+            }
+            g.insert(path.to_path_buf(), entry);
+        }
     }
 
     fn shared_utf8_cache() -> &'static RwLock<SharedUtf8CacheMap> {
@@ -1963,13 +2096,25 @@ pub(crate) mod file_cache {
         use std::ffi::c_long;
         use std::mem::MaybeUninit;
         use std::os::fd::RawFd;
+        use std::path::Path;
+        use std::sync::Arc;
 
-        use super::FileFingerprint;
+        use super::{DirFingerprint, FileFingerprint};
 
         #[cfg(target_arch = "x86_64")]
         const SYS_FSTAT: c_long = 5;
         #[cfg(target_arch = "aarch64")]
         const SYS_FSTAT: c_long = 80;
+
+        #[cfg(target_arch = "x86_64")]
+        const SYS_PREAD64: c_long = 17;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_PREAD64: c_long = 67;
+
+        #[cfg(target_arch = "x86_64")]
+        const SYS_GETDENTS64: c_long = 217;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_GETDENTS64: c_long = 61;
 
         #[cfg(target_arch = "x86_64")]
         pub(super) const OPEN_NOFOLLOW_NONBLOCK_CLOEXEC: i32 =
@@ -1978,8 +2123,22 @@ pub(crate) mod file_cache {
         pub(super) const OPEN_NOFOLLOW_NONBLOCK_CLOEXEC: i32 =
             0x0001_0000 | 0x0000_0800 | 0x0008_0000;
 
+        pub(super) const OPEN_NONBLOCK_CLOEXEC: i32 = 0x0000_0800 | 0x0008_0000;
+
+        #[cfg(target_arch = "x86_64")]
+        const OPEN_DIR_NOFOLLOW_NONBLOCK_CLOEXEC: i32 =
+            0x0001_0000 | 0x0002_0000 | 0x0000_0800 | 0x0008_0000;
+        #[cfg(target_arch = "aarch64")]
+        const OPEN_DIR_NOFOLLOW_NONBLOCK_CLOEXEC: i32 =
+            0x0000_4000 | 0x0001_0000 | 0x0000_0800 | 0x0008_0000;
+
         const S_IFMT: u32 = 0o170000;
+        const S_IFDIR: u32 = 0o040000;
         const S_IFREG: u32 = 0o100000;
+        pub(super) const ESPIPE: i32 = 29;
+        pub(super) const ELOOP: i32 = 40;
+        pub(super) const ENOTDIR: i32 = 20;
+        pub(super) const SMALL_FILE_PREAD_STACK_CAP: usize = 32 * 1024;
 
         #[cfg(target_arch = "x86_64")]
         #[repr(C)]
@@ -2050,10 +2209,137 @@ pub(crate) mod file_cache {
             Ok(unsafe { st.assume_init() })
         }
 
+        pub(super) fn pread64_fd(
+            fd: RawFd,
+            buf: *mut u8,
+            len: usize,
+            offset: i64,
+        ) -> std::io::Result<usize> {
+            loop {
+                // SAFETY: `fd` is an open descriptor and `[buf, buf + len)` is
+                // valid writable memory.
+                let n = unsafe { syscall(SYS_PREAD64, fd, buf, len, offset) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return usize::try_from(n).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid pread64 count")
+                });
+            }
+        }
+
+        pub(super) fn open_dir_nofollow(dir: &Path) -> std::io::Result<std::fs::File> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(OPEN_DIR_NOFOLLOW_NONBLOCK_CLOEXEC)
+                .open(dir)
+        }
+
+        /// Stream UTF-8 entry names from an open directory fd via
+        /// `SYS_getdents64` into an uninitialized 32 KiB aligned stack buffer
+        /// (zero glibc `fdopendir` 32 KiB heap allocation, zero per-entry stat).
+        pub(super) fn read_dir_utf8_names_from_fd(fd: RawFd) -> std::io::Result<Vec<Arc<str>>> {
+            let mut entries = Vec::new();
+            let mut aligned_buf = MaybeUninit::<[u64; 4096]>::uninit();
+            let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+            let buf_len = std::mem::size_of::<[u64; 4096]>();
+
+            loop {
+                // SAFETY: `fd` is an open directory fd and
+                // `[buf_ptr, buf_ptr + buf_len)` is valid writable stack memory.
+                let nread = unsafe { syscall(SYS_GETDENTS64, fd, buf_ptr, buf_len) };
+                if nread < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if nread == 0 {
+                    break;
+                }
+                let total = usize::try_from(nread).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid getdents64 count")
+                })?;
+                if total > buf_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "getdents64 overflow",
+                    ));
+                }
+                // SAFETY: the kernel wrote `total` initialized bytes into `aligned_buf`.
+                let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
+                let mut pos = 0usize;
+                while pos < total {
+                    if pos + 19 > total {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "truncated dirent64 header",
+                        ));
+                    }
+                    let reclen =
+                        usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
+                    if reclen < 19 || pos + reclen > total {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid dirent64 reclen",
+                        ));
+                    }
+                    let raw_name = &bytes[pos + 19..pos + reclen];
+                    let name_end = raw_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(raw_name.len());
+                    let name = &raw_name[..name_end];
+                    pos += reclen;
+
+                    if name.is_empty() || name == b"." || name == b".." {
+                        continue;
+                    }
+                    if let Ok(utf8) = std::str::from_utf8(name) {
+                        entries.push(Arc::from(utf8));
+                    }
+                }
+            }
+            Ok(entries)
+        }
+
         impl LinuxStat {
             #[inline]
             pub(super) fn is_regular_file(&self) -> bool {
                 (self.st_mode & S_IFMT) == S_IFREG
+            }
+
+            #[inline]
+            pub(super) fn is_dir(&self) -> bool {
+                (self.st_mode & S_IFMT) == S_IFDIR
+            }
+
+            #[inline]
+            pub(super) fn size_u64(&self) -> u64 {
+                u64::try_from(self.st_size).unwrap_or(0)
+            }
+
+            #[inline]
+            pub(super) fn to_dir_fingerprint(&self) -> DirFingerprint {
+                // `st_nlink` is `u64` on x86_64 and `u32` on aarch64.
+                #[allow(clippy::useless_conversion)]
+                let nlink = u64::from(self.st_nlink);
+                DirFingerprint {
+                    dev: self.st_dev,
+                    ino: self.st_ino,
+                    nlink,
+                    mtime_sec: self.st_mtime,
+                    mtime_nsec: self.st_mtime_nsec,
+                    ctime_sec: self.st_ctime,
+                    ctime_nsec: self.st_ctime_nsec,
+                }
             }
 
             #[inline]
@@ -2072,6 +2358,106 @@ pub(crate) mod file_cache {
                 })
             }
         }
+    }
+
+    /// Stat-free 32 KiB uninitialized stack `pread64` reader for small regular
+    /// files (follows symlinks like `std::fs::read`).
+    ///
+    /// For `0 < n < 32 KiB`, returns in 3 syscalls (`openat + pread64 + close`)
+    /// with zero `statx` / `fstat` and zero trailing EOF `read`. Falls back to
+    /// `fstat` + `pread64` tail loop when `n == 0` or `n == 32 KiB` (exact
+    /// 32 KiB or `> 32 KiB` files), and to `std::fs::read` for non-seekable /
+    /// non-regular files.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline(never)]
+    pub(crate) fn read_file_bytes_no_stat(file: &Path) -> std::io::Result<Vec<u8>> {
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(linux_fstat::OPEN_NONBLOCK_CLOEXEC)
+            .open(file)?;
+        let fd = f.as_raw_fd();
+        let mut stack = MaybeUninit::<[u8; linux_fstat::SMALL_FILE_PREAD_STACK_CAP]>::uninit();
+        let buf_ptr = stack.as_mut_ptr().cast::<u8>();
+
+        let first_n = match linux_fstat::pread64_fd(
+            fd,
+            buf_ptr,
+            linux_fstat::SMALL_FILE_PREAD_STACK_CAP,
+            0,
+        ) {
+            Ok(n) => n,
+            Err(e) if e.raw_os_error() == Some(linux_fstat::ESPIPE) => {
+                drop(f);
+                return std::fs::read(file);
+            }
+            Err(e) => return Err(e),
+        };
+
+        if first_n > 0 && first_n < linux_fstat::SMALL_FILE_PREAD_STACK_CAP {
+            // SAFETY: `pread64` initialized `stack[..first_n]`.
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
+            return Ok(slice.to_vec());
+        }
+
+        let st = linux_fstat::fstat_fd(fd)?;
+        if !st.is_regular_file() {
+            drop(f);
+            return std::fs::read(file);
+        }
+        let st_size = st.size_u64();
+        if first_n == 0 && st_size == 0 {
+            return Ok(Vec::new());
+        }
+
+        let cap = usize::try_from(st_size)
+            .unwrap_or(first_n)
+            .clamp(first_n, 16 * 1024 * 1024);
+        let mut out = Vec::with_capacity(cap);
+        if first_n > 0 {
+            // SAFETY: `pread64` initialized `stack[..first_n]`.
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
+            out.extend_from_slice(slice);
+        }
+        let mut off = i64::try_from(first_n).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+        })?;
+        loop {
+            let n =
+                linux_fstat::pread64_fd(fd, buf_ptr, linux_fstat::SMALL_FILE_PREAD_STACK_CAP, off)?;
+            if n == 0 {
+                return Ok(out);
+            }
+            // SAFETY: `pread64` initialized `stack[..n]`.
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), n) };
+            out.extend_from_slice(slice);
+            let step = i64::try_from(n).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+            })?;
+            off = off.checked_add(step).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+            })?;
+        }
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(crate) fn read_file_bytes_no_stat(file: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(file)
+    }
+
+    pub(crate) fn read_file_to_string_no_stat(file: &Path) -> std::io::Result<String> {
+        let bytes = read_file_bytes_no_stat(file)?;
+        String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// Direct non-blocking, no-follow `openat(O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)`
@@ -2103,6 +2489,9 @@ pub(crate) mod file_cache {
         }
         let fp = st.to_file_fingerprint()?;
         let text = read_open_file_with_len(&mut f, fp.len)?;
+        if file.file_name() == Some(std::ffi::OsStr::new(crate::config::CONFIG_FILE)) {
+            crate::config::record_working_tree_toml(file, fp, &text);
+        }
         Ok((fp, text))
     }
 
@@ -2115,7 +2504,11 @@ pub(crate) mod file_cache {
         file: &Path,
     ) -> std::io::Result<(FileFingerprint, String)> {
         let (meta, text) = read_regular_file_direct(file)?;
-        Ok((FileFingerprint::from_meta(&meta), text))
+        let fp = FileFingerprint::from_meta(&meta);
+        if file.file_name() == Some(std::ffi::OsStr::new(crate::config::CONFIG_FILE)) {
+            crate::config::record_working_tree_toml(file, fp, &text);
+        }
+        Ok((fp, text))
     }
 
     /// Direct non-blocking, no-follow open + `fstat` + read for a non-symlink
@@ -3870,6 +4263,237 @@ pub(crate) mod file_cache {
         }
     }
 
+    fn read_pnpm_dir_entries_portable(dir: &Path) -> Option<Arc<PnpmStoreIndex>> {
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut names = Vec::new();
+        for ent in rd.flatten() {
+            if let Ok(name) = ent.file_name().into_string() {
+                names.push(Arc::from(name));
+            }
+        }
+        Some(Arc::new(PnpmStoreIndex::from_names(names)))
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline(never)]
+    fn read_pnpm_dir_with_fp_direct(dir: &Path) -> Option<(DirFingerprint, Arc<PnpmStoreIndex>)> {
+        use std::os::fd::AsRawFd as _;
+
+        let file = linux_fstat::open_dir_nofollow(dir).ok()?;
+        let fd = file.as_raw_fd();
+        let st = linux_fstat::fstat_fd(fd).ok()?;
+        if !st.is_dir() {
+            return None;
+        }
+        let fp = st.to_dir_fingerprint();
+        let names = linux_fstat::read_dir_utf8_names_from_fd(fd).ok()?;
+        Some((fp, Arc::new(PnpmStoreIndex::from_names(names))))
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    fn read_pnpm_dir_with_fp_direct(dir: &Path) -> Option<(DirFingerprint, Arc<PnpmStoreIndex>)> {
+        let lmeta = std::fs::symlink_metadata(dir).ok()?;
+        if !lmeta.file_type().is_dir() {
+            return None;
+        }
+        let fp = DirFingerprint::from_meta(&lmeta);
+        let idx = read_pnpm_dir_entries_portable(dir)?;
+        Some((fp, idx))
+    }
+
+    pub(super) fn read_pnpm_store(store: &Utf8Path) -> Option<Arc<PnpmStoreIndex>> {
+        read_pnpm_store_mode(
+            store,
+            now_unix_secs(),
+            crate::global::readonly_plan_snapshot_mode(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_pnpm_store_at(
+        store: &Utf8Path,
+        now_sec: i64,
+    ) -> Option<Arc<PnpmStoreIndex>> {
+        read_pnpm_store_mode(store, now_sec, false)
+    }
+
+    pub(super) fn read_pnpm_store_mode(
+        store: &Utf8Path,
+        now_sec: i64,
+        snapshot_mode: bool,
+    ) -> Option<Arc<PnpmStoreIndex>> {
+        let std_path = store.as_std_path();
+        let norm = normalized_path_cow(std_path);
+        if snapshot_mode {
+            let lookup_plan = || {
+                pnpm_store_cache()
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(norm.as_ref()).map(|e| e.val.clone()))
+            };
+            if let Some(hit) = lookup_plan() {
+                return hit;
+            }
+            if let Some(parent) = std_path.parent()
+                && matches!(
+                    crate::global::cached_dir_entry_if_loaded(parent, ".pnpm"),
+                    Some(None | Some(crate::global::EntryKind::RegularFile))
+                )
+            {
+                store_pnpm_store_entry(
+                    norm.as_ref(),
+                    PnpmStoreEntry {
+                        live_fp: None,
+                        val: None,
+                    },
+                );
+                return None;
+            }
+            return plan_pnpm_store_sf()
+                .run_or_wait(norm.to_path_buf(), lookup_plan, || {
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    {
+                        use std::os::fd::AsRawFd as _;
+
+                        match linux_fstat::open_dir_nofollow(std_path) {
+                            Ok(file) => {
+                                let idx =
+                                    linux_fstat::read_dir_utf8_names_from_fd(file.as_raw_fd())
+                                        .ok()
+                                        .map(|names| Arc::new(PnpmStoreIndex::from_names(names)));
+                                store_pnpm_store_entry(
+                                    norm.as_ref(),
+                                    PnpmStoreEntry {
+                                        live_fp: None,
+                                        val: idx.clone(),
+                                    },
+                                );
+                                return Some(idx);
+                            }
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::NotFound
+                                    || e.raw_os_error() == Some(linux_fstat::ENOTDIR) =>
+                            {
+                                store_pnpm_store_entry(
+                                    norm.as_ref(),
+                                    PnpmStoreEntry {
+                                        live_fp: None,
+                                        val: None,
+                                    },
+                                );
+                                return Some(None);
+                            }
+                            Err(e) if e.raw_os_error() == Some(linux_fstat::ELOOP) => {}
+                            Err(_) => {
+                                store_pnpm_store_entry(
+                                    norm.as_ref(),
+                                    PnpmStoreEntry {
+                                        live_fp: None,
+                                        val: None,
+                                    },
+                                );
+                                return Some(None);
+                            }
+                        }
+                    }
+                    let idx = if std_path.is_dir() {
+                        read_pnpm_dir_entries_portable(std_path)
+                    } else {
+                        None
+                    };
+                    store_pnpm_store_entry(
+                        norm.as_ref(),
+                        PnpmStoreEntry {
+                            live_fp: None,
+                            val: idx.clone(),
+                        },
+                    );
+                    Some(idx)
+                })
+                .flatten();
+        }
+
+        let lmeta = match std::fs::symlink_metadata(std_path) {
+            Ok(m) => m,
+            Err(_) => {
+                evict_if_present(pnpm_store_cache(), norm.as_ref());
+                return None;
+            }
+        };
+        if lmeta.file_type().is_symlink() {
+            evict_if_present(pnpm_store_cache(), norm.as_ref());
+            return match std::fs::metadata(std_path) {
+                Ok(m) if m.file_type().is_dir() => read_pnpm_dir_entries_portable(std_path),
+                _ => None,
+            };
+        }
+        if !lmeta.file_type().is_dir() {
+            evict_if_present(pnpm_store_cache(), norm.as_ref());
+            return None;
+        }
+        let fp = DirFingerprint::from_meta(&lmeta);
+        let racy = fp.is_racy(now_sec);
+        let lookup = || {
+            pnpm_store_cache().read().ok().and_then(|g| {
+                g.get(norm.as_ref())
+                    .filter(|e| e.live_fp == Some(fp))
+                    .and_then(|e| e.val.as_ref().map(Arc::clone))
+            })
+        };
+        if !racy && let Some(hit) = lookup() {
+            return Some(hit);
+        }
+        let load_and_store = || -> Option<Arc<PnpmStoreIndex>> {
+            let (open_fp, idx) = read_pnpm_dir_with_fp_direct(std_path)?;
+            let cache_ok = !racy && open_fp == fp && !open_fp.is_racy(now_sec);
+            if cache_ok {
+                store_pnpm_store_entry(
+                    norm.as_ref(),
+                    PnpmStoreEntry {
+                        live_fp: Some(open_fp),
+                        val: Some(Arc::clone(&idx)),
+                    },
+                );
+            } else {
+                evict_if_present(pnpm_store_cache(), norm.as_ref());
+            }
+            Some(idx)
+        };
+        if !racy {
+            pnpm_store_sf().run_or_wait((norm.to_path_buf(), fp), lookup, load_and_store)
+        } else {
+            evict_if_present(pnpm_store_cache(), norm.as_ref());
+            load_and_store()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pnpm_store_cached(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        pnpm_store_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pnpm_store_snapshot_cached(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        pnpm_store_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
+    }
+
     #[cfg(test)]
     pub(super) fn is_uv_lock_cached(path: &Path) -> bool {
         let norm = normalized_path_cow(path);
@@ -3971,9 +4595,17 @@ pub(crate) mod file_cache {
     use camino::Utf8Path;
 
     use super::{
-        HiddenLockIndex, LockedPackages, parse_hidden_lock_packages, parse_package_json_version,
-        parse_uv_lock,
+        HiddenLockIndex, LockedPackages, PnpmStoreIndex, parse_hidden_lock_packages,
+        parse_package_json_version, parse_uv_lock,
     };
+
+    pub(crate) fn read_file_bytes_no_stat(path: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+
+    pub(crate) fn read_file_to_string_no_stat(path: &Path) -> std::io::Result<String> {
+        std::fs::read_to_string(path)
+    }
 
     pub(crate) fn read_utf8_cached(path: &Path) -> std::io::Result<Arc<str>> {
         std::fs::read_to_string(path).map(Arc::from)
@@ -4014,6 +4646,15 @@ pub(crate) mod file_cache {
     pub(super) fn read_hidden_lock(hidden: &Utf8Path) -> Option<Arc<HiddenLockIndex>> {
         let text = std::fs::read_to_string(hidden).ok()?;
         parse_hidden_lock_packages(&text).map(Arc::new)
+    }
+
+    pub(super) fn read_pnpm_store(store: &Utf8Path) -> Option<Arc<PnpmStoreIndex>> {
+        if !store.is_dir() {
+            return None;
+        }
+        let rd = store.read_dir_utf8().ok()?;
+        let names = rd.flatten().map(|ent| Arc::from(ent.file_name()));
+        Some(Arc::new(PnpmStoreIndex::from_names(names)))
     }
 }
 
@@ -4091,16 +4732,18 @@ pub fn installed(project_dir: &Utf8Path, name: &str, version: &str) -> Result<()
     while let Some(d) = dir {
         if !dir_proved_without_node_modules(d) {
             let store = d.join("node_modules/.pnpm");
-            if store.is_dir() {
-                let prefix = format!("{}@{version}", name.replace('/', "+"));
-                if let Ok(rd) = store.read_dir_utf8() {
-                    for ent in rd.flatten() {
-                        let Some(rest) = ent.file_name().strip_prefix(&prefix) else {
+            if let Some(index) = file_cache::read_pnpm_store(&store) {
+                let pkg_key = name.replace('/', "+");
+                let prefix = format!("{pkg_key}@{version}");
+                if let Some(candidates) = index.candidates(&pkg_key) {
+                    for ent_name in candidates {
+                        let Some(rest) = ent_name.strip_prefix(&prefix) else {
                             continue;
                         };
                         if (rest.is_empty() || rest.starts_with('_') || rest.starts_with('('))
                             && version_of(
-                                &ent.path()
+                                &store
+                                    .join(ent_name.as_ref())
                                     .join("node_modules")
                                     .join(name)
                                     .join("package.json"),
@@ -5389,5 +6032,190 @@ source = { virtual = "." }
         .unwrap()
         .unwrap();
         assert!(live_replaced.versions["idna"].contains("3.77"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_bytes_no_stat_handles_empty_boundaries_large_symlink_and_errors() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+
+        for (name, len) in [
+            ("empty", 0usize),
+            ("one", 1),
+            ("small", 123),
+            ("below_32k", 32_767),
+            ("exact_32k", 32_768),
+            ("above_32k", 32_769),
+            ("large_80k", 80_000),
+        ] {
+            let p = root.join(name);
+            let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            std::fs::write(&p, &data).unwrap();
+            let got = file_cache::read_file_bytes_no_stat(p.as_std_path()).unwrap();
+            assert_eq!(got, data, "mismatch for {name} ({len} B)");
+        }
+
+        // Symlink follows target cleanly.
+        let link = root.join("sym_large");
+        symlink(root.join("large_80k"), &link).unwrap();
+        assert_eq!(
+            file_cache::read_file_bytes_no_stat(link.as_std_path())
+                .unwrap()
+                .len(),
+            80_000
+        );
+
+        // Missing file -> NotFound; directory -> Err.
+        assert_eq!(
+            file_cache::read_file_bytes_no_stat(root.join("missing").as_std_path())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let sub = root.join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(file_cache::read_file_bytes_no_stat(sub.as_std_path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pnpm_store_index_caches_and_invalidates_on_entry_add_remove_delete_and_racy() {
+        use std::os::unix::fs::symlink;
+        use std::sync::{Arc, Barrier};
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let app = root.join("apps/web");
+        let store = root.join("node_modules/.pnpm");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+
+        let add_pkg = |store_dir: &camino::Utf8Path, entry: &str, name: &str, ver: &str| {
+            let p = store_dir.join(entry).join("node_modules").join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"{ver}"}}"#),
+            )
+            .unwrap();
+        };
+
+        add_pkg(&store, "ms@2.1.3", "ms", "2.1.3");
+        add_pkg(
+            &store,
+            "@scope+pkg@1.0.0_react@19.0.0",
+            "@scope/pkg",
+            "1.0.0",
+        );
+        add_pkg(
+            &store,
+            "peer-paren@3.4.5(react@19.0.0)",
+            "peer-paren",
+            "3.4.5",
+        );
+        // Non-ASCII leading UTF-8 directory entry must never panic bucket_key.
+        std::fs::create_dir_all(store.join("é@1.0.0")).unwrap();
+
+        let now = file_cache::now_unix_secs();
+        let future = now + 3600;
+
+        // 1. Live mode caches non-racy index and returns identical Arc on hit.
+        let i1 = file_cache::read_pnpm_store_at(&store, future).unwrap();
+        assert!(file_cache::is_pnpm_store_cached(store.as_std_path()));
+        let i2 = file_cache::read_pnpm_store_at(&store, future).unwrap();
+        assert!(Arc::ptr_eq(&i1, &i2));
+        assert_eq!(super::installed(&app, "ms", "2.1.3"), Ok(()));
+        assert_eq!(super::installed(&app, "@scope/pkg", "1.0.0"), Ok(()));
+        assert_eq!(super::installed(&app, "peer-paren", "3.4.5"), Ok(()));
+        assert!(super::installed(&app, "added-pkg", "0.9.0").is_err());
+
+        // 2. Adding a new entry invalidates the cached index immediately.
+        add_pkg(&store, "added-pkg@0.9.0", "added-pkg", "0.9.0");
+        let i3 = file_cache::read_pnpm_store_at(&store, future).unwrap();
+        assert!(!Arc::ptr_eq(&i1, &i3));
+        assert!(i3.candidates("added-pkg").is_some());
+        assert_eq!(super::installed(&app, "added-pkg", "0.9.0"), Ok(()));
+
+        // 3. Removing an entry invalidates the cached index immediately.
+        std::fs::remove_dir_all(store.join("ms@2.1.3")).unwrap();
+        let i4 = file_cache::read_pnpm_store_at(&store, future).unwrap();
+        assert!(!Arc::ptr_eq(&i3, &i4));
+        assert!(i4.candidates("ms").is_none());
+        assert!(super::installed(&app, "ms", "2.1.3").is_err());
+
+        // 4. Racy mtime (`racy_now` == mtime) bypasses cache and evicts stale entry.
+        add_pkg(&store, "racy-pkg@1.2.3", "racy-pkg", "1.2.3");
+        let racy_now =
+            std::os::unix::fs::MetadataExt::mtime(&std::fs::symlink_metadata(&store).unwrap());
+        let i_racy = file_cache::read_pnpm_store_at(&store, racy_now).unwrap();
+        assert!(!file_cache::is_pnpm_store_cached(store.as_std_path()));
+        assert!(i_racy.candidates("racy-pkg").is_some());
+
+        // 5. Deleting `.pnpm` evicts cache and returns None.
+        let _ = file_cache::read_pnpm_store_at(&store, future).unwrap();
+        assert!(file_cache::is_pnpm_store_cached(store.as_std_path()));
+        std::fs::remove_dir_all(&store).unwrap();
+        assert!(file_cache::read_pnpm_store_at(&store, future).is_none());
+        assert!(!file_cache::is_pnpm_store_cached(store.as_std_path()));
+
+        // 6. Symlinked `.pnpm` follows symlink and observes retargeting.
+        let store_a = root.join("store_a");
+        let store_b = root.join("store_b");
+        std::fs::create_dir_all(&store_a).unwrap();
+        std::fs::create_dir_all(&store_b).unwrap();
+        add_pkg(&store_a, "alpha@1.0.0", "alpha", "1.0.0");
+        add_pkg(&store_b, "beta@2.0.0", "beta", "2.0.0");
+        symlink(&store_a, &store).unwrap();
+        assert!(
+            file_cache::read_pnpm_store_at(&store, future)
+                .unwrap()
+                .candidates("alpha")
+                .is_some()
+        );
+        assert!(!file_cache::is_pnpm_store_cached(store.as_std_path()));
+        std::fs::remove_file(&store).unwrap();
+        symlink(&store_b, &store).unwrap();
+        let sym_b = file_cache::read_pnpm_store_at(&store, future).unwrap();
+        assert!(sym_b.candidates("alpha").is_none());
+        assert!(sym_b.candidates("beta").is_some());
+
+        // 7. Large `.pnpm` (> 1050 entries, forcing multiple 32 KiB `getdents64`
+        //    refills) + concurrent snapshot-mode Singleflight coalescing +
+        //    negative snapshot cache for absent `.pnpm`.
+        let large_store = root.join("large_pnpm_store");
+        std::fs::create_dir_all(&large_store).unwrap();
+        for i in 0..1080 {
+            std::fs::create_dir(
+                large_store.join(format!("pkg-{i:04}-padded-name@1.0.{i}_peer@2.0.0")),
+            )
+            .unwrap();
+        }
+        let barrier = Arc::new(Barrier::new(4));
+        let results: Vec<Arc<PnpmStoreIndex>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let b = Arc::clone(&barrier);
+                    let st = large_store.clone();
+                    s.spawn(move || {
+                        b.wait();
+                        file_cache::read_pnpm_store_mode(&st, now, true).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0], r));
+        }
+        assert!(results[0].candidates("pkg-1079-padded-name").is_some());
+
+        let missing_store = root.join("no_such_node_modules/.pnpm");
+        assert!(file_cache::read_pnpm_store_mode(&missing_store, now, true).is_none());
+        assert!(file_cache::is_pnpm_store_snapshot_cached(
+            missing_store.as_std_path()
+        ));
     }
 }
