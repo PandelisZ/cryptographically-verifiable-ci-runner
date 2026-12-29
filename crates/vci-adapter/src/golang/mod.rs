@@ -2016,13 +2016,40 @@ mod dirfd_scope {
         }
         // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
         let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let st = super::fstat_fd_linux(fd)?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-            return None;
-        }
-        let fp = super::stat_fingerprint_from_libc_stat(&st);
+        let fp = if !super::wave::go_wave_recheck_active()
+            && let Some(super::wave::GoWaveLstat::Dir(cached_fp)) =
+                super::wave::get_lstat_if_cached(dir)
+        {
+            cached_fp
+        } else {
+            let st = super::fstat_fd_linux(fd)?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                return None;
+            }
+            super::stat_fingerprint_from_libc_stat(&st)
+        };
         store_open_dir_with_snapshot(dir, dir_file, Some(fp.clone()), None);
         Some(fp)
+    }
+
+    /// Perform `AT_SYMLINK_NOFOLLOW` `fstatat` on a clean relative path
+    /// directly against the active scope's open root `dir_fd`, avoiding
+    /// `PathBuf` allocation and `strip_prefix` overhead.
+    pub(super) fn lstat_rel_from_root(rel: &str) -> Option<super::wave::GoWaveLstat> {
+        let rel_bytes = rel.as_bytes();
+        if rel_bytes.is_empty() || rel_bytes.contains(&0) {
+            return None;
+        }
+        STATE.with(|cell| {
+            let st = cell.borrow();
+            if st.depth == 0 {
+                return None;
+            }
+            let root = st.root.as_ref()?;
+            super::with_stack_cstr(rel_bytes, |c_rel| {
+                super::fstatat_nofollow_linux(root.file.as_raw_fd(), c_rel)
+            })
+        })
     }
 
     /// Return `(StatFingerprint, has_go_work)` when `dir` was already listed by
@@ -2193,6 +2220,10 @@ mod dirfd_scope {
     }
 
     pub(super) fn cached_dir_go_work_snapshot(_dir: &Path) -> Option<(StatFingerprint, bool)> {
+        None
+    }
+
+    pub(super) fn lstat_rel_from_root(_rel: &str) -> Option<super::wave::GoWaveLstat> {
         None
     }
 }
@@ -4539,12 +4570,11 @@ impl GoAdapter {
             let esc_ver = golist::escape_go_module_str(mod_ver)?;
             let mod_dir = dl_root.join(&esc_path).join("@v");
             let info_file = mod_dir.join(format!("{esc_ver}.info"));
-            let info_meta =
-                std::fs::symlink_metadata(&info_file).map_err(|_| "cached .info missing")?;
-            if info_meta.file_type().is_symlink() || !info_meta.is_file() {
-                return Err("cached .info not regular file");
-            }
-            let info_stat = stat_fingerprint_from_meta(&info_meta);
+            let info_stat = match wave::wave_lstat_shared(info_file.as_std_path()) {
+                wave::GoWaveLstat::RegularFile { fp, .. } => fp,
+                wave::GoWaveLstat::NotFound => return Err("cached .info missing"),
+                _ => return Err("cached .info not regular file"),
+            };
             let mod_file = mod_dir.join(format!("{esc_ver}.mod"));
             let (mod_stat, mod_bytes) = read_regular_non_symlink_with_stat(mod_file.as_std_path())
                 .map_err(|e| match e {
@@ -5241,15 +5271,12 @@ fn write_overlay_stat_sidecar(dir: &Utf8Path, key: &str, goroot: &str, file_name
         let Ok(bytes) = serde_json::to_vec(&sidecar) else {
             return;
         };
-        let Ok(mut tmp) = tempfile::Builder::new()
-            .prefix(".tmp-stat-")
-            .tempfile_in(dir)
-        else {
-            return;
-        };
-        if tmp.write_all(&bytes).is_ok() {
-            let _ = tmp.persist(dir.join(GO_OVERLAY_STAT_FILE));
-        }
+        let _ = crate::cache_util::write_atomic_temp_file_in(
+            dir,
+            "tmp-stat",
+            &bytes,
+            &dir.join(GO_OVERLAY_STAT_FILE),
+        );
     }
 }
 
@@ -5259,16 +5286,68 @@ fn verify_cached_overlay_stat(dir: &Utf8Path, key: &str, goroot: &str) -> bool {
         let _ = (dir, key, goroot);
         false
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        let stat_path = dir.join(GO_OVERLAY_STAT_FILE);
-        let Ok(stat_meta) = std::fs::symlink_metadata(&stat_path) else {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
+        let Some(fd) = with_stack_cstr(dir.as_std_path().as_os_str().as_bytes(), |c_dir| {
+            // SAFETY: `c_dir` is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY`
+            // rejects symlinks and non-directories atomically.
+            unsafe { libc::open(c_dir.as_ptr(), flags) }
+        }) else {
             return false;
         };
-        if stat_meta.file_type().is_symlink() || !stat_meta.is_file() {
+        if fd < 0 {
             return false;
         }
-        let Ok(stat_bytes) = std::fs::read(&stat_path) else {
+        // SAFETY: `fd` is a freshly opened owned descriptor.
+        let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let dir_fd = dir_file.as_raw_fd();
+
+        let Ok((_, stat_bytes)) =
+            read_regular_non_symlink_at_fd_linux(dir_fd, c"stat.json", false, None)
+        else {
+            return false;
+        };
+        let Ok(sidecar) = serde_json::from_slice::<GoOverlayStatSidecar>(&stat_bytes) else {
+            return false;
+        };
+        if sidecar.key != key
+            || sidecar.goroot != goroot
+            || sidecar.file_stats.len() != GO_OVERLAY_EXPECTED_FILES
+        {
+            return false;
+        }
+        let check_rel = |c_name: &std::ffi::CStr, expected: &StatFingerprint| -> bool {
+            matches!(
+                fstatat_nofollow_linux(dir_fd, c_name),
+                wave::GoWaveLstat::RegularFile { fp, .. } if fp == *expected
+            )
+        };
+        if !check_rel(c"meta.json", &sidecar.meta_stat)
+            || !check_rel(c"overlay.json", &sidecar.overlay_stat)
+        {
+            return false;
+        }
+        for (fname, expected_stat) in &sidecar.file_stats {
+            let p = Utf8Path::new(fname);
+            if !is_clean_rel_path(p) || fname.contains('/') || fname.contains('\\') {
+                return false;
+            }
+            let ok = with_stack_cstr(fname.as_bytes(), |c_name| check_rel(c_name, expected_stat))
+                .unwrap_or(false);
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let stat_path = dir.join(GO_OVERLAY_STAT_FILE);
+        let Ok(stat_bytes) = read_regular_non_symlink_bytes_err(stat_path.as_std_path()) else {
             return false;
         };
         let Ok(sidecar) = serde_json::from_slice::<GoOverlayStatSidecar>(&stat_bytes) else {
@@ -5306,13 +5385,7 @@ fn verify_cached_overlay_stat(dir: &Utf8Path, key: &str, goroot: &str) -> bool {
 
 fn verify_cached_overlay_full(dir: &Utf8Path, key: &str, goroot: &str) -> bool {
     let meta_path = dir.join("meta.json");
-    let Ok(meta_stat) = std::fs::symlink_metadata(&meta_path) else {
-        return false;
-    };
-    if meta_stat.file_type().is_symlink() || !meta_stat.is_file() {
-        return false;
-    }
-    let Ok(meta_bytes) = std::fs::read(&meta_path) else {
+    let Ok(meta_bytes) = read_regular_non_symlink_bytes_err(meta_path.as_std_path()) else {
         return false;
     };
     let Ok(manifest) = serde_json::from_slice::<GoOverlayManifest>(&meta_bytes) else {
@@ -5328,13 +5401,7 @@ fn verify_cached_overlay_full(dir: &Utf8Path, key: &str, goroot: &str) -> bool {
         return false;
     }
     let overlay_path = dir.join("overlay.json");
-    let Ok(ov_stat) = std::fs::symlink_metadata(&overlay_path) else {
-        return false;
-    };
-    if ov_stat.file_type().is_symlink() || !ov_stat.is_file() {
-        return false;
-    }
-    let Ok(overlay_bytes) = std::fs::read(&overlay_path) else {
+    let Ok(overlay_bytes) = read_regular_non_symlink_bytes_err(overlay_path.as_std_path()) else {
         return false;
     };
     if hex::encode(Sha256::digest(&overlay_bytes)) != manifest.overlay_sha256 {
@@ -6702,7 +6769,37 @@ impl Adapter for GoAdapter {
         let _dirfd_scope = dirfd_scope::GoDirFdScope::enter_with_stat_elision(elide_stats);
         let mut pre_fast_dirs: Option<Vec<Utf8PathBuf>> = None;
         let fast_env_ok_direct = self.fast_list_env_ok_cached(env).is_ok();
+        // Preload `project_dir` entries + open `root_fd` before reading
+        // `go.mod` / probing ancestors so `go.mod` & `go.sum` open via
+        // `root_fd`, `capture_ancestor_dir_stamps_without_go_work` reuses the
+        // root dir snapshot (0 extra `newfstatat` on `project_dir` or
+        // `project_dir/go.work`), and `scan_module_test_dirs_with_stamps`
+        // reuses the same listing.
+        let preloaded_root = fast_env_ok_direct
+            .then(|| self.root_entries_with_stat())
+            .flatten();
+        let root_ok_for_direct = match preloaded_root {
+            Some((_, entries)) => {
+                let mut has_go_mod = false;
+                let mut has_go_work = false;
+                let mut has_vendor = false;
+                for (name, kind) in entries {
+                    match name.as_str() {
+                        "go.mod" if *kind == DirEntryKind::File => has_go_mod = true,
+                        "go.work" => has_go_work = true,
+                        "vendor" => has_vendor = true,
+                        _ => {}
+                    }
+                }
+                if !has_vendor {
+                    let _ = self.vendor_present.set(false);
+                }
+                has_go_mod && !has_go_work && !has_vendor
+            }
+            None => true,
+        };
         if fast_env_ok_direct
+            && root_ok_for_direct
             && let Some((go_mod_stat, go_mod_bytes)) = self.direct_go_mod_with_stat()
             && let Some((direct_go, env_section)) = self.try_direct_probe_no_spawn_with_section(
                 env,
@@ -6718,7 +6815,7 @@ impl Adapter for GoAdapter {
                     &self.project_dir,
                     Some(&go_mod_bytes),
                     Some(false),
-                    self.root_entries_with_stat(),
+                    preloaded_root.or_else(|| self.root_entries_with_stat()),
                     GO_LIST_MAX_DIRS,
                     GO_LIST_MAX_GO_FILES,
                     GO_LIST_MAX_GO_BYTES,
@@ -11888,5 +11985,49 @@ replace ( example.com/inline => ./inline )
             read_regular_non_symlink_with_stat(large.as_std_path()).unwrap();
         assert_eq!(large_st.size, large_bytes.len() as u64);
         assert_eq!(got_large, large_bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlay_stat_sidecar_atomic_dirfd_verify_invalidates_mutations_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let key = "test-overlay-key";
+        let goroot = "/fake/goroot";
+
+        std::fs::write(dir.join("meta.json"), b"{\"ok\":true}").unwrap();
+        std::fs::write(dir.join("overlay.json"), b"{\"Replace\":{}}").unwrap();
+        let mut names = Vec::with_capacity(GO_OVERLAY_EXPECTED_FILES);
+        for i in 0..GO_OVERLAY_EXPECTED_FILES {
+            let fname = format!("file_{i}.go");
+            std::fs::write(dir.join(&fname), format!("package p\n// {i}\n")).unwrap();
+            names.push(fname);
+        }
+
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        write_overlay_stat_sidecar(&dir, key, goroot, &name_refs);
+        assert!(verify_cached_overlay_stat(&dir, key, goroot));
+        // Zero leftover `.tmp-stat-*` files.
+        assert!(
+            !std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with(".tmp-stat-"))
+        );
+
+        // Mutating an overlay file invalidates immediately.
+        let target_file = dir.join(&names[0]);
+        std::fs::write(&target_file, b"package p\n// tampered\n").unwrap();
+        assert!(!verify_cached_overlay_stat(&dir, key, goroot));
+
+        // Refreshing sidecar validates again; replacing stat.json with symlink fails closed.
+        write_overlay_stat_sidecar(&dir, key, goroot, &name_refs);
+        assert!(verify_cached_overlay_stat(&dir, key, goroot));
+        let real_stat = dir.join("real_stat.json");
+        std::fs::rename(dir.join(GO_OVERLAY_STAT_FILE), &real_stat).unwrap();
+        symlink(&real_stat, dir.join(GO_OVERLAY_STAT_FILE)).unwrap();
+        assert!(!verify_cached_overlay_stat(&dir, key, goroot));
     }
 }
