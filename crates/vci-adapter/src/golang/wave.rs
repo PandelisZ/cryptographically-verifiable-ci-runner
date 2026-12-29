@@ -914,15 +914,48 @@ pub(super) fn register_wave_gomodcache(project_dir: &Utf8Path, gomodcache: &Path
     go_probe_wave().register_gomodcache(project_dir, gomodcache);
 }
 
+fn snapshot_wave_lstat_fallback(path: &Path) -> Option<GoWaveLstat> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if go_wave_recheck_active() {
+            return None;
+        }
+        let meta = crate::cache_util::lookup_plan_snapshot_non_symlink_meta(path)?;
+        if meta.is_dir() {
+            return Some(GoWaveLstat::Dir(super::stat_fingerprint_from_meta(&meta)));
+        }
+        if meta.is_file() {
+            let fp = super::stat_fingerprint_from_meta(&meta);
+            let exec = (meta.permissions().mode() & 0o111) != 0;
+            return Some(GoWaveLstat::RegularFile { fp, exec });
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 fn wave_lstat_shared_with<F>(path: &Path, probe: F) -> GoWaveLstat
 where
     F: FnOnce(&Path) -> GoWaveLstat,
 {
     let wave = go_probe_wave();
     if !wave.has_active_scope() {
+        if let Some(hit) = snapshot_wave_lstat_fallback(path) {
+            return hit;
+        }
         return probe(path);
     }
     if let Some(hit) = wave.get_lstat(path) {
+        return hit;
+    }
+    if let Some(hit) = snapshot_wave_lstat_fallback(path) {
+        wave.insert_lstat(path, &hit);
         return hit;
     }
     if !wave.owns_path(path) {
@@ -943,7 +976,9 @@ pub(super) fn wave_lstat_shared(path: &Path) -> GoWaveLstat {
 }
 
 pub(super) fn get_lstat_if_cached(path: &Path) -> Option<GoWaveLstat> {
-    go_probe_wave().get_lstat(path)
+    go_probe_wave()
+        .get_lstat(path)
+        .or_else(|| snapshot_wave_lstat_fallback(path))
 }
 
 pub(super) fn record_lstat_if_active(path: &Path, val: &GoWaveLstat) {
@@ -1319,5 +1354,49 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_snapshot_wave_shares_canonical_non_symlink_lstat_and_ignores_symlinks_and_recheck() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let real_dir = base.join("real");
+        let sym_dir = base.join("sym");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &sym_dir).unwrap();
+
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+
+        {
+            let _canon = crate::cache_util::CanonWaveGuard::enter(vec![base.clone().into()]);
+            let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+
+            let (_, c_real) =
+                crate::cache_util::stat_and_canonicalize_path_linux(real_dir.as_std_path())
+                    .unwrap();
+            assert_eq!(c_real, real_dir.as_std_path());
+            let (_, c_sym) =
+                crate::cache_util::stat_and_canonicalize_path_linux(sym_dir.as_std_path()).unwrap();
+            assert_eq!(c_sym, real_dir.as_std_path());
+
+            // Canonical non-symlink dir is shared into Go wave lstat with 0 extra syscalls.
+            assert!(matches!(
+                get_lstat_if_cached(real_dir.as_std_path()),
+                Some(GoWaveLstat::Dir(_))
+            ));
+            // Symlinked path (`canon != path`) must NEVER be returned as a non-symlink dir.
+            assert!(get_lstat_if_cached(sym_dir.as_std_path()).is_none());
+
+            // Recheck mode bypasses snapshot fallback immediately.
+            let _recheck = GoWaveGuard::enter(&real_dir, OsStr::new("go"), &recheck_env);
+            assert!(get_lstat_if_cached(real_dir.as_std_path()).is_none());
+        }
+        assert!(get_lstat_if_cached(real_dir.as_std_path()).is_none());
     }
 }

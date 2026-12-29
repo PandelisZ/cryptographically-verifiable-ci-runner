@@ -504,8 +504,42 @@ fn verify_regular_non_symlink(path: &Path, expected: &StatFingerprint, now: (i64
     }
 }
 
+fn verify_regular_non_symlink_rel(
+    project_dir: &Utf8Path,
+    rel: &str,
+    expected: &StatFingerprint,
+    now: (i64, u32),
+) -> bool {
+    let probe = super::dirfd_scope::lstat_rel_from_root(rel).unwrap_or_else(|| {
+        super::wave::GoWaveLstat::probe_live(project_dir.join(rel).as_std_path())
+    });
+    match probe {
+        super::wave::GoWaveLstat::RegularFile { fp, .. } => {
+            fp == *expected && stat_is_stable_for_cache(&fp, now)
+        }
+        _ => false,
+    }
+}
+
 fn verify_dir_non_symlink(path: &Path, expected: &StatFingerprint, now: (i64, u32)) -> bool {
     match super::wave::GoWaveLstat::probe_live(path) {
+        super::wave::GoWaveLstat::Dir(cur) => {
+            cur == *expected && stat_is_stable_for_cache(&cur, now)
+        }
+        _ => false,
+    }
+}
+
+fn verify_dir_non_symlink_rel(
+    project_dir: &Utf8Path,
+    rel: &str,
+    expected: &StatFingerprint,
+    now: (i64, u32),
+) -> bool {
+    let probe = super::dirfd_scope::lstat_rel_from_root(rel).unwrap_or_else(|| {
+        super::wave::GoWaveLstat::probe_live(project_dir.join(rel).as_std_path())
+    });
+    match probe {
         super::wave::GoWaveLstat::Dir(cur) => {
             cur == *expected && stat_is_stable_for_cache(&cur, now)
         }
@@ -518,6 +552,13 @@ fn verify_absent_non_symlink(path: &Path) -> bool {
         super::wave::GoWaveLstat::probe_live(path),
         super::wave::GoWaveLstat::NotFound
     )
+}
+
+fn verify_absent_non_symlink_rel(project_dir: &Utf8Path, rel: &str) -> bool {
+    let probe = super::dirfd_scope::lstat_rel_from_root(rel).unwrap_or_else(|| {
+        super::wave::GoWaveLstat::probe_live(project_dir.join(rel).as_std_path())
+    });
+    matches!(probe, super::wave::GoWaveLstat::NotFound)
 }
 
 fn verify_regular_non_symlink_shared(
@@ -1022,11 +1063,7 @@ fn validate_env_section(
     }
 
     // 7. Validate project `go.mod` non-symlink regular file stamp.
-    if !verify_regular_non_symlink(
-        project_dir.join("go.mod").as_std_path(),
-        &stamps.go_mod_stat,
-        now,
-    ) {
+    if !verify_regular_non_symlink_rel(project_dir, "go.mod", &stamps.go_mod_stat, now) {
         return None;
     }
 
@@ -1039,7 +1076,7 @@ fn validate_externals_section(
     root_dir_unchanged: bool,
     now: (i64, u32),
 ) -> bool {
-    if !root_dir_unchanged && !verify_absent_non_symlink(project_dir.join("vendor").as_std_path()) {
+    if !root_dir_unchanged && !verify_absent_non_symlink_rel(project_dir, "vendor") {
         return false;
     }
     match &section.go_sum_stat {
@@ -1049,7 +1086,7 @@ fn validate_externals_section(
             }
         }
         Some(fp) => {
-            if !verify_regular_non_symlink(project_dir.join("go.sum").as_std_path(), fp, now) {
+            if !verify_regular_non_symlink_rel(project_dir, "go.sum", fp, now) {
                 return false;
             }
         }
@@ -1094,7 +1131,7 @@ fn validate_scan_section(
         if !is_clean_cache_rel_path(rel) {
             return None;
         }
-        if !verify_dir_non_symlink(project_dir.join(rel).as_std_path(), fp, now) {
+        if !verify_dir_non_symlink_rel(project_dir, rel, fp, now) {
             return None;
         }
     }
@@ -1105,7 +1142,7 @@ fn validate_scan_section(
         if !is_clean_cache_rel_path(rel) {
             return None;
         }
-        if !verify_regular_non_symlink(project_dir.join(rel).as_std_path(), fp, now) {
+        if !verify_regular_non_symlink_rel(project_dir, rel, fp, now) {
             return None;
         }
     }
@@ -2744,5 +2781,103 @@ mod tests {
         assert!(
             super::super::dirfd_scope::open_and_store_root_dir(sym_root.as_std_path()).is_none()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rel_dirfd_validators_invalidate_on_go_gomod_gosum_and_gowork_mutations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_dir(&tmp);
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let go_mod = root.join("go.mod");
+        let go_sum = root.join("go.sum");
+        let go_file = pkg.join("a.go");
+        std::fs::write(&go_mod, b"module example.com/reltest\n\ngo 1.25.0\n").unwrap();
+        std::fs::write(&go_sum, b"example.com/dep v1.0.0 h1:abc=\n").unwrap();
+        std::fs::write(&go_file, b"package pkg\n").unwrap();
+
+        let root_fp = super::super::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(root.as_std_path()).unwrap(),
+        );
+        let pkg_fp = super::super::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(pkg.as_std_path()).unwrap(),
+        );
+        let mod_fp = super::super::stat_fingerprint_no_follow(go_mod.as_std_path()).unwrap();
+        let sum_fp = super::super::stat_fingerprint_no_follow(go_sum.as_std_path()).unwrap();
+        let go_fp = super::super::stat_fingerprint_no_follow(go_file.as_std_path()).unwrap();
+
+        let max_sec = [
+            root_fp.mtime_sec,
+            root_fp.ctime_sec,
+            pkg_fp.mtime_sec,
+            pkg_fp.ctime_sec,
+            mod_fp.mtime_sec,
+            mod_fp.ctime_sec,
+            sum_fp.mtime_sec,
+            sum_fp.ctime_sec,
+            go_fp.mtime_sec,
+            go_fp.ctime_sec,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let future_now = (max_sec.saturating_add(10), 0u32);
+
+        let scan_sec = GoPkgScanSection {
+            test_dirs: vec!["pkg".into()],
+            dir_stamps: vec![
+                (String::new(), root_fp.clone()),
+                ("pkg".into(), pkg_fp.clone()),
+            ],
+            file_stamps: vec![("pkg/a.go".into(), go_fp.clone())],
+        };
+        let ext_sec = DirectExternalsSection {
+            modules: BTreeMap::new(),
+            go_sum_stat: Some(sum_fp.clone()),
+            dep_stamps: Vec::new(),
+        };
+
+        {
+            let _scope = super::super::dirfd_scope::GoDirFdScope::enter();
+            assert!(
+                super::super::dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some()
+            );
+            assert!(verify_regular_non_symlink_rel(
+                &root, "go.mod", &mod_fp, future_now
+            ));
+            assert!(verify_absent_non_symlink_rel(&root, "go.work"));
+            assert!(validate_externals_section(
+                &root, &ext_sec, true, future_now
+            ));
+            assert_eq!(
+                validate_scan_section(&root, &scan_sec, true, future_now),
+                Some(vec![pkg.clone()])
+            );
+
+            // In-place `.go` edit invalidates `validate_scan_section` immediately.
+            std::fs::write(&go_file, b"package pkg\n// edited in place\n").unwrap();
+            assert!(validate_scan_section(&root, &scan_sec, true, future_now).is_none());
+
+            // `go.sum` mutation invalidates `validate_externals_section` immediately
+            // (both same-tick same-size edit under live `now`, and distinct-length edit).
+            std::fs::write(&go_sum, b"example.com/dep v1.0.1 h1:def=\n").unwrap();
+            let live_now = now_unix_timespec().unwrap();
+            assert!(!validate_externals_section(&root, &ext_sec, true, live_now));
+            std::fs::write(&go_sum, b"example.com/dep v1.0.1 h1:def000=\n").unwrap();
+            assert!(!validate_externals_section(
+                &root, &ext_sec, true, future_now
+            ));
+
+            // `go.mod` mutation invalidates `verify_regular_non_symlink_rel`.
+            std::fs::write(&go_mod, b"module example.com/reltest/v2\n\ngo 1.25.0\n").unwrap();
+            assert!(!verify_regular_non_symlink_rel(
+                &root, "go.mod", &mod_fp, future_now
+            ));
+
+            // Creating `go.work` invalidates `verify_absent_non_symlink_rel`.
+            std::fs::write(root.join("go.work"), b"go 1.25.0\n\nuse .\n").unwrap();
+            assert!(!verify_absent_non_symlink_rel(&root, "go.work"));
+        }
     }
 }
