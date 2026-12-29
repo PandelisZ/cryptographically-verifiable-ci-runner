@@ -1853,6 +1853,9 @@ fn hydrate_epoch_for(path: &Utf8Path) -> Option<HydrateEpoch> {
 
 fn invalidate_hydrate_cache(path: Option<&Utf8Path>) {
     bump_store_mutation_epoch();
+    LAST_CLEAN_WAL_EPOCH.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     match path {
         Some(p) => {
             invalidate_missing_db_cache(p);
@@ -2706,6 +2709,9 @@ static SQLITE_WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 fn bump_sqlite_write_epoch() {
     SQLITE_WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    LAST_CLEAN_WAL_EPOCH.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
 }
 
 type LastRwFileId = (Utf8PathBuf, Option<(u64, u64)>);
@@ -2719,6 +2725,7 @@ thread_local! {
     static SHARED_RO: std::cell::RefCell<Option<CachedRoConn>> = const { std::cell::RefCell::new(None) };
     static SHARED_RW: std::cell::RefCell<Option<CachedRwConn>> = const { std::cell::RefCell::new(None) };
     static LAST_RW_FILE_ID: std::cell::RefCell<Option<LastRwFileId>> = const { std::cell::RefCell::new(None) };
+    static LAST_CLEAN_WAL_EPOCH: std::cell::RefCell<Option<(Utf8PathBuf, u64)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Outcome of attempting a staged live-row rebuild for a bulk removal batch.
@@ -6884,9 +6891,10 @@ impl Reader {
             hints_db_fingerprint(&db)
         {
             let write_epoch = SQLITE_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-            let db_stamp = crate::gix_read::file_stamp_live_fast(path.as_std_path());
+            let db_stamp = crate::gix_read::file_stamp_scoped_for_meta(path.as_std_path());
             let wal_path = format!("{path}-wal");
-            let wal_stamp = crate::gix_read::file_stamp_live_fast(std::path::Path::new(&wal_path));
+            let wal_stamp =
+                crate::gix_read::file_stamp_scoped_for_meta(std::path::Path::new(&wal_path));
             let metadata_all_valid_targets = all_rows_valid && scanned_rows == meta_count;
             LAST_ALL_META_HINTS.with(|cell| {
                 *cell.borrow_mut() = Some(CachedAllMetaHints {
@@ -8625,12 +8633,13 @@ pub(crate) fn attestation_hints_on(
         if entry.path != path || entry.write_epoch != write_epoch {
             return None;
         }
-        let db_stamp = crate::gix_read::file_stamp_live_fast(path.as_std_path());
+        let db_stamp = crate::gix_read::file_stamp_scoped_for_meta(path.as_std_path());
         if db_stamp != entry.db_stamp {
             return None;
         }
         let wal_path = format!("{path}-wal");
-        let wal_stamp = crate::gix_read::file_stamp_live_fast(std::path::Path::new(&wal_path));
+        let wal_stamp =
+            crate::gix_read::file_stamp_scoped_for_meta(std::path::Path::new(&wal_path));
         if wal_stamp != entry.wal_stamp {
             return None;
         }
@@ -13205,6 +13214,7 @@ impl<'a> AttestStore<'a> {
 
     fn stash_rw(path: Utf8PathBuf, conn: rusqlite::Connection) {
         let _ = conn.pragma_update(None, "query_only", true);
+        crate::gix_read::invalidate_scoped_file_stamp(path.as_std_path());
         let file_id = LAST_RW_FILE_ID
             .with(|cell| {
                 let mut slot = cell.borrow_mut();
@@ -13262,8 +13272,17 @@ impl<'a> AttestStore<'a> {
         let Ok(path) = self.db_path() else {
             return;
         };
+        let cur_epoch = SQLITE_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let already_clean = LAST_CLEAN_WAL_EPOCH.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|(p, ep)| *p == path && *ep == cur_epoch)
+        });
+        if already_clean {
+            return;
+        }
         let wal_path = format!("{path}-wal");
-        if !crate::gix_read::file_stamp_live_fast(std::path::Path::new(&wal_path))
+        if !crate::gix_read::file_stamp_scoped_for_meta(std::path::Path::new(&wal_path))
             .is_some_and(|m| m.len > 0)
         {
             return;
@@ -13312,8 +13331,20 @@ impl<'a> AttestStore<'a> {
                 r.get::<_, i64>(2)?,
             ))
         });
-        if restore_sync && !matches!(res, Ok((0, log, ckpt)) if ckpt >= log) {
+        let clean_trunc = matches!(res, Ok((0, log, ckpt)) if ckpt >= log);
+        if restore_sync && !clean_trunc {
             Self::sync_wal_file(path);
+        }
+        crate::gix_read::invalidate_scoped_file_stamp(path.as_std_path());
+        if clean_trunc {
+            let ep = SQLITE_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            LAST_CLEAN_WAL_EPOCH.with(|cell| {
+                *cell.borrow_mut() = Some((path.to_owned(), ep));
+            });
+        } else {
+            LAST_CLEAN_WAL_EPOCH.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
         }
     }
 
@@ -19662,13 +19693,14 @@ impl<'a> AttestStore<'a> {
             return Some(listing);
         }
         // Close enough to diff?
-        let behind = match crate::gix_read::rev_list_count_range(
+        let behind = match crate::gix_read::rev_list_count_range_local(
             self.repo.root(),
             &at_commit,
             commit,
             TREE_CACHE_MAX_BEHIND,
         ) {
-            Some(n) => n,
+            Some(Some(n)) => n,
+            Some(None) => return None,
             None => self
                 .repo
                 .git()
@@ -19684,24 +19716,26 @@ impl<'a> AttestStore<'a> {
         if behind > TREE_CACHE_MAX_BEHIND {
             return None;
         }
-        let raw = match crate::gix_read::diff_trees_raw(self.repo.root(), Some(&at_tree), tree) {
-            Some(r) => r,
-            None => self
-                .repo
-                .git()
-                .args([
-                    "diff-tree",
-                    "-r",
-                    "-z",
-                    "--raw",
-                    "--no-renames",
-                    &at_tree,
-                    tree,
-                ])
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .run()
-                .ok()?,
-        };
+        let raw =
+            match crate::gix_read::diff_trees_raw_local(self.repo.root(), Some(&at_tree), tree) {
+                Some(Some(r)) => r,
+                Some(None) => return None,
+                None => self
+                    .repo
+                    .git()
+                    .args([
+                        "diff-tree",
+                        "-r",
+                        "-z",
+                        "--raw",
+                        "--no-renames",
+                        &at_tree,
+                        tree,
+                    ])
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .run()
+                    .ok()?,
+            };
         let out = Self::patch_tree_listing(&listing, &raw)?;
         if persist {
             self.store_tree_listing(commit, tree, &out, false);
@@ -20032,13 +20066,13 @@ impl<'a> AttestStore<'a> {
         });
         let metadata_already_clean = hint_candidate.is_some_and(
             |(exp_db_stamp, exp_wal_stamp, exp_dv, exp_mc, exp_mid, exp_lid)| {
-                let db_stamp = crate::gix_read::file_stamp_live_fast(path.as_std_path());
+                let db_stamp = crate::gix_read::file_stamp_scoped_for_meta(path.as_std_path());
                 if db_stamp != exp_db_stamp {
                     return false;
                 }
                 let wal_path = format!("{path}-wal");
                 let wal_stamp =
-                    crate::gix_read::file_stamp_live_fast(std::path::Path::new(&wal_path));
+                    crate::gix_read::file_stamp_scoped_for_meta(std::path::Path::new(&wal_path));
                 if wal_stamp != exp_wal_stamp {
                     return false;
                 }
@@ -22750,6 +22784,7 @@ impl<'a> AttestStore<'a> {
         remote: Option<&str>,
         ahead: Option<&vci_store::ReadsAhead>,
     ) -> Result<(FetchOutcome, usize), GitError> {
+        let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
         let (outcome, count) = self.fetch_ahead_inner(remote, ahead, true)?;
         let count = match count {
             Some(n) => n,
@@ -27869,19 +27904,29 @@ impl<'a> AttestStore<'a> {
         last_fetched: &[String],
     ) -> Option<String> {
         // The commits without parents `tip` reaches that a rewrite made.
-        let roots: Vec<String> = self
-            .repo
-            .git()
-            .args(["log", "--max-parents=0", "--format=%H %s", tip])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .run_str()
-            .ok()?
-            .lines()
-            .filter_map(|l| {
-                let (c, subject) = l.split_once(' ')?;
-                (subject.trim() == REWRITE_MESSAGE && is_oid(c)).then(|| c.to_owned())
-            })
-            .collect();
+        let roots: Vec<String> =
+            match crate::gix_read::root_commits_with_subject(self.repo.root(), tip) {
+                Some(Some(list)) => list
+                    .into_iter()
+                    .filter_map(|(c, subject)| {
+                        (subject.trim() == REWRITE_MESSAGE && is_oid(&c)).then_some(c)
+                    })
+                    .collect(),
+                Some(None) => return None,
+                None => self
+                    .repo
+                    .git()
+                    .args(["log", "--max-parents=0", "--format=%H %s", tip])
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .run_str()
+                    .ok()?
+                    .lines()
+                    .filter_map(|l| {
+                        let (c, subject) = l.split_once(' ')?;
+                        (subject.trim() == REWRITE_MESSAGE && is_oid(c)).then(|| c.to_owned())
+                    })
+                    .collect(),
+            };
         if roots.is_empty() {
             return None;
         }
@@ -28033,29 +28078,31 @@ impl<'a> AttestStore<'a> {
         // path -> the blob id it had before the change and has after it
         // (all zeros: absent).
         let changed = |to: &str| -> Result<Option<BTreeMap<Vec<u8>, PathChange>>, GitError> {
-            let stdout = match crate::gix_read::diff_commits_raw(self.repo.root(), Some(base), to) {
-                Some(raw) => raw,
-                None => {
-                    let (_, out) = self
-                        .repo
-                        .git()
-                        .args([
-                            "diff-tree",
-                            "-r",
-                            "-z",
-                            "--no-renames",
-                            "--no-commit-id",
-                            base,
-                            to,
-                        ])
-                        .env("GIT_NO_LAZY_FETCH", "1")
-                        .output_described()?;
-                    if !out.status.success() {
-                        return Ok(None);
+            let stdout =
+                match crate::gix_read::diff_commits_raw_local(self.repo.root(), Some(base), to) {
+                    Some(Some(raw)) => raw,
+                    Some(None) => return Ok(None),
+                    None => {
+                        let (_, out) = self
+                            .repo
+                            .git()
+                            .args([
+                                "diff-tree",
+                                "-r",
+                                "-z",
+                                "--no-renames",
+                                "--no-commit-id",
+                                base,
+                                to,
+                            ])
+                            .env("GIT_NO_LAZY_FETCH", "1")
+                            .output_described()?;
+                        if !out.status.success() {
+                            return Ok(None);
+                        }
+                        out.stdout
                     }
-                    out.stdout
-                }
-            };
+                };
             // `:<mode> <mode> <old> <new> <status>\0<path>\0` per entry.
             let mut m = BTreeMap::new();
             let mut it = stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
@@ -29031,8 +29078,8 @@ impl<'a> AttestStore<'a> {
                 }
             }
         }
-        let _pending_gc_clean = PendingGcCleanGuard(self);
         let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
+        let _pending_gc_clean = PendingGcCleanGuard(self);
         let name = self.ensure_remote(remote)?;
         if self.remotes()?.iter().any(|r| r.0 == name && r.3) {
             // git-meta materializes a side remote's values without

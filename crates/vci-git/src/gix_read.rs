@@ -3205,6 +3205,7 @@ fn seed_scoped_git_dir_scan(dir: &Path, scan: &GitDirQuickScan) {
         return;
     }
     scoped_file_stamp_put(dir, Some(scan.dir_stamp));
+    scoped_real_dir_stamp_put(dir, ScopedRealDirStamp::Dir(scan.dir_stamp));
     if scan.has_commondir == Some(false) {
         scoped_missing_file_insert(&dir.join("commondir"));
     }
@@ -8413,13 +8414,13 @@ impl Drop for RepoScopeGuard {
 
 pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
     let root_buf = root.as_std_path().to_path_buf();
-    let dirs = lookup_known_git_and_common_dir_for_root(&root_buf)
-        .map(|(g, c, _)| (g, c))
-        .or_else(|| {
-            (!has_scrubbed_git_env())
-                .then(|| resolve_git_dirs_fast(&root_buf))
-                .flatten()
-        });
+    let known_dirs = lookup_known_git_and_common_dir_for_root(&root_buf).map(|(g, c, _)| (g, c));
+    let known_canonical = known_dirs.is_some();
+    let dirs = known_dirs.or_else(|| {
+        (!has_scrubbed_git_env())
+            .then(|| resolve_git_dirs_fast(&root_buf))
+            .flatten()
+    });
     let (git_dir, common_dir) = match dirs {
         Some((g, c)) => (Some(g), Some(c)),
         None => (None, None),
@@ -8494,6 +8495,18 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 }
             }
         } else {
+            let mut seeded_canonical = fx_map();
+            if known_canonical {
+                seeded_canonical.insert(root_buf.clone(), root_buf.clone());
+                if let Some(ref g) = git_dir {
+                    seeded_canonical.insert(g.clone(), g.clone());
+                }
+                if let Some(ref c) = common_dir
+                    && common_dir.as_ref() != git_dir.as_ref()
+                {
+                    seeded_canonical.insert(c.clone(), c.clone());
+                }
+            }
             scopes.push(ScopedRepoEntry {
                 root: root_buf.clone(),
                 git_dir,
@@ -8532,7 +8545,7 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 missing_files: fx_set(),
                 file_stamps: fx_map(),
                 real_dir_stamps: fx_map(),
-                canonical_paths: fx_map(),
+                canonical_paths: seeded_canonical,
                 dir_exists: fx_map(),
                 #[cfg(all(
                     target_os = "linux",
@@ -13268,13 +13281,16 @@ fn read_loose_object_header(objects_dir: &Path, id: gix::ObjectId) -> LooseHeade
         if let Some((kind, bytes)) = scoped_object_get(cd, &id) {
             return LooseHeader::Found(kind, bytes.len() as u64);
         }
+        if let Some((kind, raw)) = odb_cache_get_raw_object(cd, id) {
+            return LooseHeader::Found(kind, raw.len() as u64);
+        }
         if scoped_loose_definitely_absent(cd, id) {
             return LooseHeader::NotFound;
         }
     }
     let mut inflate = gix::zlib::Decompress::new();
     let policy = if common_dir.is_some() && has_any_active_repo_scope() {
-        LooseCachePolicy::CommitAndTree
+        LooseCachePolicy::All
     } else {
         LooseCachePolicy::None
     };
@@ -14665,6 +14681,14 @@ pub(crate) fn commit_info(root: &Utf8Path, oid_hex: &str) -> Option<Option<Commi
                 committer_time,
             }));
         }
+        // When `common_dir` is a standard SHA-1 repo without alternates,
+        // `read_object_direct_refreshing` already checked caches, packs, loose
+        // objects, and refreshed `objects/pack`; avoid falling through to
+        // `FastLocalOdb::open` and rescanning `objects/pack` a second time.
+        if common_dir_is_sha1(&common_dir) && alternates_stamp_for_common_dir(&common_dir).is_none()
+        {
+            return Some(None);
+        }
     }
     let odb = FastLocalOdb::open(root.as_std_path())?;
     let mut buf = Vec::new();
@@ -14689,6 +14713,168 @@ pub(crate) fn commit_info(root: &Utf8Path, oid_hex: &str) -> Option<Option<Commi
 /// Read `<commit>^{tree}` directly from ODB without lazy fetching.
 pub(crate) fn commit_tree(root: &Utf8Path, oid_hex: &str) -> Option<Option<String>> {
     commit_info(root, oid_hex).map(|opt| opt.map(|c| c.tree))
+}
+
+/// Format a commit message's first paragraph identically to `git log --format=%s`
+/// (skip leading blank lines, join lines up to the first blank line with `' '`,
+/// stripping `\r`).
+fn git_commit_subject(msg: &[u8]) -> String {
+    let text = String::from_utf8_lossy(msg);
+    let mut out = String::new();
+    let mut started = false;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c'))
+        {
+            if started {
+                break;
+            }
+            continue;
+        }
+        if started {
+            out.push(' ');
+        }
+        out.push_str(line);
+        started = true;
+    }
+    out
+}
+
+/// In-process equivalent of `git log --max-parents=0 --format=%H %s <tip>`
+/// under `GIT_NO_LAZY_FETCH=1`.
+///
+/// Returns:
+/// - `Some(Some(roots))`: complete local DAG walk succeeded; each entry is
+///   `(oid_hex, subject)` ordered by committer timestamp descending (matching
+///   `git log`).
+/// - `Some(None)`: local ODB opened cleanly and confirmed `tip` or a reachable
+///   commit is missing locally or not a commit (`GIT_NO_LAZY_FETCH=1 git log`
+///   would also fail, so callers should not spawn `git`).
+/// - `None`: repo has shallow/grafts/replace refs, scrubbed git env, non-SHA1
+///   hash, or non-40-hex `tip`; callers should fall back to `git log`.
+pub(crate) fn root_commits_with_subject(
+    root: &Utf8Path,
+    tip: &str,
+) -> Option<Option<Vec<(String, String)>>> {
+    use std::collections::BinaryHeap;
+
+    if has_scrubbed_git_env() || tip.len() != 40 || !tip.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let tip_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
+    let (git_dir, common_dir) = lookup_known_git_and_common_dir_for_root(root.as_std_path())
+        .map(|(g, c, _)| (g, c))
+        .or_else(|| resolve_git_dirs_fast(root.as_std_path()))?;
+    if !common_dir_is_sha1(&common_dir) || direct_dag_safe(&git_dir, &common_dir).is_none() {
+        return None;
+    }
+
+    let use_direct = alternates_stamp_for_common_dir(&common_dir).is_none();
+    let mut odb_fallback: Option<FastLocalOdb> = None;
+    let objects_dir = common_dir.join("objects");
+    let (mut packs, mut packs_refreshed) = if use_direct {
+        match peek_cached_packs(&objects_dir) {
+            Some(p) => (Some(p), false),
+            None => (open_cached_packs(&objects_dir), true),
+        }
+    } else {
+        odb_fallback = Some(FastLocalOdb::open(root.as_std_path())?);
+        (None, true)
+    };
+    let mut inflate = gix::zlib::Decompress::new();
+    let mut buf = Vec::new();
+
+    struct ParsedCommit {
+        committer_time: i64,
+        parents: Vec<gix::ObjectId>,
+        root_subject: Option<String>,
+    }
+
+    let mut read_commit = |id: gix::ObjectId| -> Result<Option<ParsedCommit>, ()> {
+        let data_owned: Vec<u8>;
+        let (kind, bytes): (Kind, &[u8]) = if let Some(ref odb) = odb_fallback {
+            buf.clear();
+            match odb.try_find(&id, &mut buf) {
+                Ok(Some(d)) => (d.kind, d.data),
+                Ok(None) => return Ok(None),
+                Err(_) => return Err(()),
+            }
+        } else {
+            let Some((k, v)) = read_object_direct_refreshing(
+                &objects_dir,
+                &mut packs,
+                &mut packs_refreshed,
+                id,
+                &mut inflate,
+            ) else {
+                return Ok(None);
+            };
+            data_owned = v;
+            (k, data_owned.as_slice())
+        };
+        if kind != Kind::Commit {
+            return Ok(None);
+        }
+        let commit =
+            gix::objs::CommitRef::from_bytes(bytes, gix::hash::Kind::Sha1).map_err(|_| ())?;
+        let committer_time = commit.committer().map_err(|_| ())?.seconds();
+        let parents: Vec<gix::ObjectId> = commit.parents().collect();
+        let root_subject = if parents.is_empty() {
+            Some(git_commit_subject(commit.message.as_ref()))
+        } else {
+            None
+        };
+        Ok(Some(ParsedCommit {
+            committer_time,
+            parents,
+            root_subject,
+        }))
+    };
+
+    let Some(first) = (match read_commit(tip_id) {
+        Ok(c) => c,
+        Err(()) => return None,
+    }) else {
+        return Some(None);
+    };
+
+    let mut seen = fx_set_cap(16);
+    seen.insert(tip_id);
+    // Max-heap keyed by `(committer_time, reverse_seq)` so higher timestamps
+    // pop first and equal timestamps preserve first-seen (first-parent) order.
+    let mut seq = usize::MAX;
+    let mut heap: BinaryHeap<(i64, usize, gix::ObjectId)> = BinaryHeap::new();
+    let mut pending: FxHashMap<gix::ObjectId, (Vec<gix::ObjectId>, Option<String>)> =
+        fx_map_cap(16);
+    heap.push((first.committer_time, seq, tip_id));
+    pending.insert(tip_id, (first.parents, first.root_subject));
+
+    let mut roots: Vec<(String, String)> = Vec::new();
+    while let Some((_, _, id)) = heap.pop() {
+        let Some((parents, root_subject)) = pending.remove(&id) else {
+            continue;
+        };
+        if let Some(subject) = root_subject {
+            roots.push((id.to_hex().to_string(), subject));
+            continue;
+        }
+        for p in parents {
+            if !seen.insert(p) {
+                continue;
+            }
+            let parsed = match read_commit(p) {
+                Ok(Some(c)) => c,
+                Ok(None) => return Some(None),
+                Err(()) => return None,
+            };
+            seq = seq.saturating_sub(1);
+            heap.push((parsed.committer_time, seq, p));
+            pending.insert(p, (parsed.parents, parsed.root_subject));
+        }
+    }
+    Some(Some(roots))
 }
 
 /// Check which of `oids` are present in the local object database (any object
@@ -16043,6 +16229,18 @@ pub(crate) fn diff_trees_raw(
     old_tree: Option<&str>,
     new_tree: &str,
 ) -> Option<Vec<u8>> {
+    diff_trees_raw_local(root, old_tree, new_tree).flatten()
+}
+
+/// Like [`diff_trees_raw`], distinguishing a confirmed missing local object
+/// (`Some(None)`, so callers running under `GIT_NO_LAZY_FETCH=1` need not
+/// spawn `git diff-tree` just to fail) from unsupported repo environments
+/// (`None`, where callers should fall back to `git diff-tree`).
+pub(crate) fn diff_trees_raw_local(
+    root: &Utf8Path,
+    old_tree: Option<&str>,
+    new_tree: &str,
+) -> Option<Option<Vec<u8>>> {
     let new_id = gix::ObjectId::from_hex(new_tree.as_bytes()).ok()?;
     let old_id = match old_tree {
         Some(t) => Some(gix::ObjectId::from_hex(t.as_bytes()).ok()?),
@@ -16052,11 +16250,15 @@ pub(crate) fn diff_trees_raw(
     let mut out = Vec::new();
     let mut prefix = Vec::new();
     let mut tree_cache = WalkTreeCache::default();
-    match old_id {
-        None => emit_all_in_tree(&odb, new_id, true, &mut prefix, &mut out, &mut tree_cache)?,
-        Some(old) => diff_tree_pair(&odb, old, new_id, &mut prefix, &mut out, &mut tree_cache)?,
+    let ok = match old_id {
+        None => emit_all_in_tree(&odb, new_id, true, &mut prefix, &mut out, &mut tree_cache),
+        Some(old) => diff_tree_pair(&odb, old, new_id, &mut prefix, &mut out, &mut tree_cache),
+    };
+    if ok.is_some() {
+        Some(Some(out))
+    } else {
+        Some(None)
     }
-    Some(out)
 }
 
 /// Resolve a commit-or-tree OID to its tree OID using `odb` (`refresh_never`).
@@ -16082,10 +16284,34 @@ pub(crate) fn diff_commits_raw(
     old_commit: Option<&str>,
     new_commit: &str,
 ) -> Option<Vec<u8>> {
+    diff_commits_raw_local(root, old_commit, new_commit).flatten()
+}
+
+/// Like [`diff_commits_raw`], distinguishing a confirmed missing local object
+/// (`Some(None)`, avoiding a futile `GIT_NO_LAZY_FETCH=1 git diff-tree` spawn)
+/// from unsupported environments (`None`).
+pub(crate) fn diff_commits_raw_local(
+    root: &Utf8Path,
+    old_commit: Option<&str>,
+    new_commit: &str,
+) -> Option<Option<Vec<u8>>> {
+    if new_commit.len() != 40 || !new_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if let Some(old) = old_commit
+        && (old.len() != 40 || !old.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
     let odb = FastLocalOdb::open(root.as_std_path())?;
-    let new_tree = resolve_to_tree(&odb, new_commit)?;
+    let Some(new_tree) = resolve_to_tree(&odb, new_commit) else {
+        return Some(None);
+    };
     let old_tree = match old_commit {
-        Some(c) => Some(resolve_to_tree(&odb, c)?),
+        Some(c) => match resolve_to_tree(&odb, c) {
+            Some(t) => Some(t),
+            None => return Some(None),
+        },
         None => None,
     };
     let new_id = gix::ObjectId::from_hex(new_tree.as_bytes()).ok()?;
@@ -16096,11 +16322,15 @@ pub(crate) fn diff_commits_raw(
     let mut out = Vec::new();
     let mut prefix = Vec::new();
     let mut tree_cache = WalkTreeCache::default();
-    match old_id {
-        None => emit_all_in_tree(&odb, new_id, true, &mut prefix, &mut out, &mut tree_cache)?,
-        Some(old) => diff_tree_pair(&odb, old, new_id, &mut prefix, &mut out, &mut tree_cache)?,
+    let ok = match old_id {
+        None => emit_all_in_tree(&odb, new_id, true, &mut prefix, &mut out, &mut tree_cache),
+        Some(old) => diff_tree_pair(&odb, old, new_id, &mut prefix, &mut out, &mut tree_cache),
+    };
+    if ok.is_some() {
+        Some(Some(out))
+    } else {
+        Some(None)
     }
-    Some(out)
 }
 
 /// Equivalent of `git merge-base --is-ancestor <a> <b>` on an already-open repo.
@@ -16719,15 +16949,28 @@ pub(crate) fn rev_list_count_range(
     include: &str,
     limit: u64,
 ) -> Option<u64> {
+    rev_list_count_range_local(root, exclude, include, limit).flatten()
+}
+
+/// Like [`rev_list_count_range`], distinguishing confirmed missing/non-commit
+/// local endpoints (`Some(None)`, avoiding a futile `GIT_NO_LAZY_FETCH=1 git
+/// rev-list` spawn) from unsupported environments (`None`).
+pub(crate) fn rev_list_count_range_local(
+    root: &Utf8Path,
+    exclude: &str,
+    include: &str,
+    limit: u64,
+) -> Option<Option<u64>> {
     let exc_id = gix::ObjectId::from_hex(exclude.as_bytes()).ok()?;
     let inc_id = gix::ObjectId::from_hex(include.as_bytes()).ok()?;
     let odb = FastLocalOdb::open(root.as_std_path())?;
     match (odb.try_header(&exc_id), odb.try_header(&inc_id)) {
         (Ok(Some(h1)), Ok(Some(h2))) if h1.kind == Kind::Commit && h2.kind == Kind::Commit => {}
+        (Ok(_), Ok(_)) => return Some(None),
         _ => return None,
     }
     if exc_id == inc_id {
-        return Some(0);
+        return Some(Some(0));
     }
     // Fast path for the common linear single-parent chain `exc_id -> ... -> inc_id`.
     {
@@ -16740,7 +16983,7 @@ pub(crate) fn rev_list_count_range(
                 break;
             };
             if d.kind != Kind::Commit {
-                return None;
+                return Some(None);
             }
             let Ok(commit) = gix::objs::CommitRef::from_bytes(d.data, gix::hash::Kind::Sha1) else {
                 return None;
@@ -16754,7 +16997,7 @@ pub(crate) fn rev_list_count_range(
                 break;
             }
             if p1 == exc_id {
-                return Some(steps);
+                return Some(Some(steps));
             }
             if steps > limit {
                 break;
@@ -16766,13 +17009,15 @@ pub(crate) fn rev_list_count_range(
     let walk = repo.rev_walk([inc_id]).with_hidden([exc_id]).all().ok()?;
     let mut count = 0u64;
     for item in walk {
-        item.ok()?;
+        if item.is_err() {
+            return Some(None);
+        }
         count += 1;
         if count > limit {
-            return Some(count);
+            return Some(Some(count));
         }
     }
-    Some(count)
+    Some(Some(count))
 }
 
 /// For a single-commit step (`pushed`'s only parent is `tip`), return every
@@ -23491,6 +23736,11 @@ struct TrackedWalkCtx<'a> {
     /// Whether to record newly scanned pure-tracked directories into
     /// `WorkerAccum::verified_dirs` for persisting into the XDG sidecar.
     record_pure_dirs: bool,
+    /// Whether the loaded XDG sidecar already contains verified blob stats.
+    /// When `false`, racy/unpopulated regular files can skip a redundant
+    /// `fstatat` and fold their `fstat` directly into Phase 4's `openat + fstat
+    /// + pread64` hash path (matching `scan_one_tracked_dir_fd_linux`).
+    has_sidecar_blobs: bool,
 }
 
 #[cfg(all(
@@ -23723,6 +23973,7 @@ fn check_tracked_dir_entries_via_untr_linux(
     node_idx: usize,
     idx_mtime: (i64, i64),
     expected_dev: Option<u64>,
+    has_sidecar_blobs: bool,
     accum: &mut WorkerAccum,
     early_stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> CheckOutcome {
@@ -23758,7 +24009,24 @@ fn check_tracked_dir_entries_via_untr_linux(
         }
     }
 
-    let mut path_buf: Vec<u8> = Vec::new();
+    // Pure interior directory (no direct non-submodule tracked entries): avoid
+    // scanning the entire descendant `node.range`.
+    if node.expected_direct_non_commit == 0 {
+        return CheckOutcome::Clean;
+    }
+
+    // Pre-populate a stack buffer with `<dir_prefix>/` once per directory so
+    // per-file `fstatat` avoids heap allocations and repeated prefix copies.
+    let mut stack_buf = [0u8; 256];
+    let stack_prefix_len = match dir_prefix {
+        Some(prefix) if prefix.len() + 2 <= stack_buf.len() => {
+            stack_buf[..prefix.len()].copy_from_slice(prefix);
+            stack_buf[prefix.len()] = b'/';
+            Some(prefix.len() + 1)
+        }
+        _ => None,
+    };
+    let mut heap_path_buf: Vec<u8> = Vec::new();
     for entry_idx in node.range.clone() {
         let entry = &entries[entry_idx];
         let rel_tail = &entry.path(index).as_bytes()[prefix_len..];
@@ -23768,15 +24036,40 @@ fn check_tracked_dir_entries_via_untr_linux(
         if entry.mode == Mode::COMMIT || entry.flags.contains(Flags::ASSUME_VALID) {
             continue;
         }
+        // When no XDG blob sidecar is populated and the index entry's stat is
+        // racy or unpopulated, fold the file's `fstat` into Phase 4's
+        // `openat(O_NOFOLLOW) + fstat(fd) + pread64` hash path (identical to
+        // `scan_one_tracked_dir_fd_linux`) so every tracked file is still
+        // strictly verified while eliminating a duplicate `fstatat`.
+        if !has_sidecar_blobs
+            && matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
+            && !entry_can_trust_stat_linux(entry, idx_mtime_sec, idx_mtime_nsec)
+        {
+            accum.push_need_hash(entry_idx, HASH_LEN_FSTAT_ON_OPEN, None);
+            continue;
+        }
+        let mut use_stack_len: Option<usize> = None;
         let stat_res = match dir_prefix {
             None => with_stack_name_nul(rel_tail, |nul| fstatat_nofollow_linux(base_fd, nul)),
             Some(prefix) => {
-                path_buf.clear();
-                path_buf.reserve(prefix.len() + 1 + rel_tail.len());
-                path_buf.extend_from_slice(prefix);
-                path_buf.push(b'/');
-                path_buf.extend_from_slice(rel_tail);
-                with_stack_name_nul(&path_buf, |nul| fstatat_nofollow_linux(base_fd, nul))
+                if let Some(sp) = stack_prefix_len
+                    && sp + rel_tail.len() < stack_buf.len()
+                    && !rel_tail.contains(&0)
+                    && !prefix.contains(&0)
+                {
+                    let end = sp + rel_tail.len();
+                    stack_buf[sp..end].copy_from_slice(rel_tail);
+                    stack_buf[end] = 0;
+                    use_stack_len = Some(end + 1);
+                    Some(fstatat_nofollow_linux(base_fd, &stack_buf[..=end]))
+                } else {
+                    heap_path_buf.clear();
+                    heap_path_buf.reserve(prefix.len() + 1 + rel_tail.len());
+                    heap_path_buf.extend_from_slice(prefix);
+                    heap_path_buf.push(b'/');
+                    heap_path_buf.extend_from_slice(rel_tail);
+                    with_stack_name_nul(&heap_path_buf, |nul| fstatat_nofollow_linux(base_fd, nul))
+                }
             }
         };
         let st = match stat_res {
@@ -23796,9 +24089,14 @@ fn check_tracked_dir_entries_via_untr_linux(
                 if (st.st_mode & S_IFMT) != S_IFLNK {
                     return CheckOutcome::Dirty;
                 }
-                let link_res = match dir_prefix {
-                    None => with_stack_name_nul(rel_tail, |nul| readlinkat_linux(base_fd, nul)),
-                    Some(_) => with_stack_name_nul(&path_buf, |nul| readlinkat_linux(base_fd, nul)),
+                let link_res = match (dir_prefix, use_stack_len) {
+                    (None, _) => {
+                        with_stack_name_nul(rel_tail, |nul| readlinkat_linux(base_fd, nul))
+                    }
+                    (Some(_), Some(slen)) => Some(readlinkat_linux(base_fd, &stack_buf[..slen])),
+                    (Some(_), None) => {
+                        with_stack_name_nul(&heap_path_buf, |nul| readlinkat_linux(base_fd, nul))
+                    }
                 };
                 let Some(Ok(target_bytes)) = link_res else {
                     return CheckOutcome::Fallback;
@@ -24259,6 +24557,14 @@ fn walk_tracked_subtree_fd_linux(
                         sc.matches_linux_stat(&st) && sc.is_racy_safe(walk_ctx.scan_start_ns)
                     });
                 if untr_hit || sidecar_hit {
+                    if untr_hit
+                        && walk_ctx.record_pure_dirs
+                        && !node.dir_rel.is_empty()
+                        && let Some(dir_stat) = CleanDirStat::from_linux_stat(&st)
+                        && dir_stat.is_racy_safe(walk_ctx.scan_start_ns)
+                    {
+                        accum.verified_dirs.push((node_idx, dir_stat));
+                    }
                     match check_tracked_dir_entries_via_untr_linux(
                         parent_fd,
                         Some(rel_to_parent),
@@ -24267,6 +24573,7 @@ fn walk_tracked_subtree_fd_linux(
                         node_idx,
                         idx_mtime,
                         walk_ctx.single_shot_root_dev,
+                        walk_ctx.has_sidecar_blobs,
                         accum,
                         early_stop,
                     ) {
@@ -24276,7 +24583,7 @@ fn walk_tracked_subtree_fd_linux(
                     if node.first_child == TRACKED_NODE_NONE {
                         return CheckOutcome::Clean;
                     }
-                    if rel_to_parent.len() < 180 && depth + 1 < max_depth {
+                    if rel_to_parent.len() < 220 && depth + 1 < max_depth {
                         let mut child = node.first_child;
                         while child != TRACKED_NODE_NONE {
                             match walk_tracked_subtree_fd_linux(
@@ -24495,12 +24802,14 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
     } else {
         None
     };
+    let has_sidecar_blobs = sidecar_slot.as_ref().is_some_and(|sc| !sc.blobs.is_empty());
     let walk_ctx = TrackedWalkCtx {
         single_shot_root_dev,
         untr_cache,
         sidecar_dirs,
         scan_start_ns,
         record_pure_dirs: need_sidecar_dirs && out_verified_dirs.is_some(),
+        has_sidecar_blobs,
     };
 
     match scan_one_tracked_dir_fd_linux(
@@ -26605,6 +26914,99 @@ fn default_vci_signature(when_secs: i64) -> gix::actor::Signature {
 /// `gix`'s full ref transaction) on deletes, symrefs, existing reflogs,
 /// `core.logAllRefUpdates=always`, default-reflog prefixes on create, packed
 /// or D/F conflicts, reftable repos, or scrubbed git env vars.
+fn is_default_reflog_prefix(refname: &str) -> bool {
+    refname.starts_with("refs/heads/")
+        || refname.starts_with("refs/remotes/")
+        || refname.starts_with("refs/notes/")
+}
+
+fn read_packed_refs_live_bytes(packed_path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(packed_path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Inspect raw `packed-refs` bytes for `refname` and any directory/file (D/F)
+/// conflict against another packed ref.
+fn inspect_packed_refs_bytes(bytes: &[u8], refname: &str) -> (Option<String>, Option<String>) {
+    let mut found_oid: Option<String> = None;
+    let mut df_conflict: Option<String> = None;
+    let ref_bytes = refname.as_bytes();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() || line[0] == b'#' || line[0] == b'^' {
+            continue;
+        }
+        if line.len() <= 41 || line[40] != b' ' {
+            continue;
+        }
+        let oid_bytes = &line[..40];
+        if !oid_bytes.iter().all(u8::is_ascii_hexdigit) {
+            continue;
+        }
+        let name_bytes = &line[41..];
+        if name_bytes == ref_bytes {
+            if let Ok(s) = std::str::from_utf8(oid_bytes) {
+                found_oid = Some(s.to_owned());
+            }
+        } else if df_conflict.is_none()
+            && ((name_bytes.len() > ref_bytes.len()
+                && name_bytes.starts_with(ref_bytes)
+                && name_bytes[ref_bytes.len()] == b'/')
+                || (ref_bytes.len() > name_bytes.len()
+                    && ref_bytes.starts_with(name_bytes)
+                    && ref_bytes[name_bytes.len()] == b'/'))
+            && let Ok(existing) = std::str::from_utf8(name_bytes)
+        {
+            df_conflict = Some(existing.to_owned());
+        }
+    }
+    (found_oid, df_conflict)
+}
+
+/// Filter `refname` (and any immediately following peeled `^<oid>` line) out of
+/// raw `packed-refs` bytes. Returns `Some(filtered)` only if `refname` was
+/// actually present in `bytes`.
+fn filter_packed_refs_removing(bytes: &[u8], refname: &str) -> Option<Vec<u8>> {
+    let ref_bytes = refname.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut removed = false;
+    let mut skip_peeled = false;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_end = match bytes[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => pos + rel + 1,
+            None => bytes.len(),
+        };
+        let chunk = &bytes[pos..line_end];
+        pos = line_end;
+        let trimmed = chunk
+            .strip_suffix(b"\n")
+            .unwrap_or(chunk)
+            .strip_suffix(b"\r")
+            .unwrap_or_else(|| chunk.strip_suffix(b"\n").unwrap_or(chunk));
+        if skip_peeled {
+            skip_peeled = false;
+            if trimmed.starts_with(b"^") {
+                continue;
+            }
+        }
+        if trimmed.len() > 41
+            && trimmed[40] == b' '
+            && trimmed[..40].iter().all(u8::is_ascii_hexdigit)
+            && &trimmed[41..] == ref_bytes
+        {
+            removed = true;
+            skip_peeled = true;
+            continue;
+        }
+        out.extend_from_slice(chunk);
+    }
+    removed.then_some(out)
+}
+
 fn try_update_existing_loose_ref(
     root: &Utf8Path,
     common_dir: &Path,
@@ -26681,36 +27083,35 @@ fn try_update_existing_loose_ref(
             Some(Ok(()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Only create brand-new loose refs on this fast path when creating
-            // unconditionally (`expected_old == None`) or with `MustNotExist`
-            // (`""` / `ZERO_OID`), and outside default-reflog prefixes
-            // (`refs/heads/`, `refs/remotes/`, `refs/notes/`) so
-            // `core.logAllRefUpdates=true` reflog behavior stays exact.
-            if expected_old.is_some() && !expect_absent {
+            // Restrict brand-new and packed-only ref updates on this fast path
+            // to non-default-reflog prefixes (`refs/heads/`, `refs/remotes/`,
+            // `refs/notes/`) so `core.logAllRefUpdates=true` reflog behavior
+            // stays exact without initializing `gix_tempfile`'s DashMap.
+            if is_default_reflog_prefix(refname) {
                 return None;
             }
-            if refname.starts_with("refs/heads/")
-                || refname.starts_with("refs/remotes/")
-                || refname.starts_with("refs/notes/")
-            {
-                return None;
-            }
-            let packed = read_packed_refs_cached(common_dir)?;
-            if packed.refs.contains_key(refname) {
-                return None;
-            }
-            let prefix_with_slash = format!("{refname}/");
-            for existing in packed.refs.keys() {
-                if existing.starts_with(&prefix_with_slash)
-                    || (refname.len() > existing.len()
-                        && refname.starts_with(existing.as_str())
-                        && refname.as_bytes()[existing.len()] == b'/')
-                {
-                    return Some(Err(format!(
-                        "cannot lock ref '{refname}': '{existing}' exists; cannot create '{refname}'"
-                    )));
+            let want_existing_oid = match expected_old {
+                Some(old) if !old.is_empty() && old != ZERO_OID => {
+                    if old.len() != 40 || !old.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    Some(old)
                 }
-            }
+                _ => None,
+            };
+            let packed_path = common_dir.join("packed-refs");
+            let packed_before_cache = if want_existing_oid.is_none() {
+                read_packed_refs_cached(common_dir).map(|p| {
+                    let st = if p.refs.is_empty() {
+                        None
+                    } else {
+                        file_stamp_live_fast(&packed_path)
+                    };
+                    (p, st)
+                })
+            } else {
+                None
+            };
             let parent = loose_path.parent()?;
             if std::fs::create_dir_all(parent).is_err() {
                 return None;
@@ -26721,27 +27122,315 @@ fn try_update_existing_loose_ref(
                     return Some(Err(format!("cannot lock ref '{refname}': {e}")));
                 }
             };
-            if std::fs::symlink_metadata(&loose_path).is_ok() {
-                drop(lock);
-                if expect_absent {
-                    return Some(Err(format!(
-                        "cannot lock ref '{refname}': reference already exists"
-                    )));
+            // Re-check loose ref under lock in case a concurrent writer created it.
+            match std::fs::symlink_metadata(&loose_path) {
+                Ok(m) if m.is_file() => {
+                    let current_raw = read_small_ref_file_uncached(&loose_path).ok()?;
+                    let current = current_raw.trim();
+                    if current.len() != 40 || !current.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        drop(lock);
+                        return None;
+                    }
+                    if expect_absent {
+                        drop(lock);
+                        return Some(Err(format!(
+                            "cannot lock ref '{refname}': reference already exists"
+                        )));
+                    }
+                    if let Some(want_old) = want_existing_oid
+                        && current != want_old
+                    {
+                        drop(lock);
+                        return Some(Err(format!(
+                            "cannot lock ref '{refname}': is at {current} but expected {want_old}"
+                        )));
+                    }
+                    let mut line = [0u8; 41];
+                    line[..40].copy_from_slice(new_oid.as_bytes());
+                    line[40] = b'\n';
+                    if lock.write_all(&line).is_err() || lock.commit().is_err() {
+                        return None;
+                    }
+                    let parsed_new = gix::ObjectId::from_hex(new_oid.as_bytes()).ok();
+                    update_ref_cache_for_dir(common_dir, refname, parsed_new, false);
+                    return Some(Ok(()));
                 }
-                return None;
+                Ok(_) => {
+                    drop(lock);
+                    return None;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    drop(lock);
+                    return None;
+                }
             }
+
+            // Brand-new ref creation (`expected_old == None` or `MustNotExist`):
+            // avoid creating/unlinking `packed-refs.lock` on the common cold
+            // path where `packed-refs` is absent or unchanged around acquiring
+            // the loose ref lock. Fall back to locking `packed-refs` only when
+            // CAS'ing an existing packed ref or if `packed-refs` changed
+            // concurrently.
+            if let Some((packed, packed_before)) = packed_before_cache
+                && !packed.refs.contains_key(refname)
+            {
+                let prefix_with_slash = format!("{refname}/");
+                for existing in packed.refs.keys() {
+                    if existing.starts_with(&prefix_with_slash)
+                        || (refname.len() > existing.len()
+                            && refname.starts_with(existing.as_str())
+                            && refname.as_bytes()[existing.len()] == b'/')
+                    {
+                        drop(lock);
+                        return Some(Err(format!(
+                            "cannot lock ref '{refname}': '{existing}' exists; cannot create '{refname}'"
+                        )));
+                    }
+                }
+                if file_stamp_live_fast(&packed_path) == packed_before {
+                    let mut line = [0u8; 41];
+                    line[..40].copy_from_slice(new_oid.as_bytes());
+                    line[40] = b'\n';
+                    if lock.write_all(&line).is_err() || lock.commit().is_err() {
+                        return None;
+                    }
+                    let parsed_new = gix::ObjectId::from_hex(new_oid.as_bytes()).ok();
+                    update_ref_cache_for_dir(common_dir, refname, parsed_new, false);
+                    return Some(Ok(()));
+                }
+            }
+
+            // Lock `packed-refs` (Git's loose-then-packed lock order) so
+            // `git pack-refs` cannot race while we validate `expected_old` and
+            // D/F conflicts against live `packed-refs` and commit the loose ref.
+            let packed_lock = match DotLockFile::acquire(&packed_path) {
+                Ok(l) => l,
+                Err(e) => {
+                    drop(lock);
+                    return Some(Err(format!("cannot lock ref '{refname}': {e}")));
+                }
+            };
+            let packed_bytes = match read_packed_refs_live_bytes(&packed_path) {
+                Ok(b) => b,
+                Err(_) => {
+                    drop(packed_lock);
+                    drop(lock);
+                    return None;
+                }
+            };
+            let (packed_oid, df_conflict) = match packed_bytes.as_deref() {
+                Some(b) => inspect_packed_refs_bytes(b, refname),
+                None => (None, None),
+            };
+            if let Some(existing) = df_conflict {
+                drop(packed_lock);
+                drop(lock);
+                return Some(Err(format!(
+                    "cannot lock ref '{refname}': '{existing}' exists; cannot create '{refname}'"
+                )));
+            }
+            if expect_absent && packed_oid.is_some() {
+                drop(packed_lock);
+                drop(lock);
+                return Some(Err(format!(
+                    "cannot lock ref '{refname}': reference already exists"
+                )));
+            }
+            if let Some(want_old) = want_existing_oid {
+                match packed_oid.as_deref() {
+                    Some(cur) if cur == want_old => {}
+                    Some(cur) => {
+                        drop(packed_lock);
+                        drop(lock);
+                        return Some(Err(format!(
+                            "cannot lock ref '{refname}': is at {cur} but expected {want_old}"
+                        )));
+                    }
+                    None => {
+                        drop(packed_lock);
+                        drop(lock);
+                        return Some(Err(format!(
+                            "cannot lock ref '{refname}': unable to resolve reference '{refname}'"
+                        )));
+                    }
+                }
+            }
+
             let mut line = [0u8; 41];
             line[..40].copy_from_slice(new_oid.as_bytes());
             line[40] = b'\n';
             if lock.write_all(&line).is_err() || lock.commit().is_err() {
+                drop(packed_lock);
                 return None;
             }
+            drop(packed_lock);
             let parsed_new = gix::ObjectId::from_hex(new_oid.as_bytes()).ok();
             update_ref_cache_for_dir(common_dir, refname, parsed_new, false);
             Some(Ok(()))
         }
         Err(_) => None,
     }
+}
+
+/// Fast `O_CREAT | O_EXCL` deletion path for loose and/or packed refs without
+/// invoking `gix_tempfile` (`DashMap` / `/sys/fs/cgroup` probes).
+fn try_delete_ref_fast(
+    root: &Utf8Path,
+    common_dir: &Path,
+    refname: &str,
+    expected_old: Option<&str>,
+) -> Option<Result<(), String>> {
+    if has_scrubbed_git_env()
+        || !refname.starts_with("refs/")
+        || refname.ends_with('/')
+        || refname.contains("..")
+        || refname.contains('\\')
+        || refname.contains('\0')
+        || gix::refs::FullName::try_from(refname).is_err()
+    {
+        return None;
+    }
+    if has_reftable_cached(common_dir) {
+        return None;
+    }
+    if common_dir.join("logs").join(refname).exists() {
+        return None;
+    }
+    if let Some(Some(log_all)) = config_get(root, "core.logAllRefUpdates")
+        && log_all.eq_ignore_ascii_case("always")
+    {
+        return None;
+    }
+    let want_existing_oid = match expected_old {
+        Some(old) if !old.is_empty() && old != ZERO_OID => {
+            if old.len() != 40 || !old.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some(old)
+        }
+        _ => None,
+    };
+
+    let loose_path = common_dir.join(refname);
+    let parent_exists = loose_path
+        .parent()
+        .is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()));
+    // Acquire loose ref lock first when the parent directory exists (matching
+    // Git's loose-then-packed lock order) without creating empty directories
+    // when deleting a packed-only ref.
+    let loose_lock = if parent_exists {
+        match DotLockFile::acquire(&loose_path) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                return Some(Err(format!("cannot lock ref '{refname}': {e}")));
+            }
+        }
+    } else {
+        None
+    };
+
+    let loose_oid = match std::fs::symlink_metadata(&loose_path) {
+        Ok(m) if m.is_file() => {
+            let raw = read_small_ref_file_uncached(&loose_path).ok()?;
+            let s = raw.trim();
+            if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                drop(loose_lock);
+                return None;
+            }
+            Some(s.to_owned())
+        }
+        Ok(_) => {
+            drop(loose_lock);
+            return None;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            drop(loose_lock);
+            return None;
+        }
+    };
+
+    let packed_path = common_dir.join("packed-refs");
+    let mut packed_lock = match DotLockFile::acquire(&packed_path) {
+        Ok(l) => l,
+        Err(e) => {
+            drop(loose_lock);
+            return Some(Err(format!("cannot lock ref '{refname}': {e}")));
+        }
+    };
+    if loose_lock.is_none() && std::fs::symlink_metadata(&loose_path).is_ok() {
+        // A concurrent writer created the loose ref after our parent check;
+        // bail cleanly to fallback/retry.
+        drop(packed_lock);
+        return None;
+    }
+    let packed_bytes = match read_packed_refs_live_bytes(&packed_path) {
+        Ok(b) => b,
+        Err(_) => {
+            drop(packed_lock);
+            drop(loose_lock);
+            return None;
+        }
+    };
+    let packed_oid = packed_bytes
+        .as_deref()
+        .and_then(|b| inspect_packed_refs_bytes(b, refname).0);
+    let current_oid = loose_oid.as_deref().or(packed_oid.as_deref());
+
+    if let Some(want_old) = want_existing_oid {
+        match current_oid {
+            Some(cur) if cur == want_old => {}
+            Some(cur) => {
+                drop(packed_lock);
+                drop(loose_lock);
+                return Some(Err(format!(
+                    "cannot lock ref '{refname}': is at {cur} but expected {want_old}"
+                )));
+            }
+            None => {
+                drop(packed_lock);
+                drop(loose_lock);
+                return Some(Err(format!(
+                    "cannot lock ref '{refname}': unable to resolve reference '{refname}'"
+                )));
+            }
+        }
+    }
+
+    if current_oid.is_none() {
+        drop(packed_lock);
+        drop(loose_lock);
+        update_ref_cache_for_dir(common_dir, refname, None, false);
+        return Some(Ok(()));
+    }
+
+    let mut rewrote_packed = false;
+    if let Some(bytes) = packed_bytes.as_deref()
+        && let Some(filtered) = filter_packed_refs_removing(bytes, refname)
+    {
+        if packed_lock.write_all(&filtered).is_err() || packed_lock.commit().is_err() {
+            drop(loose_lock);
+            return None;
+        }
+        rewrote_packed = true;
+    } else {
+        drop(packed_lock);
+    }
+
+    if loose_oid.is_some() {
+        match std::fs::remove_file(&loose_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                drop(loose_lock);
+                return None;
+            }
+        }
+    }
+    drop(loose_lock);
+    update_ref_cache_for_dir(common_dir, refname, None, rewrote_packed);
+    Some(Ok(()))
 }
 
 /// Unconditionally update `refname` to `new_oid` in-process.
@@ -26793,7 +27482,21 @@ pub(crate) fn update_ref(root: &Utf8Path, refname: &str, new_oid: &str, why: &st
 /// Unconditionally delete `refname` in-process (no-op if absent).
 pub(crate) fn delete_ref(root: &Utf8Path, refname: &str) -> Option<()> {
     use gix::refs::transaction::{Change, PreviousValue, RefEdit, RefLog};
+    if let Some(common_dir) = lookup_known_common_dir_for_root(root.as_std_path())
+        .map(|(c, _)| c)
+        .or_else(|| {
+            (!has_scrubbed_git_env())
+                .then(|| resolve_common_dir_fast(root.as_std_path()))
+                .flatten()
+        })
+        && let Some(Ok(())) = try_delete_ref_fast(root, &common_dir, refname, None)
+    {
+        return Some(());
+    }
     let repo = open_isolated(root.as_std_path())?;
+    if let Some(Ok(())) = try_delete_ref_fast(root, repo.common_dir(), refname, None) {
+        return Some(());
+    }
     let name = gix::refs::FullName::try_from(refname).ok()?;
     let edit = RefEdit {
         change: Change::Delete {
@@ -26825,23 +27528,28 @@ pub(crate) fn cas_ref(
     why: &str,
 ) -> Option<Result<(), String>> {
     use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
-    if let Some(n) = new
-        && let Some(common_dir) = lookup_known_common_dir_for_root(root.as_std_path())
-            .map(|(c, _)| c)
-            .or_else(|| {
-                (!has_scrubbed_git_env())
-                    .then(|| resolve_common_dir_fast(root.as_std_path()))
-                    .flatten()
-            })
-        && let Some(res) = try_update_existing_loose_ref(root, &common_dir, refname, n, Some(old))
+    if let Some(common_dir) = lookup_known_common_dir_for_root(root.as_std_path())
+        .map(|(c, _)| c)
+        .or_else(|| {
+            (!has_scrubbed_git_env())
+                .then(|| resolve_common_dir_fast(root.as_std_path()))
+                .flatten()
+        })
     {
-        return Some(res);
+        let fast = match new {
+            Some(n) => try_update_existing_loose_ref(root, &common_dir, refname, n, Some(old)),
+            None => try_delete_ref_fast(root, &common_dir, refname, Some(old)),
+        };
+        if let Some(res) = fast {
+            return Some(res);
+        }
     }
     let repo = open_isolated(root.as_std_path())?;
-    if let Some(n) = new
-        && let Some(res) =
-            try_update_existing_loose_ref(root, repo.common_dir(), refname, n, Some(old))
-    {
+    let fast = match new {
+        Some(n) => try_update_existing_loose_ref(root, repo.common_dir(), refname, n, Some(old)),
+        None => try_delete_ref_fast(root, repo.common_dir(), refname, Some(old)),
+    };
+    if let Some(res) = fast {
         return Some(res);
     }
     let name = gix::refs::FullName::try_from(refname).ok()?;
@@ -30980,6 +31688,91 @@ fn direct_local_push_update_ref(
         lock.commit().ok()?;
         invalidate_ref_cache_for_dir(remote_common, remote_ref, true);
         return Some(DirectLocalPush::Pushed);
+    }
+
+    // Fast path for existing packed ref (e.g. after `git pack-refs` / `git gc`
+    // on the remote) without opening `gix::Repository` or triggering
+    // `gix_tempfile`'s `DashMap::new()` cgroup shard probe. Acquires loose and
+    // `packed-refs` dot-locks in Git's loose-then-packed order, verifies the
+    // live packed OID matches `advertised_old`, and atomically commits the
+    // shadowing loose ref.
+    if !has_reflog
+        && existing_ref.is_some()
+        && pushed.len() == 40
+        && !is_default_reflog_prefix(remote_ref)
+        && !has_reftable_cached(remote_common)
+        && matches!(
+            std::fs::symlink_metadata(&loose_path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+        && let Some(parent) = loose_path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let mut lock = match DotLockFile::acquire(&loose_path) {
+            Ok(l) => l,
+            Err(_) => {
+                return Some(DirectLocalPush::Rejected(format!(
+                    "!\t{pushed}:{remote_ref}\t[rejected] (cannot lock ref)"
+                )));
+            }
+        };
+        match std::fs::symlink_metadata(&loose_path) {
+            Ok(m) if m.is_file() => {
+                let current_str = read_small_ref_file_uncached(&loose_path).ok()?;
+                if current_str.trim() != advertised_old {
+                    return Some(DirectLocalPush::Rejected(format!(
+                        "!\t{pushed}:{remote_ref}\t[rejected] (stale info)"
+                    )));
+                }
+                let mut line = [0u8; 41];
+                line[..40].copy_from_slice(pushed.as_bytes());
+                line[40] = b'\n';
+                lock.write_all(&line).ok()?;
+                lock.commit().ok()?;
+                invalidate_ref_cache_for_dir(remote_common, remote_ref, true);
+                return Some(DirectLocalPush::Pushed);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let packed_path = remote_common.join("packed-refs");
+                let packed_lock = match DotLockFile::acquire(&packed_path) {
+                    Ok(l) => l,
+                    Err(_) => {
+                        return Some(DirectLocalPush::Rejected(format!(
+                            "!\t{pushed}:{remote_ref}\t[rejected] (cannot lock ref)"
+                        )));
+                    }
+                };
+                if let Ok(packed_bytes) = read_packed_refs_live_bytes(&packed_path) {
+                    let (packed_oid, df_conflict) = match packed_bytes.as_deref() {
+                        Some(b) => inspect_packed_refs_bytes(b, remote_ref),
+                        None => (None, None),
+                    };
+                    if df_conflict.is_some() {
+                        drop(packed_lock);
+                        drop(lock);
+                        return None;
+                    }
+                    if packed_oid.as_deref() != Some(advertised_old) {
+                        drop(packed_lock);
+                        drop(lock);
+                        return Some(DirectLocalPush::Rejected(format!(
+                            "!\t{pushed}:{remote_ref}\t[rejected] (stale info)"
+                        )));
+                    }
+                    let mut line = [0u8; 41];
+                    line[..40].copy_from_slice(pushed.as_bytes());
+                    line[40] = b'\n';
+                    lock.write_all(&line).ok()?;
+                    lock.commit().ok()?;
+                    drop(packed_lock);
+                    invalidate_ref_cache_for_dir(remote_common, remote_ref, true);
+                    return Some(DirectLocalPush::Pushed);
+                }
+                drop(packed_lock);
+            }
+            _ => {}
+        }
+        drop(lock);
     }
 
     // Fast path for brand-new loose ref creation (e.g. cold init push of
@@ -43832,5 +44625,427 @@ mod tests {
                 .len,
             9
         );
+    }
+
+    #[test]
+    fn root_commits_with_subject_matches_git_log_and_handles_missing_local() {
+        let td = tempfile::tempdir().unwrap();
+        let root_p = td.path();
+        let run_git = |args: &[&str], date: Option<&str>| -> String {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(root_p)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            if let Some(d) = date {
+                cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        run_git(&["init", "-b", "main"], None);
+        std::fs::write(root_p.join("a.txt"), "a\n").unwrap();
+        run_git(&["add", "a.txt"], None);
+        run_git(
+            &["commit", "-m", "\n\nfirst line\r\nsecond line\n\nbody"],
+            Some("1700000100 +0000"),
+        );
+        let root1 = run_git(&["rev-parse", "HEAD"], None);
+
+        run_git(&["checkout", "--orphan", "other"], None);
+        run_git(&["rm", "-rf", "."], None);
+        std::fs::write(root_p.join("b.txt"), "b\n").unwrap();
+        run_git(&["add", "b.txt"], None);
+        run_git(
+            &["commit", "-m", "vci: metadata history rewritten"],
+            Some("1700000200 +0000"),
+        );
+        let root2 = run_git(&["rev-parse", "HEAD"], None);
+
+        run_git(&["checkout", "main"], None);
+        run_git(
+            &[
+                "merge",
+                "--allow-unrelated-histories",
+                "-m",
+                "merge roots",
+                "other",
+            ],
+            Some("1700000300 +0000"),
+        );
+        let tip = run_git(&["rev-parse", "HEAD"], None);
+
+        let root_utf8 = Utf8PathBuf::from_path_buf(root_p.to_path_buf()).unwrap();
+        let expected: Vec<(String, String)> =
+            run_git(&["log", "--max-parents=0", "--format=%H %s", &tip], None)
+                .lines()
+                .map(|l| {
+                    let (h, s) = l.split_once(' ').unwrap();
+                    (h.to_owned(), s.to_owned())
+                })
+                .collect();
+        let got = root_commits_with_subject(&root_utf8, &tip)
+            .expect("should run in-process")
+            .expect("all reachable commits present");
+        assert_eq!(got, expected);
+        assert_eq!(got[0].0, root2);
+        assert_eq!(got[1].0, root1);
+
+        // Missing valid 40-hex commit returns Some(None) (no git spawn needed).
+        let absent = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(root_commits_with_subject(&root_utf8, absent), Some(None));
+        // Non-hex rev returns None (fallback).
+        assert_eq!(root_commits_with_subject(&root_utf8, "HEAD"), None);
+    }
+
+    #[test]
+    fn diff_trees_and_commits_raw_local_distinguishes_missing_from_present() {
+        let td = tempfile::tempdir().unwrap();
+        let root_p = td.path();
+        let run_git = |args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root_p)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(root_p.join("sub")).unwrap();
+        std::fs::write(root_p.join("sub/f1.txt"), "v1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "c1"]);
+        let c1 = String::from_utf8(run_git(&["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let t1 = String::from_utf8(run_git(&["rev-parse", "HEAD^{tree}"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        std::fs::write(root_p.join("sub/f1.txt"), "v2\n").unwrap();
+        std::fs::write(root_p.join("sub/f2.txt"), "new\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "c2"]);
+        let c2 = String::from_utf8(run_git(&["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let t2 = String::from_utf8(run_git(&["rev-parse", "HEAD^{tree}"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let root_utf8 = Utf8PathBuf::from_path_buf(root_p.to_path_buf()).unwrap();
+        let git_diff = run_git(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--raw",
+            "--no-renames",
+            "--no-commit-id",
+            &t1,
+            &t2,
+        ]);
+        assert_eq!(
+            diff_trees_raw_local(&root_utf8, Some(&t1), &t2),
+            Some(Some(git_diff.clone()))
+        );
+        assert_eq!(
+            diff_commits_raw_local(&root_utf8, Some(&c1), &c2),
+            Some(Some(git_diff))
+        );
+        assert_eq!(
+            rev_list_count_range_local(&root_utf8, &c1, &c2, 10),
+            Some(Some(1))
+        );
+
+        let missing = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(
+            diff_trees_raw_local(&root_utf8, Some(missing), &t2),
+            Some(None)
+        );
+        assert_eq!(
+            diff_commits_raw_local(&root_utf8, Some(missing), &c2),
+            Some(None)
+        );
+        assert_eq!(
+            rev_list_count_range_local(&root_utf8, missing, &c2, 10),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn packed_ref_cas_update_and_delete_preserve_peeled_and_enforce_dotlock() {
+        let td = tempfile::tempdir().unwrap();
+        let root_p = td.path();
+        let run_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root_p)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root_p.join("x"), "1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "c1"]);
+        let c1 = run_git(&["rev-parse", "HEAD"]);
+        std::fs::write(root_p.join("x"), "2\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "c2"]);
+        let c2 = run_git(&["rev-parse", "HEAD"]);
+
+        run_git(&["update-ref", "refs/meta/main", &c1]);
+        run_git(&["update-ref", "refs/meta/keep", &c1]);
+        run_git(&["tag", "-a", "v1", "-m", "release v1", &c1]);
+        run_git(&["pack-refs", "--all", "--prune"]);
+
+        let git_dir = root_p.join(".git");
+        assert!(!git_dir.join("refs/meta/main").exists());
+        let root_utf8 = Utf8PathBuf::from_path_buf(root_p.to_path_buf()).unwrap();
+
+        // Stale CAS on packed ref must reject cleanly with "cannot lock ref".
+        let stale = cas_ref(&root_utf8, "refs/meta/main", Some(&c2), &c2, "test")
+            .expect("fast path")
+            .unwrap_err();
+        assert!(stale.contains("cannot lock ref"), "got: {stale}");
+        assert_eq!(run_git(&["rev-parse", "refs/meta/main"]), c1);
+
+        // Lock contention on packed-refs.lock must reject cleanly with "cannot lock ref".
+        let packed_lock_path = git_dir.join("packed-refs.lock");
+        std::fs::write(&packed_lock_path, b"").unwrap();
+        let contended = cas_ref(&root_utf8, "refs/meta/main", Some(&c2), &c1, "test")
+            .expect("fast path")
+            .unwrap_err();
+        assert!(contended.contains("cannot lock ref"), "got: {contended}");
+        std::fs::remove_file(&packed_lock_path).unwrap();
+
+        // Matching CAS on packed ref succeeds atomically via loose shadowing ref.
+        cas_ref(&root_utf8, "refs/meta/main", Some(&c2), &c1, "test")
+            .expect("fast path")
+            .expect("matching packed CAS");
+        assert_eq!(run_git(&["rev-parse", "refs/meta/main"]), c2);
+
+        // Stale delete CAS must fail; matching delete CAS must remove BOTH
+        // loose and packed entries (never resurrecting `c1`!).
+        let bad_del = cas_ref(&root_utf8, "refs/meta/main", None, &c1, "del")
+            .expect("fast path")
+            .unwrap_err();
+        assert!(bad_del.contains("cannot lock ref"), "got: {bad_del}");
+        cas_ref(&root_utf8, "refs/meta/main", None, &c2, "del")
+            .expect("fast path")
+            .expect("matching delete CAS");
+        let missing = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root_p)
+            .args(["rev-parse", "--verify", "--quiet", "refs/meta/main"])
+            .status()
+            .unwrap();
+        assert!(!missing.success(), "refs/meta/main must not resurrect");
+        assert_eq!(run_git(&["rev-parse", "refs/meta/keep"]), c1);
+        assert_eq!(run_git(&["rev-parse", "refs/tags/v1^{commit}"]), c1);
+
+        // Deleting annotated packed tag must strip both the tag line and its
+        // peeled `^<oid>` line so `packed-refs` stays valid under `git fsck`.
+        delete_ref(&root_utf8, "refs/tags/v1").expect("delete packed tag");
+        let packed_after = std::fs::read_to_string(git_dir.join("packed-refs")).unwrap();
+        assert!(!packed_after.contains("refs/tags/v1"));
+        assert!(!packed_after.contains(&format!("^{c1}")));
+        run_git(&["fsck", "--full"]);
+    }
+
+    #[test]
+    fn repo_scope_seeds_canonical_and_caches_loose_blob_header() {
+        let td = tempfile::tempdir().unwrap();
+        let root_p = td.path();
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root_p)
+            .args(["init", "-b", "main"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let blob_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root_p)
+            .args(["hash-object", "-w", "--stdin"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write as _;
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(b"scoped-loose-blob-payload")?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        assert!(blob_out.status.success());
+        let oid_hex = String::from_utf8(blob_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let oid = gix::ObjectId::from_hex(oid_hex.as_bytes()).unwrap();
+
+        let root_utf8 = Utf8PathBuf::from_path_buf(root_p.to_path_buf()).unwrap();
+        let disc = discover(&root_utf8).unwrap();
+        let _scope = repo_scope(&disc.root);
+        let common_dir = disc.linked_common.as_ref().unwrap_or(&disc.git_dir);
+        // Canonical path is pre-seeded by `repo_scope`.
+        assert_eq!(
+            canonicalize_fast(disc.root.as_std_path()).unwrap(),
+            disc.root.as_std_path()
+        );
+        // `read_loose_object_header` inside `repo_scope` populates `scoped_objects`
+        // for small loose blobs too so follow-up reads avoid a second open.
+        let objects_dir = common_dir.as_std_path().join("objects");
+        match read_loose_object_header(&objects_dir, oid) {
+            LooseHeader::Found(Kind::Blob, 25) => {}
+            other => panic!("unexpected loose header: {other:?}"),
+        }
+        let (kind, bytes) =
+            scoped_object_get(common_dir.as_std_path(), &oid).expect("blob cached in scope");
+        assert_eq!(kind, Kind::Blob);
+        assert_eq!(&*bytes, b"scoped-loose-blob-payload");
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn untr_racy_fold_detects_dirty_edit_chmod_symlink_and_delete() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let root_p = td.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root_p)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(root_p.join("pkg/sub")).unwrap();
+        let fpath = root_p.join("pkg/sub/a.txt");
+        std::fs::write(&fpath, "aaaa\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        run_git(&["update-index", "--untracked-cache"]);
+        run_git(&["status", "--porcelain"]);
+
+        // Make index entry racy by matching file mtime to `.git/index` mtime
+        // (zero sleep, deterministic).
+        let idx_mtime = std::fs::metadata(root_p.join(".git/index"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&fpath)
+            .and_then(|f| f.set_modified(idx_mtime));
+
+        let root_utf8 = Utf8PathBuf::from_path_buf(root_p.to_path_buf()).unwrap();
+        let git_dir = root_utf8.join(".git");
+        let check = || {
+            is_dirty_direct(
+                &root_utf8,
+                git_dir.as_std_path(),
+                git_dir.as_std_path(),
+                None,
+                None,
+            )
+        };
+
+        // 1. Clean racy file -> must hash and report clean (false).
+        assert_eq!(check(), Some(false));
+
+        // 2. Same-length content edit -> must detect dirty (true).
+        std::fs::write(&fpath, "bbbb\n").unwrap();
+        assert_eq!(check(), Some(true));
+        std::fs::write(&fpath, "aaaa\n").unwrap();
+        assert_eq!(check(), Some(false));
+
+        // 3. Exec bit flip (`chmod +x`) -> must detect dirty (true).
+        let mut perms = std::fs::metadata(&fpath).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fpath, perms.clone()).unwrap();
+        assert_eq!(check(), Some(true));
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&fpath, perms).unwrap();
+        assert_eq!(check(), Some(false));
+
+        // 4. Symlink replacement -> must detect dirty (true).
+        std::fs::remove_file(&fpath).unwrap();
+        std::os::unix::fs::symlink("target", &fpath).unwrap();
+        assert_eq!(check(), Some(true));
+
+        // 5. Deletion -> must detect dirty (true).
+        std::fs::remove_file(&fpath).unwrap();
+        assert_eq!(check(), Some(true));
     }
 }
