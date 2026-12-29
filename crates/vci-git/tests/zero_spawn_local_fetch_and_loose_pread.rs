@@ -448,6 +448,7 @@ fn local_fetch_fast_path_fails_closed_on_alternates_hiderefs_symlinks_corrupt_he
 
 #[test]
 fn opath_discover_symlink_parity_and_errors() {
+    let _guard = PATH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
     let real_repo = root.join("real/nested/repo");
@@ -506,6 +507,7 @@ fn opath_discover_symlink_parity_and_errors() {
 
 #[test]
 fn loose_commit_parents_merge_base_only_on_and_repo_id_parity() {
+    let _guard = PATH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let dir = Utf8PathBuf::from_path_buf(tmp.path().join("loose-dag")).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
@@ -587,6 +589,7 @@ fn loose_commit_parents_merge_base_only_on_and_repo_id_parity() {
 
 #[test]
 fn tracked_worktree_fstat_blob_hash_regular_exec_symlink_and_racy_parity() {
+    let _guard = PATH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let dir = Utf8PathBuf::from_path_buf(tmp.path().join("wt")).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
