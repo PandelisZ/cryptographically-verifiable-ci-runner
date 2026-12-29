@@ -5297,7 +5297,7 @@ impl RailsOpenDirWave {
     }
 
     /// Strict zero-syscall absence proof safe for folding into `warm_lstat`:
-    /// walks up to 4 ancestor directories of `path` and returns `true` ONLY
+    /// walks up to 6 ancestor directories of `path` and returns `true` ONLY
     /// when `!self.bypass && self.retain` and an ancestor scan is either
     /// `NotFound`/`NotADirectory`, or `Ok { stat: Some(st), entries, .. }`
     /// with a verified non-racy `st` (`st.ino != 0 && !is_stat_racy(st, now)`)
@@ -5319,7 +5319,7 @@ impl RailsOpenDirWave {
             slot.and_then(|s| s.get_if_ready())
         };
         let mut child_path = path;
-        for depth in 0..4usize {
+        for depth in 0..6usize {
             let Some(anc) = child_path.parent() else {
                 break;
             };
@@ -5521,13 +5521,24 @@ pub(crate) fn is_proven_non_symlink_dir_in_wave(path: &Path) -> bool {
     rails_open_dir_snapshot_wave().is_some_and(|w| w.is_proven_non_symlink_child_dir(path))
 }
 
+#[cfg(unix)]
+fn open_dir_stat_mode_for_active_wave() -> OpenDirStatMode {
+    if !warm_wave_recheck_bypassed_on_thread()
+        && active_rails_warm_stat_wave().is_some_and(|w| !w.is_bypass())
+    {
+        OpenDirStatMode::NeedStat
+    } else {
+        OpenDirStatMode::KindsOnly
+    }
+}
+
 /// Active-flight-only / plan-snapshot singleflight wrapper around the unified
 /// lossless [`RailsOpenDirWave`] so concurrent `rails` + `rspec` probes sharing
 /// a `BUNDLE_PATH`, `GEM_HOME`, or Ruby stdlib/RPATH dir coalesce overlapping
-/// scans into one 16 KiB `getdents64` pass.
+/// scans into one 64 KiB `getdents64` pass.
 #[cfg(unix)]
 fn read_dir_kinds_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
-    read_dir_kinds_inflight_mode(dir, false, OpenDirStatMode::KindsOnly)
+    read_dir_kinds_inflight_mode(dir, false, open_dir_stat_mode_for_active_wave())
 }
 
 #[cfg(unix)]
@@ -5537,7 +5548,7 @@ fn read_dir_kinds_only_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
 
 #[cfg(unix)]
 fn read_dir_kinds_nofollow_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
-    read_dir_kinds_inflight_mode(dir, true, OpenDirStatMode::KindsOnly)
+    read_dir_kinds_inflight_mode(dir, true, open_dir_stat_mode_for_active_wave())
 }
 
 #[cfg(unix)]
@@ -7768,6 +7779,19 @@ impl ScopedWaveOwnership {
     }
 }
 
+/// Canonical lock hierarchy for [`RailsWarmStatWave`], [`RailsOpenDirWave`],
+/// and [`native_ruby_elf::RubyElfCanonWave`]:
+/// 1. No two collection mutexes (`ownership`, `lstats`, `stats`,
+///    `verified_dir_fps`, `proven_non_symlink_dirs`, `small_file_digests`,
+///    `parent_dir_fds`, `registered_parent_roots`, `open_dir_wave.slots`,
+///    `elf_canon_wave.*`) are ever held simultaneously. Every method drops its
+///    guard before acquiring any other collection mutex (including across
+///    `evict_guard` and `snapshot_batch_parent_fds`).
+/// 2. `WaveSlot::state` is a strict leaf lock: non-blocking `get_if_ready()`
+///    may run under `lstats` / `open_dir_wave.slots`, never calls external code
+///    or acquires another lock, and `WaveSlot::wait()` is never called while
+///    holding any collection mutex. Batch callers complete all owned slots
+///    before waiting on any waiter slot.
 pub(crate) struct RailsWarmStatWave {
     bypass: bool,
     track_guard_ownership: bool,
@@ -8011,18 +8035,22 @@ impl RailsWarmStatWave {
         }
         #[cfg(target_os = "linux")]
         {
-            let mut g = self
-                .parent_dir_fds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for p in &unowned {
-                g.remove(p);
+            {
+                let mut g = self
+                    .parent_dir_fds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for p in &unowned {
+                    g.remove(p);
+                }
             }
-            let mut roots = self
-                .registered_parent_roots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            roots.retain(|r| !unowned.iter().any(|u| u == r));
+            {
+                let mut roots = self
+                    .registered_parent_roots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                roots.retain(|r| !unowned.iter().any(|u| u == r));
+            }
         }
     }
 
@@ -8321,35 +8349,35 @@ impl RailsWarmStatWave {
         if self.bypass || owned.is_empty() {
             return Vec::new();
         }
-        // 1. Lazily open any registered root that strictly covers at least one
-        //    owned path in this batch (opened at most once per wave).
-        let to_open_registered: Vec<PathBuf> = {
+        // 1. Lazily open any registered root that strictly covers at least two
+        //    owned paths in this batch (opened at most once per wave).
+        //    Never hold `registered_parent_roots` and `parent_dir_fds` at the
+        //    same time (canonical lock hierarchy: single collection lock only).
+        let mut to_open_registered: Vec<PathBuf> = {
             let roots = self
                 .registered_parent_roots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if roots.is_empty() {
-                Vec::new()
-            } else {
-                let open_g = self
-                    .parent_dir_fds
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let mut need = Vec::new();
-                for r in roots.iter() {
-                    if !open_g.contains_key(r)
-                        && owned
-                            .iter()
-                            .filter(|(_, p, _)| Self::rel_byte_offset(r, p).is_some())
-                            .nth(1)
-                            .is_some()
-                    {
-                        need.push(r.clone());
-                    }
+            let mut need = Vec::new();
+            for r in roots.iter() {
+                if owned
+                    .iter()
+                    .filter(|(_, p, _)| Self::rel_byte_offset(r, p).is_some())
+                    .nth(1)
+                    .is_some()
+                {
+                    need.push(r.clone());
                 }
-                need
             }
+            need
         };
+        if !to_open_registered.is_empty() {
+            let open_g = self
+                .parent_dir_fds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            to_open_registered.retain(|r| !open_g.contains_key(r));
+        }
         for r in to_open_registered {
             let _ = self.get_or_open_parent_fd(&r);
         }
@@ -8606,7 +8634,7 @@ impl RailsWarmStatWave {
     fn has_cached_absent_or_file_ancestor(&self, path: &Path, now: i64) -> bool {
         let g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
         let mut cur = path.parent();
-        for _ in 0..4usize {
+        for _ in 0..6usize {
             let Some(anc) = cur else {
                 break;
             };
@@ -8624,6 +8652,22 @@ impl RailsWarmStatWave {
             cur = anc.parent();
         }
         false
+    }
+
+    /// Strict zero-syscall proof folding for symlink-following `stat(path)`:
+    /// promotes a verified non-symlink `Dir(st)` / `RegularFile(st)` or proven
+    /// `Absent` from `try_fold_lstat_from_wave` (`stat == lstat` on non-symlinks
+    /// and absent paths), failing closed (`None`) on any other case.
+    fn try_fold_stat_from_wave(&self, path: &Path, now: i64) -> Option<Option<StatFingerprint>> {
+        match self.try_fold_lstat_from_wave(path, now)? {
+            WarmLstatResult::Dir(st) | WarmLstatResult::RegularFile(st)
+                if st.ino != 0 && !is_stat_racy(&st, now) =>
+            {
+                Some(Some(st))
+            }
+            WarmLstatResult::Absent => Some(None),
+            _ => None,
+        }
     }
 
     /// Strict zero-syscall proof folding from the active wave's verified
@@ -8899,7 +8943,9 @@ impl RailsWarmStatWave {
                 slot: Arc::clone(&slot),
                 done: false,
             };
-            let res = self.run_stat_live(path);
+            let res = self
+                .try_fold_stat_from_wave(path, now)
+                .unwrap_or_else(|| self.run_stat_live(path));
             let done_now = current_unix_secs();
             if !Self::should_retain_stat(&res, done_now) {
                 let mut g = self.stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -8996,14 +9042,24 @@ impl RailsWarmStatWave {
             completed: 0,
         };
         #[cfg(target_os = "linux")]
-        let open_parents = self.snapshot_batch_parent_fds(&guard.owned);
+        let mut open_parents: Option<Vec<(PathBuf, Arc<std::fs::File>)>> = None;
         let done_now = current_unix_secs();
         for i in 0..guard.owned.len() {
             let (idx, key, slot) = &guard.owned[i];
-            #[cfg(target_os = "linux")]
-            let res = self.run_stat_live_with_parents(key, &open_parents);
-            #[cfg(not(target_os = "linux"))]
-            let res = self.run_stat_live(key);
+            let res = if let Some(folded) = self.try_fold_stat_from_wave(key, done_now) {
+                folded
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    let parents = open_parents
+                        .get_or_insert_with(|| self.snapshot_batch_parent_fds(&guard.owned[i..]));
+                    self.run_stat_live_with_parents(key, parents)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.run_stat_live(key)
+                }
+            };
             if !Self::should_retain_stat(&res, done_now) {
                 let mut g = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                 if g.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
@@ -13227,7 +13283,7 @@ fn locate_sqlite_gem_with_stats(
                         None,
                         &specs_dir,
                         false,
-                        OpenDirStatMode::KindsOnly,
+                        open_dir_stat_mode_for_active_wave(),
                         true,
                     ) {
                         (OpenedDir::Ok { entries, .. }, fd) => (Some(entries), fd),
@@ -14849,7 +14905,7 @@ fn read_base_ruby_cache_entry_cached(
         hydrate_coalesced_sub_caches(&hit, now_sec);
         return Some(hit);
     }
-    if rails_readonly_plan_snapshot_mode() && !warm_wave_recheck_bypassed_on_thread() {
+    if rails_readonly_plan_snapshot_mode() || warm_wave_recheck_bypassed_on_thread() {
         let entry = read_checked_cache::<BaseRubyCacheEntry>(dirs, key)?;
         if entry.ruby_canonical_path != ruby_bin.canonical_path || entry.ruby_stat != ruby_bin.stat
         {
@@ -16279,6 +16335,27 @@ mod native_ruby_elf {
     const SPARSE_DYNSYM_COALESCE_BUF: usize = 8_192;
     const SPARSE_DYNSTR_COALESCE_BUF: usize = 8_192;
 
+    /// Full-file coalescing cap for non-executable (`!read_interp`)
+    /// `DynsymMode::None` system DSOs (e.g. `libz.so.1.3` ~113 KiB,
+    /// `libgcc_s.so.1` ~183 KiB, `libcrypt.so.1.1.0` ~198 KiB): reading into
+    /// reusable TLS `ELF_HEAD_SCRATCH` covers ehdr + phdrs + `PT_DYNAMIC` +
+    /// `.dynstr` + `PT_NOTE` in 1 `pread64` instead of 2 (`0` heap alloc,
+    /// `0` `memset`). Strictly excludes `ruby` (`read_interp == true`,
+    /// 226 KiB), `libruby.so` (`Lookup`), and `sqlite3_native.so` (`Full`) so
+    /// tracked evicted-ELF `mincore(2)` stays strictly `<= 24` pages.
+    const ELF_HEAD_NONE_DSO_FULL_MAX: usize = 204 * 1024;
+
+    pub(super) fn elf_head_cap_for_open(
+        file_len: usize,
+        mode: DynsymMode,
+        read_interp: bool,
+    ) -> usize {
+        if mode == DynsymMode::None && !read_interp && file_len <= ELF_HEAD_NONE_DSO_FULL_MAX {
+            return file_len;
+        }
+        elf_head_cap(file_len, mode)
+    }
+
     pub(super) fn elf_head_cap(file_len: usize, mode: DynsymMode) -> usize {
         match mode {
             DynsymMode::Full => 8_192,
@@ -16557,7 +16634,7 @@ mod native_ruby_elf {
             }
             let cap = match head_cap_override {
                 Some(override_cap) => override_cap.min(ELF_HEAD_NONE_MEDIUM_MAX),
-                None => elf_head_cap(file_len, mode),
+                None => elf_head_cap_for_open(file_len, mode, read_interp),
             };
             let head_len = file_len.min(cap);
             // Skip `POSIX_FADV_RANDOM` on `DynsymMode::None` and small/medium
@@ -38982,5 +39059,332 @@ end
         compute_tz_source(&selected, &gem_dirs, &mut s3, &mut h3, &mut b3, &mut ns3)
             .expect("mutated tz");
         assert_ne!(b3.get(&data_rb_s).unwrap(), &first_b3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rails_warm_stat_wave_concurrent_evict_guard_and_snapshot_no_deadlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let sub_a = root.join("rails-app");
+        let sub_b = root.join("rspec-app");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        let files_a: Vec<PathBuf> = (0..6)
+            .map(|i| {
+                let p = sub_a.join(format!("file_{i}.rb"));
+                std::fs::write(&p, format!("# rails {i}\n")).unwrap();
+                p
+            })
+            .collect();
+        let files_b: Vec<PathBuf> = (0..6)
+            .map(|i| {
+                let p = sub_b.join(format!("spec_{i}.rb"));
+                std::fs::write(&p, format!("# rspec {i}\n")).unwrap();
+                p
+            })
+            .collect();
+        let shared_root = Arc::new(root);
+        let shared_sub_a = Arc::new(sub_a);
+        let shared_sub_b = Arc::new(sub_b);
+        let shared_files_a = Arc::new(files_a);
+        let shared_files_b = Arc::new(files_b);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            let iters = 600usize;
+            for tid in 0..8usize {
+                let r = Arc::clone(&shared_root);
+                let sa = Arc::clone(&shared_sub_a);
+                let sb = Arc::clone(&shared_sub_b);
+                let fa = Arc::clone(&shared_files_a);
+                let fb = Arc::clone(&shared_files_b);
+                handles.push(std::thread::spawn(move || {
+                    for iter in 0..iters {
+                        let _guard = enter_rails_warm_stat_wave(&None);
+                        let wave = active_rails_warm_stat_wave().expect("active scoped wave");
+                        if (tid + iter) % 2 == 0 {
+                            wave.register_parent_root(&r);
+                            wave.register_parent_root(&sa);
+                            let res = wave.lstat_batch(&fa);
+                            assert_eq!(res.len(), fa.len());
+                            assert!(
+                                res.iter()
+                                    .all(|x| matches!(x, WarmLstatResult::RegularFile(_)))
+                            );
+                        } else {
+                            wave.register_parent_root(&r);
+                            wave.register_parent_root(&sb);
+                            let sres = wave.stat_batch(&fb);
+                            assert_eq!(sres.len(), fb.len());
+                            assert!(sres.iter().all(Option::is_some));
+                        }
+                        // Dropping `_guard` here calls `evict_guard` while
+                        // sibling threads concurrently run `register_parent_root`
+                        // and `snapshot_batch_parent_fds`.
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("worker thread must not panic");
+            }
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect(
+                "AB-BA deadlock detected between RailsWarmStatWave::evict_guard and snapshot_batch_parent_fds",
+            );
+        runner.join().expect("stress runner must succeed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rails_warm_stat_wave_stat_and_stat_batch_fold_open_dir_proofs_and_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let stable_dir = root.join("stable_dir");
+        std::fs::create_dir_all(&stable_dir).unwrap();
+        let present_file = stable_dir.join("present.rb");
+        std::fs::write(&present_file, b"ok\n").unwrap();
+        let sym_dir = root.join("sym_dir");
+        std::os::unix::fs::symlink(&stable_dir, &sym_dir).unwrap();
+        let deep_absent = stable_dir.join("a/b/c/d/e/missing.so");
+
+        // Ensure `stable_dir` is non-racy so `open_dir_wave` retains its stat.
+        let dir_st = stat_fingerprint(&stable_dir).unwrap();
+        while is_stat_racy(&dir_st, current_unix_secs()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        // 1) Active non-bypass wave folds both `Dir` and deep `Absent` in `stat`
+        //    and `stat_batch` with ZERO live `stat` syscalls.
+        let wave = RailsWarmStatWave::new(false);
+        assert!(matches!(
+            wave.open_dir_wave()
+                .open_at(None, &stable_dir, true, OpenDirStatMode::NeedStat, false)
+                .0,
+            OpenedDir::Ok { .. }
+        ));
+        let before = wave.stat_live_calls();
+        assert_eq!(wave.stat(&stable_dir), Some(dir_st.clone()));
+        assert_eq!(wave.stat(&stable_dir.join("nope.rb")), None);
+        assert_eq!(wave.stat(&deep_absent), None);
+        assert_eq!(
+            wave.stat_live_calls(),
+            before,
+            "wave.stat must fold verified open_dir_wave Dir and deep Absent with 0 live calls"
+        );
+
+        let wave2 = RailsWarmStatWave::new(false);
+        assert!(matches!(
+            wave2
+                .open_dir_wave()
+                .open_at(None, &stable_dir, true, OpenDirStatMode::NeedStat, false)
+                .0,
+            OpenedDir::Ok { .. }
+        ));
+        let batch_before = wave2.stat_live_calls();
+        let batch_res = wave2.stat_batch(&[
+            stable_dir.clone(),
+            stable_dir.join("ghost.rb"),
+            deep_absent.clone(),
+        ]);
+        assert_eq!(batch_res, vec![Some(dir_st.clone()), None, None]);
+        assert_eq!(
+            wave2.stat_live_calls(),
+            batch_before,
+            "wave.stat_batch must fold verified open_dir_wave proofs with 0 live calls"
+        );
+
+        // Symlinked directory must fail closed to live `stat` and still resolve.
+        let sym_before = wave2.stat_live_calls();
+        assert_eq!(wave2.stat(&sym_dir), Some(dir_st.clone()));
+        assert_eq!(wave2.stat_live_calls(), sym_before + 1);
+
+        // 2) `VCI_PLAN_RECHECK=1` bypass wave never folds and always runs live.
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        let bypass_wave = RailsWarmStatWave::for_env(&recheck_env);
+        let b_before = bypass_wave.stat_live_calls();
+        assert_eq!(bypass_wave.stat(&stable_dir), Some(dir_st));
+        assert_eq!(bypass_wave.stat(&deep_absent), None);
+        assert_eq!(bypass_wave.stat_live_calls(), b_before + 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_kinds_inflight_seeds_wave_need_stat_and_respects_recheck_bypass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let specs = root.join("specifications");
+        std::fs::create_dir_all(&specs).unwrap();
+        std::fs::write(specs.join("sqlite3-2.9.6.gemspec"), b"# spec\n").unwrap();
+        let specs_st = stat_fingerprint(&specs).unwrap();
+        while is_stat_racy(&specs_st, current_unix_secs()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        // Under an active non-bypass wave, `read_dir_kinds_inflight` upgrades
+        // to `NeedStat`, populating `open_dir_wave` stat + `lstats` so follow-up
+        // `warm_lstat_shared` on the dir or absent children takes 0 live lstats.
+        {
+            let _guard = enter_rails_warm_stat_wave(&None);
+            let wave = active_rails_warm_stat_wave().expect("active wave");
+            let kinds = read_dir_kinds_inflight(&specs).expect("dir kinds");
+            assert_eq!(
+                kinds.get(OsStr::new("sqlite3-2.9.6.gemspec")),
+                Some(&DirEntryKind::RegularFile)
+            );
+            assert_eq!(
+                wave.open_dir_wave()
+                    .lookup_proven_dir_stat(&specs, current_unix_secs()),
+                Some(specs_st.clone())
+            );
+            let before = wave.lstat_live_calls();
+            assert_eq!(warm_lstat_shared(&specs), WarmLstatResult::Dir(specs_st));
+            assert_eq!(
+                warm_lstat_shared(&specs.join("missing.gemspec")),
+                WarmLstatResult::Absent
+            );
+            assert_eq!(
+                wave.lstat_live_calls(),
+                before,
+                "follow-up warm_lstat_shared on dir & absent child must take 0 live calls"
+            );
+        }
+
+        // Under `VCI_PLAN_RECHECK=1`, `open_dir_stat_mode_for_active_wave()`
+        // stays `KindsOnly` so zero extra `fstat` is issued.
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        {
+            let _rc = enter_rails_warm_stat_wave(&recheck_env);
+            assert_eq!(
+                open_dir_stat_mode_for_active_wave(),
+                OpenDirStatMode::KindsOnly
+            );
+            let f_before = open_dir_fstat_calls();
+            let kinds = read_dir_kinds_inflight(&specs).expect("recheck kinds");
+            assert!(kinds.contains_key(OsStr::new("sqlite3-2.9.6.gemspec")));
+            assert_eq!(
+                open_dir_fstat_calls() - f_before,
+                0,
+                "recheck read_dir_kinds_inflight must keep KindsOnly (0 fstat)"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn elf_head_cap_for_open_coalesces_small_none_dsos_while_preserving_tracked_mincore_caps() {
+        use native_ruby_elf::{
+            DynsymMode, Elf64File, elf_head_cap, elf_head_cap_for_open, elf_pread_calls,
+        };
+
+        // 1) Non-executable (`read_interp == false`) `DynsymMode::None` DSOs
+        //    <= 204 KiB coalesce into a full single-pread head window.
+        assert_eq!(
+            elf_head_cap_for_open(113_000, DynsymMode::None, false),
+            113_000
+        );
+        assert_eq!(
+            elf_head_cap_for_open(183_024, DynsymMode::None, false),
+            183_024
+        );
+        assert_eq!(
+            elf_head_cap_for_open(198_664, DynsymMode::None, false),
+            198_664
+        );
+
+        // 2) Executables (`read_interp == true`, e.g. `ruby`), `Lookup`
+        //    (`libruby.so`), `Full` (`sqlite3_native.so`), and > 204 KiB DSOs
+        //    strictly preserve exact `elf_head_cap` tiers (`mincore(2)` guard).
+        assert_eq!(
+            elf_head_cap_for_open(183_024, DynsymMode::None, true),
+            elf_head_cap(183_024, DynsymMode::None)
+        );
+        assert_eq!(
+            elf_head_cap_for_open(226_016, DynsymMode::None, true),
+            elf_head_cap(226_016, DynsymMode::None)
+        );
+        assert_eq!(
+            elf_head_cap_for_open(534_896, DynsymMode::None, false),
+            elf_head_cap(534_896, DynsymMode::None)
+        );
+        assert_eq!(
+            elf_head_cap_for_open(6_906_120, DynsymMode::Lookup, false),
+            elf_head_cap(6_906_120, DynsymMode::Lookup)
+        );
+        assert_eq!(
+            elf_head_cap_for_open(1_233_736, DynsymMode::Full, false),
+            elf_head_cap(1_233_736, DynsymMode::Full)
+        );
+
+        // 3) Synthetic 140 KiB separate-code ELF64 DSO with `PT_DYNAMIC` near
+        //    the tail (like `libz.so.1.3` / `libgcc_s.so.1` / `libcrypt.so.1`):
+        //    `open_with_interp(..., DynsymMode::None, false)` parses `soname`
+        //    and `needed` in exactly 1 `pread64`.
+        let file_len = 140 * 1024;
+        let dynstr_off = 0x1_000usize;
+        let dyn_off = file_len - 4096;
+        let mut img = vec![0u8; file_len];
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2;
+        img[5] = 1;
+        img[6] = 1;
+        img[16..18].copy_from_slice(&3u16.to_le_bytes());
+        img[18..20].copy_from_slice(&62u16.to_le_bytes());
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[32..40].copy_from_slice(&64u64.to_le_bytes());
+        img[52..54].copy_from_slice(&64u16.to_le_bytes());
+        img[54..56].copy_from_slice(&56u16.to_le_bytes());
+        img[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let mut write_phdr = |idx: usize, p_type: u32, off: usize, sz: usize| {
+            let p = 64 + idx * 56;
+            img[p..p + 4].copy_from_slice(&p_type.to_le_bytes());
+            img[p + 4..p + 8].copy_from_slice(&5u32.to_le_bytes());
+            img[p + 8..p + 16].copy_from_slice(&(off as u64).to_le_bytes());
+            img[p + 16..p + 24].copy_from_slice(&(off as u64).to_le_bytes());
+            img[p + 24..p + 32].copy_from_slice(&(off as u64).to_le_bytes());
+            img[p + 32..p + 40].copy_from_slice(&(sz as u64).to_le_bytes());
+            img[p + 40..p + 48].copy_from_slice(&(sz as u64).to_le_bytes());
+            img[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+        write_phdr(0, 1, 0, file_len);
+        write_phdr(1, 2, dyn_off, 16 * 5);
+        let dynstr_bytes = b"\0libz.so.1\0libc.so.6\0";
+        img[dynstr_off..dynstr_off + dynstr_bytes.len()].copy_from_slice(dynstr_bytes);
+        let dyn_entries: &[(u64, u64)] = &[
+            (5, dynstr_off as u64),
+            (10, dynstr_bytes.len() as u64),
+            (14, 1),
+            (1, 11),
+            (0, 0),
+        ];
+        for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+            let o = dyn_off + i * 16;
+            img[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+            img[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dso = tmp.path().join("libz_synth.so");
+        std::fs::write(&dso, &img).unwrap();
+
+        let before = elf_pread_calls();
+        let elf = Elf64File::open_with_interp(&dso, DynsymMode::None, false).expect("parse dso");
+        assert_eq!(
+            elf_pread_calls() - before,
+            1,
+            "140 KiB non-interp DynsymMode::None DSO must parse in 1 coalesced pread64"
+        );
+        assert_eq!(elf.soname.as_deref(), Some("libz.so.1"));
+        assert_eq!(elf.needed, vec!["libc.so.6".to_owned()]);
     }
 }
