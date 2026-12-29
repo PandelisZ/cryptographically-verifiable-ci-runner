@@ -127,9 +127,32 @@ pub fn storage_key(p: &ResolvedPredicate<'_>) -> String {
     vci_core::blake3_hex(parts.join("\n").as_bytes())
 }
 
-pub fn cwd() -> Result<Utf8PathBuf> {
+fn resolve_cwd_uncached() -> Result<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(std::env::current_dir()?)
         .map_err(|p| anyhow::anyhow!("current directory is not UTF-8: {p:?}"))
+}
+
+fn cwd_with_cache(cache: &std::sync::OnceLock<Utf8PathBuf>) -> Result<Utf8PathBuf> {
+    if let Some(cached) = cache.get() {
+        return Ok(cached.clone());
+    }
+    let resolved = resolve_cwd_uncached()?;
+    let _ = cache.set(resolved.clone());
+    Ok(resolved)
+}
+
+pub fn cwd() -> Result<Utf8PathBuf> {
+    // Production `vci` never calls `std::env::set_current_dir`; keep tests live
+    // in case a test changes the process working directory.
+    #[cfg(not(test))]
+    {
+        static CWD: std::sync::OnceLock<Utf8PathBuf> = std::sync::OnceLock::new();
+        cwd_with_cache(&CWD)
+    }
+    #[cfg(test)]
+    {
+        resolve_cwd_uncached()
+    }
 }
 
 const MAX_KNOWN_CANONICAL_ROOTS: usize = 64;
@@ -310,14 +333,21 @@ fn compute_preload_parents(
         // In single-shot read-only plan snapshot mode, every project's
         // `global::observations` lists every ancestor directory from
         // `project_dir` up to `repo_root`, so preloading all non-vitest
-        // ancestor parents here shifts those listings earlier at zero extra
-        // `getdents64` cost and elides per-segment `symlink_metadata` `statx`
-        // calls even for single-project plans. Exclude vitest project roots so
-        // `VitestAdapter`'s `vitest-stat-memo-v1` bridge still runs first.
-        children_by_parent
+        // ancestor parents (and `repo_root` itself when a non-vitest project
+        // lives at `.`) shifts those listings earlier at zero extra
+        // `getdents64` cost, seeds `repo_root`'s open dir-fd for wave
+        // `newfstatat` probing, and elides per-segment `symlink_metadata`
+        // `statx` calls even for single-project plans. Exclude vitest project
+        // roots so `VitestAdapter`'s `vitest-stat-memo-v1` bridge still runs
+        // first.
+        let mut out: BTreeSet<Utf8PathBuf> = children_by_parent
             .into_keys()
             .filter(|parent| !vitest_dirs.contains(parent))
-            .collect()
+            .collect();
+        if !vitest_dirs.contains(root) && !specs.is_empty() {
+            out.insert(root.to_owned());
+        }
+        out
     } else {
         children_by_parent
             .into_iter()
@@ -331,6 +361,7 @@ fn verify_project_dir_under_known_root(
     repo_root: &Utf8Path,
     path: &Utf8Path,
     verified_dirs: &mut BTreeSet<Utf8PathBuf>,
+    loaded_snaps: &mut BTreeMap<Utf8PathBuf, crate::global::DirSnapshot>,
     preload_parents: &BTreeSet<Utf8PathBuf>,
     snapshot_mode: bool,
 ) -> ProjectDirFast {
@@ -338,6 +369,13 @@ fn verify_project_dir_under_known_root(
         return ProjectDirFast::Fallback;
     };
     if rel.is_empty() {
+        if snapshot_mode
+            && preload_parents.contains(repo_root)
+            && !loaded_snaps.contains_key(repo_root)
+            && let Some(snap) = crate::global::cached_dir_snapshot(repo_root.as_std_path())
+        {
+            loaded_snaps.insert(repo_root.to_owned(), snap);
+        }
         if verified_dirs.contains(repo_root)
             || (snapshot_mode && is_known_canonical_root(repo_root))
         {
@@ -364,6 +402,21 @@ fn verify_project_dir_under_known_root(
             }
             continue;
         }
+        if let Some(snap) = loaded_snaps.get(&parent) {
+            match snap.get(std::ffi::OsStr::new(seg)) {
+                Some(&crate::global::EntryKind::Directory) => {
+                    verified_dirs.insert(cur.clone());
+                    if is_last {
+                        return ProjectDirFast::Dir(cur);
+                    }
+                    continue;
+                }
+                None => return ProjectDirFast::Missing,
+                Some(&crate::global::EntryKind::RegularFile | &crate::global::EntryKind::Other) => {
+                    return ProjectDirFast::Fallback;
+                }
+            }
+        }
         if let Some(entry) = crate::global::cached_dir_entry_if_loaded(parent.as_std_path(), seg) {
             match entry {
                 Some(crate::global::EntryKind::Directory) => {
@@ -382,8 +435,10 @@ fn verify_project_dir_under_known_root(
         if preload_parents.contains(&parent)
             && let Some(snap) = crate::global::cached_dir_snapshot(parent.as_std_path())
         {
-            match snap.get(std::ffi::OsStr::new(seg)) {
-                Some(&crate::global::EntryKind::Directory) => {
+            let entry = snap.get(std::ffi::OsStr::new(seg)).copied();
+            loaded_snaps.insert(parent, snap);
+            match entry {
+                Some(crate::global::EntryKind::Directory) => {
                     verified_dirs.insert(cur.clone());
                     if is_last {
                         return ProjectDirFast::Dir(cur);
@@ -391,7 +446,7 @@ fn verify_project_dir_under_known_root(
                     continue;
                 }
                 None => return ProjectDirFast::Missing,
-                Some(&crate::global::EntryKind::RegularFile | &crate::global::EntryKind::Other) => {
+                Some(crate::global::EntryKind::RegularFile | crate::global::EntryKind::Other) => {
                     return ProjectDirFast::Fallback;
                 }
             }
@@ -729,6 +784,8 @@ impl Ctx {
         #[cfg(target_os = "linux")]
         let mut verified_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
         #[cfg(target_os = "linux")]
+        let mut loaded_snaps: BTreeMap<Utf8PathBuf, crate::global::DirSnapshot> = BTreeMap::new();
+        #[cfg(target_os = "linux")]
         let preload_parents: BTreeSet<Utf8PathBuf> = if root_is_canonical {
             compute_preload_parents(&root, &specs, snapshot_mode)
         } else {
@@ -755,6 +812,7 @@ impl Ctx {
                     &root,
                     &dir,
                     &mut verified_dirs,
+                    &mut loaded_snaps,
                     &preload_parents,
                     snapshot_mode,
                 )
@@ -1410,21 +1468,39 @@ adapter = "pytest"
         // Root project fast path in snapshot mode with known canonical root.
         record_known_canonical_root(&root);
         let mut verified = BTreeSet::new();
+        let mut loaded_snaps = BTreeMap::new();
         assert_eq!(
-            verify_project_dir_under_known_root(&root, &root, &mut verified, &snap_pre, true),
+            verify_project_dir_under_known_root(
+                &root,
+                &root,
+                &mut verified,
+                &mut loaded_snaps,
+                &snap_pre,
+                true,
+            ),
             ProjectDirFast::Dir(root.clone())
         );
+        assert!(loaded_snaps.contains_key(&root));
 
         // Existing nested dir resolves via preload; absent dir folds directly to Missing.
         assert_eq!(
-            verify_project_dir_under_known_root(&root, &py_dir, &mut verified, &snap_pre, true),
+            verify_project_dir_under_known_root(
+                &root,
+                &py_dir,
+                &mut verified,
+                &mut loaded_snaps,
+                &snap_pre,
+                true,
+            ),
             ProjectDirFast::Dir(py_dir.clone())
         );
+        assert!(loaded_snaps.contains_key(&root.join("demo")));
         assert_eq!(
             verify_project_dir_under_known_root(
                 &root,
                 &root.join("demo/no_such_app"),
                 &mut verified,
+                &mut loaded_snaps,
                 &snap_pre,
                 true,
             ),
@@ -1437,6 +1513,7 @@ adapter = "pytest"
                 &root,
                 &root.join("demo/not_a_dir"),
                 &mut verified,
+                &mut loaded_snaps,
                 &snap_pre,
                 true,
             ),
@@ -1447,11 +1524,34 @@ adapter = "pytest"
                 &root,
                 &root.join("demo/sym_dir"),
                 &mut verified,
+                &mut loaded_snaps,
                 &snap_pre,
                 true,
             ),
             ProjectDirFast::Fallback
         );
+    }
+
+    #[test]
+    fn cwd_once_lock_cache_matches_live_cwd_and_reuses_cached_value() {
+        let live = resolve_cwd_uncached().unwrap();
+        assert_eq!(cwd().unwrap(), live);
+
+        let lock = std::sync::OnceLock::new();
+        assert!(lock.get().is_none());
+        let first = cwd_with_cache(&lock).unwrap();
+        assert_eq!(first, live);
+        assert_eq!(lock.get(), Some(&live));
+
+        // Subsequent calls return the cached value from `OnceLock`.
+        let second = cwd_with_cache(&lock).unwrap();
+        assert_eq!(second, live);
+
+        // Pre-populated `OnceLock` returns its cached path without querying OS cwd.
+        let seeded = std::sync::OnceLock::new();
+        let synthetic = Utf8PathBuf::from("/synthetic/vci/cwd");
+        seeded.set(synthetic.clone()).unwrap();
+        assert_eq!(cwd_with_cache(&seeded).unwrap(), synthetic);
     }
 
     #[cfg(target_os = "linux")]

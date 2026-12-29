@@ -395,6 +395,74 @@ fn fetch_remote(arg: Option<String>) -> Option<Option<String>> {
     arg.map(|r| Some(r).filter(|r| !r.is_empty()))
 }
 
+#[cfg(any(unix, test))]
+const FAST_EXIT_BLOCKING_ENVS: &[&str] = &[
+    "LLVM_PROFILE_FILE",
+    "CARGO_LLVM_COV",
+    "ASAN_OPTIONS",
+    "TSAN_OPTIONS",
+    "MSAN_OPTIONS",
+    "LSAN_OPTIONS",
+    "UBSAN_OPTIONS",
+];
+
+#[cfg(any(unix, test))]
+fn env_disables_fast_exit(val: &std::ffi::OsStr) -> bool {
+    let Some(s) = val.to_str() else {
+        return !val.is_empty();
+    };
+    let s = s.trim();
+    !(s.is_empty()
+        || s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no"))
+}
+
+#[cfg(any(unix, test))]
+fn should_use_fast_exit_with<F>(get_env: F) -> bool
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    if let Some(val) = get_env("VCI_DISABLE_FAST_EXIT")
+        && env_disables_fast_exit(&val)
+    {
+        return false;
+    }
+    !FAST_EXIT_BLOCKING_ENVS
+        .iter()
+        .any(|name| get_env(name).is_some_and(|v| !v.is_empty()))
+}
+
+#[cfg(all(unix, not(test)))]
+fn exit_process(code: i32) -> ! {
+    use std::io::Write as _;
+
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    if should_use_fast_exit_with(|k| std::env::var_os(k)) {
+        unsafe extern "C" {
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+        // SAFETY: `store::close_all()`, `vci_telemetry::shutdown(otel)`,
+        // `metrics::write(...)`, and explicit `stdout`/`stderr` flushes have
+        // all completed; invoking `_exit` skips `mimalloc`'s `atexit` arena
+        // teardown (`~40–52` `madvise(MADV_DONTNEED)` syscalls right before
+        // kernel address-space destruction).
+        unsafe { _exit(code) }
+    }
+    std::process::exit(code)
+}
+
+#[cfg(not(all(unix, not(test))))]
+fn exit_process(code: i32) -> ! {
+    use std::io::Write as _;
+
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(code)
+}
+
 fn main() {
     // SAFETY: nothing has started a thread yet (this is the first thing
     // `main` does), so changing the environment cannot race a read.
@@ -592,13 +660,10 @@ fn main() {
         started.elapsed().as_secs_f64(),
         store::used_kind(),
     );
-    match r {
-        Ok(code) => std::process::exit(code),
-        Err(e) => {
-            eprintln!("vci: error: {e:#}");
-            std::process::exit(2);
-        }
+    if let Err(e) = r {
+        eprintln!("vci: error: {e:#}");
     }
+    exit_process(exit);
 }
 
 #[cfg(test)]
@@ -1014,5 +1079,51 @@ adapter = "go"
             explain_projects_for_config(&shared, "app/spec/a_spec.rb"),
             vec!["web", "api"]
         );
+    }
+
+    #[test]
+    fn fast_exit_env_guard_disables_for_coverage_sanitizers_and_opt_out() {
+        use std::ffi::OsString;
+
+        // Default (no blocking env vars set) enables fast `_exit`.
+        assert!(should_use_fast_exit_with(|_| None));
+
+        // Each coverage / sanitizer / profiler env disables fast exit when non-empty.
+        for name in [
+            "LLVM_PROFILE_FILE",
+            "CARGO_LLVM_COV",
+            "ASAN_OPTIONS",
+            "TSAN_OPTIONS",
+            "MSAN_OPTIONS",
+            "LSAN_OPTIONS",
+            "UBSAN_OPTIONS",
+        ] {
+            assert!(
+                !should_use_fast_exit_with(|k| (k == name).then(|| OsString::from("1"))),
+                "{name}=1 must disable fast exit"
+            );
+            assert!(
+                should_use_fast_exit_with(|k| (k == name).then(|| OsString::from(""))),
+                "empty {name} must keep fast exit enabled"
+            );
+        }
+
+        // `VCI_DISABLE_FAST_EXIT` honors truthy/falsy toggles.
+        for disable in ["1", "true", "TRUE", "yes", "on", "custom"] {
+            assert!(
+                !should_use_fast_exit_with(
+                    |k| (k == "VCI_DISABLE_FAST_EXIT").then(|| OsString::from(disable))
+                ),
+                "VCI_DISABLE_FAST_EXIT={disable} must disable fast exit"
+            );
+        }
+        for keep in ["", "0", "false", "FALSE", "off", "no", " 0 "] {
+            assert!(
+                should_use_fast_exit_with(
+                    |k| (k == "VCI_DISABLE_FAST_EXIT").then(|| OsString::from(keep))
+                ),
+                "VCI_DISABLE_FAST_EXIT={keep:?} must keep fast exit enabled"
+            );
+        }
     }
 }
