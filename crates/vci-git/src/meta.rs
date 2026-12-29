@@ -203,6 +203,16 @@ pub(crate) fn clear_config_stamp_cache() {
 }
 
 fn config_file_meta(path: &Utf8Path) -> Option<ConfigFileMeta> {
+    if let Some(st) = crate::gix_read::file_stamp_scoped_for_meta(path.as_std_path()) {
+        #[cfg(unix)]
+        let id = Some((st.dev, st.ino, st.len, st.mtime, st.ctime));
+        #[cfg(not(unix))]
+        let id = Some((st.len, st.mtime));
+        return Some(ConfigFileMeta {
+            path: path.to_owned(),
+            id,
+        });
+    }
     match std::fs::metadata(path.as_std_path()) {
         Ok(m) => {
             #[cfg(unix)]
@@ -274,7 +284,10 @@ fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
         paths.push(git_dir.join("config"));
     }
     if let Some(system) = std::env::var_os("GIT_CONFIG_SYSTEM") {
-        paths.push(Utf8PathBuf::from(system.to_string_lossy().as_ref()));
+        let s = system.to_string_lossy();
+        if s != "/dev/null" {
+            paths.push(Utf8PathBuf::from(s.as_ref()));
+        }
     }
     let no_system = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| {
         let s = v.to_string_lossy();
@@ -287,7 +300,10 @@ fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
         paths.push(Utf8PathBuf::from("/etc/gitconfig"));
     }
     if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        paths.push(Utf8PathBuf::from(global.to_string_lossy().as_ref()));
+        let g = global.to_string_lossy();
+        if g != "/dev/null" {
+            paths.push(Utf8PathBuf::from(g.as_ref()));
+        }
     } else {
         if let Some(home) = std::env::var_os("HOME") {
             let home = Utf8PathBuf::from(home.to_string_lossy().as_ref());
@@ -1459,7 +1475,7 @@ fn verified_prefetch_entry_still_valid(
     if !landed_files.is_empty() {
         return landed_files
             .iter()
-            .all(|(p, expected)| crate::gix_read::file_stamp(p) == Some(*expected));
+            .all(|(p, expected)| crate::gix_read::file_stamp_live_fast(p) == Some(*expected));
     }
     crate::gix_read::pack_dir_signature_for_common_dir(common_dir)
         .is_some_and(|live| live == expected_sig)
@@ -1479,11 +1495,11 @@ fn record_verified_prefetch_pack(
         let idx_st = precomputed_stamps
             .get(idx_path)
             .copied()
-            .or_else(|| crate::gix_read::file_stamp(idx_path));
+            .or_else(|| crate::gix_read::file_stamp_live_fast(idx_path));
         let pack_st = precomputed_stamps
             .get(&pack_path)
             .copied()
-            .or_else(|| crate::gix_read::file_stamp(&pack_path));
+            .or_else(|| crate::gix_read::file_stamp_live_fast(&pack_path));
         match (idx_st, pack_st) {
             (Some(idx_st), Some(pack_st)) => {
                 landed_files.push((idx_path.clone(), idx_st));
@@ -1839,7 +1855,10 @@ fn hydrate_epoch_for(path: &Utf8Path) -> Option<HydrateEpoch> {
 fn invalidate_hydrate_cache(path: Option<&Utf8Path>) {
     bump_store_mutation_epoch();
     match path {
-        Some(p) => invalidate_missing_db_cache(p),
+        Some(p) => {
+            invalidate_missing_db_cache(p);
+            crate::gix_read::invalidate_scoped_file_stamp(p.as_std_path());
+        }
         None => {
             let mut missing = GLOBAL_MISSING_DB.lock().unwrap_or_else(|e| e.into_inner());
             missing.clear();
@@ -2929,37 +2948,9 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
     if is_known_missing_db_settled(path) {
         return Ok(None);
     }
-    let meta = match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            record_missing_db_settled(path);
-            SHARED_RO.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                if slot.as_ref().is_some_and(|c| c.path == path) {
-                    *slot = None;
-                }
-            });
-            SHARED_RW.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                if slot.as_ref().is_some_and(|c| c.path == path) {
-                    *slot = None;
-                }
-            });
-            evict_global_ro_pool(Some(path), false);
-            RO_SCOPE.with(|s| {
-                let mut s = s.borrow_mut();
-                if let Some(state) = ro_scope_live(&mut s)
-                    && state.path == path
-                {
-                    state.conn = None;
-                    state.shared_slot = None;
-                    state.missing = true;
-                    state.shared.deactivate_global();
-                }
-            });
-            return Ok(None);
-        }
-        Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
-        Ok(m) if m.len() == 0 => {
+    let file_id = if let Some(st) = crate::gix_read::file_stamp_scoped_for_meta(path.as_std_path())
+    {
+        if st.len == 0 {
             invalidate_missing_db_cache(path);
             SHARED_RO.with(|cell| {
                 let mut slot = cell.borrow_mut();
@@ -2976,9 +2967,66 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
             evict_global_ro_pool(Some(path), false);
             return Ok(None);
         }
-        Ok(m) => m,
+        #[cfg(unix)]
+        {
+            Some((st.dev, st.ino))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    } else {
+        let meta = match std::fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                record_missing_db_settled(path);
+                SHARED_RO.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.as_ref().is_some_and(|c| c.path == path) {
+                        *slot = None;
+                    }
+                });
+                SHARED_RW.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.as_ref().is_some_and(|c| c.path == path) {
+                        *slot = None;
+                    }
+                });
+                evict_global_ro_pool(Some(path), false);
+                RO_SCOPE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    if let Some(state) = ro_scope_live(&mut s)
+                        && state.path == path
+                    {
+                        state.conn = None;
+                        state.shared_slot = None;
+                        state.missing = true;
+                        state.shared.deactivate_global();
+                    }
+                });
+                return Ok(None);
+            }
+            Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
+            Ok(m) if m.len() == 0 => {
+                invalidate_missing_db_cache(path);
+                SHARED_RO.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.as_ref().is_some_and(|c| c.path == path) {
+                        *slot = None;
+                    }
+                });
+                SHARED_RW.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.as_ref().is_some_and(|c| c.path == path) {
+                        *slot = None;
+                    }
+                });
+                evict_global_ro_pool(Some(path), false);
+                return Ok(None);
+            }
+            Ok(m) => m,
+        };
+        sqlite_file_id_from_meta(&meta)
     };
-    let file_id = sqlite_file_id_from_meta(&meta);
     // Prefer an already-open RW connection cached on this thread (e.g. stashed
     // by `BatchGuard::finish_without_checkpoint`, `record_post_serialize_meta`,
     // or `push_impl`) so read-only queries share the exact same SQLite handle
@@ -6851,9 +6899,9 @@ impl Reader {
             hints_db_fingerprint(&db)
         {
             let write_epoch = SQLITE_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-            let db_stamp = crate::gix_read::file_stamp(path.as_std_path());
+            let db_stamp = crate::gix_read::file_stamp_live_fast(path.as_std_path());
             let wal_path = format!("{path}-wal");
-            let wal_stamp = crate::gix_read::file_stamp(std::path::Path::new(&wal_path));
+            let wal_stamp = crate::gix_read::file_stamp_live_fast(std::path::Path::new(&wal_path));
             let metadata_all_valid_targets = all_rows_valid && scanned_rows == meta_count;
             LAST_ALL_META_HINTS.with(|cell| {
                 *cell.borrow_mut() = Some(CachedAllMetaHints {
@@ -8592,12 +8640,12 @@ pub(crate) fn attestation_hints_on(
         if entry.path != path || entry.write_epoch != write_epoch {
             return None;
         }
-        let db_stamp = crate::gix_read::file_stamp(path.as_std_path());
+        let db_stamp = crate::gix_read::file_stamp_live_fast(path.as_std_path());
         if db_stamp != entry.db_stamp {
             return None;
         }
         let wal_path = format!("{path}-wal");
-        let wal_stamp = crate::gix_read::file_stamp(std::path::Path::new(&wal_path));
+        let wal_stamp = crate::gix_read::file_stamp_live_fast(std::path::Path::new(&wal_path));
         if wal_stamp != entry.wal_stamp {
             return None;
         }
@@ -9620,17 +9668,26 @@ impl<'a> AttestStore<'a> {
     /// before 2.7.33 (see [`AttestStore::store_path`]). Never fails: the
     /// shared store is used whatever happens here.
     fn leave_worktree_store(&self, common: &Utf8Path) {
+        if self.repo.worktree_store_checked().get().is_some() {
+            return;
+        }
         let Ok(own) = self.repo.git_dir() else {
             return;
         };
         self.leave_worktree_store_with(&own, common);
+        let _ = self.repo.worktree_store_checked().set(());
     }
 
     fn leave_worktree_store_with(&self, own: &Utf8Path, common: &Utf8Path) {
         let own = own.to_owned();
+        if crate::gix_read::git_dir_known_missing_git_meta_sqlite(own.as_std_path()) {
+            return;
+        }
         let old = own.join(STORE_FILE);
         // The usual case: no store of its own (any more).
-        if !std::fs::metadata(&old).is_ok_and(|m| m.len() > 0) {
+        if !crate::gix_read::file_stamp_scoped_for_meta(old.as_std_path())
+            .is_some_and(|st| st.len > 0)
+        {
             return;
         }
         let new = common.join(STORE_FILE);
@@ -14738,14 +14795,14 @@ impl<'a> AttestStore<'a> {
         let shm_path = format!("{dest}-shm");
         for attempt in 0..10 {
             let stamp_ok = pre_stamp.matches(dest);
-            let wal_exists = std::path::Path::new(&wal_path).exists();
-            let shm_exists = std::path::Path::new(&shm_path).exists();
-            if stamp_ok && !wal_exists && !shm_exists {
+            let wal_meta = crate::gix_read::file_stamp_live_fast(std::path::Path::new(&wal_path));
+            let shm_exists =
+                crate::gix_read::file_stamp_live_fast(std::path::Path::new(&shm_path)).is_some();
+            if stamp_ok && wal_meta.is_none() && !shm_exists {
                 drop(pre_stamp);
                 return Self::publish_staged_wal_db(db, tmp, dest, sync);
             }
-            if !stamp_ok || std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) || attempt == 9
-            {
+            if !stamp_ok || wal_meta.is_some_and(|m| m.len > 0) || attempt == 9 {
                 drop(db);
                 drop(tmp);
                 return Err(GitError::Store(format!(
@@ -14816,17 +14873,17 @@ impl<'a> AttestStore<'a> {
         let shm_path = format!("{dest}-shm");
         for attempt in 0..10 {
             let stamp_ok = pre_stamp.matches(dest);
-            let wal_exists = std::path::Path::new(&wal_path).exists();
-            let shm_exists = std::path::Path::new(&shm_path).exists();
-            if stamp_ok && !wal_exists && !shm_exists {
+            let wal_meta = crate::gix_read::file_stamp_live_fast(std::path::Path::new(&wal_path));
+            let shm_exists =
+                crate::gix_read::file_stamp_live_fast(std::path::Path::new(&shm_path)).is_some();
+            if stamp_ok && wal_meta.is_none() && !shm_exists {
                 drop(pre_stamp);
                 tmp.persist(dest.as_std_path())
                     .map_err(|e| GitError::Store(format!("installing {dest}: {}", e.error)))?;
                 invalidate_hydrate_cache(Some(dest));
                 return Ok(());
             }
-            if !stamp_ok || std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) || attempt == 9
-            {
+            if !stamp_ok || wal_meta.is_some_and(|m| m.len > 0) || attempt == 9 {
                 drop(tmp);
                 return Err(GitError::Store(format!(
                     "{dest}: concurrent store access detected during staged merge; live database left untouched"
@@ -15138,16 +15195,27 @@ impl<'a> AttestStore<'a> {
     fn db_rw(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
         Self::reclaim_ro_scope_rw();
         let path = self.db_path()?;
-        let meta = match std::fs::metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                evict_global_ro_pool(Some(&path), false);
-                Self::clear_rw_cache();
-                return Ok(None);
+        let file_id = if let Some(st) = crate::gix_read::file_stamp_live_fast(path.as_std_path()) {
+            #[cfg(unix)]
+            {
+                Some((st.dev, st.ino))
             }
-            Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
-            Ok(m) => m,
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        } else {
+            let meta = match std::fs::metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_global_ro_pool(Some(&path), false);
+                    Self::clear_rw_cache();
+                    return Ok(None);
+                }
+                Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
+                Ok(m) => m,
+            };
+            sqlite_file_id_from_meta(&meta)
         };
-        let file_id = sqlite_file_id_from_meta(&meta);
         let has_local_rw = SHARED_RW.with(|cell| {
             cell.borrow()
                 .as_ref()
@@ -15168,15 +15236,26 @@ impl<'a> AttestStore<'a> {
 
     fn db_rw_keeping_ro(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
         let path = self.db_path()?;
-        let meta = match std::fs::metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Self::clear_rw_cache();
-                return Ok(None);
+        let file_id = if let Some(st) = crate::gix_read::file_stamp_live_fast(path.as_std_path()) {
+            #[cfg(unix)]
+            {
+                Some((st.dev, st.ino))
             }
-            Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
-            Ok(m) => m,
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        } else {
+            let meta = match std::fs::metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Self::clear_rw_cache();
+                    return Ok(None);
+                }
+                Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
+                Ok(m) => m,
+            };
+            sqlite_file_id_from_meta(&meta)
         };
-        let file_id = sqlite_file_id_from_meta(&meta);
         let has_local_rw = SHARED_RW.with(|cell| {
             cell.borrow()
                 .as_ref()
@@ -15408,7 +15487,9 @@ impl<'a> AttestStore<'a> {
         let Ok(path) = self.db_path() else {
             return;
         };
-        if !std::fs::metadata(&path).is_ok_and(|m| m.len() >= WARM_MIN_DB_BYTES) {
+        if !crate::gix_read::file_stamp_scoped_for_meta(path.as_std_path())
+            .is_some_and(|st| st.len >= WARM_MIN_DB_BYTES)
+        {
             return;
         }
         std::thread::spawn(move || {
@@ -15447,8 +15528,22 @@ impl<'a> AttestStore<'a> {
         if is_known_missing_db_settled(&path) {
             return false;
         }
-        let exists = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
-        if !exists {
+        let stamp = crate::gix_read::file_stamp_scoped_for_meta(path.as_std_path());
+        let exists = stamp.is_some_and(|st| st.len > 0);
+        if exists {
+            #[cfg(unix)]
+            if let Some(st) = stamp {
+                RO_SCOPE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    if let Some(scope) = ro_scope_live(&mut s)
+                        && scope.path == path
+                        && scope.file_id.is_none()
+                    {
+                        scope.file_id = Some((st.dev, st.ino));
+                    }
+                });
+            }
+        } else {
             record_missing_db_settled(&path);
             RO_SCOPE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -19963,12 +20058,13 @@ impl<'a> AttestStore<'a> {
         });
         let metadata_already_clean = hint_candidate.is_some_and(
             |(exp_db_stamp, exp_wal_stamp, exp_dv, exp_mc, exp_mid, exp_lid)| {
-                let db_stamp = crate::gix_read::file_stamp(path.as_std_path());
+                let db_stamp = crate::gix_read::file_stamp_live_fast(path.as_std_path());
                 if db_stamp != exp_db_stamp {
                     return false;
                 }
                 let wal_path = format!("{path}-wal");
-                let wal_stamp = crate::gix_read::file_stamp(std::path::Path::new(&wal_path));
+                let wal_stamp =
+                    crate::gix_read::file_stamp_live_fast(std::path::Path::new(&wal_path));
                 if wal_stamp != exp_wal_stamp {
                     return false;
                 }
