@@ -752,12 +752,6 @@ pub struct RailsAdapter {
     /// A boot started ahead of time ([`Adapter::start_native_externals`]),
     /// taken by the first probe of the booted application.
     started: std::sync::Mutex<Option<StartedProbe>>,
-    /// Highest sequence number enqueued on the shared lazy `"vci-rails-cache"`
-    /// background worker thread (`0` if none), awaited in [`Drop`] so `vci plan`'s
-    /// `resolve_toolchain` critical path never blocks on atomic disk writes
-    /// while preventing temp-file leaks on exit and avoiding spawning one OS
-    /// thread per sibling `rails`/`rspec` project.
-    pending_cache_write_seq: std::sync::atomic::AtomicU64,
     /// Adapter-local stat-validated lockfile bytes shared between `detect_mode`
     /// (`rspec_in_lockfile`) and `hash_light_probe_inputs_for` to avoid reading
     /// `Gemfile.lock` twice on the same adapter.
@@ -810,90 +804,18 @@ impl ProjectDirEntriesCache {
     }
 }
 
-type RailsCacheWriteJob = (u64, Box<dyn FnOnce() + Send>);
-
-#[derive(Default)]
-struct RailsCacheWriterState {
-    queue: std::collections::VecDeque<RailsCacheWriteJob>,
-    next_seq: u64,
-    completed_seq: u64,
-    worker_started: bool,
-}
-
-struct RailsCacheWriter {
-    state: std::sync::Mutex<RailsCacheWriterState>,
-    work_cv: std::sync::Condvar,
-    done_cv: std::sync::Condvar,
-}
-
-fn rails_cache_writer() -> &'static RailsCacheWriter {
-    static WRITER: OnceLock<RailsCacheWriter> = OnceLock::new();
-    WRITER.get_or_init(|| RailsCacheWriter {
-        state: std::sync::Mutex::new(RailsCacheWriterState::default()),
-        work_cv: std::sync::Condvar::new(),
-        done_cv: std::sync::Condvar::new(),
-    })
-}
-
-fn enqueue_rails_cache_write(work: impl FnOnce() + Send + 'static) -> Option<u64> {
-    let writer = rails_cache_writer();
-    let mut boxed: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(work));
-    let mut st = writer.state.lock().unwrap_or_else(|e| e.into_inner());
-    if !st.worker_started {
-        let spawned = std::thread::Builder::new()
-            .name("vci-rails-cache".into())
-            .spawn(move || {
-                let w = rails_cache_writer();
-                loop {
-                    let job = {
-                        let mut g = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                        while g.queue.is_empty() {
-                            g = w.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                        }
-                        g.queue.pop_front()
-                    };
-                    if let Some((seq, task)) = job {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-                        let mut g = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if seq > g.completed_seq {
-                            g.completed_seq = seq;
-                        }
-                        w.done_cv.notify_all();
-                    }
-                }
-            });
-        match spawned {
-            Ok(_) => st.worker_started = true,
-            Err(_) => {
-                drop(st);
-                if let Some(task) = boxed.take() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-                }
-                return None;
-            }
-        }
-    }
-    st.next_seq = st.next_seq.saturating_add(1);
-    let seq = st.next_seq;
-    if let Some(task) = boxed.take() {
-        st.queue.push_back((seq, task));
-        writer.work_cv.notify_one();
-    }
-    Some(seq)
-}
-
-fn wait_for_rails_cache_write(target_seq: u64) {
-    let writer = rails_cache_writer();
-    let mut st = writer.state.lock().unwrap_or_else(|e| e.into_inner());
-    while st.completed_seq < target_seq {
-        st = writer.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-    }
-}
-
-impl Drop for RailsAdapter {
-    fn drop(&mut self) {
-        self.join_pending_cache_writes();
-    }
+/// Execute a bounded Rails XDG cache write directly inline on the calling
+/// thread with panic isolation (`catch_unwind`).
+///
+/// Running these small atomic writes (`0.6–25 KiB`, `O_CREAT|O_EXCL` temp file
+/// and `rename`) directly on the calling thread eliminates spawning a dedicated
+/// `"vci-rails-cache"` OS thread, boxed closure heap allocations, per-thread
+/// allocator arena `madvise` bursts, `getrandom` RNG seeding, and `Drop`
+/// condvar stalls while preserving the caller's active thread-local
+/// [`RailsWarmStatWave`] and canonical lock ordering (`0` nested locks held at
+/// every call site).
+fn run_rails_cache_write_inline(work: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
 }
 
 /// A probe process started without waiting for it.
@@ -1559,7 +1481,6 @@ impl RailsAdapter {
             probe: OnceLock::new(),
             boot_checked: OnceLock::new(),
             started: std::sync::Mutex::new(None),
-            pending_cache_write_seq: std::sync::atomic::AtomicU64::new(0),
             lockfile_cache: std::sync::Mutex::new(None),
             config_candidates_minitest: OnceLock::new(),
             config_candidates_rspec: OnceLock::new(),
@@ -2008,25 +1929,11 @@ impl RailsAdapter {
     }
 
     fn spawn_cache_write(&self, work: impl FnOnce() + Send + 'static) {
-        if let Some(seq) = enqueue_rails_cache_write(work) {
-            self.pending_cache_write_seq
-                .fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-
-    fn join_pending_cache_writes(&self) {
-        let target = self
-            .pending_cache_write_seq
-            .swap(0, std::sync::atomic::Ordering::AcqRel);
-        if target > 0 {
-            wait_for_rails_cache_write(target);
-        }
+        run_rails_cache_write_inline(work);
     }
 
     #[cfg(test)]
-    pub(crate) fn flush_pending_cache_writes(&self) {
-        self.join_pending_cache_writes();
-    }
+    pub(crate) fn flush_pending_cache_writes(&self) {}
 
     /// The project's `runner` setting (`None`: detect it).
     pub fn with_runner(mut self, runner: Option<RailsRunner>) -> Self {
@@ -6297,6 +6204,33 @@ where
             continue;
         }
         dir_chain_cache.insert(root.clone(), true);
+        // Register the immutable toolchain root in the shared wave's canonical
+        // dir-fd table and batch-prewarm every intermediate directory beneath
+        // `root` in one singleflight `lstat_batch` so sibling `rails` + `rspec`
+        // waves coalesce all Ruby/Bundler/gem-root ancestor lstats via one
+        // shared `O_PATH` dir-fd instead of sequential `AT_FDCWD` walks.
+        if let Some(wave) = active_rails_warm_stat_wave()
+            && !wave.is_bypass()
+        {
+            wave.register_parent_root(&root);
+            let mut chain_dirs: Vec<PathBuf> = Vec::new();
+            let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+            for &idx in &indices {
+                let mut cur = Path::new(&stats[idx].p).parent();
+                while let Some(d) = cur {
+                    if d == root.as_path() || !d.starts_with(&root) {
+                        break;
+                    }
+                    if seen_dirs.insert(d.to_path_buf()) {
+                        chain_dirs.push(d.to_path_buf());
+                    }
+                    cur = d.parent();
+                }
+            }
+            if !chain_dirs.is_empty() {
+                let _ = wave.lstat_batch(&chain_dirs);
+            }
+        }
         let mut eligible = Vec::with_capacity(indices.len());
         for idx in indices {
             let ext = &stats[idx];
@@ -10454,14 +10388,13 @@ impl RailsAdapter {
         skip_xdg_dir: Option<&Utf8Path>,
     ) -> Result<Vec<ListedFile>, AdapterError> {
         let roots = self.external_cache_roots(env, entries);
-        let bg = |work: Box<dyn FnOnce() + Send>| self.spawn_cache_write(work);
         list_minitest_with_snapshot_skip(
             &self.project_dir,
             env,
             entries,
             project_dir_fd,
             roots.as_deref(),
-            Some(&bg),
+            None,
             self.project_dir_walk_snapshot(),
             skip_xdg_dir,
         )
@@ -10489,14 +10422,13 @@ impl RailsAdapter {
         skip_xdg_dir: Option<&Utf8Path>,
     ) -> Result<Vec<ListedFile>, AdapterError> {
         let roots = self.external_cache_roots(env, entries);
-        let bg = |work: Box<dyn FnOnce() + Send>| self.spawn_cache_write(work);
         if let Some(files) = default_rspec_files_with_snapshot_skip(
             &self.project_dir,
             env,
             entries,
             project_dir_fd,
             roots.as_deref(),
-            Some(&bg),
+            None,
             self.project_dir_walk_snapshot(),
             skip_xdg_dir,
         ) {
@@ -16234,5 +16166,111 @@ end
             "walk cache entry with project_dir_stat=None must hit on first read without re-reading"
         );
         assert_eq!(after_disk - before_disk, 0);
+    }
+
+    #[test]
+    fn inline_cache_write_runs_on_caller_thread_isolates_panic_and_preserves_wave() {
+        let td = tempfile::tempdir().unwrap();
+        let proj = Utf8PathBuf::from_path_buf(td.path().to_path_buf()).unwrap();
+        let adapter = RailsAdapter::new(&proj);
+
+        let _wave_guard = enter_rails_warm_stat_wave(&None);
+        let wave_before = active_rails_warm_stat_wave().expect("wave active before inline write");
+        let caller_tid = std::thread::current().id();
+        let ran_tid = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let ran_tid_clone = std::sync::Arc::clone(&ran_tid);
+
+        adapter.spawn_cache_write(move || {
+            *ran_tid_clone.lock().unwrap() = Some(std::thread::current().id());
+        });
+        assert_eq!(
+            *ran_tid.lock().unwrap(),
+            Some(caller_tid),
+            "spawn_cache_write must execute inline on the calling thread without spawning"
+        );
+
+        // Panicking cache write must be isolated via `catch_unwind` without unwinding.
+        adapter.spawn_cache_write(|| {
+            panic!("simulated inline cache write panic");
+        });
+
+        let wave_after =
+            active_rails_warm_stat_wave().expect("wave still active after inline write");
+        assert!(
+            std::ptr::eq(&*wave_before, &*wave_after),
+            "inline cache write must preserve the active thread-local RailsWarmStatWave"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fold_external_stats_registers_toolchain_root_and_shares_parent_fd_lstats() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("ruby-3.4.9");
+        let specs = root.join("lib/ruby/gems/3.4.0/specifications");
+        let gems = root.join("lib/ruby/gems/3.4.0/gems/bundler-4.0.9");
+        std::fs::create_dir_all(&specs).unwrap();
+        std::fs::create_dir_all(&gems).unwrap();
+        let gemspec = specs.join("bundler-4.0.9.gemspec");
+        let gem_rb = gems.join("bundler.rb");
+        std::fs::write(&gemspec, b"spec").unwrap();
+        std::fs::write(&gem_rb, b"rb").unwrap();
+
+        // Wait past the same-second racy window so all toolchain dir/file stats are non-racy.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let make_stats = || {
+            vec![
+                WarmExternalStat {
+                    p: gemspec.to_string_lossy().into_owned(),
+                    s: stat_fingerprint(&gemspec).unwrap(),
+                },
+                WarmExternalStat {
+                    p: gem_rb.to_string_lossy().into_owned(),
+                    s: stat_fingerprint(&gem_rb).unwrap(),
+                },
+            ]
+        };
+
+        let _wave_guard = enter_rails_warm_stat_wave(&None);
+        let wave = active_rails_warm_stat_wave().expect("wave active");
+
+        let (rem1, dirs1) = fold_external_stats_into_dirs_with_toolchain_root(
+            make_stats(),
+            None,
+            &|_| true,
+            &|p| match warm_lstat_shared(p) {
+                WarmLstatResult::Dir(st) => Some((st, true)),
+                _ => None,
+            },
+            |p| p.starts_with(&root).then(|| root.clone()),
+        );
+        assert!(rem1.is_empty());
+        assert_eq!(dirs1.len(), 1);
+        assert_eq!(dirs1[0].d, root.to_string_lossy());
+        assert!(
+            wave.parent_fd_lstat_hits() > 0,
+            "toolchain root must register in canonical dir-fd table and serve ancestor lstats via parent fd"
+        );
+
+        // Second sibling project (`rspec`) sharing the same wave must incur 0 extra live lstats.
+        let before_lstat = wave.lstat_live_calls();
+        let (rem2, dirs2) = fold_external_stats_into_dirs_with_toolchain_root(
+            make_stats(),
+            None,
+            &|_| true,
+            &|p| match warm_lstat_shared(p) {
+                WarmLstatResult::Dir(st) => Some((st, true)),
+                _ => None,
+            },
+            |p| p.starts_with(&root).then(|| root.clone()),
+        );
+        assert!(rem2.is_empty());
+        assert_eq!(dirs2.len(), 1);
+        assert_eq!(
+            wave.lstat_live_calls(),
+            before_lstat,
+            "sibling project sharing wave must reuse all prewarmed toolchain ancestor lstats with 0 live syscalls"
+        );
     }
 }
