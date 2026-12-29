@@ -152,7 +152,8 @@ pub fn ci(args: CiArgs) -> Result<i32> {
     }
     let pushed = if push_wanted {
         // Best effort: CI's result is the tests', never the publication's.
-        match push_with(
+        match push_with_repo(
+            Some((&repo, &root)),
             &*store,
             args.remote.as_deref(),
             false,
@@ -1641,15 +1642,34 @@ enum OnRemote {
 }
 
 pub fn push(remote: Option<&str>, rewrite_history: bool) -> Result<i32> {
-    let (repo, _) = open_repo()?;
+    let (repo, root) = open_repo()?;
     let store = crate::store::for_repo(&repo);
-    push_with(&*store, remote, rewrite_history, OnRemote::Refuse, None)
+    push_with_repo(
+        Some((&repo, &root)),
+        &*store,
+        remote,
+        rewrite_history,
+        OnRemote::Refuse,
+        None,
+    )
 }
 
 /// `vci push`'s work (also `vci ci --push`): publish the store's local
 /// writes through its exchange; a store without one says that there is
 /// nothing to push.
+#[cfg(test)]
 fn push_with(
+    store: &dyn AttestationStore,
+    remote: Option<&str>,
+    rewrite_history: bool,
+    on_remote: OnRemote,
+    base_ref: Option<&str>,
+) -> Result<i32> {
+    push_with_repo(None, store, remote, rewrite_history, on_remote, base_ref)
+}
+
+fn push_with_repo(
+    repo_and_root: Option<(&vci_git::Repo, &Utf8Path)>,
     store: &dyn AttestationStore,
     remote: Option<&str>,
     rewrite_history: bool,
@@ -1688,11 +1708,11 @@ fn push_with(
         );
         return Ok(0);
     };
-    drop_superseded(store, base_ref);
+    drop_superseded(repo_and_root, store, base_ref);
     let auto = if rewrite_history {
         None
     } else {
-        auto_rewrite(store)
+        auto_rewrite(repo_and_root.map(|(r, _)| r), store)
     };
     let mode = match (rewrite_history, auto) {
         (true, _) => PushMode::RewriteHistory,
@@ -1705,8 +1725,16 @@ fn push_with(
         );
         // The deletion records past their window go with it, as `vci prune`
         // drops them (published ones only).
-        if let Ok((repo, _)) = open_repo()
-            && let Ok(d) = AttestStore::new(&repo).drop_deletion_records()
+        let owned_repo;
+        let repo_ref = match repo_and_root {
+            Some((r, _)) => Some(r),
+            None => {
+                owned_repo = open_repo().ok().map(|(r, _)| r);
+                owned_repo.as_ref()
+            }
+        };
+        if let Some(repo) = repo_ref
+            && let Ok(d) = AttestStore::new(repo).drop_deletion_records()
             && d.dropped > 0
         {
             eprintln!(
@@ -1792,14 +1820,26 @@ const AUTO_KEEP: usize = 4;
 ///    attestation, and its grace period counted from when a row was last
 ///    fetched, so a prune from a fresh clone removed none of them (vex, 14
 ///    November: 40,753 unreferenced objects, 39% of the store).
-fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
+fn drop_superseded(
+    repo_and_root: Option<(&vci_git::Repo, &Utf8Path)>,
+    store: &dyn AttestationStore,
+    base_ref: Option<&str>,
+) {
     let keep = auto_keep();
     if keep == 0 {
         return;
     }
     let t = std::time::Instant::now();
-    let Ok((repo, root)) = open_repo() else {
-        return;
+    let owned;
+    let (repo, root) = match repo_and_root {
+        Some((r, p)) => (r, p),
+        None => {
+            let Ok(opened) = open_repo() else {
+                return;
+            };
+            owned = opened;
+            (&owned.0, owned.1.as_path())
+        }
     };
     let all = match store.list_all() {
         Ok(a) => a,
@@ -1825,17 +1865,12 @@ fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
         // `None`). If the working-tree `vci.toml` fails to parse (`None`), or
         // every attestation is newer than `wt_cutoff`, no attestation can
         // expire under any ref tip's policy.
-        let wt_path = root.join(CONFIG_FILE);
-        let wt_file = if wt_path.exists() {
-            std::fs::read(&wt_path).ok().map(Some)
-        } else {
-            Some(None)
-        };
+        let wt_file = crate::config::read_working_tree_toml_bytes(root);
         if let Some(wt) = wt_file
             && let Some((wt_cutoff, _)) = expiry_cutoff_of(std::slice::from_ref(&wt), now)
             && oldest_issued < wt_cutoff
         {
-            expiry = expiry_cutoff_with_wt(&repo, base_ref, wt, now);
+            expiry = expiry_cutoff_with_wt(repo, base_ref, wt, now);
         }
         let mut groups: BTreeMap<(String, String), Vec<StoredEnvelope>> = BTreeMap::new();
         for e in all {
@@ -1884,7 +1919,7 @@ fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
     doomed.extend(expired);
     let is_git_meta = store.exchange().is_some() && store.kind() == "git-meta";
     let gm_for_push = if is_git_meta {
-        let gm = AttestStore::new(&repo);
+        let gm = AttestStore::new(repo);
         gm.store_path()
             .ok()
             .is_some_and(|p| p.exists())
@@ -1932,7 +1967,7 @@ fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
     crate::plan::timing("remove superseded attestations before the push", t);
     if store.caps().objects {
         let t = std::time::Instant::now();
-        let days = crate::store::selection_of(&repo)
+        let days = crate::store::selection_of(repo)
             .map(|s| s.explain_hashes_days.value)
             .unwrap_or(vci_store::select::DEFAULT_EXPLAIN_HASHES_DAYS);
         let ttl = std::time::Duration::from_secs(u64::from(days) * 24 * 60 * 60);
@@ -2057,7 +2092,7 @@ fn expiry_cutoff_of(files: &[Option<Vec<u8>>], now: i64) -> Option<(i64, String)
 /// does in CI, so that no prune has to run for the history to stay short.
 /// Only in CI, on git-meta, with `VCI_STORE_AUTO_PRUNE` not 0; `None`
 /// otherwise (a plain push).
-fn auto_rewrite(store: &dyn AttestationStore) -> Option<(u32, u64)> {
+fn auto_rewrite(repo: Option<&vci_git::Repo>, store: &dyn AttestationStore) -> Option<(u32, u64)> {
     if auto_keep() == 0
         || store.kind() != "git-meta"
         || store.exchange().is_none()
@@ -2065,15 +2100,22 @@ fn auto_rewrite(store: &dyn AttestationStore) -> Option<(u32, u64)> {
     {
         return None;
     }
-    let (repo, _) = open_repo().ok()?;
-    let max = crate::store::selection_of(&repo)
+    let owned;
+    let repo = match repo {
+        Some(r) => r,
+        None => {
+            owned = open_repo().ok()?.0;
+            &owned
+        }
+    };
+    let max = crate::store::selection_of(repo)
         .map(|s| s.history_max_commits.value)
         .unwrap_or(vci_store::select::DEFAULT_HISTORY_MAX_COMMITS);
     if max == 0 {
         return None;
     }
     let threshold = rewrite_threshold(max, &job_identity());
-    let commits = AttestStore::new(&repo).history_commits().ok()??;
+    let commits = AttestStore::new(repo).history_commits().ok()??;
     (commits > u64::from(threshold)).then_some((threshold, commits))
 }
 

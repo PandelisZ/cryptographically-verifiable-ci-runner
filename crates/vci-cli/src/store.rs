@@ -98,6 +98,11 @@ pub fn set_command(name: &'static str) {
     let _ = COMMAND.set(name);
 }
 
+/// Whether [`set_command`] recorded `name` as the running command.
+pub(crate) fn command_is(name: &str) -> bool {
+    COMMAND.get().copied() == Some(name)
+}
+
 /// Every backend this vci can open, git-meta first. One left out of the
 /// build (a cargo feature turned off) is a [`vci_store::MissingBackend`],
 /// which says so when asked to open.
@@ -159,7 +164,7 @@ pub fn open_context(repo: &Repo, command: &str) -> OpenContext {
 /// worktree, the one its `commondir` file names (git's own rule), else
 /// `git_dir` itself.
 fn common_dir(git_dir: &Path) -> PathBuf {
-    match std::fs::read_to_string(git_dir.join("commondir")) {
+    match crate::config::read_small_file_to_string(&git_dir.join("commondir")) {
         Ok(s) if !s.trim().is_empty() => {
             let named = Path::new(s.trim_end_matches(['\n', '\r']));
             let dir = if named.is_absolute() {

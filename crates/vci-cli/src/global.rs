@@ -1610,7 +1610,7 @@ mod dir_stat_cache {
     }
 
     /// Stream entries from an already-open directory fd via `SYS_getdents64`
-    /// into a 16 KiB aligned uninitialized stack buffer (zero glibc `fdopendir`
+    /// into a 32 KiB aligned uninitialized stack buffer (zero glibc `fdopendir`
     /// 32 KiB heap allocation).
     #[cfg(all(
         target_os = "linux",
@@ -1636,9 +1636,9 @@ mod dir_stat_cache {
         }
 
         let mut entries = Vec::new();
-        let mut aligned_buf = MaybeUninit::<[u64; 2048]>::uninit();
+        let mut aligned_buf = MaybeUninit::<[u64; 4096]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-        let buf_len = std::mem::size_of::<[u64; 2048]>();
+        let buf_len = std::mem::size_of::<[u64; 4096]>();
 
         loop {
             // SAFETY: `fd` is an open directory fd and
@@ -1748,7 +1748,7 @@ mod dir_stat_cache {
 
     /// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`
     /// (`OpenOptions` adds `O_CLOEXEC`), `fstat` its descriptor for
-    /// `DirFingerprint`, and stream entries via `SYS_getdents64` into a 16 KiB
+    /// `DirFingerprint`, and stream entries via `SYS_getdents64` into a 32 KiB
     /// aligned uninitialized stack buffer (zero pre-`statx`, zero TOCTOU, zero
     /// glibc `fdopendir` 32 KiB heap allocation, fail-closed on symlinks).
     #[cfg(all(
@@ -5046,22 +5046,22 @@ mod tests {
     fn dir_stat_cache_16k_refill_and_live_parent_seeding_respects_racy_and_recheck() {
         let (_t, root) = tmp_repo();
 
-        // 1. > 520 entries forces multiple `SYS_getdents64` 16 KiB buffer refills.
-        let large_dir = root.join("large_16k");
+        // 1. > 1050 entries forces multiple `SYS_getdents64` 32 KiB buffer refills.
+        let large_dir = root.join("large_32k");
         std::fs::create_dir_all(&large_dir).unwrap();
-        for i in 0..540 {
+        for i in 0..1080 {
             write(
                 &large_dir,
-                &format!("entry_{i:04}_padded_for_16k_getdents64_refill.txt"),
+                &format!("entry_{i:04}_padded_for_32k_getdents64_refill.txt"),
                 "x",
             );
         }
         let (large_fp, large_snap) =
             dir_stat_cache::read_dir_with_fp_direct(large_dir.as_std_path()).unwrap();
-        assert_eq!(large_snap.len(), 540);
+        assert_eq!(large_snap.len(), 1080);
         assert_eq!(
             large_snap.get(std::ffi::OsStr::new(
-                "entry_0539_padded_for_16k_getdents64_refill.txt"
+                "entry_1079_padded_for_32k_getdents64_refill.txt"
             )),
             Some(&EntryKind::RegularFile)
         );
