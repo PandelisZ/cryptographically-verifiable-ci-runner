@@ -814,6 +814,7 @@ impl Repo {
                 git_dir.as_std_path(),
                 common_dir.as_std_path(),
                 self.head_tree.get().map(String::as_str),
+                Some(&self.repo_id_cache),
             )
         {
             return Ok(dirty);
