@@ -84,6 +84,9 @@ pub struct Repo {
     /// against live `HEAD` so mutations to `HEAD` on the same `Repo` stay
     /// accurate while repeated queries at the same `HEAD` avoid disk I/O.
     repo_id_cache: std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>,
+    /// Set once [`crate::meta::AttestStore`] has checked for a legacy
+    /// per-worktree `git-meta.sqlite` on this `Repo` handle.
+    worktree_store_checked: std::sync::OnceLock<()>,
 }
 
 impl Clone for Repo {
@@ -103,6 +106,7 @@ impl Clone for Repo {
             commit_trees: std::sync::Mutex::new(trees),
             gix_cache: Arc::clone(&self.gix_cache),
             repo_id_cache: std::sync::Mutex::new(repo_id_cache),
+            worktree_store_checked: self.worktree_store_checked.clone(),
         }
     }
 }
@@ -199,6 +203,7 @@ impl Repo {
             commit_trees: std::sync::Mutex::new(BTreeMap::new()),
             gix_cache,
             repo_id_cache: std::sync::Mutex::new(None),
+            worktree_store_checked: std::sync::OnceLock::new(),
         })
     }
 
@@ -228,6 +233,7 @@ impl Repo {
             commit_trees: std::sync::Mutex::new(BTreeMap::new()),
             gix_cache: token,
             repo_id_cache: std::sync::Mutex::new(None),
+            worktree_store_checked: std::sync::OnceLock::new(),
         };
         let _ = repo.git_dir.set(found.git_dir);
         Some(repo)
@@ -296,9 +302,14 @@ impl Repo {
             commit_trees: std::sync::Mutex::new(BTreeMap::new()),
             gix_cache,
             repo_id_cache: std::sync::Mutex::new(None),
+            worktree_store_checked: std::sync::OnceLock::new(),
         };
         let _ = repo.git_dir.set(Utf8PathBuf::from(abs_dir));
         Some(repo)
+    }
+
+    pub(crate) fn worktree_store_checked(&self) -> &std::sync::OnceLock<()> {
+        &self.worktree_store_checked
     }
 
     /// Derive a thread-local `gix::Repository` from the cached
@@ -422,6 +433,7 @@ impl Repo {
     /// reachable from HEAD.
     pub fn repo_id(&self) -> Result<String, GitError> {
         let _s = vci_core::span!(debug, "vci.git.repo_id");
+        let _scope = gix_read::repo_scope(&self.root);
         if let Some(git_dir) = self.git_dir.get()
             && let Some(linked) = self.linked_common.get()
         {
@@ -795,6 +807,17 @@ impl Repo {
     /// True if the work tree or index differs from HEAD, or there are
     /// untracked (non-ignored) files. Does not write the index.
     pub fn is_dirty(&self) -> Result<bool, GitError> {
+        let _scope = gix_read::repo_scope(&self.root);
+        if let (Ok(git_dir), Ok(common_dir)) = (self.git_dir(), self.common_git_dir())
+            && let Some(dirty) = gix_read::is_dirty_direct(
+                &self.root,
+                git_dir.as_std_path(),
+                common_dir.as_std_path(),
+                self.head_tree.get().map(String::as_str),
+            )
+        {
+            return Ok(dirty);
+        }
         if let Some(dirty) = gix_read::is_dirty(&self.root) {
             return Ok(dirty);
         }
@@ -1391,8 +1414,13 @@ impl Repo {
         let mut todo = vec![self.root.clone()];
         while let Some(root) = todo.pop() {
             let gitlinks = if root == self.root {
-                self.gix_repo()
-                    .and_then(|r| gix_read::index_gitlinks_in_repo(&r))
+                self.git_dir
+                    .get()
+                    .and_then(|gd| gix_read::index_gitlinks_direct(gd.as_std_path()))
+                    .or_else(|| {
+                        self.gix_repo()
+                            .and_then(|r| gix_read::index_gitlinks_in_repo(&r))
+                    })
             } else {
                 gix_read::index_gitlinks(&root)
             };
