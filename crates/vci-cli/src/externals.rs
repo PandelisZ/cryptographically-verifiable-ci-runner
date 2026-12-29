@@ -51,15 +51,9 @@ pub fn uv_lock_packages(
     repo_root: &Utf8Path,
 ) -> Result<Option<LockedPackages>, String> {
     let mut dir = Some(project_dir);
-    #[cfg(unix)]
-    let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
     while let Some(d) = dir {
         #[cfg(unix)]
-        let known_entry = if snapshot_mode {
-            crate::global::cached_dir_entry_if_loaded(d.as_std_path(), "uv.lock")
-        } else {
-            None
-        };
+        let known_entry = crate::global::cached_dir_entry_if_loaded(d.as_std_path(), "uv.lock");
         #[cfg(unix)]
         let skip_missing = matches!(
             known_entry,
@@ -2249,6 +2243,11 @@ pub(crate) mod file_cache {
         const SYS_GETDENTS64: c_long = 61;
 
         #[cfg(target_arch = "x86_64")]
+        const SYS_OPENAT: c_long = 257;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_OPENAT: c_long = 56;
+
+        #[cfg(target_arch = "x86_64")]
         const SYS_NEWFSTATAT: c_long = 262;
         #[cfg(target_arch = "aarch64")]
         const SYS_NEWFSTATAT: c_long = 79;
@@ -2265,16 +2264,17 @@ pub(crate) mod file_cache {
         pub(super) const OPEN_NONBLOCK_CLOEXEC: i32 = 0x0000_0800 | 0x0008_0000;
 
         #[cfg(target_arch = "x86_64")]
-        const OPEN_DIR_NOFOLLOW_NONBLOCK_CLOEXEC: i32 =
+        pub(super) const OPEN_DIR_NOFOLLOW_NONBLOCK_CLOEXEC: i32 =
             0x0001_0000 | 0x0002_0000 | 0x0000_0800 | 0x0008_0000;
         #[cfg(target_arch = "aarch64")]
-        const OPEN_DIR_NOFOLLOW_NONBLOCK_CLOEXEC: i32 =
+        pub(super) const OPEN_DIR_NOFOLLOW_NONBLOCK_CLOEXEC: i32 =
             0x0000_4000 | 0x0001_0000 | 0x0000_0800 | 0x0008_0000;
 
         const S_IFMT: u32 = 0o170000;
         const S_IFDIR: u32 = 0o040000;
         const S_IFREG: u32 = 0o100000;
         const S_IFLNK: u32 = 0o120000;
+        pub(super) const EISDIR: i32 = 21;
         pub(super) const ESPIPE: i32 = 29;
         pub(super) const ELOOP: i32 = 40;
         pub(super) const ENOTDIR: i32 = 20;
@@ -2407,6 +2407,62 @@ pub(crate) mod file_cache {
             }
             // SAFETY: `SYS_newfstatat` returned 0 and initialized `st`.
             Ok(unsafe { st.assume_init() })
+        }
+
+        pub(super) fn openat_bytes(
+            dir_fd: RawFd,
+            rel: &[u8],
+            flags: i32,
+        ) -> std::io::Result<std::fs::File> {
+            use std::os::fd::FromRawFd as _;
+
+            let fd = if rel.len() < 512 {
+                if rel.contains(&0) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "interior NUL in relative path",
+                    ));
+                }
+                let mut stack = MaybeUninit::<[u8; 512]>::uninit();
+                let ptr = stack.as_mut_ptr().cast::<u8>();
+                // SAFETY: `rel.len() < 512`, so copying `rel` and a trailing NUL stays in bounds.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(rel.as_ptr(), ptr, rel.len());
+                    *ptr.add(rel.len()) = 0;
+                    syscall(
+                        SYS_OPENAT,
+                        dir_fd,
+                        ptr.cast_const(),
+                        flags as c_long,
+                        0 as c_long,
+                    )
+                }
+            } else {
+                let cstr = std::ffi::CString::new(rel).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "interior NUL in relative path",
+                    )
+                })?;
+                // SAFETY: `dir_fd` is an open directory fd and `cstr` is a valid NUL-terminated path.
+                unsafe {
+                    syscall(
+                        SYS_OPENAT,
+                        dir_fd,
+                        cstr.as_ptr(),
+                        flags as c_long,
+                        0 as c_long,
+                    )
+                }
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let raw = RawFd::try_from(fd).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "fd out of range")
+            })?;
+            // SAFETY: `SYS_openat` returned a fresh owned file descriptor.
+            Ok(unsafe { std::fs::File::from_raw_fd(raw) })
         }
 
         pub(super) fn pread64_fd(
@@ -2597,6 +2653,7 @@ pub(crate) mod file_cache {
         pub(crate) is_dir: bool,
         pub(crate) is_symlink: bool,
         pub(crate) file_fp: Option<FileFingerprint>,
+        pub(crate) dir_fp: Option<DirFingerprint>,
     }
 
     #[cfg(all(
@@ -2617,12 +2674,46 @@ pub(crate) mod file_cache {
         } else {
             None
         };
+        let dir_fp = is_dir.then(|| st.to_dir_fingerprint());
         Ok(LinuxLstat {
             is_file,
             is_dir,
             is_symlink,
             file_fp,
+            dir_fp,
         })
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn openat_dir_nofollow_rel(
+        dir_fd: std::os::fd::RawFd,
+        rel: &Path,
+    ) -> std::io::Result<std::fs::File> {
+        use std::os::unix::ffi::OsStrExt as _;
+        linux_fstat::openat_bytes(
+            dir_fd,
+            rel.as_os_str().as_bytes(),
+            linux_fstat::OPEN_DIR_NOFOLLOW_NONBLOCK_CLOEXEC,
+        )
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn openat_file_nofollow_rel(
+        dir_fd: std::os::fd::RawFd,
+        rel: &Path,
+    ) -> std::io::Result<std::fs::File> {
+        use std::os::unix::ffi::OsStrExt as _;
+        linux_fstat::openat_bytes(
+            dir_fd,
+            rel.as_os_str().as_bytes(),
+            linux_fstat::OPEN_NOFOLLOW_NONBLOCK_CLOEXEC,
+        )
     }
 
     /// Stat-free 32 KiB uninitialized stack `pread64` reader for small regular
@@ -2642,6 +2733,13 @@ pub(crate) mod file_cache {
         use std::mem::MaybeUninit;
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::OpenOptionsExt as _;
+
+        if crate::global::readonly_plan_snapshot_mode() {
+            let norm = normalized_path_cow(file);
+            if let Some((_, text)) = lookup_shared_utf8_snapshot_entry(norm.as_ref()) {
+                return Ok(text.as_bytes().to_vec());
+            }
+        }
 
         let f = std::fs::OpenOptions::new()
             .read(true)
@@ -2726,9 +2824,142 @@ pub(crate) mod file_cache {
     }
 
     pub(crate) fn read_file_to_string_no_stat(file: &Path) -> std::io::Result<String> {
+        read_file_to_string_no_stat_mode(file, crate::global::readonly_plan_snapshot_mode())
+    }
+
+    pub(crate) fn read_file_to_string_no_stat_mode(
+        file: &Path,
+        snapshot_mode: bool,
+    ) -> std::io::Result<String> {
+        if snapshot_mode {
+            let norm = normalized_path_cow(file);
+            if let Some((_, text)) = lookup_shared_utf8_snapshot_entry(norm.as_ref()) {
+                return Ok((*text).to_owned());
+            }
+            match read_regular_file_direct_no_stat(file) {
+                Ok(text) => {
+                    store_shared_utf8_snapshot_no_fp(norm.as_ref(), Arc::from(text.as_str()));
+                    return Ok(text);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+                Err(_) => {}
+            }
+        }
         let bytes = read_file_bytes_no_stat(file)?;
         String::from_utf8(bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    /// Direct non-blocking, no-follow `openat(O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)`
+    /// with a 32 KiB uninitialized stack `pread64` for snapshot-mode readers
+    /// that do not need a [`FileFingerprint`].
+    ///
+    /// For regular files `< 32 KiB`, returns in 3 syscalls (`openat + pread64 + close`)
+    /// with zero `fstat`/`statx`. Rejects symlinks (`ELOOP`) and non-seekable /
+    /// directory descriptors (`EISDIR`/`ESPIPE`) fail-closed; only calls `fstat`
+    /// when `first_n == 32 KiB` to size the tail read and verify `S_IFREG`.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline(never)]
+    pub(crate) fn read_regular_file_direct_no_stat(file: &Path) -> std::io::Result<String> {
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let f = match crate::global::open_file_nofollow_under_cached_dir_fd(file) {
+            Some(res) => res?,
+            None => std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(linux_fstat::OPEN_NOFOLLOW_NONBLOCK_CLOEXEC)
+                .open(file)?,
+        };
+        let fd = f.as_raw_fd();
+        let mut stack = MaybeUninit::<[u8; linux_fstat::SMALL_FILE_PREAD_STACK_CAP]>::uninit();
+        let buf_ptr = stack.as_mut_ptr().cast::<u8>();
+
+        let first_n = match linux_fstat::pread64_fd(
+            fd,
+            buf_ptr,
+            linux_fstat::SMALL_FILE_PREAD_STACK_CAP,
+            0,
+        ) {
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(linux_fstat::EISDIR | linux_fstat::ESPIPE)
+                ) =>
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        if first_n < linux_fstat::SMALL_FILE_PREAD_STACK_CAP {
+            let mut out = Vec::with_capacity(first_n);
+            // SAFETY: `pread64` initialized `stack[..first_n]`.
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
+            out.extend_from_slice(slice);
+            return String::from_utf8(out)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+
+        let st = linux_fstat::fstat_fd(fd)?;
+        if !st.is_regular_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let st_size = st.size_u64();
+        let expected = usize::try_from(st_size).ok();
+        let cap = expected.unwrap_or(first_n).clamp(first_n, 16 * 1024 * 1024);
+        let mut out = Vec::with_capacity(cap.saturating_add(1));
+        // SAFETY: `pread64` initialized `stack[..first_n]`.
+        let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
+        out.extend_from_slice(slice);
+        let mut off = i64::try_from(first_n).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+        })?;
+        loop {
+            if out.len() == out.capacity() {
+                let grow = out.capacity().max(linux_fstat::SMALL_FILE_PREAD_STACK_CAP);
+                out.reserve(grow);
+            }
+            let spare = out.spare_capacity_mut();
+            let req = spare.len();
+            let n = linux_fstat::pread64_fd(fd, spare.as_mut_ptr().cast::<u8>(), req, off)?;
+            if n == 0 {
+                break;
+            }
+            let new_len = out.len().checked_add(n).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file size overflow")
+            })?;
+            // SAFETY: `pread64` initialized `n` bytes at `spare[..n]` and `new_len <= out.capacity()`.
+            unsafe { out.set_len(new_len) };
+            if expected == Some(new_len) && n < req {
+                break;
+            }
+            let step = i64::try_from(n).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+            })?;
+            off = off.checked_add(step).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+            })?;
+        }
+        String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(crate) fn read_regular_file_direct_no_stat(file: &Path) -> std::io::Result<String> {
+        read_regular_file_direct_fp(file).map(|(_, text)| text)
     }
 
     /// Direct non-blocking, no-follow `openat(O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)`
@@ -2747,10 +2978,13 @@ pub(crate) mod file_cache {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(linux_fstat::OPEN_NOFOLLOW_NONBLOCK_CLOEXEC)
-            .open(file)?;
+        let mut f = match crate::global::open_file_nofollow_under_cached_dir_fd(file) {
+            Some(res) => res?,
+            None => std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(linux_fstat::OPEN_NOFOLLOW_NONBLOCK_CLOEXEC)
+                .open(file)?,
+        };
         let st = linux_fstat::fstat_fd(f.as_raw_fd())?;
         if !st.is_regular_file() {
             return Err(std::io::Error::new(
@@ -2913,6 +3147,26 @@ pub(crate) mod file_cache {
         }
     }
 
+    pub(crate) fn store_shared_utf8_snapshot_no_fp(path: &Path, text: Arc<str>) {
+        let norm = normalized_path_cow(path);
+        if text.len() > MAX_SHARED_UTF8_BYTES {
+            evict_if_present(shared_utf8_cache(), norm.as_ref());
+            return;
+        }
+        if let Ok(mut g) = shared_utf8_cache().write() {
+            if g.len() >= MAX_SHARED_UTF8_ENTRIES && !g.contains_key(norm.as_ref()) {
+                g.clear();
+            }
+            g.insert(
+                norm.into_owned(),
+                SharedUtf8Entry {
+                    live_fp: None,
+                    text,
+                },
+            );
+        }
+    }
+
     pub(crate) fn evict_shared_utf8(path: &Path) {
         let norm = normalized_path_cow(path);
         evict_if_present(shared_utf8_cache(), norm.as_ref());
@@ -2948,16 +3202,10 @@ pub(crate) mod file_cache {
             }
             let mut load_err: Option<std::io::Error> = None;
             let res = plan_shared_utf8_sf().run_or_wait(norm.to_path_buf(), lookup_plan, || {
-                match read_regular_file_direct_fp(path) {
-                    Ok((open_fp, text)) => {
+                match read_regular_file_direct_no_stat(path) {
+                    Ok(text) => {
                         let text: Arc<str> = Arc::from(text);
-                        store_shared_utf8_mode(
-                            norm.as_ref(),
-                            open_fp,
-                            Arc::clone(&text),
-                            now_sec,
-                            true,
-                        );
+                        store_shared_utf8_snapshot_no_fp(norm.as_ref(), Arc::clone(&text));
                         Some(text)
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -3077,16 +3325,10 @@ pub(crate) mod file_cache {
                 return Some(hit);
             }
             return plan_shared_utf8_sf().run_or_wait(norm.to_path_buf(), lookup_plan, || {
-                match read_regular_file_direct_fp(path) {
-                    Ok((open_fp, text)) => {
+                match read_regular_file_direct_no_stat(path) {
+                    Ok(text) => {
                         let text: Arc<str> = Arc::from(text);
-                        store_shared_utf8_mode(
-                            norm.as_ref(),
-                            open_fp,
-                            Arc::clone(&text),
-                            now_sec,
-                            true,
-                        );
+                        store_shared_utf8_snapshot_no_fp(norm.as_ref(), Arc::clone(&text));
                         return Some(text);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4109,7 +4351,7 @@ pub(crate) mod file_cache {
                 }
             }
         }
-        let Some((is_symlink, fp)) = stat_uv_lock_regular(std_path, false) else {
+        let Some((is_symlink, fp)) = stat_uv_lock_regular(std_path, true) else {
             evict_if_present(uv_lock_cache(), norm.as_ref());
             evict_if_present(shared_utf8_cache(), norm.as_ref());
             return None;
@@ -4160,12 +4402,32 @@ pub(crate) mod file_cache {
                                 {
                                     (hit, fp, true, None, true)
                                 } else {
-                                    let (open_meta, text) = read_file_to_string_sized(std_path)
-                                        .map_err(|e| format!("reading {path}: {e}"))?;
-                                    let open_fp = FileFingerprint::from_meta(&open_meta);
-                                    let cache_ok = open_meta.file_type().is_file()
-                                        && open_fp == fp
-                                        && !open_fp.is_racy(now_sec);
+                                    let (open_fp, is_reg, text) = if !is_symlink {
+                                        match read_regular_file_direct_fp(std_path) {
+                                            Ok((fp, text)) => (fp, true, text),
+                                            Err(_) => {
+                                                let (open_meta, text) = read_file_to_string_sized(
+                                                    std_path,
+                                                )
+                                                .map_err(|e| format!("reading {path}: {e}"))?;
+                                                (
+                                                    FileFingerprint::from_meta(&open_meta),
+                                                    open_meta.file_type().is_file(),
+                                                    text,
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        let (open_meta, text) = read_file_to_string_sized(std_path)
+                                            .map_err(|e| format!("reading {path}: {e}"))?;
+                                        (
+                                            FileFingerprint::from_meta(&open_meta),
+                                            open_meta.file_type().is_file(),
+                                            text,
+                                        )
+                                    };
+                                    let cache_ok =
+                                        is_reg && open_fp == fp && !open_fp.is_racy(now_sec);
                                     let parsed = Arc::new(
                                         parse_uv_lock(&text)
                                             .map_err(|e| format!("parsing {path}: {e}"))?,
@@ -4321,29 +4583,25 @@ pub(crate) mod file_cache {
                         return Some(val);
                     }
                     // Cold direct open with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
-                    // + `fstat(fd)`: avoids a separate path `statx` for
-                    // non-symlink regular files while failing closed on
-                    // symlinks (`ELOOP`) and non-regular files.
-                    match read_regular_file_direct_fp(std_path) {
-                        Ok((open_fp, text)) => {
-                            let live_ok = !open_fp.is_racy(now_sec);
-                            let (store_fp, val) = match parse_package_json_version(&text) {
+                    // + 32 KiB stack `pread64`: avoids both path `statx` and
+                    // `< 32 KiB` `fstat(fd)` in snapshot mode while failing
+                    // closed on symlinks (`ELOOP`) and non-regular files.
+                    match read_regular_file_direct_no_stat(std_path) {
+                        Ok(text) => {
+                            let val = match parse_package_json_version(&text) {
                                 Ok(ver) => {
-                                    store_shared_utf8_mode(
+                                    store_shared_utf8_snapshot_no_fp(
                                         norm.as_ref(),
-                                        open_fp,
                                         Arc::from(text),
-                                        now_sec,
-                                        true,
                                     );
-                                    (live_ok.then_some(open_fp), Some(ver))
+                                    Some(ver)
                                 }
-                                Err(()) => (None, Some(None)),
+                                Err(()) => Some(None),
                             };
                             store_pkg_json_entry(
                                 norm.as_ref(),
                                 PkgJsonEntry {
-                                    live_fp: store_fp,
+                                    live_fp: None,
                                     val: val.clone(),
                                 },
                             );
@@ -4594,23 +4852,16 @@ pub(crate) mod file_cache {
                         );
                         return Some(idx);
                     }
-                    match read_regular_file_direct_fp(std_path) {
-                        Ok((open_fp, text)) => {
-                            let live_ok = !open_fp.is_racy(now_sec);
+                    match read_regular_file_direct_no_stat(std_path) {
+                        Ok(text) => {
                             let idx = parse_hidden_lock_packages(&text).map(Arc::new);
                             if idx.is_some() {
-                                store_shared_utf8_mode(
-                                    norm.as_ref(),
-                                    open_fp,
-                                    Arc::from(text),
-                                    now_sec,
-                                    true,
-                                );
+                                store_shared_utf8_snapshot_no_fp(norm.as_ref(), Arc::from(text));
                             }
                             store_hidden_lock_entry(
                                 norm.as_ref(),
                                 HiddenLockEntry {
-                                    live_fp: (live_ok && idx.is_some()).then_some(open_fp),
+                                    live_fp: None,
                                     val: idx.clone(),
                                 },
                             );
@@ -7115,5 +7366,111 @@ source = { virtual = "." }
             let actual = file_cache::read_file_bytes_no_stat(p.as_std_path()).unwrap();
             assert_eq!(actual, expected, "mismatch for size={size}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_file_direct_no_stat_handles_boundaries_symlinks_dirs_and_snapshot_sharing() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+
+        for size in [
+            0usize,
+            19,
+            32 * 1024 - 1,
+            32 * 1024,
+            32 * 1024 + 13,
+            80 * 1024,
+        ] {
+            let p = root.join(format!("txt_{size}.txt"));
+            let expected: String = (0..size)
+                .map(|i| char::from(b'a' + (i % 26) as u8))
+                .collect();
+            std::fs::write(&p, &expected).unwrap();
+            let got = file_cache::read_regular_file_direct_no_stat(p.as_std_path()).unwrap();
+            assert_eq!(got, expected, "size={size}");
+        }
+
+        // Rejects directory fail-closed (`InvalidInput`) and symlinks (`ELOOP`).
+        let sub = root.join("sub_dir");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(
+            file_cache::read_regular_file_direct_no_stat(sub.as_std_path())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let target = root.join("target.txt");
+        std::fs::write(&target, "real\n").unwrap();
+        let sym = root.join("sym.txt");
+        symlink(&target, &sym).unwrap();
+        assert!(file_cache::read_regular_file_direct_no_stat(sym.as_std_path()).is_err());
+
+        // Snapshot-mode `read_file_to_string_no_stat_mode` populates `shared_utf8_cache`
+        // with `live_fp = None` so `working_tree_config` hits without re-opening, while
+        // live mode never trusts the snapshot-only entry.
+        let cfg = root.join("vci.toml");
+        std::fs::write(&cfg, "version = 1\n").unwrap();
+        let s1 = file_cache::read_file_to_string_no_stat_mode(cfg.as_std_path(), true).unwrap();
+        assert_eq!(s1, "version = 1\n");
+        assert!(file_cache::is_shared_utf8_snapshot_cached(
+            cfg.as_std_path()
+        ));
+        assert!(!file_cache::is_shared_utf8_cached(cfg.as_std_path()));
+
+        std::fs::write(&cfg, "version = 2\n").unwrap();
+        let s_snap = file_cache::read_file_to_string_no_stat_mode(cfg.as_std_path(), true).unwrap();
+        assert_eq!(s_snap, "version = 1\n");
+        let s_live =
+            file_cache::read_file_to_string_no_stat_mode(cfg.as_std_path(), false).unwrap();
+        assert_eq!(s_live, "version = 2\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_mode_uv_lock_with_scoped_dir_fd_invalidates_on_create_modify_delete_and_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let app = root.join("demo/py-app");
+        let other = root.join("demo/other-app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let _scope = crate::global::register_scoped_dir_fd(root.as_std_path());
+
+        // Initially absent: `uv_lock_packages` walks `app -> demo -> root` and sees None.
+        assert!(uv_lock_packages(&app, &root).unwrap().is_none());
+        assert!(uv_lock_packages(&other, &root).unwrap().is_none());
+
+        // Create `uv.lock` in `demo` (shared ancestor): both projects must observe it immediately.
+        let shared_lock = root.join("demo/uv.lock");
+        std::fs::write(&shared_lock, LOCK).unwrap();
+        let first = uv_lock_packages(&app, &root).unwrap().unwrap();
+        assert!(first.get("idna").unwrap().contains("3.20"));
+        let first_other = uv_lock_packages(&other, &root).unwrap().unwrap();
+        assert!(first_other.get("idna").unwrap().contains("3.20"));
+
+        // Mutate `uv.lock` in place: must immediately invalidate and observe updated pin.
+        let updated_lock = LOCK.replace("3.20", "3.99");
+        std::fs::write(&shared_lock, &updated_lock).unwrap();
+        let second = uv_lock_packages(&app, &root).unwrap().unwrap();
+        assert!(second.get("idna").unwrap().contains("3.99"));
+        assert!(!second.get("idna").unwrap().contains("3.20"));
+
+        // Replace `uv.lock` with a symlink to a different lockfile: must follow and see new pin.
+        let alt = root.join("alt.lock");
+        std::fs::write(&alt, LOCK.replace("3.20", "4.10")).unwrap();
+        std::fs::remove_file(&shared_lock).unwrap();
+        symlink(&alt, &shared_lock).unwrap();
+        let third = uv_lock_packages(&app, &root).unwrap().unwrap();
+        assert!(third.get("idna").unwrap().contains("4.10"));
+
+        // Delete `uv.lock`: must observe absence immediately.
+        std::fs::remove_file(&shared_lock).unwrap();
+        assert!(uv_lock_packages(&app, &root).unwrap().is_none());
     }
 }
