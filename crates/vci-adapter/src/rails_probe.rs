@@ -1472,41 +1472,66 @@ fn read_regular_file_bytes_sized(
     #[cfg(target_os = "linux")]
     if len_usize <= SMALL_FILE_PREAD_STACK_CAP {
         use std::os::unix::io::AsRawFd as _;
-        let mut stack = std::mem::MaybeUninit::<[u8; SMALL_FILE_PREAD_STACK_CAP + 1]>::uninit();
         let req = len_usize + 1;
         let raw_fd = f.as_raw_fd();
-        loop {
-            let n =
-                unsafe { libc::pread(raw_fd, stack.as_mut_ptr().cast::<libc::c_void>(), req, 0) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+        if len_usize == 0 {
+            let mut probe = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+            loop {
+                let n =
+                    unsafe { libc::pread(raw_fd, probe.as_mut_ptr().cast::<libc::c_void>(), 1, 0) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.raw_os_error() == Some(libc::ESPIPE) {
+                        break;
+                    }
+                    return Err(err);
                 }
-                if err.raw_os_error() == Some(libc::ESPIPE) {
-                    break;
+                if n == 0 {
+                    return Ok(Some(Vec::new()));
                 }
-                return Err(err);
+                break;
             }
-            let Ok(nread) = usize::try_from(n) else {
-                return Ok(None);
-            };
-            if nread == 0 {
-                return Ok(Some(Vec::new()));
-            }
-            if nread < req {
-                if let Some(limit) = max_bytes
-                    && (nread as u64) > limit
-                {
+        } else {
+            let mut buf: Vec<u8> = Vec::with_capacity(req);
+            loop {
+                let spare = &mut buf.spare_capacity_mut()[..req];
+                let n = unsafe {
+                    libc::pread(raw_fd, spare.as_mut_ptr().cast::<libc::c_void>(), req, 0)
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.raw_os_error() == Some(libc::ESPIPE) {
+                        break;
+                    }
+                    return Err(err);
+                }
+                let Ok(nread) = usize::try_from(n) else {
                     return Ok(None);
+                };
+                if nread == 0 {
+                    return Ok(Some(Vec::new()));
                 }
-                let slice =
-                    unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), nread) };
-                return Ok(Some(slice.to_vec()));
+                if nread < req {
+                    if let Some(limit) = max_bytes
+                        && (nread as u64) > limit
+                    {
+                        return Ok(None);
+                    }
+                    unsafe {
+                        buf.set_len(nread);
+                    }
+                    return Ok(Some(buf));
+                }
+                // File grew concurrently past `len`; fall back to the general loop
+                // from offset 0 (`pread` did not advance the file cursor).
+                break;
             }
-            // File grew concurrently past `len`; fall back to the general loop
-            // from offset 0 (`pread` did not advance the file cursor).
-            break;
         }
     }
     let init_cap = capped.saturating_add(1);
@@ -1752,7 +1777,7 @@ fn try_read_open_fd_reusing_wave_stat_linux(
     else {
         return Ok(None);
     };
-    if cached_st.size == 0 || cached_st.size > SMALL_FILE_PREAD_STACK_CAP as u64 {
+    if cached_st.size > SMALL_FILE_PREAD_STACK_CAP as u64 {
         return Ok(None);
     }
     if let Some(limit) = max_bytes
@@ -1762,10 +1787,34 @@ fn try_read_open_fd_reusing_wave_stat_linux(
     }
     let expected_len = cached_st.size as usize;
     let req = expected_len + 1;
-    let mut stack = std::mem::MaybeUninit::<[u8; SMALL_FILE_PREAD_STACK_CAP + 1]>::uninit();
     let raw_fd = f.as_raw_fd();
+    if expected_len == 0 {
+        let mut probe = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+        loop {
+            let n = unsafe { libc::pread(raw_fd, probe.as_mut_ptr().cast::<libc::c_void>(), 1, 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ESPIPE | libc::EISDIR | libc::EAGAIN | libc::ENXIO)
+                ) {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Ok(Some((cached_st, Vec::new())));
+            }
+            return Ok(None);
+        }
+    }
+    let mut buf: Vec<u8> = Vec::with_capacity(req);
     loop {
-        let n = unsafe { libc::pread(raw_fd, stack.as_mut_ptr().cast::<libc::c_void>(), req, 0) };
+        let spare = &mut buf.spare_capacity_mut()[..req];
+        let n = unsafe { libc::pread(raw_fd, spare.as_mut_ptr().cast::<libc::c_void>(), req, 0) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1783,8 +1832,10 @@ fn try_read_open_fd_reusing_wave_stat_linux(
             return Ok(None);
         };
         if nread == expected_len {
-            let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), nread) };
-            return Ok(Some((cached_st, slice.to_vec())));
+            unsafe {
+                buf.set_len(nread);
+            }
+            return Ok(Some((cached_st, buf)));
         }
         // Length changed concurrently; fall back fail-closed to live `fstat`.
         return Ok(None);
@@ -1922,6 +1973,7 @@ fn read_regular_file_with_stat_nonsymlink_seed_ancestors(
         if is_non_symlink
             && active_rails_warm_stat_wave().is_some_and(|w| !w.is_bypass())
             && path.is_absolute()
+            && !path.parent().is_some_and(is_proven_non_symlink_dir_in_wave)
             && readlink_proc_self_fd_linux(raw_fd).as_deref() == Some(path)
             && let Some(parent) = path.parent()
         {
@@ -2190,45 +2242,72 @@ fn read_open_regular_fd_bytes_no_stat_linux(
     use std::os::unix::io::AsRawFd as _;
     const PROBE_CAP: usize = SMALL_FILE_PREAD_STACK_CAP + 1;
     const SINGLE_READ_CAP: usize = 64 * 1024 * 1024;
-    let raw_fd = f.as_raw_fd();
-    let mut stack = std::mem::MaybeUninit::<[u8; PROBE_CAP]>::uninit();
-    let first_n = loop {
-        let n = unsafe {
-            libc::pread(
-                raw_fd,
-                stack.as_mut_ptr().cast::<libc::c_void>(),
-                PROBE_CAP,
-                0,
-            )
-        };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ESPIPE | libc::EISDIR | libc::EAGAIN | libc::ENXIO)
-            ) {
-                return Ok(None);
-            }
-            return Err(err);
-        }
-        let Ok(nread) = usize::try_from(n) else {
-            return Ok(None);
-        };
-        break nread;
-    };
-
-    if first_n > 0 && first_n < PROBE_CAP {
-        if let Some(limit) = max_bytes
-            && (first_n as u64) > limit
-        {
-            return Ok(None);
-        }
-        let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), first_n) };
-        return Ok(Some(slice.to_vec()));
+    thread_local! {
+        static SMALL_FILE_PREAD_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
+    let raw_fd = f.as_raw_fd();
+    let probe_res: std::io::Result<Option<Result<Vec<u8>, Vec<u8>>>> = SMALL_FILE_PREAD_SCRATCH
+        .with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear();
+            if scratch.capacity() < PROBE_CAP {
+                let extra = PROBE_CAP - scratch.capacity();
+                scratch.reserve_exact(extra);
+            }
+            let spare = &mut scratch.spare_capacity_mut()[..PROBE_CAP];
+            let first_n = loop {
+                let n = unsafe {
+                    libc::pread(
+                        raw_fd,
+                        spare.as_mut_ptr().cast::<libc::c_void>(),
+                        PROBE_CAP,
+                        0,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ESPIPE | libc::EISDIR | libc::EAGAIN | libc::ENXIO)
+                    ) {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
+                let Ok(nread) = usize::try_from(n) else {
+                    return Ok(None);
+                };
+                break nread;
+            };
+            if first_n > 0 && first_n < PROBE_CAP {
+                if let Some(limit) = max_bytes
+                    && (first_n as u64) > limit
+                {
+                    return Ok(None);
+                }
+                let slice =
+                    unsafe { std::slice::from_raw_parts(spare.as_ptr().cast::<u8>(), first_n) };
+                return Ok(Some(Ok(slice.to_vec())));
+            }
+            let prefix = if first_n > 0 {
+                let slice =
+                    unsafe { std::slice::from_raw_parts(spare.as_ptr().cast::<u8>(), first_n) };
+                slice.to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(Some(Err(prefix)))
+        });
+    let prefix = match probe_res? {
+        None => return Ok(None),
+        Some(Ok(small)) => return Ok(Some(small)),
+        Some(Err(prefix)) => prefix,
+    };
+    let first_n = prefix.len();
 
     // `first_n == 0` (empty regular file or special file) or
     // `first_n == 32 KiB + 1` (`> 32 KiB` file): verify `S_IFREG` via
@@ -2257,8 +2336,7 @@ fn read_open_regular_fd_bytes_no_stat_linux(
         .max(first_n);
     let mut out: Vec<u8> = Vec::with_capacity(sized_cap.saturating_add(1));
     if first_n > 0 {
-        let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), first_n) };
-        out.extend_from_slice(slice);
+        out.extend_from_slice(&prefix);
     }
     let mut off = first_n as u64;
     loop {
@@ -4456,6 +4534,7 @@ pub(crate) fn open_dir_and_read_at(
     stat_mode: OpenDirStatMode,
     keep_fd: bool,
 ) -> (OpenedDir, Option<std::fs::File>) {
+    #[cfg(not(target_os = "linux"))]
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
@@ -4467,20 +4546,33 @@ pub(crate) fn open_dir_and_read_at(
     let fd_res = match parent {
         Some((pfd, child)) => openat_rel_cstr(pfd, child.as_bytes(), flags),
         None => {
-            let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-                return (
-                    OpenedDir::Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "path contains interior NUL byte",
-                    )),
-                    None,
-                );
-            };
-            let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
-            if fd < 0 {
-                Err(std::io::Error::last_os_error())
+            #[cfg(target_os = "linux")]
+            let parent_fd_hit =
+                active_rails_warm_stat_wave().and_then(|w| w.resolve_existing_parent_fd(path));
+            #[cfg(target_os = "linux")]
+            if let Some((dir_file, rel_off)) = parent_fd_hit {
+                let rel_bytes = &path.as_os_str().as_bytes()[rel_off..];
+                openat_rel_cstr(dir_file.as_raw_fd(), rel_bytes, flags)
             } else {
-                Ok(fd)
+                openat_rel_cstr(libc::AT_FDCWD, path.as_os_str().as_bytes(), flags)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+                    return (
+                        OpenedDir::Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "path contains interior NUL byte",
+                        )),
+                        None,
+                    );
+                };
+                let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+                if fd < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(fd)
+                }
             }
         }
     };
@@ -4886,6 +4978,9 @@ impl RailsOpenDirWave {
             let (live, fd) = self.run_live_at(parent, path, nofollow, stat_mode, keep_fd);
             return (Some(live), None, fd);
         }
+        if self.retain && self.is_proven_absent_path_strict(path, current_unix_secs()) {
+            return (None, Some(CachedOpenedDir::NotFound), None);
+        }
         let need_stat = stat_mode == OpenDirStatMode::NeedStat;
         // A completed `nofollow = true` scan already proved `path` is a
         // non-symlink directory, so its stat and entries satisfy `nofollow = false`
@@ -5168,6 +5263,126 @@ impl RailsOpenDirWave {
             .any(|(n, k)| n.as_os_str() == name && *k == DirentKind::Dir)
     }
 
+    pub(crate) fn evict_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for p in paths {
+            g.remove(&(p.clone(), true));
+            g.remove(&(p.clone(), false));
+        }
+    }
+
+    /// Strict zero-syscall directory-stat proof: returns `Some(st)` ONLY when
+    /// `!self.bypass && self.retain` and `path` was already scanned with
+    /// `nofollow = true` (proving non-symlink dir) and has a non-racy
+    /// `StatFingerprint` (`st.ino != 0 && !is_stat_racy(&st, now)`).
+    pub(crate) fn lookup_proven_dir_stat(&self, path: &Path, now: i64) -> Option<StatFingerprint> {
+        if self.bypass || !self.retain {
+            return None;
+        }
+        let slot = {
+            let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&(path.to_path_buf(), true)).cloned()
+        };
+        match slot.and_then(|s| s.get_if_ready()) {
+            Some(CachedOpenedDir::Ok { stat: Some(st), .. })
+                if st.ino != 0 && !is_stat_racy(&st, now) =>
+            {
+                Some(st)
+            }
+            _ => None,
+        }
+    }
+
+    /// Strict zero-syscall absence proof safe for folding into `warm_lstat`:
+    /// walks up to 4 ancestor directories of `path` and returns `true` ONLY
+    /// when `!self.bypass && self.retain` and an ancestor scan is either
+    /// `NotFound`/`NotADirectory`, or `Ok { stat: Some(st), entries, .. }`
+    /// with a verified non-racy `st` (`st.ino != 0 && !is_stat_racy(st, now)`)
+    /// proving that the next path component is absent (or is a regular file
+    /// strictly above `path`'s leaf, causing `ENOTDIR` -> `Absent`).
+    /// Strictly fails closed (`false`) on racy mtimes, symlinks, `KindsOnly`
+    /// (`stat: None`) entries, or unscanned ancestors.
+    pub(crate) fn is_proven_absent_path_strict(&self, path: &Path, now: i64) -> bool {
+        if self.bypass || !self.retain {
+            return false;
+        }
+        let lookup_ready = |dir: &Path| -> Option<CachedOpenedDir> {
+            let slot = {
+                let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                g.get(&(dir.to_path_buf(), true))
+                    .or_else(|| g.get(&(dir.to_path_buf(), false)))
+                    .cloned()
+            };
+            slot.and_then(|s| s.get_if_ready())
+        };
+        let mut child_path = path;
+        for depth in 0..4usize {
+            let Some(anc) = child_path.parent() else {
+                break;
+            };
+            let Some(child_name) = child_path.file_name() else {
+                break;
+            };
+            match lookup_ready(anc) {
+                Some(CachedOpenedDir::NotFound | CachedOpenedDir::NotADirectory) => return true,
+                Some(CachedOpenedDir::Ok {
+                    stat: Some(ref st),
+                    ref entries,
+                    ..
+                }) if st.ino != 0 && !is_stat_racy(st, now) => {
+                    match entries.iter().find(|(n, _)| n.as_os_str() == child_name) {
+                        None => return true,
+                        Some((_, DirentKind::File)) if depth > 0 => return true,
+                        Some(_) if depth == 0 => return false,
+                        Some(_) => {}
+                    }
+                }
+                _ => {}
+            }
+            child_path = anc;
+        }
+        false
+    }
+
+    /// Strict zero-syscall positive/negative kind proof for callers that only
+    /// need non-symlink file/dir/absent classification (not `StatFingerprint`).
+    /// Fails closed (`None`) on symlinks (`DirentKind::Symlink`), `DT_UNKNOWN`,
+    /// `Other`, racy parent mtimes, `KindsOnly` (`stat: None`), or `bypass`.
+    pub(crate) fn prove_child_kind(&self, path: &Path, now: i64) -> Option<WarmLstatKind> {
+        if self.bypass || !self.retain {
+            return None;
+        }
+        if self.is_proven_absent_path_strict(path, now) {
+            return Some(WarmLstatKind::Absent);
+        }
+        let parent = path.parent()?;
+        let name = path.file_name()?;
+        let slot = {
+            let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&(parent.to_path_buf(), true)).cloned()
+        };
+        let CachedOpenedDir::Ok {
+            stat: Some(st),
+            entries,
+            ..
+        } = slot.and_then(|s| s.get_if_ready())?
+        else {
+            return None;
+        };
+        if st.ino == 0 || is_stat_racy(&st, now) {
+            return None;
+        }
+        match entries.iter().find(|(n, _)| n.as_os_str() == name) {
+            Some((_, DirentKind::Dir)) => Some(WarmLstatKind::Dir),
+            Some((_, DirentKind::File)) => Some(WarmLstatKind::RegularFile),
+            Some((_, DirentKind::Symlink | DirentKind::Unknown | DirentKind::Other)) => None,
+            None => Some(WarmLstatKind::Absent),
+        }
+    }
+
     /// Zero-syscall absence check: returns `true` ONLY when `self.retain && !self.bypass`
     /// and a cached directory scan in this wave already proved `path` (or its
     /// immediate parent directory, e.g. `.bundle` / `.mise` / `.config`) does
@@ -5219,7 +5434,7 @@ impl RailsOpenDirWave {
 
 #[cfg(unix)]
 fn rails_open_dir_snapshot_wave() -> Option<&'static RailsOpenDirWave> {
-    if !rails_readonly_plan_snapshot_mode() {
+    if !rails_readonly_plan_snapshot_mode() || warm_wave_recheck_bypassed_on_thread() {
         return None;
     }
     static SNAPSHOT_WAVE: OnceLock<RailsOpenDirWave> = OnceLock::new();
@@ -5228,12 +5443,15 @@ fn rails_open_dir_snapshot_wave() -> Option<&'static RailsOpenDirWave> {
 
 #[cfg(unix)]
 pub(crate) fn is_proven_absent_in_snapshot_wave(path: &Path) -> bool {
-    if rails_open_dir_snapshot_wave().is_some_and(|w| w.is_proven_absent_path(path)) {
-        return true;
+    if warm_wave_recheck_bypassed_on_thread() {
+        return false;
     }
     if let Some(wave) = active_rails_warm_stat_wave()
         && !wave.is_bypass()
     {
+        if wave.open_dir_wave().is_proven_absent_path(path) {
+            return true;
+        }
         if matches!(
             wave.lookup_cached_lstat(path),
             Some(WarmLstatResult::Absent)
@@ -5249,7 +5467,7 @@ pub(crate) fn is_proven_absent_in_snapshot_wave(path: &Path) -> bool {
             return true;
         }
     }
-    false
+    rails_open_dir_snapshot_wave().is_some_and(|w| w.is_proven_absent_path(path))
 }
 
 #[cfg(not(unix))]
@@ -5271,6 +5489,17 @@ pub(crate) fn open_dir_and_read_at_shared(
     stat_mode: OpenDirStatMode,
     keep_fd: bool,
 ) -> (OpenedDir, Option<std::fs::File>) {
+    if warm_wave_recheck_bypassed_on_thread() {
+        return open_dir_and_read_at(parent, path, nofollow, stat_mode, keep_fd);
+    }
+    if let Some(wave) = active_rails_warm_stat_wave()
+        && !wave.is_bypass()
+    {
+        wave.touch_open_dir_guard(path);
+        return wave
+            .open_dir_wave()
+            .open_at(parent, path, nofollow, stat_mode, keep_fd);
+    }
     if let Some(wave) = rails_open_dir_snapshot_wave() {
         return wave.open_at(parent, path, nofollow, stat_mode, keep_fd);
     }
@@ -5279,8 +5508,17 @@ pub(crate) fn open_dir_and_read_at_shared(
 
 #[cfg(unix)]
 pub(crate) fn is_proven_non_symlink_dir_in_wave(path: &Path) -> bool {
+    if warm_wave_recheck_bypassed_on_thread() {
+        return false;
+    }
+    if let Some(wave) = active_rails_warm_stat_wave()
+        && !wave.is_bypass()
+        && (wave.open_dir_wave().is_proven_non_symlink_child_dir(path)
+            || wave.is_proven_non_symlink_dir(path))
+    {
+        return true;
+    }
     rails_open_dir_snapshot_wave().is_some_and(|w| w.is_proven_non_symlink_child_dir(path))
-        || active_rails_warm_stat_wave().is_some_and(|w| w.is_proven_non_symlink_dir(path))
 }
 
 /// Active-flight-only / plan-snapshot singleflight wrapper around the unified
@@ -5308,6 +5546,20 @@ fn read_dir_kinds_inflight_mode(
     nofollow: bool,
     stat_mode: OpenDirStatMode,
 ) -> Option<Arc<DirKindsMap>> {
+    if warm_wave_recheck_bypassed_on_thread() {
+        return match open_dir_and_read_at(None, dir, nofollow, stat_mode, false).0 {
+            OpenedDir::Ok { entries, .. } => Some(Arc::new(dirent_entries_to_kinds(&entries))),
+            _ => None,
+        };
+    }
+    if let Some(wave) = active_rails_warm_stat_wave()
+        && !wave.is_bypass()
+    {
+        wave.touch_open_dir_guard(dir);
+        return wave
+            .open_dir_wave()
+            .read_kinds_with_mode(dir, nofollow, stat_mode);
+    }
     if let Some(wave) = rails_open_dir_snapshot_wave() {
         return wave.read_kinds_with_mode(dir, nofollow, stat_mode);
     }
@@ -6027,14 +6279,28 @@ fn compute_tz_source(
     if selected.contains_key("tzinfo-data") {
         let dir = gem_dirs.get("tzinfo-data")?;
         let data_rb = dir.join("lib").join("tzinfo").join("data.rb");
+        let data_rb_s = data_rb.to_string_lossy().into_owned();
+        if let Some((st, sha, b3, is_non_symlink)) =
+            active_rails_warm_stat_wave().and_then(|w| w.lookup_small_file_digest(&data_rb))
+        {
+            if is_non_symlink {
+                non_symlink_paths.insert(data_rb_s.clone());
+            }
+            precomputed_stats.entry(data_rb_s.clone()).or_insert(st);
+            precomputed_sha256s.entry(data_rb_s.clone()).or_insert(sha);
+            precomputed_blake3s.entry(data_rb_s).or_insert(b3);
+            return Some(("tzinfo-data".to_owned(), Vec::new()));
+        }
         let (st, bytes, is_non_symlink) =
             read_regular_file_with_stat_nonsymlink_seed_ancestors(&data_rb)?;
-        let data_rb_s = data_rb.to_string_lossy().into_owned();
         if is_non_symlink {
             non_symlink_paths.insert(data_rb_s.clone());
         }
         let sha = hex::encode(Sha256::digest(&bytes));
         let b3 = vci_core::blake3_hex(&bytes);
+        if let Some(wave) = active_rails_warm_stat_wave() {
+            wave.seed_small_file_digest(&data_rb, &st, &sha, &b3, is_non_symlink);
+        }
         precomputed_stats.entry(data_rb_s.clone()).or_insert(st);
         precomputed_sha256s.entry(data_rb_s.clone()).or_insert(sha);
         precomputed_blake3s.entry(data_rb_s).or_insert(b3);
@@ -7155,6 +7421,26 @@ pub(crate) enum WarmLstatResult {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmLstatKind {
+    RegularFile,
+    Dir,
+    Absent,
+    Other,
+}
+
+impl WarmLstatResult {
+    #[inline]
+    pub(crate) fn kind(&self) -> WarmLstatKind {
+        match self {
+            Self::RegularFile(_) => WarmLstatKind::RegularFile,
+            Self::Dir(_) => WarmLstatKind::Dir,
+            Self::Absent => WarmLstatKind::Absent,
+            Self::Other => WarmLstatKind::Other,
+        }
+    }
+}
+
 /// Open `dir` with `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` using a
 /// stack C-string buffer (`< 512` bytes, zero heap allocation). Fails closed
 /// (`None`) on symlinks (`ELOOP`), non-directories (`ENOTDIR`), missing paths
@@ -7496,6 +7782,24 @@ pub(crate) struct RailsWarmStatWave {
     /// wave (e.g. from `readlink("/proc/self/fd/{fd}")`). Strictly unused when
     /// `bypass == true`.
     proven_non_symlink_dirs: Mutex<BTreeSet<PathBuf>>,
+    /// Wave-scoped directory-listing singleflight shared across sibling
+    /// `rails` + `rspec` projects so verified non-racy directory listings,
+    /// stamps, and owners fold directly into `warm_lstat` positive/negative
+    /// proofs and drop cleanly when the wave ends.
+    #[cfg(unix)]
+    open_dir_wave: RailsOpenDirWave,
+    /// Wave-scoped ELF canonicalization + `StatFingerprint` + parsed
+    /// `DT_NEEDED`/`.note.gnu.build-id` pool shared across sibling `rails` +
+    /// `rspec` projects and strictly invalidated when the wave drops or
+    /// bypassed under `VCI_PLAN_RECHECK=1`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    elf_canon_wave: Arc<native_ruby_elf::RubyElfCanonWave>,
+    /// Bounded wave-scoped non-racy small-file digest cache
+    /// (`path -> (StatFingerprint, sha256_hex, blake3_hex, is_non_symlink)`)
+    /// so shared-bundle `rails` + `rspec` projects avoid re-opening/re-reading
+    /// identical gem files (e.g. `tzinfo/data.rb`) within the same `plan` wave.
+    /// Strictly bypassed when `bypass == true` or `mtime` is racy.
+    small_file_digests: Mutex<BTreeMap<PathBuf, (StatFingerprint, String, String, bool)>>,
     /// Per-guard path ownership for scoped cross-project waves so dropping any
     /// guard immediately evicts entries exclusively touched by that guard even
     /// while unrelated sibling waves remain active. Unused in global plan mode.
@@ -7540,6 +7844,11 @@ impl RailsWarmStatWave {
             stats: Mutex::new(BTreeMap::new()),
             verified_dir_fps: Mutex::new(BTreeMap::new()),
             proven_non_symlink_dirs: Mutex::new(BTreeSet::new()),
+            #[cfg(unix)]
+            open_dir_wave: RailsOpenDirWave::new(bypass, !bypass),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            elf_canon_wave: Arc::new(native_ruby_elf::RubyElfCanonWave::new()),
+            small_file_digests: Mutex::new(BTreeMap::new()),
             ownership: Mutex::new(ScopedWaveOwnership::new()),
             #[cfg(target_os = "linux")]
             parent_dir_fds: Mutex::new(BTreeMap::new()),
@@ -7552,6 +7861,71 @@ impl RailsWarmStatWave {
             #[cfg(all(test, target_os = "linux"))]
             parent_fd_lstat_hits: AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn open_dir_wave(&self) -> &RailsOpenDirWave {
+        &self.open_dir_wave
+    }
+
+    #[cfg(unix)]
+    fn touch_open_dir_guard(&self, path: &Path) {
+        self.touch_current_guard(path);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn ruby_elf_canon_wave(&self) -> Option<Arc<native_ruby_elf::RubyElfCanonWave>> {
+        (!self.bypass).then(|| Arc::clone(&self.elf_canon_wave))
+    }
+
+    fn lookup_small_file_digest(
+        &self,
+        path: &Path,
+    ) -> Option<(StatFingerprint, String, String, bool)> {
+        if self.bypass {
+            return None;
+        }
+        let hit = self
+            .small_file_digests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .cloned()?;
+        if hit.0.ino == 0 || is_stat_racy(&hit.0, current_unix_secs()) {
+            return None;
+        }
+        self.touch_current_guard(path);
+        Some(hit)
+    }
+
+    fn seed_small_file_digest(
+        &self,
+        path: &Path,
+        st: &StatFingerprint,
+        sha256: &str,
+        blake3: &str,
+        is_non_symlink: bool,
+    ) {
+        if self.bypass || st.ino == 0 || is_stat_racy(st, current_unix_secs()) {
+            return;
+        }
+        self.touch_current_guard(path);
+        let mut g = self
+            .small_file_digests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.len() >= 256 && !g.contains_key(path) {
+            g.clear();
+        }
+        g.insert(
+            path.to_path_buf(),
+            (
+                st.clone(),
+                sha256.to_owned(),
+                blake3.to_owned(),
+                is_non_symlink,
+            ),
+        );
     }
 
     fn touch_current_guard(&self, path: &Path) {
@@ -7616,6 +7990,19 @@ impl RailsWarmStatWave {
         {
             let mut g = self
                 .proven_non_symlink_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for p in &unowned {
+                g.remove(p);
+            }
+        }
+        #[cfg(unix)]
+        self.open_dir_wave.evict_paths(&unowned);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        self.elf_canon_wave.evict_paths(&unowned);
+        {
+            let mut g = self
+                .small_file_digests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for p in &unowned {
@@ -8031,6 +8418,29 @@ impl RailsWarmStatWave {
     }
 
     #[cfg(target_os = "linux")]
+    fn resolve_existing_parent_fd(&self, path: &Path) -> Option<(Arc<std::fs::File>, usize)> {
+        if self.bypass || !path.is_absolute() {
+            return None;
+        }
+        let g = self
+            .parent_dir_fds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(usize, Arc<std::fs::File>, usize)> = None;
+        for (parent, fd_opt) in g.iter() {
+            if let Some(fd) = fd_opt
+                && let Some(off) = Self::rel_byte_offset(parent, path)
+            {
+                let plen = parent.as_os_str().len();
+                if best.as_ref().is_none_or(|(b, _, _)| plen > *b) {
+                    best = Some((plen, Arc::clone(fd), off));
+                }
+            }
+        }
+        best.map(|(_, fd, off)| (fd, off))
+    }
+
+    #[cfg(target_os = "linux")]
     fn resolve_single_parent_fd(&self, path: &Path) -> Option<(Arc<std::fs::File>, usize)> {
         if self.bypass || !path.is_absolute() {
             return None;
@@ -8193,6 +8603,74 @@ impl RailsWarmStatWave {
         }
     }
 
+    fn has_cached_absent_or_file_ancestor(&self, path: &Path, now: i64) -> bool {
+        let g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = path.parent();
+        for _ in 0..4usize {
+            let Some(anc) = cur else {
+                break;
+            };
+            if let Some(slot) = g.get(anc) {
+                match slot.get_if_ready() {
+                    Some(WarmLstatResult::Absent) => return true,
+                    Some(WarmLstatResult::RegularFile(st))
+                        if st.ino != 0 && !is_stat_racy(&st, now) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            cur = anc.parent();
+        }
+        false
+    }
+
+    /// Strict zero-syscall proof folding from the active wave's verified
+    /// non-racy directory scans (`open_dir_wave`) and already-cached absent /
+    /// regular-file ancestors (`lstats`). Strictly fails closed (`None`) when
+    /// `self.bypass` is true, when mtimes are racy, or when the child could be
+    /// a symlink or needs its own `StatFingerprint`.
+    fn try_fold_lstat_from_wave(&self, path: &Path, now: i64) -> Option<WarmLstatResult> {
+        if self.bypass {
+            return None;
+        }
+        #[cfg(unix)]
+        if let Some(st) = self.open_dir_wave.lookup_proven_dir_stat(path, now) {
+            return Some(WarmLstatResult::Dir(st));
+        }
+        #[cfg(unix)]
+        if self.open_dir_wave.is_proven_absent_path_strict(path, now) {
+            return Some(WarmLstatResult::Absent);
+        }
+        if self.has_cached_absent_or_file_ancestor(path, now) {
+            return Some(WarmLstatResult::Absent);
+        }
+        None
+    }
+
+    /// Zero-syscall non-symlink kind classification using wave `lstats` and
+    /// verified non-racy `open_dir_wave` proofs, falling back to `self.lstat`
+    /// whenever a path could be a symlink, has a racy parent, or is uncached.
+    pub(crate) fn lstat_kind(&self, path: &Path) -> WarmLstatKind {
+        if !self.bypass {
+            if let Some(cached) = self.lookup_cached_lstat(path) {
+                return cached.kind();
+            }
+            #[cfg(unix)]
+            {
+                let now = current_unix_secs();
+                if let Some(kind) = self.open_dir_wave.prove_child_kind(path, now) {
+                    return kind;
+                }
+                if self.has_cached_absent_or_file_ancestor(path, now) {
+                    return WarmLstatKind::Absent;
+                }
+            }
+        }
+        self.lstat(path).kind()
+    }
+
     pub(crate) fn lstat(&self, path: &Path) -> WarmLstatResult {
         if self.bypass {
             return self.run_lstat_live(path);
@@ -8237,7 +8715,10 @@ impl RailsWarmStatWave {
                 slot: Arc::clone(&slot),
                 done: false,
             };
-            let res = self.run_lstat_live(path);
+            let now_pre = current_unix_secs();
+            let res = self
+                .try_fold_lstat_from_wave(path, now_pre)
+                .unwrap_or_else(|| self.run_lstat_live(path));
             let now = current_unix_secs();
             if !Self::should_retain_lstat(&res, now) {
                 let mut g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
@@ -8317,17 +8798,27 @@ impl RailsWarmStatWave {
             completed: 0,
         };
         #[cfg(target_os = "linux")]
-        let open_parents = self.snapshot_batch_parent_fds(&guard.owned);
+        let mut open_parents: Option<Vec<(PathBuf, Arc<std::fs::File>)>> = None;
         let now = current_unix_secs();
         // Complete all owned slots before waiting on any waiter slot so
         // overlapping batches across threads (or duplicate paths within one
         // slice) can never deadlock.
         for i in 0..guard.owned.len() {
             let (idx, key, slot) = &guard.owned[i];
-            #[cfg(target_os = "linux")]
-            let res = self.run_lstat_live_with_parents(key, &open_parents);
-            #[cfg(not(target_os = "linux"))]
-            let res = self.run_lstat_live(key);
+            let res = if let Some(folded) = self.try_fold_lstat_from_wave(key, now) {
+                folded
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    let parents = open_parents
+                        .get_or_insert_with(|| self.snapshot_batch_parent_fds(&guard.owned[i..]));
+                    self.run_lstat_live_with_parents(key, parents)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.run_lstat_live(key)
+                }
+            };
             if !Self::should_retain_lstat(&res, now) {
                 let mut g = self.lstats.lock().unwrap_or_else(|e| e.into_inner());
                 if g.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
@@ -8766,6 +9257,19 @@ pub(crate) fn warm_lstat_shared(path: &Path) -> WarmLstatResult {
     match active_rails_warm_stat_wave() {
         Some(wave) => wave.lstat(path),
         None => warm_lstat_live(path),
+    }
+}
+
+/// Zero-syscall non-symlink kind classification for callers that discard the
+/// `StatFingerprint` (existence / dir / regular-file checks): folds positive
+/// (`DT_DIR`/`DT_REG`) and negative (absent) proofs from the active wave's
+/// verified non-racy `open_dir_wave` and `lstats` before falling back to
+/// `warm_lstat_shared`. Strictly fails closed on symlinks, racy mtimes, and
+/// `VCI_PLAN_RECHECK=1`.
+pub(crate) fn warm_lstat_kind_shared(path: &Path) -> WarmLstatKind {
+    match active_rails_warm_stat_wave() {
+        Some(wave) => wave.lstat_kind(path),
+        None => warm_lstat_live(path).kind(),
     }
 }
 
@@ -14345,6 +14849,15 @@ fn read_base_ruby_cache_entry_cached(
         hydrate_coalesced_sub_caches(&hit, now_sec);
         return Some(hit);
     }
+    if rails_readonly_plan_snapshot_mode() && !warm_wave_recheck_bypassed_on_thread() {
+        let entry = read_checked_cache::<BaseRubyCacheEntry>(dirs, key)?;
+        if entry.ruby_canonical_path != ruby_bin.canonical_path || entry.ruby_stat != ruby_bin.stat
+        {
+            return None;
+        }
+        hydrate_coalesced_sub_caches(&entry, now_sec);
+        return Some(entry);
+    }
     let (entry, file_path, file_stat) =
         read_checked_cache_with_path_and_stat::<BaseRubyCacheEntry>(dirs, key)?;
     if entry.ruby_canonical_path != ruby_bin.canonical_path || entry.ruby_stat != ruby_bin.stat {
@@ -14816,6 +15329,8 @@ mod native_ruby_elf {
     const PT_LOAD: u32 = 1;
     const PT_DYNAMIC: u32 = 2;
     const PT_INTERP: u32 = 3;
+    const PT_NOTE: u32 = 4;
+    const NT_GNU_BUILD_ID: u32 = 3;
 
     const SHT_STRTAB: u32 = 3;
     const SHT_DYNSYM: u32 = 11;
@@ -15349,6 +15864,7 @@ mod native_ruby_elf {
         pub(super) needed: Vec<String>,
         pub(super) rpaths: Vec<String>,
         pub(super) runpaths: Vec<String>,
+        pub(super) build_id: Option<Vec<u8>>,
         pub(super) gnu_hash: Option<GnuHashTable>,
         dynsym: Vec<u8>,
         dynsym_entsize: usize,
@@ -15509,6 +16025,114 @@ mod native_ruby_elf {
 
     fn read_exact_at(file: &std::fs::File, off: u64, len: usize) -> Option<Vec<u8>> {
         read_exact_at_uninit_vec(file, off, len)
+    }
+
+    /// Parse a GNU build-id (`NT_GNU_BUILD_ID`, name `"GNU\0"`) from an ELF64
+    /// `PT_NOTE` payload without allocating beyond the returned `<= 64 B` id.
+    pub(super) fn parse_gnu_build_id_from_note(note_bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut off = 0usize;
+        while off.checked_add(12).is_some_and(|e| e <= note_bytes.len()) {
+            let namesz = usize::try_from(read_u32_le(note_bytes, off)?).ok()?;
+            let descsz = usize::try_from(read_u32_le(note_bytes, off + 4)?).ok()?;
+            let n_type = read_u32_le(note_bytes, off + 8)?;
+            let name_start = off + 12;
+            let name_end = name_start.checked_add(namesz)?;
+            let name_aligned = name_start.checked_add((namesz.checked_add(3)?) & !3)?;
+            let desc_end = name_aligned.checked_add(descsz)?;
+            let next_off = name_aligned.checked_add((descsz.checked_add(3)?) & !3)?;
+            if desc_end > note_bytes.len() {
+                break;
+            }
+            if n_type == NT_GNU_BUILD_ID
+                && (1..=64).contains(&descsz)
+                && note_bytes.get(name_start..name_end) == Some(b"GNU\0")
+            {
+                return Some(note_bytes[name_aligned..desc_end].to_vec());
+            }
+            if next_off <= off {
+                break;
+            }
+            off = next_off;
+        }
+        None
+    }
+
+    const ELF_TLS_SCRATCH_MAX_RETAIN: usize = 64 * 1024;
+
+    thread_local! {
+        static ELF_AUX_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+        static ELF_DYNSTR_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+
+    fn return_elf_aux_scratch(buf: Vec<u8>) {
+        ELF_AUX_SCRATCH.with(|c| {
+            let prev = c.take();
+            c.set(if buf.capacity() >= prev.capacity() {
+                buf
+            } else {
+                prev
+            });
+        });
+    }
+
+    fn return_elf_dynstr_scratch(buf: Vec<u8>) {
+        ELF_DYNSTR_SCRATCH.with(|c| {
+            let prev = c.take();
+            c.set(if buf.capacity() >= prev.capacity() {
+                buf
+            } else {
+                prev
+            });
+        });
+    }
+
+    /// Re-entrant, panic-safe thread-local byte buffer (`<= 64 KiB` retained)
+    /// for coalesced ELF `pread64` windows (`seg_win`, `dyn_page_win`, tight
+    /// `.dynstr`) with zero heap churn and zero large stack probes.
+    struct ElfTlsScratch {
+        buf: Vec<u8>,
+        return_fn: fn(Vec<u8>),
+    }
+
+    impl ElfTlsScratch {
+        fn take_aux() -> Self {
+            let buf = ELF_AUX_SCRATCH.with(std::cell::Cell::take);
+            Self {
+                buf,
+                return_fn: return_elf_aux_scratch,
+            }
+        }
+
+        fn take_dynstr() -> Self {
+            let buf = ELF_DYNSTR_SCRATCH.with(std::cell::Cell::take);
+            Self {
+                buf,
+                return_fn: return_elf_dynstr_scratch,
+            }
+        }
+
+        fn read_exact_at(&mut self, file: &std::fs::File, off: usize, len: usize) -> Option<&[u8]> {
+            self.buf.clear();
+            if self.buf.capacity() < len {
+                self.buf.reserve(len);
+            }
+            let spare = &mut self.buf.spare_capacity_mut()[..len];
+            read_exact_at_uninit(file, off as u64, spare)?;
+            unsafe {
+                self.buf.set_len(len);
+            }
+            Some(&self.buf[..len])
+        }
+    }
+
+    impl Drop for ElfTlsScratch {
+        fn drop(&mut self) {
+            let mut buf = std::mem::take(&mut self.buf);
+            if buf.capacity() > 0 && buf.capacity() <= ELF_TLS_SCRATCH_MAX_RETAIN {
+                buf.clear();
+                (self.return_fn)(buf);
+            }
+        }
     }
 
     fn read_range_from_head_or_file(
@@ -16108,6 +16732,7 @@ mod native_ruby_elf {
             let mut loads = Vec::with_capacity(4);
             let mut interp_seg: Option<(usize, usize)> = None;
             let mut dyn_seg: Option<(usize, usize)> = None;
+            let mut note_segs: Vec<(usize, usize)> = Vec::new();
             for i in 0..e_phnum {
                 let off = i * e_phentsize;
                 let p_type = read_u32_le(phdrs, off)?;
@@ -16133,13 +16758,25 @@ mod native_ruby_elf {
                         let dlen = usize::try_from(p_filesz).ok()?;
                         dyn_seg = Some((doff, dlen));
                     }
+                    PT_NOTE if note_segs.len() < 8 => {
+                        if let (Ok(noff), Ok(nlen)) =
+                            (usize::try_from(p_offset), usize::try_from(p_filesz))
+                            && nlen > 0
+                            && nlen <= 4_096
+                            && noff.checked_add(nlen).is_some_and(|e| e <= file_len)
+                        {
+                            note_segs.push((noff, nlen));
+                        }
+                    }
                     _ => {}
                 }
             }
 
-            // Coalesce `PT_INTERP` + `PT_DYNAMIC` into a single bounded stack
-            // page-aligned window (`<= 8 KiB`, same or adjacent 4 KiB pages, 0
-            // extra faulted pages) whenever both lie outside `head`/`phdr_win`/`edges`.
+            // Coalesce `PT_INTERP` + `PT_DYNAMIC` (and any co-located `PT_NOTE`
+            // on the same/adjacent 4 KiB page) into a single bounded TLS-backed
+            // page-aligned window (`<= ELF_PAGE_WINDOW_MAX`, `page_gap <= 1`,
+            // 0 extra faulted pages, 0 heap churn) whenever both lie outside
+            // `head`/`phdr_win`/`edges`.
             let slice_from_loaded = |off: usize, len: usize| -> Option<&[u8]> {
                 let end = off.checked_add(len)?;
                 if end <= head_len {
@@ -16150,7 +16787,7 @@ mod native_ruby_elf {
                 }
                 edges.as_ref().and_then(|e| e.slice(off, len))
             };
-            let mut seg_stack = [std::mem::MaybeUninit::<u8>::uninit(); 8_192];
+            let mut seg_tls: Option<ElfTlsScratch> = None;
             let mut seg_win: Option<ElfStackWindow<'_>> = None;
             let dyn_capped_seg =
                 dyn_seg.map(|(doff, dlen)| (doff, dlen.min(file_len.saturating_sub(doff))));
@@ -16169,9 +16806,11 @@ mod native_ruby_elf {
                 let page_gap = ((hi - 1) >> 12).saturating_sub(lo >> 12);
                 if page_gap <= 1
                     && let Some((ws, wl)) =
-                        elf_page_aligned_bounds(file_len, lo, hi, seg_stack.len())
+                        elf_page_aligned_bounds(file_len, lo, hi, ELF_PAGE_WINDOW_MAX)
                 {
-                    let bytes = read_exact_at_uninit(&file, ws as u64, &mut seg_stack[..wl])?;
+                    let bytes = seg_tls
+                        .insert(ElfTlsScratch::take_aux())
+                        .read_exact_at(&file, ws, wl)?;
                     seg_win = Some(ElfStackWindow { start: ws, bytes });
                 }
             }
@@ -16198,6 +16837,17 @@ mod native_ruby_elf {
                 }
             }
 
+            let mut build_id: Option<Vec<u8>> = None;
+            for &(noff, nlen) in &note_segs {
+                if let Some(s) = slice_from_loaded(noff, nlen)
+                    .or_else(|| seg_win.as_ref().and_then(|w| w.slice(noff, nlen)))
+                    && let Some(bid) = parse_gnu_build_id_from_note(s)
+                {
+                    build_id = Some(bid);
+                    break;
+                }
+            }
+
             let mut elf = Elf64File {
                 file,
                 file_len,
@@ -16210,6 +16860,7 @@ mod native_ruby_elf {
                 needed: Vec::new(),
                 rpaths: Vec::new(),
                 runpaths: Vec::new(),
+                build_id,
                 gnu_hash: None,
                 dynsym: Vec::new(),
                 dynsym_entsize: 0,
@@ -16220,7 +16871,7 @@ mod native_ruby_elf {
             let mut dynstr_buf: Option<(usize, usize, Vec<u8>)> = None;
             let mut dynsym_loaded = false;
             if let Some((doff, capped)) = dyn_capped_seg {
-                let mut dbuf_stack = [std::mem::MaybeUninit::<u8>::uninit(); 4_096];
+                let mut dyn_tls: Option<ElfTlsScratch> = None;
                 let mut dyn_page_win: Option<ElfStackWindow<'_>> = None;
                 let dbuf_owned;
                 let dbuf: &[u8] = if doff.checked_add(capped)? <= head_len {
@@ -16239,13 +16890,16 @@ mod native_ruby_elf {
                         file_len,
                         doff,
                         doff.checked_add(capped)?,
-                        dbuf_stack.len(),
+                        ELF_PAGE_WINDOW_MAX,
                     )
                 {
-                    // Single 4 KiB page-aligned read covering `PT_DYNAMIC` and any
-                    // `.dynstr` / note data sharing that exact same 4 KiB page
-                    // (0 extra faulted pages, 0 heap alloc, 0 `memset`).
-                    let bytes = read_exact_at_uninit(&elf.file, ws as u64, &mut dbuf_stack[..wl])?;
+                    // Single page-aligned TLS-backed read (`<= 16 KiB`) covering
+                    // `PT_DYNAMIC` (even when page-straddling) and any `.dynstr`
+                    // / `DT_SONAME` / `PT_NOTE` sharing those exact 4 KiB pages
+                    // (0 extra faulted pages, 0 heap churn, 0 `memset`).
+                    let bytes = dyn_tls
+                        .insert(ElfTlsScratch::take_aux())
+                        .read_exact_at(&elf.file, ws, wl)?;
                     dyn_page_win = Some(ElfStackWindow { start: ws, bytes });
                     let s = dyn_page_win.as_ref().unwrap().slice(doff, capped)?;
                     if let Some(w) = witness.as_deref_mut() {
@@ -16259,6 +16913,18 @@ mod native_ruby_elf {
                     }
                     &dbuf_owned
                 };
+                if elf.build_id.is_none()
+                    && let Some(ref win) = dyn_page_win
+                {
+                    for &(noff, nlen) in &note_segs {
+                        if let Some(s) = win.slice(noff, nlen)
+                            && let Some(bid) = parse_gnu_build_id_from_note(s)
+                        {
+                            elf.build_id = Some(bid);
+                            break;
+                        }
+                    }
+                }
                 let mut strtab_vaddr: Option<u64> = None;
                 let mut strtab_sz: Option<usize> = None;
                 let mut symtab_vaddr: Option<u64> = None;
@@ -16351,7 +17017,7 @@ mod native_ruby_elf {
                     if win_len > 4 * 1024 * 1024 {
                         return None;
                     }
-                    let mut sbuf_stack = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
+                    let mut dynstr_tls: Option<ElfTlsScratch> = None;
                     let sbuf_owned;
                     let sbuf: &[u8] = if win_start.checked_add(win_len)? <= head_len {
                         &head[win_start..win_start + win_len]
@@ -16368,12 +17034,10 @@ mod native_ruby_elf {
                         .and_then(|w| w.slice(win_start, win_len))
                     {
                         s
-                    } else if win_start >= head_len && win_len <= sbuf_stack.len() {
-                        read_exact_at_uninit(
-                            &elf.file,
-                            win_start as u64,
-                            &mut sbuf_stack[..win_len],
-                        )?
+                    } else if win_start >= head_len && win_len <= ELF_PAGE_WINDOW_MAX {
+                        dynstr_tls
+                            .insert(ElfTlsScratch::take_dynstr())
+                            .read_exact_at(&elf.file, win_start, win_len)?
                     } else {
                         sbuf_owned =
                             read_range_from_head_or_file(&elf.file, head, win_start, win_len)?;
@@ -18446,10 +19110,121 @@ mod native_ruby_elf {
 
     type CanonEntry = (PathBuf, bool, Option<StatFingerprint>);
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct RubyElfWaveMeta {
+        pub(super) stat: StatFingerprint,
+        pub(super) meta: DynMeta,
+        pub(super) build_id: Option<Vec<u8>>,
+    }
+
+    /// Wave-scoped ELF canonicalization + `StatFingerprint` + parsed
+    /// `PT_INTERP`/`DT_SONAME`/`DT_NEEDED`/`DT_RPATH`/`DT_RUNPATH`/
+    /// `.note.gnu.build-id` sharing pool attached to [`RailsWarmStatWave`].
+    /// Shared across sibling `rails` + `rspec` probes within a `plan` wave so
+    /// shared Ruby/libruby/libssl/libc ELFs are never re-canonicalized,
+    /// re-`fstat`ed, re-`readlink`ed, or re-parsed, and strictly invalidated
+    /// when the wave ends or bypassed under `VCI_PLAN_RECHECK=1`.
+    pub(crate) struct RubyElfCanonWave {
+        canon: Arc<SharedCanonPool>,
+        elf_meta: Mutex<BTreeMap<PathBuf, RubyElfWaveMeta>>,
+        #[cfg(test)]
+        pub(super) elf_meta_hits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RubyElfCanonWave {
+        const MAX_ELF_META: usize = 256;
+
+        pub(crate) fn new() -> Self {
+            Self {
+                canon: Arc::new(SharedCanonPool::new()),
+                elf_meta: Mutex::new(BTreeMap::new()),
+                #[cfg(test)]
+                elf_meta_hits: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        pub(super) fn canon(&self) -> &Arc<SharedCanonPool> {
+            &self.canon
+        }
+
+        pub(super) fn has_elf_meta(&self, path: &Path) -> bool {
+            self.elf_meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(path)
+        }
+
+        pub(super) fn get_elf_meta(
+            &self,
+            path: &Path,
+            known_stat: Option<&StatFingerprint>,
+            now_sec: i64,
+        ) -> Option<RubyElfWaveMeta> {
+            let hit = self
+                .elf_meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(path)
+                .cloned()?;
+            if hit.stat.ino == 0 || is_stat_racy(&hit.stat, now_sec) {
+                return None;
+            }
+            if let Some(expected) = known_stat
+                && *expected != hit.stat
+            {
+                return None;
+            }
+            #[cfg(test)]
+            self.elf_meta_hits.fetch_add(1, Ordering::Relaxed);
+            Some(hit)
+        }
+
+        pub(super) fn insert_elf_meta(
+            &self,
+            path: PathBuf,
+            stat: StatFingerprint,
+            meta: DynMeta,
+            build_id: Option<Vec<u8>>,
+            now_sec: i64,
+        ) {
+            if stat.ino == 0 || is_stat_racy(&stat, now_sec) {
+                return;
+            }
+            let mut g = self.elf_meta.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() >= Self::MAX_ELF_META && !g.contains_key(&path) {
+                g.clear();
+            }
+            g.insert(
+                path,
+                RubyElfWaveMeta {
+                    stat,
+                    meta,
+                    build_id,
+                },
+            );
+        }
+
+        pub(crate) fn evict_paths(&self, paths: &[PathBuf]) {
+            if paths.is_empty() {
+                return;
+            }
+            self.canon.evict_paths(paths);
+            let mut g = self.elf_meta.lock().unwrap_or_else(|e| e.into_inner());
+            for p in paths {
+                g.remove(p);
+            }
+        }
+    }
+
+    pub(super) fn active_ruby_elf_canon_wave() -> Option<Arc<RubyElfCanonWave>> {
+        active_rails_warm_stat_wave().and_then(|w| w.ruby_elf_canon_wave())
+    }
+
     /// Bounded, thread-safe canonicalization pool shared across sibling probes
-    /// in the same wave (via `BaseRubyFlightEntry`) and across single-shot
-    /// read-only `vci plan` / `vci explain` snapshots. Locks are NEVER held
-    /// across filesystem syscalls so concurrent siblings never contend on I/O.
+    /// in the same wave (via `RubyElfCanonWave` / `BaseRubyFlightEntry`) and
+    /// across single-shot read-only `vci plan` / `vci explain` snapshots. Locks
+    /// are NEVER held across filesystem syscalls so concurrent siblings never
+    /// contend on I/O.
     pub(super) struct SharedCanonPool {
         entries: Mutex<BTreeMap<PathBuf, CanonEntry>>,
         rpath_dir_names: Mutex<BTreeMap<PathBuf, Option<Arc<DirKindsMap>>>>,
@@ -18475,11 +19250,35 @@ mod native_ruby_elf {
         }
 
         pub(super) fn for_plan_wave() -> Arc<Self> {
-            if rails_readonly_plan_snapshot_mode() {
+            if let Some(elf_wave) = active_ruby_elf_canon_wave() {
+                return Arc::clone(elf_wave.canon());
+            }
+            if rails_readonly_plan_snapshot_mode() && !warm_wave_recheck_bypassed_on_thread() {
                 static SNAPSHOT_POOL: OnceLock<Arc<SharedCanonPool>> = OnceLock::new();
                 Arc::clone(SNAPSHOT_POOL.get_or_init(|| Arc::new(SharedCanonPool::new())))
             } else {
                 Arc::new(Self::new())
+            }
+        }
+
+        fn evict_paths(&self, paths: &[PathBuf]) {
+            if paths.is_empty() {
+                return;
+            }
+            {
+                let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                for p in paths {
+                    g.remove(p);
+                }
+            }
+            {
+                let mut g = self
+                    .rpath_dir_names
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for p in paths {
+                    g.remove(p);
+                }
             }
         }
 
@@ -18872,15 +19671,23 @@ mod native_ruby_elf {
                 {
                     Ok(file) => {
                         use std::os::unix::io::AsRawFd as _;
-                        let st = fstat_fingerprint_fd(file.as_raw_fd()).ok()?;
-                        if !fstat_is_regular_file(&st) {
-                            return None;
-                        }
+                        let wave_st = active_rails_warm_stat_wave()
+                            .and_then(|w| w.get_verified_regular_file_fp(&cand));
+                        let st = match wave_st {
+                            Some(st) => st,
+                            None => {
+                                let st = fstat_fingerprint_fd(file.as_raw_fd()).ok()?;
+                                if !fstat_is_regular_file(&st) {
+                                    return None;
+                                }
+                                seed_warm_lstat_if_plan_wave(
+                                    &cand,
+                                    WarmLstatResult::RegularFile(st.clone()),
+                                );
+                                st
+                            }
+                        };
                         let file_len = usize::try_from(st.size).ok()?;
-                        seed_warm_lstat_if_plan_wave(
-                            &cand,
-                            WarmLstatResult::RegularFile(st.clone()),
-                        );
                         let res = (cand.clone(), true, Some(st.clone()));
                         self.store_entry(cand.clone(), res.clone());
                         self.store_entry(path.to_path_buf(), res.clone());
@@ -18989,6 +19796,22 @@ mod native_ruby_elf {
                             self.store_entry(path.to_path_buf(), res.clone());
                             return Some(res);
                         }
+                        match warm_lstat_shared(&probe) {
+                            WarmLstatResult::RegularFile(fp) => {
+                                let res = (probe.clone(), true, Some(fp));
+                                self.store_entry(probe, res.clone());
+                                self.store_entry(path.to_path_buf(), res.clone());
+                                return Some(res);
+                            }
+                            WarmLstatResult::Dir(_) => {
+                                let res = (probe.clone(), false, None);
+                                self.store_entry(probe, res.clone());
+                                self.store_entry(path.to_path_buf(), res.clone());
+                                return Some(res);
+                            }
+                            WarmLstatResult::Absent => return None,
+                            WarmLstatResult::Other => {}
+                        }
                         let lmeta = std::fs::symlink_metadata(&probe).ok()?;
                         let ft = lmeta.file_type();
                         if !ft.is_symlink() {
@@ -19076,6 +19899,22 @@ mod native_ruby_elf {
                         if let Some(res) = self.lookup_entry(&probe) {
                             self.store_entry(path.to_path_buf(), res.clone());
                             return Some(res);
+                        }
+                        match warm_lstat_shared(&probe) {
+                            WarmLstatResult::RegularFile(fp) => {
+                                let res = (probe.clone(), true, Some(fp));
+                                self.store_entry(probe, res.clone());
+                                self.store_entry(path.to_path_buf(), res.clone());
+                                return Some(res);
+                            }
+                            WarmLstatResult::Dir(_) => {
+                                let res = (probe.clone(), false, None);
+                                self.store_entry(probe, res.clone());
+                                self.store_entry(path.to_path_buf(), res.clone());
+                                return Some(res);
+                            }
+                            WarmLstatResult::Absent => return None,
+                            WarmLstatResult::Other => {}
                         }
                         let lmeta = std::fs::symlink_metadata(&probe).ok()?;
                         let ft = lmeta.file_type();
@@ -19703,33 +20542,38 @@ mod native_ruby_elf {
                 .is_empty();
         if !cache_disabled
             && (has_inproc || !existing_xdg_dirs.is_empty())
-            && let Ok(meta) = std::fs::metadata(rbconfig_path)
-            && meta.is_file()
+            && let Some(cur_stat) = match warm_lstat_shared(rbconfig_path) {
+                WarmLstatResult::RegularFile(st) => Some(st),
+                WarmLstatResult::Dir(_) | WarmLstatResult::Absent => None,
+                WarmLstatResult::Other => std::fs::metadata(rbconfig_path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| stat_fingerprint_from_meta_unix(&m)),
+            }
+            && cur_stat.ino != 0
+            && !is_stat_racy(&cur_stat, now_sec)
         {
-            let cur_stat = stat_fingerprint_from_meta_unix(&meta);
-            if cur_stat.ino != 0 && !is_stat_racy(&cur_stat, now_sec) {
-                let key = (rbconfig_path.to_path_buf(), StatCacheKey::from(&cur_stat));
-                if let Some(hit) = rbconfig_inproc_cache_map()
+            let key = (rbconfig_path.to_path_buf(), StatCacheKey::from(&cur_stat));
+            if let Some(hit) = rbconfig_inproc_cache_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+            {
+                return Ok((cur_stat, hit, None));
+            }
+            if !existing_xdg_dirs.is_empty()
+                && let Some(hit) =
+                    read_rbconfig_xdg(existing_xdg_dirs, rbconfig_path, &cur_stat, now_sec)
+            {
+                let mut map = rbconfig_inproc_cache_map()
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&key)
-                    .cloned()
-                {
-                    return Ok((cur_stat, hit, None));
+                    .unwrap_or_else(|e| e.into_inner());
+                if map.len() >= 16 && !map.contains_key(&key) {
+                    map.clear();
                 }
-                if !existing_xdg_dirs.is_empty()
-                    && let Some(hit) =
-                        read_rbconfig_xdg(existing_xdg_dirs, rbconfig_path, &cur_stat, now_sec)
-                {
-                    let mut map = rbconfig_inproc_cache_map()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if map.len() >= 16 && !map.contains_key(&key) {
-                        map.clear();
-                    }
-                    map.insert(key, hit.clone());
-                    return Ok((cur_stat, hit, None));
-                }
+                map.insert(key, hit.clone());
+                return Ok((cur_stat, hit, None));
             }
         }
 
@@ -20335,40 +21179,93 @@ mod native_ruby_elf {
             .join(arch)
             .join(api_ver)
             .join(found_fn);
-        let ext_dir_present = match warm_lstat_shared(&ext_dir) {
-            WarmLstatResult::Dir(_) => true,
-            WarmLstatResult::RegularFile(_) | WarmLstatResult::Absent => false,
-            WarmLstatResult::Other => ext_dir.is_dir(),
+        let ext_dir_present = match warm_lstat_kind_shared(&ext_dir) {
+            WarmLstatKind::Dir => true,
+            WarmLstatKind::RegularFile | WarmLstatKind::Absent => false,
+            WarmLstatKind::Other => ext_dir.is_dir(),
         };
         let search_dirs: Vec<PathBuf> = if ext_dir_present {
             vec![ext_dir, lib_dir]
         } else {
             vec![lib_dir]
         };
-        let try_open_cand =
-            |cand: PathBuf, canon_cache: &mut CanonCache| -> Option<OpenedSqliteSo> {
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::unix::io::AsRawFd as _;
-                    if let Ok(file) = std::fs::File::open(&cand) {
-                        if let Ok(st) = fstat_fingerprint_fd(file.as_raw_fd())
-                            && fstat_is_regular_file(&st)
-                            && let Some(canon) = canonicalize_open_file_linux(&file)
-                        {
-                            if let Some(parent) = canon.parent() {
-                                canon_cache.seed_canonical_dir(parent);
-                                seed_proven_non_symlink_ancestors_if_plan_wave(parent);
-                            }
-                            return Some((cand, canon, Some((file, st))));
+        let try_open_cand = |cand: PathBuf,
+                             canon_cache: &mut CanonCache|
+         -> Option<OpenedSqliteSo> {
+            if is_proven_absent_in_snapshot_wave(&cand) {
+                return None;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                use std::os::unix::io::AsRawFd as _;
+                let parent_is_canon = cand.parent().is_some_and(|p| {
+                    canon_cache
+                        .lookup_entry(p)
+                        .is_some_and(|(c, is_file, _)| !is_file && c == p)
+                        || is_proven_non_symlink_dir_in_wave(p)
+                });
+                if parent_is_canon {
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&cand)
+                    {
+                        Ok(file) => {
+                            let wave_st = active_rails_warm_stat_wave()
+                                .and_then(|w| w.get_verified_regular_file_fp(&cand));
+                            let st = match wave_st {
+                                Some(st) => st,
+                                None => {
+                                    let st = fstat_fingerprint_fd(file.as_raw_fd()).ok()?;
+                                    if !fstat_is_regular_file(&st) {
+                                        return None;
+                                    }
+                                    seed_warm_lstat_if_plan_wave(
+                                        &cand,
+                                        WarmLstatResult::RegularFile(st.clone()),
+                                    );
+                                    st
+                                }
+                            };
+                            canon_cache
+                                .store_entry(cand.clone(), (cand.clone(), true, Some(st.clone())));
+                            return Some((cand.clone(), cand, Some((file, st))));
                         }
-                        return None;
+                        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {}
+                        Err(e)
+                            if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) =>
+                        {
+                            return None;
+                        }
+                        Err(_) => {}
                     }
                 }
-                if let Some(canon) = canon_cache.canonicalize_file(&cand) {
-                    return Some((cand, canon, None));
+                if let Ok(file) = std::fs::File::open(&cand) {
+                    if let Ok(st) = fstat_fingerprint_fd(file.as_raw_fd())
+                        && fstat_is_regular_file(&st)
+                        && let Some(canon) = canonicalize_open_file_linux(&file)
+                    {
+                        if let Some(parent) = canon.parent() {
+                            canon_cache.seed_canonical_dir(parent);
+                            seed_proven_non_symlink_ancestors_if_plan_wave(parent);
+                        }
+                        seed_warm_lstat_if_plan_wave(
+                            &canon,
+                            WarmLstatResult::RegularFile(st.clone()),
+                        );
+                        canon_cache
+                            .store_entry(canon.clone(), (canon.clone(), true, Some(st.clone())));
+                        return Some((cand, canon, Some((file, st))));
+                    }
+                    return None;
                 }
-                None
-            };
+            }
+            if let Some(canon) = canon_cache.canonicalize_file(&cand) {
+                return Some((cand, canon, None));
+            }
+            None
+        };
         let minor_rel = PathBuf::from("sqlite3")
             .join(minor_ver)
             .join("sqlite3_native.so");
@@ -20475,8 +21372,27 @@ mod native_ruby_elf {
         meta: &DynMeta,
         now_sec: i64,
     ) {
+        sys_elf_meta_seed_with_build_id(cur_path, stat, meta, None, now_sec);
+    }
+
+    pub(super) fn sys_elf_meta_seed_with_build_id(
+        cur_path: &Path,
+        stat: &StatFingerprint,
+        meta: &DynMeta,
+        build_id: Option<&[u8]>,
+        now_sec: i64,
+    ) {
         if stat.ino == 0 || is_stat_racy(stat, now_sec) {
             return;
+        }
+        if let Some(elf_wave) = active_ruby_elf_canon_wave() {
+            elf_wave.insert_elf_meta(
+                cur_path.to_path_buf(),
+                stat.clone(),
+                meta.clone(),
+                build_id.map(|b| b.to_vec()),
+                now_sec,
+            );
         }
         let key: SysElfMetaKey = (cur_path.to_path_buf(), StatCacheKey::from(stat));
         let mut map = sys_elf_meta_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -20508,10 +21424,14 @@ mod native_ruby_elf {
     }
 
     /// Claim exclusive cold pre-open ownership for `path` when it is neither
-    /// already in `SYS_ELF_META` nor being pre-opened by a concurrent sibling
-    /// thread (prevents duplicate `openat + fstat + close` on shared `sqlite3`
-    /// `DT_NEEDED` DSOs such as `libdl.so.2` and `libpthread.so.0`).
+    /// already in the active [`RubyElfCanonWave`] / `SYS_ELF_META` nor being
+    /// pre-opened by a concurrent sibling thread (prevents duplicate
+    /// `openat + fstat + close` on shared `sqlite3` `DT_NEEDED` DSOs such as
+    /// `libdl.so.2` and `libpthread.so.0`).
     pub(super) fn sys_elf_meta_try_claim_preopen(path: &Path) -> Option<SysElfPreopenGuard> {
+        if active_ruby_elf_canon_wave().is_some_and(|w| w.has_elf_meta(path)) {
+            return None;
+        }
         {
             let map = sys_elf_meta_map().lock().unwrap_or_else(|e| e.into_inner());
             if map.keys().any(|(p, _)| p == path) {
@@ -20549,11 +21469,22 @@ mod native_ruby_elf {
         allow_cache: bool,
         now_sec: i64,
     ) -> Option<(StatFingerprint, DynMeta)> {
+        if allow_cache
+            && opened.is_none()
+            && let Some(elf_wave) = active_ruby_elf_canon_wave()
+            && let Some(hit) = elf_wave.get_elf_meta(cur_path, known_stat, now_sec)
+        {
+            return Some((hit.stat, hit.meta));
+        }
         let cur_stat = if allow_cache {
             opened
                 .as_ref()
                 .map(|(_, st, _, _)| st.clone())
                 .or_else(|| known_stat.cloned())
+                .or_else(|| {
+                    active_rails_warm_stat_wave()
+                        .and_then(|w| w.get_verified_regular_file_fp(cur_path))
+                })
                 .or_else(|| stat_fingerprint(cur_path))
         } else {
             None
@@ -20591,6 +21522,15 @@ mod native_ruby_elf {
             };
 
             if let Some(m) = already_ready {
+                if let Some(elf_wave) = active_ruby_elf_canon_wave() {
+                    elf_wave.insert_elf_meta(
+                        cur_path.to_path_buf(),
+                        key_stat.clone(),
+                        m.clone(),
+                        None,
+                        now_sec,
+                    );
+                }
                 return Some((key_stat, m));
             }
 
@@ -20619,8 +21559,18 @@ mod native_ruby_elf {
                 guard.complete(None);
                 return None;
             };
+            let build_id = e.build_id;
             let m: DynMeta = (e.interp, e.soname, e.needed, e.rpaths, e.runpaths);
             if e.stat == key_stat && !is_stat_racy(&e.stat, now_sec) {
+                if let Some(elf_wave) = active_ruby_elf_canon_wave() {
+                    elf_wave.insert_elf_meta(
+                        cur_path.to_path_buf(),
+                        e.stat.clone(),
+                        m.clone(),
+                        build_id,
+                        now_sec,
+                    );
+                }
                 guard.complete(Some(m.clone()));
             } else {
                 // File mutated mid-read or became racy: fail closed on caching.
@@ -21248,8 +22198,15 @@ mod native_ruby_elf {
             if let Some(ref sn) = le.soname {
                 loaded_sonames.insert(sn.clone());
             }
+            let lr_build_id = le.build_id;
             let lr_meta: DynMeta = (le.interp, le.soname, le.needed, le.rpaths, le.runpaths);
-            sys_elf_meta_seed(&lr_path, &le.stat, &lr_meta, now_sec);
+            sys_elf_meta_seed_with_build_id(
+                &lr_path,
+                &le.stat,
+                &lr_meta,
+                lr_build_id.as_deref(),
+                now_sec,
+            );
             base_ext_stats.insert(lr_path.to_string_lossy().into_owned(), le.stat);
             mem_meta.insert(lr_path.clone(), lr_meta);
             enqueue_lib(lr_path, &mut ext_set, &mut visited, &mut queue);
@@ -21418,6 +22375,7 @@ mod native_ruby_elf {
             probe_psych_and_libyaml(Path::new(&rubyarchdir), ld_resolver, &mut canon_cache)?
         };
 
+        let psych_build_id = psych_elf.build_id;
         let psych_meta: DynMeta = (
             psych_elf.interp,
             psych_elf.soname,
@@ -21425,7 +22383,13 @@ mod native_ruby_elf {
             psych_elf.rpaths,
             psych_elf.runpaths,
         );
-        sys_elf_meta_seed(&psych_canon, &psych_elf.stat, &psych_meta, now_sec);
+        sys_elf_meta_seed_with_build_id(
+            &psych_canon,
+            &psych_elf.stat,
+            &psych_meta,
+            psych_build_id.as_deref(),
+            now_sec,
+        );
         base_ext_stats.insert(psych_canon.to_string_lossy().into_owned(), psych_elf.stat);
         enqueue_lib(psych_canon.clone(), &mut ext_set, &mut visited, &mut queue);
         mem_meta.insert(psych_canon, psych_meta);
@@ -21433,6 +22397,7 @@ mod native_ruby_elf {
         if let Some(ref sn) = yaml_elf.soname {
             loaded_sonames.insert(sn.clone());
         }
+        let yaml_build_id = yaml_elf.build_id;
         let yaml_meta: DynMeta = (
             yaml_elf.interp,
             yaml_elf.soname,
@@ -21440,7 +22405,13 @@ mod native_ruby_elf {
             yaml_elf.rpaths,
             yaml_elf.runpaths,
         );
-        sys_elf_meta_seed(&yaml_path, &yaml_elf.stat, &yaml_meta, now_sec);
+        sys_elf_meta_seed_with_build_id(
+            &yaml_path,
+            &yaml_elf.stat,
+            &yaml_meta,
+            yaml_build_id.as_deref(),
+            now_sec,
+        );
         base_ext_stats.insert(yaml_path.to_string_lossy().into_owned(), yaml_elf.stat);
         enqueue_lib(yaml_path.clone(), &mut ext_set, &mut visited, &mut queue);
         mem_meta.insert(yaml_path, yaml_meta);
@@ -23638,7 +24609,7 @@ mod native_ruby_elf {
         const HINT_ARCH: &str = "x86_64-linux";
         let mut canon_cache = match shared_canon {
             Some(pool) => CanonCache::with_shared(Arc::clone(pool)),
-            None => CanonCache::new(),
+            None => CanonCache::with_shared(SharedCanonPool::for_plan_wave()),
         };
         if project_dir_canonical {
             canon_cache.seed_canonical_dir(project_dir);
@@ -37526,5 +38497,490 @@ end
         std::fs::write(&target, b"module Helper; VERSION = 2; end\n").unwrap();
         let _guard2 = enter_rails_warm_stat_wave(&None);
         assert!(!verify_tracked_file(&entry, written_at, true));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn build_synthetic_elf_with_dynamic_and_build_id(
+        dyn_off: usize,
+        dynstr_off: usize,
+        note_off: usize,
+        soname: &str,
+        needed: &str,
+        build_id: &[u8],
+    ) -> Vec<u8> {
+        let mut dynstr = vec![0u8];
+        let soname_idx = dynstr.len() as u64;
+        dynstr.extend_from_slice(soname.as_bytes());
+        dynstr.push(0);
+        let needed_idx = dynstr.len() as u64;
+        dynstr.extend_from_slice(needed.as_bytes());
+        dynstr.push(0);
+
+        // ELF64 GNU build-id note: namesz=4 ("GNU\0"), descsz=build_id.len(), type=3.
+        let mut note = Vec::new();
+        note.extend_from_slice(&4u32.to_le_bytes());
+        note.extend_from_slice(&(build_id.len() as u32).to_le_bytes());
+        note.extend_from_slice(&3u32.to_le_bytes());
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(build_id);
+        while !note.len().is_multiple_of(4) {
+            note.push(0);
+        }
+
+        // Dynamic entries: DT_STRTAB(5), DT_STRSZ(10), DT_SONAME(14), DT_NEEDED(1), DT_NULL(0).
+        let dyn_entries: [(u64, u64); 5] = [
+            (5, dynstr_off as u64),
+            (10, dynstr.len() as u64),
+            (14, soname_idx),
+            (1, needed_idx),
+            (0, 0),
+        ];
+        let dyn_len = dyn_entries.len() * 16;
+        let shoff = ((dyn_off + dyn_len)
+            .max(dynstr_off + dynstr.len())
+            .max(note_off + note.len())
+            + 63)
+            & !63;
+        let total_len = shoff + 64;
+        let mut img = vec![0u8; total_len];
+
+        // ELF64 header with 3 program headers: PT_LOAD (full image), PT_DYNAMIC, PT_NOTE.
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[6] = 1; // EV_CURRENT
+        img[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+        img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        img[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum
+        img[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        img[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum (SHT_NULL)
+
+        let write_phdr = |buf: &mut [u8], idx: usize, p_type: u32, off: usize, sz: usize| {
+            let o = 64 + idx * 56;
+            buf[o..o + 4].copy_from_slice(&p_type.to_le_bytes());
+            buf[o + 4..o + 8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+            buf[o + 8..o + 16].copy_from_slice(&(off as u64).to_le_bytes());
+            buf[o + 16..o + 24].copy_from_slice(&(off as u64).to_le_bytes());
+            buf[o + 24..o + 32].copy_from_slice(&(off as u64).to_le_bytes());
+            buf[o + 32..o + 40].copy_from_slice(&(sz as u64).to_le_bytes());
+            buf[o + 40..o + 48].copy_from_slice(&(sz as u64).to_le_bytes());
+            buf[o + 48..o + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+        write_phdr(&mut img, 0, 1, 0, total_len); // PT_LOAD
+        write_phdr(&mut img, 1, 2, dyn_off, dyn_len); // PT_DYNAMIC
+        write_phdr(&mut img, 2, 4, note_off, note.len()); // PT_NOTE
+
+        for (i, (tag, val)) in dyn_entries.iter().enumerate() {
+            let o = dyn_off + i * 16;
+            img[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+            img[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+        }
+        img[dynstr_off..dynstr_off + dynstr.len()].copy_from_slice(&dynstr);
+        img[note_off..note_off + note.len()].copy_from_slice(&note);
+        img
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn elf_coalesced_tls_pread_window_parses_page_straddling_dynamic_and_build_id() {
+        use native_ruby_elf::{DynsymMode, Elf64, Elf64File, elf_pread_calls};
+
+        // Place PT_DYNAMIC straddling a 4 KiB page boundary (0x1_0FE0..0x1_1030)
+        // with `.dynstr` and `PT_NOTE` (GNU build-id) co-located on the adjacent
+        // page, well outside the 4 KiB head window.
+        let expected_bid: Vec<u8> = (0u8..20).map(|i| 0xA0u8.wrapping_add(i)).collect();
+        let img = build_synthetic_elf_with_dynamic_and_build_id(
+            0x1_0FE0,
+            0x1_1080,
+            0x1_1100,
+            "libwave_test.so.1",
+            "libc.so.6",
+            &expected_bid,
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let elf_path = tmp.path().join("straddle_dyn_note.so");
+        std::fs::write(&elf_path, &img).unwrap();
+
+        let full = Elf64::parse(&img).expect("full parse");
+        for run in 0..2 {
+            let before = elf_pread_calls();
+            let streamed =
+                Elf64File::open_with_interp(&elf_path, DynsymMode::None, false).expect("streamed");
+            let preads = elf_pread_calls() - before;
+            assert_eq!(streamed.soname.as_deref(), full.soname);
+            assert_eq!(streamed.soname.as_deref(), Some("libwave_test.so.1"));
+            assert_eq!(streamed.needed, vec!["libc.so.6".to_owned()]);
+            assert_eq!(
+                streamed.build_id.as_deref(),
+                Some(expected_bid.as_slice()),
+                "run {run}: build-id must be parsed from coalesced window"
+            );
+            // Head window (1) + single coalesced TLS dyn_page_win spanning both
+            // 4 KiB pages covering PT_DYNAMIC, DT_STRTAB, and PT_NOTE (1).
+            assert!(
+                preads <= 2,
+                "run {run}: straddling PT_DYNAMIC + DT_STRTAB + PT_NOTE must coalesce (got {preads} pread64s)"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn ruby_elf_canon_wave_shares_canon_and_elf_meta_and_invalidates_fail_closed() {
+        use native_ruby_elf::{
+            CanonCache, DynsymMode, Elf64File, SharedCanonPool, active_ruby_elf_canon_wave,
+            elf_pread_calls, sys_elf_meta_lookup_or_parse_opened, sys_elf_meta_seed_with_build_id,
+        };
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let elf_path = tmp.path().join("libshared_ruby_test.so");
+        let bid: Vec<u8> = (1u8..=16).collect();
+        let img = build_synthetic_elf_with_dynamic_and_build_id(
+            0x2000,
+            0x2100,
+            0x2180,
+            "libshared_ruby_test.so.1",
+            "libz.so.1",
+            &bid,
+        );
+        std::fs::write(&elf_path, &img).unwrap();
+
+        // Freshly written file has racy mtime/ctime: wave must refuse to retain ELF meta.
+        let racy_st = stat_fingerprint(&elf_path).unwrap();
+        assert!(is_stat_racy(&racy_st, current_unix_secs()));
+        {
+            let _guard = enter_rails_warm_stat_wave(&None);
+            let wave = active_ruby_elf_canon_wave().expect("active elf wave");
+            let parsed =
+                Elf64File::open_with_interp(&elf_path, DynsymMode::None, false).expect("parse");
+            let meta = (
+                parsed.interp,
+                parsed.soname,
+                parsed.needed,
+                parsed.rpaths,
+                parsed.runpaths,
+            );
+            sys_elf_meta_seed_with_build_id(
+                &elf_path,
+                &racy_st,
+                &meta,
+                Some(&bid),
+                current_unix_secs(),
+            );
+            assert!(
+                wave.get_elf_meta(&elf_path, Some(&racy_st), current_unix_secs())
+                    .is_none(),
+                "racy mtime ELF must fail closed and never cache in RubyElfCanonWave"
+            );
+        }
+
+        // Wait until non-racy (mtime/ctime strictly < now_sec).
+        while is_stat_racy(&racy_st, current_unix_secs()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let now = current_unix_secs();
+        let canon_elf = std::fs::canonicalize(&elf_path).unwrap();
+
+        // Within one wave, sibling `rails` + `rspec` share both `SharedCanonPool`
+        // canonicalization AND `RubyElfWaveMeta` (with build-id) with 0 extra pread64s.
+        {
+            let _guard = enter_rails_warm_stat_wave(&None);
+            let elf_wave = active_ruby_elf_canon_wave().expect("active elf wave");
+            let pool_a = SharedCanonPool::for_plan_wave();
+            let pool_b = SharedCanonPool::for_plan_wave();
+            assert!(Arc::ptr_eq(&pool_a, &pool_b));
+
+            let mut cc_rails = CanonCache::with_shared(Arc::clone(&pool_a));
+            let mut cc_rspec = CanonCache::with_shared(Arc::clone(&pool_b));
+            assert_eq!(cc_rails.canonicalize(&elf_path).unwrap(), canon_elf);
+            let hits_before = pool_b.shared_entry_hits.load(Ordering::Relaxed);
+            assert_eq!(cc_rspec.canonicalize(&elf_path).unwrap(), canon_elf);
+            assert!(
+                pool_b.shared_entry_hits.load(Ordering::Relaxed) > hits_before,
+                "sibling CanonCache must hit wave SharedCanonPool"
+            );
+
+            let parsed =
+                Elf64File::open_with_interp(&canon_elf, DynsymMode::None, false).expect("parse");
+            let parsed_bid = parsed.build_id.clone();
+            assert_eq!(parsed_bid.as_deref(), Some(bid.as_slice()));
+            let meta = (
+                parsed.interp,
+                parsed.soname,
+                parsed.needed,
+                parsed.rpaths,
+                parsed.runpaths,
+            );
+            sys_elf_meta_seed_with_build_id(
+                &canon_elf,
+                &racy_st,
+                &meta,
+                parsed_bid.as_deref(),
+                now,
+            );
+
+            let preads_before = elf_pread_calls();
+            let wave_hit = elf_wave
+                .get_elf_meta(&canon_elf, Some(&racy_st), now)
+                .expect("wave elf meta hit");
+            assert_eq!(wave_hit.build_id.as_deref(), Some(bid.as_slice()));
+            let (st2, meta2) =
+                sys_elf_meta_lookup_or_parse_opened(&canon_elf, Some(&racy_st), None, true, now)
+                    .expect("lookup hit");
+            assert_eq!(st2, racy_st);
+            assert_eq!(meta2.1, meta.1);
+            assert_eq!(meta2.2, meta.2);
+            assert_eq!(
+                elf_pread_calls(),
+                preads_before,
+                "wave ELF meta hit must perform 0 pread64s"
+            );
+        }
+
+        // Dropping the wave guard evicts the wave entry; VCI_PLAN_RECHECK=1 bypasses wave.
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        {
+            let _recheck = enter_rails_warm_stat_wave(&recheck_env);
+            assert!(
+                active_ruby_elf_canon_wave().is_none(),
+                "VCI_PLAN_RECHECK=1 must strictly bypass RubyElfCanonWave"
+            );
+        }
+        {
+            let _guard2 = enter_rails_warm_stat_wave(&None);
+            let elf_wave2 = active_ruby_elf_canon_wave().expect("fresh wave");
+            assert!(
+                elf_wave2
+                    .get_elf_meta(&canon_elf, Some(&racy_st), now)
+                    .is_none(),
+                "dropped wave must not leak cached ELF metadata into a new wave"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_dir_to_warm_lstat_proof_folding_soundness_and_fail_closed() {
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let stable_dir = tmp.path().join("stable_dir");
+        let sub_dir = stable_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let reg_file = stable_dir.join("config.yml");
+        std::fs::write(&reg_file, b"adapter: sqlite3\n").unwrap();
+        let sym_file = stable_dir.join("link.yml");
+        std::os::unix::fs::symlink(&reg_file, &sym_file).unwrap();
+        let absent_file = stable_dir.join(".ruby-version");
+        let absent_nested = stable_dir.join("missing_dir/deep/file.rb");
+
+        // Wait until `stable_dir` is strictly non-racy.
+        let dir_st = stat_fingerprint(&stable_dir).unwrap();
+        while is_stat_racy(&dir_st, current_unix_secs()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        // Also create a fresh racy directory right before entering the wave.
+        let racy_dir = tmp.path().join("racy_dir");
+        std::fs::create_dir_all(&racy_dir).unwrap();
+        let racy_reg = racy_dir.join("fresh.rb");
+        std::fs::write(&racy_reg, b"1\n").unwrap();
+
+        {
+            let _guard = enter_rails_warm_stat_wave(&None);
+            let wave = active_rails_warm_stat_wave().expect("active wave");
+
+            // Populate `open_dir_wave` with `NeedStat` on `stable_dir`.
+            let (opened, _) = open_dir_and_read_at_shared(
+                None,
+                &stable_dir,
+                true,
+                OpenDirStatMode::NeedStat,
+                false,
+            );
+            assert!(matches!(opened, OpenedDir::Ok { .. }));
+
+            let live_before = wave.lstat_live_calls.load(Ordering::Relaxed);
+            // 1. Directory itself folds from `open_dir_wave.lookup_proven_dir_stat`.
+            assert_eq!(
+                warm_lstat_shared(&stable_dir),
+                WarmLstatResult::Dir(dir_st.clone())
+            );
+            // 2. Direct absent child + nested descendant under absent child fold to `Absent`.
+            assert_eq!(warm_lstat_shared(&absent_file), WarmLstatResult::Absent);
+            assert_eq!(warm_lstat_shared(&absent_nested), WarmLstatResult::Absent);
+            assert_eq!(warm_lstat_kind_shared(&absent_file), WarmLstatKind::Absent);
+            // 3. Positive `DT_REG` and `DT_DIR` child kind proofs fold with 0 live lstats.
+            assert_eq!(
+                warm_lstat_kind_shared(&reg_file),
+                WarmLstatKind::RegularFile
+            );
+            assert_eq!(warm_lstat_kind_shared(&sub_dir), WarmLstatKind::Dir);
+            assert_eq!(
+                wave.lstat_live_calls.load(Ordering::Relaxed),
+                live_before,
+                "non-racy open_dir proofs must fold without live lstat syscalls"
+            );
+
+            // 4. Symlink child MUST fail closed to live lstat (`Other`).
+            assert_eq!(warm_lstat_kind_shared(&sym_file), WarmLstatKind::Other);
+            assert!(
+                wave.lstat_live_calls.load(Ordering::Relaxed) > live_before,
+                "symlink entry must fail closed to live lstat"
+            );
+
+            // 5. Racy-mtime directory MUST fail closed (never fold absent or kind).
+            let (opened_racy, _) = open_dir_and_read_at_shared(
+                None,
+                &racy_dir,
+                true,
+                OpenDirStatMode::NeedStat,
+                false,
+            );
+            assert!(matches!(opened_racy, OpenedDir::Ok { .. }));
+            let racy_live_before = wave.lstat_live_calls.load(Ordering::Relaxed);
+            assert_eq!(
+                warm_lstat_kind_shared(&racy_dir.join("absent.rb")),
+                WarmLstatKind::Absent
+            );
+            assert_eq!(
+                warm_lstat_kind_shared(&racy_reg),
+                WarmLstatKind::RegularFile
+            );
+            assert!(
+                wave.lstat_live_calls.load(Ordering::Relaxed) >= racy_live_before + 2,
+                "racy directory must never fold proofs into warm_lstat"
+            );
+        }
+
+        // 6. Creating `absent_file` after wave drop + under `VCI_PLAN_RECHECK=1` is seen immediately.
+        std::fs::write(&absent_file, b"3.4.9\n").unwrap();
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        {
+            let _recheck = enter_rails_warm_stat_wave(&recheck_env);
+            assert_eq!(
+                warm_lstat_kind_shared(&absent_file),
+                WarmLstatKind::RegularFile
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn small_file_stat_free_and_wave_stat_read_parity_and_tzinfo_wave_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        for sz in [0usize, 13, 32 * 1024 - 1, 32 * 1024, 32 * 1024 + 1] {
+            let p = tmp.path().join(format!("file_{sz}.dat"));
+            let payload: Vec<u8> = (0..sz).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            std::fs::write(&p, &payload).unwrap();
+
+            let mut f = std::fs::File::open(&p).unwrap();
+            let sized = read_regular_file_bytes_sized(&mut f, sz as u64, None)
+                .expect("sized read")
+                .expect("within limit");
+            assert_eq!(
+                sized, payload,
+                "read_regular_file_bytes_sized parity for {sz}B"
+            );
+
+            let no_stat = read_regular_file_bytes_follow_no_stat(&p).expect("follow_no_stat read");
+            assert_eq!(no_stat, payload, "follow_no_stat parity for {sz}B");
+
+            #[cfg(target_os = "linux")]
+            {
+                let f2 = std::fs::File::open(&p).unwrap();
+                let raw = read_open_regular_fd_bytes_no_stat_linux(&f2, None)
+                    .expect("no_stat_linux read")
+                    .expect("within limit");
+                assert_eq!(raw, payload, "no_stat_linux parity for {sz}B");
+            }
+        }
+
+        // Verify `compute_tz_source` shares non-racy `tzinfo/data.rb` digests
+        // across sibling projects in a wave and invalidates fail-closed on mutation.
+        let gem_dir = tmp.path().join("gems/tzinfo-data-1.2026.5");
+        let data_rb = gem_dir.join("lib/tzinfo/data.rb");
+        std::fs::create_dir_all(data_rb.parent().unwrap()).unwrap();
+        std::fs::write(&data_rb, b"module TZInfo; module Data; end; end\n").unwrap();
+        let st = stat_fingerprint(&data_rb).unwrap();
+        while is_stat_racy(&st, current_unix_secs()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let mut selected = BTreeMap::new();
+        selected.insert(
+            "tzinfo".to_owned(),
+            LockSpec {
+                name: "tzinfo".to_owned(),
+                version: "2.0.6".to_owned(),
+                platform: String::new(),
+                deps: Vec::new(),
+            },
+        );
+        selected.insert(
+            "tzinfo-data".to_owned(),
+            LockSpec {
+                name: "tzinfo-data".to_owned(),
+                version: "1.2026.5".to_owned(),
+                platform: String::new(),
+                deps: Vec::new(),
+            },
+        );
+        let mut gem_dirs = BTreeMap::new();
+        gem_dirs.insert("tzinfo-data".to_owned(), gem_dir.clone());
+        let data_rb_s = data_rb.to_string_lossy().into_owned();
+
+        let first_b3 = {
+            let _guard = enter_rails_warm_stat_wave(&None);
+            let (mut s1, mut h1, mut b1, mut ns1) = (
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                HashSet::new(),
+            );
+            let r1 = compute_tz_source(&selected, &gem_dirs, &mut s1, &mut h1, &mut b1, &mut ns1)
+                .expect("first tz");
+            assert_eq!(r1.0, "tzinfo-data");
+
+            let (mut s2, mut h2, mut b2, mut ns2) = (
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                HashSet::new(),
+            );
+            let r2 = compute_tz_source(&selected, &gem_dirs, &mut s2, &mut h2, &mut b2, &mut ns2)
+                .expect("second tz wave hit");
+            assert_eq!(r2, r1);
+            assert_eq!(s2, s1);
+            assert_eq!(h2, h1);
+            assert_eq!(b2, b1);
+            assert_eq!(ns2, ns1);
+            b1.get(&data_rb_s).cloned().unwrap()
+        };
+
+        // Mutating `data.rb` produces a new digest on the next wave (fail-closed).
+        std::fs::write(&data_rb, b"module TZInfo; module Data; V = 2; end; end\n").unwrap();
+        let _guard2 = enter_rails_warm_stat_wave(&None);
+        let (mut s3, mut h3, mut b3, mut ns3) = (
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            HashSet::new(),
+        );
+        compute_tz_source(&selected, &gem_dirs, &mut s3, &mut h3, &mut b3, &mut ns3)
+            .expect("mutated tz");
+        assert_ne!(b3.get(&data_rb_s).unwrap(), &first_b3);
     }
 }
