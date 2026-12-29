@@ -942,11 +942,14 @@ fn collector_ok(dir: &Utf8Path) -> bool {
 /// is `Absent`, the deeper `<cand>/vci_collector.rb` is guaranteed `Absent` in
 /// one `lstat` and the cached `Absent` component lets
 /// `shallowest_absent_parent_dir` fold the check later with zero extra `ENOENT`
-/// syscalls.
-fn bundled_collector_cand_lstat(
+/// syscalls. Also returns `Some(first_path)` when that first component was
+/// proven a non-symlink directory beneath a canonical `base` so callers can
+/// seed `known_ancestors` without re-statting `first_path`.
+fn bundled_collector_cand_lstat_with_proven_dir(
     dir: &Utf8Path,
     exe_canon_dir: Option<&Utf8Path>,
-) -> WarmLstatResult {
+) -> (WarmLstatResult, Option<Utf8PathBuf>) {
+    let mut proven_first_dir = None;
     if let Some(exe_dir) = exe_canon_dir {
         let mut bases = [Some(exe_dir), exe_dir.parent()];
         for base in bases.iter_mut().flatten() {
@@ -954,14 +957,28 @@ fn bundled_collector_cand_lstat(
                 && let Some(std::path::Component::Normal(first)) = rel.components().next()
             {
                 let first_path = base.as_std_path().join(first);
-                if matches!(warm_lstat_shared(&first_path), WarmLstatResult::Absent) {
-                    return WarmLstatResult::Absent;
+                match warm_lstat_shared(&first_path) {
+                    WarmLstatResult::Absent => return (WarmLstatResult::Absent, None),
+                    WarmLstatResult::Dir(_) => {
+                        proven_first_dir = Utf8PathBuf::from_path_buf(first_path).ok();
+                    }
+                    _ => {}
                 }
                 break;
             }
         }
     }
-    warm_lstat_shared(dir.join(COLLECTOR_FILE).as_std_path())
+    (
+        warm_lstat_shared(dir.join(COLLECTOR_FILE).as_std_path()),
+        proven_first_dir,
+    )
+}
+
+fn bundled_collector_cand_lstat(
+    dir: &Utf8Path,
+    exe_canon_dir: Option<&Utf8Path>,
+) -> WarmLstatResult {
+    bundled_collector_cand_lstat_with_proven_dir(dir, exe_canon_dir).0
 }
 
 /// Canonicalize `path` quickly when any `known_canonical` path shares a
@@ -972,8 +989,21 @@ fn canonicalize_utf8_with_known_canonical_ancestors(
     path: &Utf8Path,
     known_canonicals: &[&Utf8Path],
 ) -> std::io::Result<Utf8PathBuf> {
+    let std_path = path.as_std_path();
+    if path.is_absolute()
+        && std_path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::Normal(_)
+            )
+        })
+        && active_rails_warm_stat_wave().is_some_and(|w| w.is_proven_non_symlink_dir(std_path))
+    {
+        return Ok(path.to_owned());
+    }
     if !known_canonicals.is_empty() && path.is_absolute() {
-        let std_path = path.as_std_path();
         let all_normal = std_path.components().all(|c| {
             matches!(
                 c,
@@ -1398,17 +1428,26 @@ fn find_ruby_collector_with_known_canonical(
             }
             let mut found = None;
             for c in global_candidates {
-                let ok = match bundled_collector_cand_lstat(&c, exe_canon_dir.as_deref()) {
+                let (lstat_res, proven_first_dir) =
+                    bundled_collector_cand_lstat_with_proven_dir(&c, exe_canon_dir.as_deref());
+                let ok = match lstat_res {
                     WarmLstatResult::RegularFile(_) => true,
                     WarmLstatResult::Absent | WarmLstatResult::Dir(_) => false,
                     WarmLstatResult::Other => c.join(COLLECTOR_FILE).is_file(),
                 };
-                if ok
-                    && let Ok(canon) =
-                        canonicalize_utf8_with_known_canonical_ancestors(&c, &known_ancestors)
-                {
-                    found = Some(canon);
-                    break;
+                if ok {
+                    let mut cand_ancestors: Vec<&Utf8Path> =
+                        Vec::with_capacity(known_ancestors.len() + 1);
+                    if let Some(ref pfd) = proven_first_dir {
+                        cand_ancestors.push(pfd.as_path());
+                    }
+                    cand_ancestors.extend_from_slice(&known_ancestors);
+                    if let Ok(canon) =
+                        canonicalize_utf8_with_known_canonical_ancestors(&c, &cand_ancestors)
+                    {
+                        found = Some(canon);
+                        break;
+                    }
                 }
             }
             {
@@ -2800,7 +2839,7 @@ impl RailsAdapter {
                 &gemfile,
                 project_entries.as_deref(),
                 project_dir_fd.as_deref(),
-                true,
+                !recheck,
             )
         })
         .flatten();
