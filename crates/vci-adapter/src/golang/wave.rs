@@ -395,6 +395,9 @@ impl GoProbeWaveState {
     }
 
     fn evict_unowned(&mut self) {
+        if snapshot_wave_active() {
+            return;
+        }
         if self.active_scopes.is_empty() {
             self.clear_all();
             return;
@@ -429,13 +432,18 @@ impl GoProbeWave {
     }
 
     fn has_active_scope(&self) -> bool {
-        !go_wave_recheck_active() && self.active_count.load(Ordering::Acquire) > 0
+        !go_wave_recheck_active()
+            && (self.active_count.load(Ordering::Acquire) > 0 || snapshot_wave_active())
     }
 
     fn has_concurrent_peers(&self) -> bool {
         !go_wave_recheck_active()
             && go_wave_local_active()
             && self.active_count.load(Ordering::Acquire) > 1
+    }
+
+    fn can_share_warm_batch(&self) -> bool {
+        self.has_concurrent_peers() || snapshot_wave_active()
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, GoProbeWaveState> {
@@ -826,7 +834,7 @@ where
     F: FnOnce() -> Option<WarmStampStability>,
 {
     let wave = go_probe_wave();
-    if !wave.has_concurrent_peers() {
+    if !wave.can_share_warm_batch() {
         return compute();
     }
     wave.register_goroot(project_dir, &owner.goroot);
@@ -855,7 +863,7 @@ where
     F: FnOnce() -> Option<WarmStampStability>,
 {
     let wave = go_probe_wave();
-    if !wave.has_concurrent_peers() {
+    if !wave.can_share_warm_batch() {
         return compute();
     }
     if let Some(hit) = wave.get_warm_ancestors(&key, parent) {
@@ -914,29 +922,55 @@ pub(super) fn register_wave_gomodcache(project_dir: &Utf8Path, gomodcache: &Path
     go_probe_wave().register_gomodcache(project_dir, gomodcache);
 }
 
+fn snapshot_wave_active() -> bool {
+    !go_wave_recheck_active() && crate::cache_util::plan_snapshot_wave_active()
+}
+
 fn snapshot_wave_lstat_fallback(path: &Path) -> Option<GoWaveLstat> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-
         if go_wave_recheck_active() {
             return None;
         }
-        let meta = crate::cache_util::lookup_plan_snapshot_non_symlink_meta(path)?;
-        if meta.is_dir() {
-            return Some(GoWaveLstat::Dir(super::stat_fingerprint_from_meta(&meta)));
+        match crate::cache_util::lookup_plan_snapshot_lstat(path) {
+            crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) => match fp.mode & libc::S_IFMT {
+                libc::S_IFDIR => Some(GoWaveLstat::Dir(fp)),
+                libc::S_IFREG => {
+                    let exec = (fp.mode & 0o111) != 0;
+                    Some(GoWaveLstat::RegularFile { fp, exec })
+                }
+                _ => Some(GoWaveLstat::Other),
+            },
+            crate::cache_util::PlanSnapshotLstat::Enoent => Some(GoWaveLstat::NotFound),
+            crate::cache_util::PlanSnapshotLstat::Miss => None,
         }
-        if meta.is_file() {
-            let fp = super::stat_fingerprint_from_meta(&meta);
-            let exec = (meta.permissions().mode() & 0o111) != 0;
-            return Some(GoWaveLstat::RegularFile { fp, exec });
-        }
-        None
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
         None
+    }
+}
+
+fn seed_snapshot_wave_lstat(path: &Path, val: &GoWaveLstat) {
+    #[cfg(target_os = "linux")]
+    {
+        if !snapshot_wave_active() {
+            return;
+        }
+        match val {
+            GoWaveLstat::Dir(fp) | GoWaveLstat::RegularFile { fp, .. } => {
+                crate::cache_util::record_plan_snapshot_non_symlink_lstat(path, fp);
+            }
+            GoWaveLstat::NotFound => {
+                crate::cache_util::record_plan_snapshot_enoent(path);
+            }
+            GoWaveLstat::Symlink | GoWaveLstat::Other => {}
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, val);
     }
 }
 
@@ -967,6 +1001,7 @@ where
         }
         let val = probe(path);
         wave.insert_lstat(path, &val);
+        seed_snapshot_wave_lstat(path, &val);
         val
     })
 }
@@ -993,11 +1028,16 @@ pub(super) fn record_ancestor_dir_snapshot(
     fp: &StatFingerprint,
     has_go_work: bool,
 ) {
+    let dir_val = GoWaveLstat::Dir(fp.clone());
+    seed_snapshot_wave_lstat(dir.as_std_path(), &dir_val);
+    if !has_go_work {
+        seed_snapshot_wave_lstat(&dir.as_std_path().join("go.work"), &GoWaveLstat::NotFound);
+    }
     let wave = go_probe_wave();
     if !wave.has_active_scope() {
         return;
     }
-    wave.insert_lstat(dir.as_std_path(), &GoWaveLstat::Dir(fp.clone()));
+    wave.insert_lstat(dir.as_std_path(), &dir_val);
     if !has_go_work {
         wave.insert_lstat(&dir.as_std_path().join("go.work"), &GoWaveLstat::NotFound);
     }
@@ -1010,6 +1050,11 @@ pub(super) fn record_ancestor_dir_snapshot(
             },
         );
     }
+}
+
+#[cfg(test)]
+pub(super) fn evict_unowned_for_test() {
+    go_probe_wave().write().evict_unowned();
 }
 
 pub(super) fn probe_ancestor_dir_and_go_work_shared(anc: &Utf8Path) -> AncestorProbe {
@@ -1398,5 +1443,126 @@ mod tests {
             assert!(get_lstat_if_cached(real_dir.as_std_path()).is_none());
         }
         assert!(get_lstat_if_cached(real_dir.as_std_path()).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_wave_retains_warm_env_and_ancestors_across_sequential_projects_and_respects_recheck()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let proj_a = base.join("ws-a");
+        let proj_b = base.join("ws-b");
+        let goroot = base.join("goroot");
+        let bin = goroot.join("bin").join("go");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(goroot.join("bin")).unwrap();
+        std::fs::write(&bin, b"fake").unwrap();
+
+        let env: ChildEnv = Some(vec![(
+            OsString::from("PATH"),
+            goroot.join("bin").as_str().into(),
+        )]);
+        let recheck_env: ChildEnv = Some(vec![
+            (OsString::from("PATH"), goroot.join("bin").as_str().into()),
+            (OsString::from("VCI_PLAN_RECHECK"), OsString::from("1")),
+        ]);
+        let owner = WarmEnvOwner {
+            goroot: goroot.as_std_path().to_path_buf(),
+            resolved_bin: bin.as_std_path().to_path_buf(),
+            user_go_env: None,
+            earlier_path_dirs: Vec::new(),
+        };
+        let env_key = [0x42u8; 32];
+        let anc_key = [0x43u8; 32];
+        let env_calls = AtomicUsize::new(0);
+        let anc_calls = AtomicUsize::new(0);
+
+        {
+            let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+
+            // Project A enters and drops BEFORE Project B enters (sequential execution).
+            {
+                let _ga = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &env);
+                let s1 = validate_shared_warm_env_stamps(&proj_a, owner.clone(), env_key, || {
+                    env_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(WarmStampStability::default())
+                });
+                assert!(s1.is_some());
+                let a1 = validate_shared_warm_ancestors(&base, anc_key, || {
+                    anc_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(WarmStampStability::default())
+                });
+                assert!(a1.is_some());
+            }
+
+            // Project B enters sequentially and hits both batches with 0 recomputes.
+            {
+                let _gb = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &env);
+                let s2 = validate_shared_warm_env_stamps(&proj_b, owner.clone(), env_key, || {
+                    env_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(WarmStampStability::default())
+                });
+                assert!(s2.is_some());
+                let a2 = validate_shared_warm_ancestors(&base, anc_key, || {
+                    anc_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(WarmStampStability::default())
+                });
+                assert!(a2.is_some());
+                assert_eq!(env_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(anc_calls.load(Ordering::SeqCst), 1);
+            }
+
+            // Recheck bypasses snapshot retention immediately.
+            {
+                let _gr = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &recheck_env);
+                let _ = validate_shared_warm_env_stamps(&proj_b, owner, env_key, || {
+                    env_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(WarmStampStability::default())
+                });
+                let _ = validate_shared_warm_ancestors(&base, anc_key, || {
+                    anc_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(WarmStampStability::default())
+                });
+                assert_eq!(env_calls.load(Ordering::SeqCst), 2);
+                assert_eq!(anc_calls.load(Ordering::SeqCst), 2);
+            }
+        }
+        evict_unowned_for_test();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_wave_lstat_fallback_shares_enoent_and_seeds_cache_util() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let proj = base.join("app");
+        let absent = base.join("no-such-go-work");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let env: ChildEnv = Some(vec![(OsString::from("PATH"), base.as_str().into())]);
+        {
+            let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+            let _g = GoWaveGuard::enter(&proj, OsStr::new("go"), &env);
+
+            // ENOENT recorded in cache_util is visible to Go wave with 0 extra syscalls.
+            crate::cache_util::record_plan_snapshot_enoent(absent.as_std_path());
+            assert!(matches!(
+                get_lstat_if_cached(absent.as_std_path()),
+                Some(GoWaveLstat::NotFound)
+            ));
+
+            // Probing an owned ancestor via Go wave seeds cache_util's snapshot lstat.
+            assert!(matches!(
+                wave_lstat_shared(base.as_std_path()),
+                GoWaveLstat::Dir(_)
+            ));
+            assert!(matches!(
+                crate::cache_util::lookup_plan_snapshot_lstat(base.as_std_path()),
+                crate::cache_util::PlanSnapshotLstat::NonSymlink(_)
+            ));
+        }
+        evict_unowned_for_test();
     }
 }

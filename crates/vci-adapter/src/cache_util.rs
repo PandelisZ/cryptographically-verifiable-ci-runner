@@ -215,6 +215,22 @@ mod fs_cache {
         /// `canonicalize_path_at` for active wave scopes.
         #[cfg(target_os = "linux")]
         stat_canon: FxHashMap<PathBuf, (PathBuf, EntryStatFp, std::fs::Metadata)>,
+        /// Verified non-symlink (`!is_symlink()`) `lstat` fingerprints for clean
+        /// absolute paths owned by active wave scopes. Never populated with
+        /// symlink-following stats.
+        #[cfg(target_os = "linux")]
+        non_symlink_lstat: FxHashMap<PathBuf, StatFingerprint>,
+        /// Verified symlink-following `stat` fingerprints recorded strictly
+        /// during single-shot read-only `vci plan` / `vci explain` snapshot
+        /// waves (used by `is_executable_file`, `stat_fingerprint`,
+        /// `find_git_root_fast_at`, and symlinked binary checks). `None`
+        /// records follow-stat `ENOENT` (absent or dangling symlink) without
+        /// polluting `enoent` used by `lstat` callers.
+        #[cfg(target_os = "linux")]
+        follow_stat: FxHashMap<PathBuf, Option<StatFingerprint>>,
+        /// `(program, PATH)` executable resolution hits recorded strictly during
+        /// single-shot read-only `vci plan` / `vci explain` snapshot waves.
+        exec_resolve: FxHashMap<(OsString, OsString), Option<PathBuf>>,
     }
 
     impl CanonWaveState {
@@ -226,7 +242,12 @@ mod fs_cache {
                 self.prefixes.clear();
                 self.enoent.clear();
                 #[cfg(target_os = "linux")]
-                self.stat_canon.clear();
+                {
+                    self.stat_canon.clear();
+                    self.non_symlink_lstat.clear();
+                    self.follow_stat.clear();
+                }
+                self.exec_resolve.clear();
                 return;
             }
             let scopes = &self.scopes;
@@ -235,8 +256,14 @@ mod fs_cache {
             self.enoent
                 .retain(|k| scopes.iter().any(|s| s.owns_path(k)));
             #[cfg(target_os = "linux")]
-            self.stat_canon
-                .retain(|k, _| scopes.iter().any(|s| s.owns_path(k)));
+            {
+                self.stat_canon
+                    .retain(|k, _| scopes.iter().any(|s| s.owns_path(k)));
+                self.non_symlink_lstat
+                    .retain(|k, _| scopes.iter().any(|s| s.owns_path(k)));
+                self.follow_stat.clear();
+            }
+            self.exec_resolve.clear();
         }
 
         fn path_owned_by_active_scope(&self, path: &Path) -> bool {
@@ -331,8 +358,55 @@ mod fs_cache {
             }
             self.prefixes.remove(path);
             #[cfg(target_os = "linux")]
-            self.stat_canon.remove(path);
+            {
+                self.stat_canon.remove(path);
+                self.non_symlink_lstat.remove(path);
+                self.follow_stat.remove(path);
+            }
             self.enoent.insert(path.to_path_buf());
+        }
+
+        #[cfg(target_os = "linux")]
+        fn record_non_symlink_lstat(&mut self, path: &Path, fp: &StatFingerprint) {
+            if self.scopes.is_empty() && !plan_snapshot_wave_active() {
+                return;
+            }
+            if (fp.mode & libc::S_IFMT) == libc::S_IFLNK {
+                return;
+            }
+            if !is_clean_abs_path(path) || has_trailing_slash(path) {
+                return;
+            }
+            if !self.path_owned_by_active_scope(path) {
+                return;
+            }
+            if self.non_symlink_lstat.len() >= MAX_WAVE_CANON_ENTRIES
+                && !self.non_symlink_lstat.contains_key(path)
+            {
+                self.non_symlink_lstat.clear();
+            }
+            self.enoent.remove(path);
+            self.non_symlink_lstat
+                .insert(path.to_path_buf(), fp.clone());
+        }
+
+        #[cfg(target_os = "linux")]
+        fn record_follow_stat(&mut self, path: &Path, fp: Option<StatFingerprint>) {
+            if !plan_snapshot_wave_active() {
+                return;
+            }
+            if !is_clean_abs_path(path) || has_trailing_slash(path) {
+                return;
+            }
+            if self.follow_stat.len() >= MAX_WAVE_CANON_ENTRIES
+                && !self.follow_stat.contains_key(path)
+            {
+                self.follow_stat.clear();
+            }
+            if fp.is_some() {
+                self.enoent.remove(path);
+            }
+            self.follow_stat.insert(path.to_path_buf(), fp);
         }
 
         #[cfg(target_os = "linux")]
@@ -358,6 +432,7 @@ mod fs_cache {
                 self.stat_canon.clear();
             }
             self.enoent.remove(original);
+            let target_stat_fp = stat_fingerprint_from_meta(&meta);
             let canon_owned = canon.to_path_buf();
             if canon != original
                 && is_clean_abs_path(canon)
@@ -370,6 +445,9 @@ mod fs_cache {
                     canon_owned.clone(),
                     (canon_owned.clone(), target_fp, meta.clone()),
                 );
+                self.record_non_symlink_lstat(canon, &target_stat_fp);
+            } else if canon == original {
+                self.record_non_symlink_lstat(original, &target_stat_fp);
             }
             self.stat_canon
                 .insert(original.to_path_buf(), (canon_owned, target_fp, meta));
@@ -415,7 +493,7 @@ mod fs_cache {
     /// when `VCI_PLAN_RECHECK` is unset. Always `false` in `#[cfg(test)]`
     /// unless a test explicitly activates its thread-local override, and always
     /// `false` in `vci run` and `vci ci`.
-    fn plan_snapshot_wave_active() -> bool {
+    pub(super) fn plan_snapshot_wave_active() -> bool {
         #[cfg(test)]
         {
             TL_TEST_PLAN_SNAPSHOT_WAVE.with(|f| f.get())
@@ -433,7 +511,7 @@ mod fs_cache {
                     std::env::args_os().nth(1).as_deref(),
                     Some(cmd) if cmd == OsStr::new("plan") || cmd == OsStr::new("explain")
                 )
-            })
+            }) && TL_CANON_WAVE_RECHECK.with(|r| r.get() == 0)
         }
     }
 
@@ -452,6 +530,9 @@ mod fs_cache {
     impl Drop for TestPlanSnapshotGuard {
         fn drop(&mut self) {
             TL_TEST_PLAN_SNAPSHOT_WAVE.with(|f| f.set(false));
+            if let Ok(mut st) = canon_wave().write() {
+                st.evict_unowned();
+            }
         }
     }
 
@@ -759,6 +840,77 @@ mod fs_cache {
         }
         st.prefixes.remove(path);
         st.stat_canon.remove(path);
+        st.non_symlink_lstat.remove(path);
+        st.follow_stat.remove(path);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_stack_cstr<R>(bytes: &[u8], f: impl FnOnce(&std::ffi::CStr) -> R) -> Option<R> {
+        use std::ffi::{CStr, CString};
+        use std::mem::MaybeUninit;
+
+        if bytes.contains(&0) {
+            return None;
+        }
+        const STACK_CAP: usize = 512;
+        if bytes.len() < STACK_CAP {
+            let mut buf = MaybeUninit::<[u8; STACK_CAP]>::uninit();
+            let ptr = buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `bytes.len() < STACK_CAP`, non-overlapping, and NUL is appended.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                *ptr.add(bytes.len()) = 0;
+                let c_slice = std::slice::from_raw_parts(ptr.cast_const(), bytes.len() + 1);
+                let cstr = CStr::from_bytes_with_nul_unchecked(c_slice);
+                return Some(f(cstr));
+            }
+        }
+        let cstr = CString::new(bytes).ok()?;
+        Some(f(&cstr))
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    #[cfg(target_os = "linux")]
+    fn stat_fp_from_libc_stat(st: &libc::stat) -> StatFingerprint {
+        StatFingerprint {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            size: u64::try_from(st.st_size).unwrap_or(0),
+            mtime_sec: st.st_mtime as i64,
+            mtime_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+            ctime_sec: st.st_ctime as i64,
+            ctime_nsec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
+            mode: st.st_mode as u32,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fstatat_fp_linux(path: &Path, flags: libc::c_int) -> std::io::Result<StatFingerprint> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let bytes = path.as_os_str().as_bytes();
+        with_stack_cstr(bytes, |c_path| {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `c_path` is NUL-terminated and `st` is writable.
+            if unsafe { libc::fstatat(libc::AT_FDCWD, c_path.as_ptr(), st.as_mut_ptr(), flags) }
+                != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `fstatat` returned 0 so `st` is initialized.
+            Ok(stat_fp_from_libc_stat(&unsafe { st.assume_init() }))
+        })
+        .unwrap_or_else(|| Err(std::io::Error::from_raw_os_error(libc::EINVAL)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn lstat_fp_linux(path: &Path) -> std::io::Result<StatFingerprint> {
+        fstatat_fp_linux(path, libc::AT_SYMLINK_NOFOLLOW)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn stat_fp_linux(path: &Path) -> std::io::Result<StatFingerprint> {
+        fstatat_fp_linux(path, 0)
     }
 
     pub(super) fn evict_wave_enoent_ancestors(dir: &Path) {
@@ -918,47 +1070,12 @@ mod fs_cache {
         Suffix(PathBuf, Vec<OsString>),
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) enum WaveMetaProbe {
-        Hit(std::fs::Metadata),
-        Enoent,
-        Miss,
-    }
-
-    /// Look up verified metadata from `canon_wave` during read-only
-    /// `vci plan` / `vci explain` snapshot waves (`VCI_PLAN_RECHECK` unset,
-    /// non-test, non-`vci run`).
-    #[cfg(target_os = "linux")]
-    pub(super) fn lookup_snapshot_wave_meta(path: &Path) -> WaveMetaProbe {
-        if !plan_snapshot_wave_active()
-            || !wave_potentially_active()
-            || !is_clean_abs_path(path)
-            || has_trailing_slash(path)
-        {
-            return WaveMetaProbe::Miss;
-        }
-        let Ok(st) = canon_wave().read() else {
-            return WaveMetaProbe::Miss;
-        };
-        if st.enoent.contains(path) {
-            return WaveMetaProbe::Enoent;
-        }
-        if let Some((_, _, meta)) = st.stat_canon.get(path) {
-            return WaveMetaProbe::Hit(meta.clone());
-        }
-        if let Some(exact) = st.prefixes.get(path)
-            && let Some((_, _, meta)) = st.stat_canon.get(exact)
-        {
-            return WaveMetaProbe::Hit(meta.clone());
-        }
-        WaveMetaProbe::Miss
-    }
-
     /// Look up verified non-symlink (`canon == path`) metadata from `canon_wave`
     /// during single-shot read-only `vci plan` / `vci explain` snapshot waves
     /// (`VCI_PLAN_RECHECK` unset, non-test, non-`vci run`). Never returns
     /// symlinked entries (`canon != path`).
     #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     pub(super) fn lookup_snapshot_wave_non_symlink_meta(path: &Path) -> Option<std::fs::Metadata> {
         if !plan_snapshot_wave_active()
             || !wave_potentially_active()
@@ -988,6 +1105,158 @@ mod fs_cache {
             return;
         }
         record_wave_enoent(path, Some(WaveOwnerToken::PlanSnapshot));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) enum WaveStatProbe {
+        Hit(StatFingerprint),
+        Enoent,
+        Miss,
+    }
+
+    /// Look up a verified symlink-following `StatFingerprint` (or `ENOENT`)
+    /// from `canon_wave` during single-shot read-only `vci plan` / `vci explain`
+    /// snapshot waves (`VCI_PLAN_RECHECK` unset, non-test, non-`vci run`).
+    #[cfg(target_os = "linux")]
+    pub(super) fn lookup_snapshot_wave_follow_stat(path: &Path) -> WaveStatProbe {
+        if !plan_snapshot_wave_active()
+            || !wave_potentially_active()
+            || !is_clean_abs_path(path)
+            || has_trailing_slash(path)
+        {
+            return WaveStatProbe::Miss;
+        }
+        let Ok(st) = canon_wave().read() else {
+            return WaveStatProbe::Miss;
+        };
+        if st.enoent.contains(path) {
+            return WaveStatProbe::Enoent;
+        }
+        if let Some(entry) = st.follow_stat.get(path) {
+            return match entry {
+                Some(fp) => WaveStatProbe::Hit(fp.clone()),
+                None => WaveStatProbe::Enoent,
+            };
+        }
+        if let Some(fp) = st.non_symlink_lstat.get(path) {
+            return WaveStatProbe::Hit(fp.clone());
+        }
+        if let Some((_, _, meta)) = st.stat_canon.get(path) {
+            return WaveStatProbe::Hit(stat_fingerprint_from_meta(meta));
+        }
+        if let Some(exact) = st.prefixes.get(path) {
+            if let Some(fp) = st.non_symlink_lstat.get(exact) {
+                return WaveStatProbe::Hit(fp.clone());
+            }
+            if let Some((_, _, meta)) = st.stat_canon.get(exact) {
+                return WaveStatProbe::Hit(stat_fingerprint_from_meta(meta));
+            }
+        }
+        WaveStatProbe::Miss
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_snapshot_wave_follow_stat(path: &Path, fp: StatFingerprint) {
+        if !plan_snapshot_wave_active()
+            || !wave_potentially_active()
+            || !is_clean_abs_path(path)
+            || has_trailing_slash(path)
+        {
+            return;
+        }
+        if let Ok(mut st) = canon_wave().write() {
+            st.record_follow_stat(path, Some(fp));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_snapshot_wave_follow_enoent(path: &Path) {
+        if !plan_snapshot_wave_active()
+            || !wave_potentially_active()
+            || !is_clean_abs_path(path)
+            || has_trailing_slash(path)
+        {
+            return;
+        }
+        if let Ok(mut st) = canon_wave().write() {
+            st.record_follow_stat(path, None);
+        }
+    }
+
+    /// Look up a verified non-symlink `lstat` `StatFingerprint` (or `ENOENT`)
+    /// from `canon_wave` during single-shot read-only `vci plan` / `vci explain`
+    /// snapshot waves. Never returns symlinked entries (`follow_stat` is never
+    /// consulted here).
+    #[cfg(target_os = "linux")]
+    pub(super) fn lookup_snapshot_wave_lstat(path: &Path) -> super::PlanSnapshotLstat {
+        if !plan_snapshot_wave_active()
+            || !wave_potentially_active()
+            || !is_clean_abs_path(path)
+            || has_trailing_slash(path)
+        {
+            return super::PlanSnapshotLstat::Miss;
+        }
+        let Ok(st) = canon_wave().read() else {
+            return super::PlanSnapshotLstat::Miss;
+        };
+        if st.enoent.contains(path) {
+            return super::PlanSnapshotLstat::Enoent;
+        }
+        if let Some(fp) = st.non_symlink_lstat.get(path) {
+            return super::PlanSnapshotLstat::NonSymlink(fp.clone());
+        }
+        if let Some((canon, _, meta)) = st.stat_canon.get(path)
+            && canon.as_path() == path
+        {
+            return super::PlanSnapshotLstat::NonSymlink(stat_fingerprint_from_meta(meta));
+        }
+        super::PlanSnapshotLstat::Miss
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_snapshot_wave_non_symlink_lstat(path: &Path, fp: &StatFingerprint) {
+        if !plan_snapshot_wave_active()
+            || !wave_potentially_active()
+            || !is_clean_abs_path(path)
+            || has_trailing_slash(path)
+            || (fp.mode & libc::S_IFMT) == libc::S_IFLNK
+        {
+            return;
+        }
+        if let Ok(mut st) = canon_wave().write() {
+            st.record_non_symlink_lstat(path, fp);
+        }
+    }
+
+    pub(super) fn lookup_snapshot_wave_exec(
+        program: &OsStr,
+        path_env: &OsStr,
+    ) -> Option<Option<PathBuf>> {
+        if !plan_snapshot_wave_active() || !wave_potentially_active() {
+            return None;
+        }
+        let st = canon_wave().read().ok()?;
+        let key = (program.to_os_string(), path_env.to_os_string());
+        st.exec_resolve.get(&key).cloned()
+    }
+
+    pub(super) fn record_snapshot_wave_exec(
+        program: &OsStr,
+        path_env: &OsStr,
+        resolved: Option<&Path>,
+    ) {
+        if !plan_snapshot_wave_active() || !wave_potentially_active() {
+            return;
+        }
+        if let Ok(mut st) = canon_wave().write() {
+            let key = (program.to_os_string(), path_env.to_os_string());
+            if st.exec_resolve.len() >= MAX_WAVE_CANON_ENTRIES
+                && !st.exec_resolve.contains_key(&key)
+            {
+                st.exec_resolve.clear();
+            }
+            st.exec_resolve.insert(key, resolved.map(Path::to_path_buf));
+        }
     }
 
     /// Open `path` once with `O_PATH | O_CLOEXEC` and extract both its
@@ -1117,6 +1386,7 @@ mod fs_cache {
                     Some(StatWaveLookup::Suffix(mut cur, suffix)) => {
                         let mut hit_symlink = false;
                         let mut last_meta: Option<std::fs::Metadata> = None;
+                        let mut intermediates: Vec<(PathBuf, std::fs::Metadata)> = Vec::new();
                         let total = suffix.len();
                         for (idx, seg) in suffix.iter().enumerate() {
                             cur.push(seg);
@@ -1136,12 +1406,25 @@ mod fs_cache {
                                 hit_symlink = true;
                                 break;
                             }
-                            if idx + 1 < total && !lmeta.file_type().is_dir() {
-                                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                            if idx + 1 < total {
+                                if !lmeta.file_type().is_dir() {
+                                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                                }
+                                intermediates.push((cur.clone(), lmeta));
+                            } else {
+                                last_meta = Some(lmeta);
                             }
-                            last_meta = Some(lmeta);
                         }
                         if !hit_symlink && let Some(meta) = last_meta {
+                            for (mid_path, mid_meta) in intermediates {
+                                record_wave_stat_canon(
+                                    &mid_path,
+                                    &mid_path,
+                                    EntryStatFp::from_meta(&mid_meta),
+                                    mid_meta,
+                                    wave_gen,
+                                );
+                            }
                             record_wave_stat_canon(
                                 path,
                                 &cur,
@@ -1177,6 +1460,7 @@ mod fs_cache {
                 Some(RunCanonLookup::Suffix(mut cur, suffix)) => {
                     let mut hit_symlink = false;
                     let mut last_meta: Option<std::fs::Metadata> = None;
+                    let mut intermediates: Vec<(PathBuf, EntryStatFp)> = Vec::new();
                     let total = suffix.len();
                     for (idx, seg) in suffix.iter().enumerate() {
                         cur.push(seg);
@@ -1185,12 +1469,19 @@ mod fs_cache {
                             hit_symlink = true;
                             break;
                         }
-                        if idx + 1 < total && !lmeta.file_type().is_dir() {
-                            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                        if idx + 1 < total {
+                            if !lmeta.file_type().is_dir() {
+                                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                            }
+                            intermediates.push((cur.clone(), EntryStatFp::from_meta(&lmeta)));
+                        } else {
+                            last_meta = Some(lmeta);
                         }
-                        last_meta = Some(lmeta);
                     }
                     if !hit_symlink && let Some(meta) = last_meta {
+                        for (mid_path, mid_fp) in intermediates {
+                            record_run_canon_prefixes(&mid_path, Some(mid_fp));
+                        }
                         record_run_canon_prefixes(&cur, Some(EntryStatFp::from_meta(&meta)));
                         return Ok((meta, cur));
                     }
@@ -1467,48 +1758,124 @@ mod fs_cache {
             })
     }
 
+    #[cfg(target_os = "linux")]
+    fn lstat_non_symlink_fp_or_snapshot(path: &Path) -> Option<StatFingerprint> {
+        match lookup_snapshot_wave_lstat(path) {
+            super::PlanSnapshotLstat::NonSymlink(fp) => return Some(fp),
+            super::PlanSnapshotLstat::Enoent => return None,
+            super::PlanSnapshotLstat::Miss => {}
+        }
+        match lstat_fp_linux(path) {
+            Ok(fp) => {
+                if (fp.mode & libc::S_IFMT) == libc::S_IFLNK {
+                    return None;
+                }
+                record_snapshot_wave_non_symlink_lstat(path, &fp);
+                Some(fp)
+            }
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    record_snapshot_wave_enoent(path);
+                }
+                None
+            }
+        }
+    }
+
     pub(super) fn validate_non_symlink_dir(
         dir: &Path,
         expected: EntryStatFp,
         now_sec: i64,
     ) -> bool {
-        let Ok(lmeta) = std::fs::symlink_metadata(dir) else {
-            return false;
-        };
-        if !lmeta.file_type().is_dir() {
-            return false;
+        #[cfg(target_os = "linux")]
+        {
+            let Some(sfp) = lstat_non_symlink_fp_or_snapshot(dir) else {
+                return false;
+            };
+            if (sfp.mode & libc::S_IFMT) != libc::S_IFDIR {
+                return false;
+            }
+            let fp = EntryStatFp::from_stat_fp(&sfp);
+            fp == expected && !fp.is_racy(now_sec)
         }
-        let fp = EntryStatFp::from_meta(&lmeta);
-        fp == expected && !fp.is_racy(now_sec)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Ok(lmeta) = std::fs::symlink_metadata(dir) else {
+                return false;
+            };
+            if !lmeta.file_type().is_dir() {
+                return false;
+            }
+            let fp = EntryStatFp::from_meta(&lmeta);
+            fp == expected && !fp.is_racy(now_sec)
+        }
     }
 
     pub(super) fn non_racy_dir_fp(dir: &Path, now_sec: i64) -> Option<EntryStatFp> {
-        let lmeta = std::fs::symlink_metadata(dir).ok()?;
-        if !lmeta.file_type().is_dir() {
-            return None;
+        #[cfg(target_os = "linux")]
+        {
+            let sfp = lstat_non_symlink_fp_or_snapshot(dir)?;
+            if (sfp.mode & libc::S_IFMT) != libc::S_IFDIR {
+                return None;
+            }
+            let fp = EntryStatFp::from_stat_fp(&sfp);
+            (!fp.is_racy(now_sec)).then_some(fp)
         }
-        let fp = EntryStatFp::from_meta(&lmeta);
-        (!fp.is_racy(now_sec)).then_some(fp)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let lmeta = std::fs::symlink_metadata(dir).ok()?;
+            if !lmeta.file_type().is_dir() {
+                return None;
+            }
+            let fp = EntryStatFp::from_meta(&lmeta);
+            (!fp.is_racy(now_sec)).then_some(fp)
+        }
     }
 
     fn validate_non_symlink_file(path: &Path, expected: EntryStatFp, now_sec: i64) -> bool {
-        let Ok(lmeta) = std::fs::symlink_metadata(path) else {
-            return false;
-        };
-        if !lmeta.file_type().is_file() {
-            return false;
+        #[cfg(target_os = "linux")]
+        {
+            let Some(sfp) = lstat_non_symlink_fp_or_snapshot(path) else {
+                return false;
+            };
+            if (sfp.mode & libc::S_IFMT) != libc::S_IFREG {
+                return false;
+            }
+            let fp = EntryStatFp::from_stat_fp(&sfp);
+            fp == expected && !fp.is_racy(now_sec)
         }
-        let fp = EntryStatFp::from_meta(&lmeta);
-        fp == expected && !fp.is_racy(now_sec)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+                return false;
+            };
+            if !lmeta.file_type().is_file() {
+                return false;
+            }
+            let fp = EntryStatFp::from_meta(&lmeta);
+            fp == expected && !fp.is_racy(now_sec)
+        }
     }
 
     fn non_racy_file_fp(path: &Path, now_sec: i64) -> Option<EntryStatFp> {
-        let lmeta = std::fs::symlink_metadata(path).ok()?;
-        if !lmeta.file_type().is_file() {
-            return None;
+        #[cfg(target_os = "linux")]
+        {
+            let sfp = lstat_non_symlink_fp_or_snapshot(path)?;
+            if (sfp.mode & libc::S_IFMT) != libc::S_IFREG {
+                return None;
+            }
+            let fp = EntryStatFp::from_stat_fp(&sfp);
+            (!fp.is_racy(now_sec)).then_some(fp)
         }
-        let fp = EntryStatFp::from_meta(&lmeta);
-        (!fp.is_racy(now_sec)).then_some(fp)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let lmeta = std::fs::symlink_metadata(path).ok()?;
+            if !lmeta.file_type().is_file() {
+                return None;
+            }
+            let fp = EntryStatFp::from_meta(&lmeta);
+            (!fp.is_racy(now_sec)).then_some(fp)
+        }
     }
 
     fn validate_known_or_stat_dir(
@@ -1845,6 +2212,66 @@ mod fs_cache {
             .ok()
             .and_then(|g| g.get(original).cloned());
         if let Some(entry) = cached {
+            #[cfg(target_os = "linux")]
+            let lstat_fp = match lookup_snapshot_wave_lstat(original) {
+                super::PlanSnapshotLstat::NonSymlink(fp) => Ok(fp),
+                super::PlanSnapshotLstat::Enoent => {
+                    Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+                }
+                super::PlanSnapshotLstat::Miss => match lstat_fp_linux(original) {
+                    Ok(fp) => {
+                        if (fp.mode & libc::S_IFMT) != libc::S_IFLNK {
+                            record_snapshot_wave_non_symlink_lstat(original, &fp);
+                        }
+                        Ok(fp)
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            #[cfg(target_os = "linux")]
+            if let Ok(lsfp) = lstat_fp {
+                let is_sym = (lsfp.mode & libc::S_IFMT) == libc::S_IFLNK;
+                let is_reg = (lsfp.mode & libc::S_IFMT) == libc::S_IFREG;
+                let orig_fp = EntryStatFp::from_stat_fp(&lsfp);
+                if is_sym == entry.is_symlink
+                    && orig_fp == entry.orig_fp
+                    && !orig_fp.is_racy(now_sec)
+                {
+                    if entry.canon_eq_orig && !is_sym && is_reg {
+                        if require_exec && (entry.id.stat.mode & 0o111) == 0 {
+                            return None;
+                        }
+                        return Some(entry.id);
+                    }
+                    if is_sym {
+                        let csfp = match lookup_snapshot_wave_follow_stat(original) {
+                            WaveStatProbe::Hit(fp) => Ok(fp),
+                            WaveStatProbe::Enoent => {
+                                Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+                            }
+                            WaveStatProbe::Miss => match stat_fp_linux(original) {
+                                Ok(fp) => {
+                                    record_snapshot_wave_follow_stat(original, fp.clone());
+                                    Ok(fp)
+                                }
+                                Err(e) => Err(e),
+                            },
+                        };
+                        if let Ok(csfp) = csfp
+                            && (csfp.mode & libc::S_IFMT) == libc::S_IFREG
+                        {
+                            let cfp = EntryStatFp::from_stat_fp(&csfp);
+                            if cfp == entry.canon_fp && !cfp.is_racy(now_sec) {
+                                if require_exec && (entry.id.stat.mode & 0o111) == 0 {
+                                    return None;
+                                }
+                                return Some(entry.id);
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             if let Ok(lmeta) = std::fs::symlink_metadata(original) {
                 let is_sym = lmeta.file_type().is_symlink();
                 let orig_fp = EntryStatFp::from_meta(&lmeta);
@@ -1939,8 +2366,20 @@ mod fs_cache {
                     st.any_active_owner_token()
                 }
             });
-            if wave_gen.is_some() {
-                record_wave_canonical_prefixes(clean.then_some(original), canon, wave_gen);
+            if let Some(token) = wave_gen
+                && let Ok(mut st) = canon_wave().write()
+                && st.is_token_still_active(token)
+            {
+                st.record_canonical_chain(clean.then_some(original), canon);
+                if (stat.mode & libc::S_IFMT) != libc::S_IFLNK {
+                    st.record_non_symlink_lstat(canon, stat);
+                    if clean && original == canon {
+                        st.record_non_symlink_lstat(original, stat);
+                    }
+                }
+                if clean {
+                    st.record_follow_stat(original, Some(stat.clone()));
+                }
             }
         } else if run_canon_wave_active() {
             record_run_canon_prefixes(canon, Some(EntryStatFp::from_stat_fp(stat)));
@@ -1960,7 +2399,29 @@ mod fs_cache {
                     DirProbeOutcome::InvalidDotGit(raw) => return Some(raw),
                 }
             }
-            if dir.join(".git").exists() {
+            let dot_git = dir.join(".git");
+            #[cfg(target_os = "linux")]
+            {
+                let dg = dot_git.as_std_path();
+                match lookup_snapshot_wave_follow_stat(dg) {
+                    WaveStatProbe::Hit(_) => return Some(dir.to_owned()),
+                    WaveStatProbe::Enoent => continue,
+                    WaveStatProbe::Miss => match stat_fp_linux(dg) {
+                        Ok(fp) => {
+                            record_snapshot_wave_follow_stat(dg, fp);
+                            return Some(dir.to_owned());
+                        }
+                        Err(e) => {
+                            if e.raw_os_error() == Some(libc::ENOENT) {
+                                record_snapshot_wave_follow_enoent(dg);
+                            }
+                            continue;
+                        }
+                    },
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            if dot_git.exists() {
                 return Some(dir.to_owned());
             }
         }
@@ -2048,9 +2509,38 @@ mod fs_cache {
                             let mut last_meta: Option<
                                 std::fs::Metadata,
                             > = None;
+                            #[cfg(target_os = "linux")]
+                            let mut intermediates: Vec<(
+                                PathBuf,
+                                std::fs::Metadata,
+                            )> = Vec::new();
+                            #[cfg(target_os = "linux")]
+                            let is_snapshot = plan_snapshot_wave_active();
                             let total = suffix.len();
                             for (idx, seg) in suffix.iter().enumerate() {
                                 cur.push(seg);
+                                #[cfg(target_os = "linux")]
+                                if is_snapshot {
+                                    match lookup_snapshot_wave_lstat(&cur) {
+                                        super::PlanSnapshotLstat::NonSymlink(fp) => {
+                                            if idx + 1 < total
+                                                && (fp.mode & libc::S_IFMT) != libc::S_IFDIR
+                                            {
+                                                return Err(std::io::Error::from_raw_os_error(
+                                                    libc::ENOTDIR,
+                                                ));
+                                            }
+                                            continue;
+                                        }
+                                        super::PlanSnapshotLstat::Enoent => {
+                                            record_wave_enoent(path, wave_gen);
+                                            return Err(std::io::Error::from_raw_os_error(
+                                                libc::ENOENT,
+                                            ));
+                                        }
+                                        super::PlanSnapshotLstat::Miss => {}
+                                    }
+                                }
                                 let lmeta = match std::fs::symlink_metadata(&cur) {
                                     Ok(m) => m,
                                     Err(e) => {
@@ -2067,26 +2557,44 @@ mod fs_cache {
                                     hit_symlink = true;
                                     break;
                                 }
-                                if idx + 1 < total && !lmeta.file_type().is_dir() {
-                                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
-                                }
-                                #[cfg(target_os = "linux")]
-                                {
-                                    last_meta = Some(lmeta);
+                                if idx + 1 < total {
+                                    if !lmeta.file_type().is_dir() {
+                                        return Err(std::io::Error::from_raw_os_error(
+                                            libc::ENOTDIR,
+                                        ));
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    intermediates.push((cur.clone(), lmeta));
+                                } else {
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        last_meta = Some(lmeta);
+                                    }
                                 }
                             }
                             if !hit_symlink {
                                 #[cfg(target_os = "linux")]
-                                if let Some(meta) = last_meta {
-                                    record_wave_stat_canon(
-                                        path,
-                                        &cur,
-                                        EntryStatFp::from_meta(&meta),
-                                        meta,
-                                        wave_gen,
-                                    );
-                                } else {
-                                    record_wave_canonical_prefixes(Some(path), &cur, wave_gen);
+                                {
+                                    for (mid_path, mid_meta) in intermediates {
+                                        record_wave_stat_canon(
+                                            &mid_path,
+                                            &mid_path,
+                                            EntryStatFp::from_meta(&mid_meta),
+                                            mid_meta,
+                                            wave_gen,
+                                        );
+                                    }
+                                    if let Some(meta) = last_meta {
+                                        record_wave_stat_canon(
+                                            path,
+                                            &cur,
+                                            EntryStatFp::from_meta(&meta),
+                                            meta,
+                                            wave_gen,
+                                        );
+                                    } else {
+                                        record_wave_canonical_prefixes(Some(path), &cur, wave_gen);
+                                    }
                                 }
                                 #[cfg(not(target_os = "linux"))]
                                 record_wave_canonical_prefixes(Some(path), &cur, wave_gen);
@@ -2101,39 +2609,74 @@ mod fs_cache {
             }
         } else if clean && run_canon_wave_active() {
             match lookup_run_canon_wave(path) {
-                Some(RunCanonLookup::Exact(expected_fp)) => match std::fs::symlink_metadata(path) {
-                    Ok(lmeta) if !lmeta.file_type().is_symlink() => {
-                        let cur_fp = EntryStatFp::from_meta(&lmeta);
-                        if expected_fp.is_none_or(|exp| cur_fp == exp) {
-                            record_run_canon_prefixes(path, Some(cur_fp));
-                            return Ok(path.to_path_buf());
+                Some(RunCanonLookup::Exact(expected_fp)) => {
+                    #[cfg(target_os = "linux")]
+                    let probe = lstat_fp_linux(path).map(|fp| {
+                        (
+                            (fp.mode & libc::S_IFMT) == libc::S_IFLNK,
+                            EntryStatFp::from_stat_fp(&fp),
+                        )
+                    });
+                    #[cfg(not(target_os = "linux"))]
+                    let probe = std::fs::symlink_metadata(path)
+                        .map(|m| (m.file_type().is_symlink(), EntryStatFp::from_meta(&m)));
+                    match probe {
+                        Ok((false, cur_fp)) => {
+                            if expected_fp.is_none_or(|exp| cur_fp == exp) {
+                                record_run_canon_prefixes(path, Some(cur_fp));
+                                return Ok(path.to_path_buf());
+                            }
+                            evict_run_canon_path(path);
                         }
-                        evict_run_canon_path(path);
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                            evict_run_canon_path(path);
+                            return Err(e);
+                        }
+                        _ => evict_run_canon_path(path),
                     }
-                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                        evict_run_canon_path(path);
-                        return Err(e);
-                    }
-                    _ => evict_run_canon_path(path),
-                },
+                }
                 Some(RunCanonLookup::Suffix(mut cur, suffix)) => {
                     let mut hit_symlink = false;
-                    let mut last_meta: Option<std::fs::Metadata> = None;
+                    let mut leaf_fp: Option<EntryStatFp> = None;
+                    let mut intermediates: Vec<(PathBuf, EntryStatFp)> = Vec::new();
                     let total = suffix.len();
                     for (idx, seg) in suffix.iter().enumerate() {
                         cur.push(seg);
-                        let lmeta = std::fs::symlink_metadata(&cur)?;
-                        if lmeta.file_type().is_symlink() {
+                        #[cfg(target_os = "linux")]
+                        let (is_sym, is_dir, fp) = {
+                            let sfp = lstat_fp_linux(&cur)?;
+                            (
+                                (sfp.mode & libc::S_IFMT) == libc::S_IFLNK,
+                                (sfp.mode & libc::S_IFMT) == libc::S_IFDIR,
+                                EntryStatFp::from_stat_fp(&sfp),
+                            )
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let (is_sym, is_dir, fp) = {
+                            let m = std::fs::symlink_metadata(&cur)?;
+                            (
+                                m.file_type().is_symlink(),
+                                m.file_type().is_dir(),
+                                EntryStatFp::from_meta(&m),
+                            )
+                        };
+                        if is_sym {
                             hit_symlink = true;
                             break;
                         }
-                        if idx + 1 < total && !lmeta.file_type().is_dir() {
-                            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                        if idx + 1 < total {
+                            if !is_dir {
+                                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                            }
+                            intermediates.push((cur.clone(), fp));
+                        } else {
+                            leaf_fp = Some(fp);
                         }
-                        last_meta = Some(lmeta);
                     }
                     if !hit_symlink {
-                        let leaf_fp = last_meta.as_ref().map(EntryStatFp::from_meta);
+                        for (mid_path, mid_fp) in intermediates {
+                            record_run_canon_prefixes(&mid_path, Some(mid_fp));
+                        }
                         record_run_canon_prefixes(&cur, leaf_fp);
                         return Ok(cur);
                     }
@@ -2311,9 +2854,38 @@ mod fs_cache {
         dir_is_canonical: bool,
     ) -> DirProbeOutcome {
         let dot_git = dir.join(".git");
+        #[cfg(target_os = "linux")]
+        if matches!(
+            lookup_snapshot_wave_lstat(dot_git.as_std_path()),
+            super::PlanSnapshotLstat::Enoent
+        ) {
+            if can_cache
+                && let Some(dir_fp) = non_racy_dir_fp(dir.as_std_path(), now_sec)
+                && let Ok(mut g) = dir_git_cache().write()
+            {
+                if g.len() >= MAX_ENTRIES && !g.contains_key(dir) {
+                    g.clear();
+                }
+                g.insert(dir.to_owned(), CachedDirGit::NoDotGit { dir_fp });
+            }
+            return DirProbeOutcome::NoDotGit;
+        }
         let lmeta = match std::fs::symlink_metadata(&dot_git) {
-            Ok(m) => m,
+            Ok(m) => {
+                #[cfg(target_os = "linux")]
+                if !m.file_type().is_symlink() {
+                    record_snapshot_wave_non_symlink_lstat(
+                        dot_git.as_std_path(),
+                        &stat_fingerprint_from_meta(&m),
+                    );
+                }
+                m
+            }
             Err(e) => {
+                #[cfg(target_os = "linux")]
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    record_snapshot_wave_enoent(dot_git.as_std_path());
+                }
                 if can_cache
                     && e.kind() == std::io::ErrorKind::NotFound
                     && let Some(dir_fp) = non_racy_dir_fp(dir.as_std_path(), now_sec)
@@ -2571,8 +3143,47 @@ pub(crate) fn stat_and_canonicalize_path_linux(
 /// single-shot read-only `vci plan` / `vci explain` snapshot waves
 /// (`VCI_PLAN_RECHECK` unset, non-test, non-`vci run`).
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub(crate) fn lookup_plan_snapshot_non_symlink_meta(path: &Path) -> Option<std::fs::Metadata> {
     fs_cache::lookup_snapshot_wave_non_symlink_meta(path)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum PlanSnapshotLstat {
+    NonSymlink(StatFingerprint),
+    Enoent,
+    Miss,
+}
+
+pub(crate) fn plan_snapshot_wave_active() -> bool {
+    #[cfg(unix)]
+    {
+        fs_cache::plan_snapshot_wave_active()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn lookup_plan_snapshot_lstat(path: &Path) -> PlanSnapshotLstat {
+    fs_cache::lookup_snapshot_wave_lstat(path)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_plan_snapshot_non_symlink_lstat(path: &Path, fp: &StatFingerprint) {
+    fs_cache::record_snapshot_wave_non_symlink_lstat(path, fp);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_plan_snapshot_enoent(path: &Path) {
+    fs_cache::record_snapshot_wave_enoent(path);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn seed_active_canon_from_fd(original: &Path, canon: &Path, stat: &StatFingerprint) {
+    fs_cache::seed_active_canon_from_fd(original, canon, stat);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -2916,13 +3527,30 @@ pub(crate) fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFinger
 
 pub(crate) fn stat_fingerprint(path: &Path) -> Option<StatFingerprint> {
     #[cfg(target_os = "linux")]
-    match fs_cache::lookup_snapshot_wave_meta(path) {
-        fs_cache::WaveMetaProbe::Hit(meta) => return Some(stat_fingerprint_from_meta(&meta)),
-        fs_cache::WaveMetaProbe::Enoent => return None,
-        fs_cache::WaveMetaProbe::Miss => {}
+    {
+        match fs_cache::lookup_snapshot_wave_follow_stat(path) {
+            fs_cache::WaveStatProbe::Hit(fp) => return Some(fp),
+            fs_cache::WaveStatProbe::Enoent => return None,
+            fs_cache::WaveStatProbe::Miss => {}
+        }
+        match fs_cache::stat_fp_linux(path) {
+            Ok(fp) => {
+                fs_cache::record_snapshot_wave_follow_stat(path, fp.clone());
+                Some(fp)
+            }
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    fs_cache::record_snapshot_wave_follow_enoent(path);
+                }
+                None
+            }
+        }
     }
-    let meta = std::fs::metadata(path).ok()?;
-    Some(stat_fingerprint_from_meta(&meta))
+    #[cfg(not(target_os = "linux"))]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(stat_fingerprint_from_meta(&meta))
+    }
 }
 
 fn is_native_binary_magic(head: &[u8]) -> bool {
@@ -3121,36 +3749,45 @@ pub(crate) fn native_binary_identity_and_file(
 
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
-    match fs_cache::lookup_snapshot_wave_meta(path) {
-        fs_cache::WaveMetaProbe::Hit(meta) => {
-            use std::os::unix::fs::PermissionsExt as _;
-            return meta.is_file() && (meta.permissions().mode() & 0o111 != 0);
-        }
-        fs_cache::WaveMetaProbe::Enoent => return false,
-        fs_cache::WaveMetaProbe::Miss => {}
-    }
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) => {
-            #[cfg(target_os = "linux")]
-            if e.raw_os_error() == Some(libc::ENOENT) {
-                fs_cache::record_snapshot_wave_enoent(path);
+    {
+        match fs_cache::lookup_snapshot_wave_follow_stat(path) {
+            fs_cache::WaveStatProbe::Hit(fp) => {
+                return (fp.mode & libc::S_IFMT) == libc::S_IFREG && (fp.mode & 0o111) != 0;
             }
-            let _ = e;
+            fs_cache::WaveStatProbe::Enoent => return false,
+            fs_cache::WaveStatProbe::Miss => {}
+        }
+        match fs_cache::stat_fp_linux(path) {
+            Ok(fp) => {
+                let exec = (fp.mode & libc::S_IFMT) == libc::S_IFREG && (fp.mode & 0o111) != 0;
+                fs_cache::record_snapshot_wave_follow_stat(path, fp);
+                exec
+            }
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    fs_cache::record_snapshot_wave_follow_enoent(path);
+                }
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
             return false;
         }
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
     }
 }
 
@@ -3164,16 +3801,24 @@ pub(crate) fn resolve_executable_path(program: &OsStr, env: &ChildEnv) -> Option
         return Some(p.to_path_buf());
     }
     let path_env = env_var(env, "PATH")?;
+    #[cfg(unix)]
+    if let Some(hit) = fs_cache::lookup_snapshot_wave_exec(program, &path_env) {
+        return hit;
+    }
+    let mut found = None;
     for dir in std::env::split_paths(&path_env) {
         if dir.as_os_str().is_empty() {
             continue;
         }
         let cand = dir.join(p);
         if is_executable_file(&cand) {
-            return Some(cand);
+            found = Some(cand);
+            break;
         }
     }
-    None
+    #[cfg(unix)]
+    fs_cache::record_snapshot_wave_exec(program, &path_env, found.as_deref());
+    found
 }
 
 pub(crate) fn resolve_native_executable(
@@ -5604,5 +6249,186 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["atomic_k.json".to_owned()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_wave_is_executable_file_preserves_symlink_and_recheck_semantics() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let bin_dir = root.join("bin");
+        let sub_dir = root.join("subdir");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let real_exec = root.join("real_tool");
+        std::fs::write(&real_exec, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&real_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let real_noexec = root.join("real_noexec");
+        std::fs::write(&real_noexec, b"not executable\n").unwrap();
+        std::fs::set_permissions(&real_noexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let sym_exec = bin_dir.join("sym_tool");
+        let sym_noexec = bin_dir.join("sym_noexec");
+        let sym_dir = bin_dir.join("sym_dir");
+        let sym_broken = bin_dir.join("sym_broken");
+        symlink(&real_exec, &sym_exec).unwrap();
+        symlink(&real_noexec, &sym_noexec).unwrap();
+        symlink(&sub_dir, &sym_dir).unwrap();
+        symlink(root.join("does-not-exist"), &sym_broken).unwrap();
+
+        let env: ChildEnv = Some(vec![(OsString::from("PATH"), bin_dir.as_os_str().into())]);
+
+        {
+            let _snap = TestPlanSnapshotWaveGuard::enter();
+            assert!(is_executable_file(&sym_exec));
+            assert!(!is_executable_file(&sym_noexec));
+            assert!(!is_executable_file(&sym_dir));
+            assert!(!is_executable_file(&sym_broken));
+
+            // Symlinks probed via `is_executable_file` (symlink-following) must
+            // NEVER leak into `lookup_plan_snapshot_lstat` (non-symlink only).
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(&sym_exec),
+                PlanSnapshotLstat::Miss
+            ));
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(&sym_dir),
+                PlanSnapshotLstat::Miss
+            ));
+
+            // `resolve_executable_path` caches `(program, PATH)` hits in snapshot wave.
+            assert_eq!(
+                resolve_executable_path(OsStr::new("sym_tool"), &env),
+                Some(sym_exec.clone())
+            );
+            assert_eq!(
+                resolve_executable_path(OsStr::new("sym_tool"), &env),
+                Some(sym_exec.clone())
+            );
+
+            // `chmod -x` is immediately observed under `recheck_bypass()`.
+            std::fs::set_permissions(&real_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            {
+                let _recheck = CanonWaveGuard::recheck_bypass();
+                assert!(!is_executable_file(&sym_exec));
+                assert_eq!(resolve_executable_path(OsStr::new("sym_tool"), &env), None);
+            }
+        }
+
+        // After snapshot guard drop, live probes see `chmod -x` and subsequent `chmod +x`.
+        assert!(!is_executable_file(&sym_exec));
+        std::fs::set_permissions(&real_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&sym_exec));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_canon_wave_fstatat_suffix_validates_intermediates_and_observes_symlink_swap() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mid = root.join("mid");
+        let leaf = mid.join("leaf.txt");
+        let alt = root.join("alt.txt");
+        std::fs::create_dir_all(&mid).unwrap();
+        std::fs::write(&leaf, b"v1").unwrap();
+        std::fs::write(&alt, b"alt").unwrap();
+
+        let _run_wave = fs_cache::TestRunCanonWaveGuard::enter();
+
+        // Seed `root` in run_canon_wave, then resolve `root/mid/leaf.txt` via 2-component suffix.
+        assert_eq!(canonicalize_path_cached(&root).unwrap(), root);
+        assert_eq!(canonicalize_path_cached(&leaf).unwrap(), leaf);
+        assert!(fs_cache::is_run_canon_wave_cached(&mid));
+        assert!(fs_cache::is_run_canon_wave_cached(&leaf));
+
+        // Exact hit validates via `lstat_fp_linux` and returns `leaf`.
+        assert_eq!(canonicalize_path_cached(&leaf).unwrap(), leaf);
+
+        // Replacing `leaf` with a symlink to `alt` invalidates immediately.
+        std::fs::remove_file(&leaf).unwrap();
+        symlink(&alt, &leaf).unwrap();
+        assert_eq!(canonicalize_path_cached(&leaf).unwrap(), alt);
+        assert!(!fs_cache::is_run_canon_wave_cached(&leaf));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_wave_non_symlink_lstat_reuses_across_dir_git_and_canonicalize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let sub = root.join("demo").join("sub");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        {
+            let _snap = TestPlanSnapshotWaveGuard::enter();
+            let (repo, _) = find_git_repo_with_raw_root(&sub);
+            assert_eq!(
+                repo.as_ref().map(|r| r.root.as_path()),
+                Some(root.as_path())
+            );
+
+            // Absent `.git` under `sub` was recorded as `Enoent`, and `.git` at `root`
+            // was recorded as `NonSymlink` during the snapshot wave.
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(sub.join(".git").as_std_path()),
+                PlanSnapshotLstat::Enoent
+            ));
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(root.join(".git").as_std_path()),
+                PlanSnapshotLstat::NonSymlink(_)
+            ));
+
+            // Canonicalizing `sub` reuses and populates snapshot lstat cleanly.
+            assert_eq!(canonicalize_utf8_cached(&sub).unwrap(), sub);
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(sub.as_std_path()),
+                PlanSnapshotLstat::NonSymlink(_)
+            ));
+
+            // Recheck bypass returns `Miss` immediately.
+            let _recheck = CanonWaveGuard::recheck_bypass();
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(sub.as_std_path()),
+                PlanSnapshotLstat::Miss
+            ));
+        }
+
+        // After snapshot drop, entries are evicted.
+        assert!(matches!(
+            lookup_plan_snapshot_lstat(sub.as_std_path()),
+            PlanSnapshotLstat::Miss
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_wave_follow_enoent_on_dangling_symlink_does_not_poison_lstat() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dangling = root.join("dangling_exec");
+        symlink(root.join("missing_target"), &dangling).unwrap();
+
+        let _snap = TestPlanSnapshotWaveGuard::enter();
+        assert!(!is_executable_file(&dangling));
+        assert!(stat_fingerprint(&dangling).is_none());
+        // Follow-stat ENOENT must be memoized for follow-stat callers,
+        // while lstat callers must NOT see `Enoent` for the dangling symlink.
+        assert!(matches!(
+            fs_cache::lookup_snapshot_wave_follow_stat(&dangling),
+            fs_cache::WaveStatProbe::Enoent
+        ));
+        assert!(matches!(
+            lookup_plan_snapshot_lstat(&dangling),
+            PlanSnapshotLstat::Miss
+        ));
     }
 }

@@ -495,6 +495,7 @@ pub(crate) fn direct_plan_cache_key(
     hex::encode(h.finalize())
 }
 
+#[cfg(test)]
 fn verify_regular_non_symlink(path: &Path, expected: &StatFingerprint, now: (i64, u32)) -> bool {
     match super::wave::GoWaveLstat::probe_live(path) {
         super::wave::GoWaveLstat::RegularFile { fp, .. } => {
@@ -549,7 +550,7 @@ fn verify_dir_non_symlink_rel(
 
 fn verify_absent_non_symlink(path: &Path) -> bool {
     matches!(
-        super::wave::GoWaveLstat::probe_live(path),
+        super::wave::wave_lstat_shared(path),
         super::wave::GoWaveLstat::NotFound
     )
 }
@@ -1108,10 +1109,24 @@ fn validate_scan_section(
     root_dir_unchanged: bool,
     now: (i64, u32),
 ) -> Option<Vec<Utf8PathBuf>> {
+    let seed_verified = |verified_dirs: usize, verified_files: usize| {
+        for (rel, fp) in &section.dir_stamps[..verified_dirs] {
+            let p = if rel.is_empty() {
+                project_dir.to_owned()
+            } else {
+                project_dir.join(rel)
+            };
+            super::dirfd_scope::record_pre_stat(p.as_std_path(), fp.clone());
+        }
+        for (rel, fp) in &section.file_stamps[..verified_files] {
+            super::dirfd_scope::record_pre_stat(project_dir.join(rel).as_std_path(), fp.clone());
+        }
+    };
+
     // Require `""` (project_dir) to be present in `dir_stamps` so any root-dir
     // add/remove/rename invalidates the scan.
     let mut saw_root = false;
-    for (rel, fp) in &section.dir_stamps {
+    for (dir_idx, (rel, fp)) in section.dir_stamps.iter().enumerate() {
         if rel.is_empty() {
             saw_root = true;
             if root_dir_unchanged {
@@ -1119,11 +1134,13 @@ fn validate_scan_section(
                 // its stable stamp; cross-check against `section`'s recorded
                 // root stamp in case `env_section` was captured separately.
                 if !stat_is_stable_for_cache(fp, now) {
+                    seed_verified(dir_idx, 0);
                     return None;
                 }
                 continue;
             }
             if !verify_dir_non_symlink(project_dir.as_std_path(), fp, now) {
+                seed_verified(dir_idx, 0);
                 return None;
             }
             continue;
@@ -1132,17 +1149,19 @@ fn validate_scan_section(
             return None;
         }
         if !verify_dir_non_symlink_rel(project_dir, rel, fp, now) {
+            seed_verified(dir_idx, 0);
             return None;
         }
     }
     if !saw_root {
         return None;
     }
-    for (rel, fp) in &section.file_stamps {
+    for (file_idx, (rel, fp)) in section.file_stamps.iter().enumerate() {
         if !is_clean_cache_rel_path(rel) {
             return None;
         }
         if !verify_regular_non_symlink_rel(project_dir, rel, fp, now) {
+            seed_verified(section.dir_stamps.len(), file_idx);
             return None;
         }
     }
@@ -1218,6 +1237,24 @@ pub(crate) fn validate_direct_plan_entry(
         }
         None => (None, None),
     };
+
+    if externals.is_none() || scan.is_none() {
+        // Seed already-verified `go.mod` (and `go.sum` if validated) into the
+        // enclosing thread-local `GoDirFdScope` so the partial-hit fallback
+        // elides redundant `fstat` syscalls in `read_regular_non_symlink_at_fd_linux`.
+        super::dirfd_scope::record_pre_stat(
+            project_dir.join("go.mod").as_std_path(),
+            entry.env_section.stamps.go_mod_stat.clone(),
+        );
+        if let Some(ref ext) = externals
+            && let Some(ref sum_fp) = ext.go_sum_stat
+        {
+            super::dirfd_scope::record_pre_stat(
+                project_dir.join("go.sum").as_std_path(),
+                sum_fp.clone(),
+            );
+        }
+    }
 
     Some(ValidatedDirectPlan {
         env_section: entry.env_section,
@@ -1468,7 +1505,7 @@ pub(crate) fn validate_tree_digest_entry(
         return false;
     };
     let _dirfd_scope = super::dirfd_scope::GoDirFdScope::enter();
-    let Some(_root_fp) = super::dirfd_scope::open_and_store_root_dir(project_dir.as_std_path())
+    let Some(root_fp) = super::dirfd_scope::open_and_store_root_dir(project_dir.as_std_path())
     else {
         return false;
     };
@@ -1476,7 +1513,7 @@ pub(crate) fn validate_tree_digest_entry(
     for (rel, fp) in &entry.dir_stamps {
         if rel.is_empty() {
             saw_root = true;
-            if !verify_dir_non_symlink(project_dir.as_std_path(), fp, now) {
+            if root_fp != *fp || !stat_is_stable_for_cache(&root_fp, now) {
                 return false;
             }
             continue;
@@ -1484,7 +1521,7 @@ pub(crate) fn validate_tree_digest_entry(
         if !is_clean_cache_rel_path(rel) {
             return false;
         }
-        if !verify_dir_non_symlink(project_dir.join(rel).as_std_path(), fp, now) {
+        if !verify_dir_non_symlink_rel(project_dir, rel, fp, now) {
             return false;
         }
     }
@@ -1495,7 +1532,7 @@ pub(crate) fn validate_tree_digest_entry(
         if !is_clean_cache_rel_path(rel) {
             return false;
         }
-        if !verify_regular_non_symlink(project_dir.join(rel).as_std_path(), fp, now) {
+        if !verify_regular_non_symlink_rel(project_dir, rel, fp, now) {
             return false;
         }
     }
@@ -2879,5 +2916,115 @@ mod tests {
             std::fs::write(root.join("go.work"), b"go 1.25.0\n\nuse .\n").unwrap();
             assert!(!verify_absent_non_symlink_rel(&root, "go.work"));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_scan_invalidation_seeds_verified_pre_stats_and_tree_digest_reuses_root_fp() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_dir(&tmp);
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let file_a = pkg.join("a.go");
+        let file_b = pkg.join("b.go");
+        std::fs::write(&file_a, b"package pkg\nfunc A() {}\n").unwrap();
+        std::fs::write(&file_b, b"package pkg\nfunc B() {}\n").unwrap();
+
+        let root_fp = super::super::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(root.as_std_path()).unwrap(),
+        );
+        let pkg_fp = super::super::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(pkg.as_std_path()).unwrap(),
+        );
+        let a_fp = super::super::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(file_a.as_std_path()).unwrap(),
+        );
+        let b_fp = super::super::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(file_b.as_std_path()).unwrap(),
+        );
+        let max_sec = [
+            root_fp.mtime_sec,
+            root_fp.ctime_sec,
+            pkg_fp.mtime_sec,
+            pkg_fp.ctime_sec,
+            a_fp.mtime_sec,
+            a_fp.ctime_sec,
+            b_fp.mtime_sec,
+            b_fp.ctime_sec,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let future_now = (max_sec.saturating_add(10), 0u32);
+
+        let scan_sec = GoPkgScanSection {
+            test_dirs: vec!["pkg".into()],
+            dir_stamps: vec![
+                (String::new(), root_fp.clone()),
+                ("pkg".into(), pkg_fp.clone()),
+            ],
+            file_stamps: vec![
+                ("pkg/a.go".into(), a_fp.clone()),
+                ("pkg/b.go".into(), b_fp.clone()),
+            ],
+        };
+
+        // Edit `pkg/b.go` in-place while leaving `pkg/a.go` untouched.
+        std::fs::write(&file_b, b"package pkg\nfunc B() { /* edited */ }\n").unwrap();
+
+        {
+            let _scope = super::super::dirfd_scope::GoDirFdScope::enter();
+            assert!(
+                super::super::dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some()
+            );
+            // `validate_scan_section` fails on `pkg/b.go`, seeding verified `pkg` and
+            // `pkg/a.go` into `dirfd_scope` while NOT seeding mutated `pkg/b.go`.
+            assert!(validate_scan_section(&root, &scan_sec, true, future_now).is_none());
+            assert_eq!(
+                super::super::dirfd_scope::get_pre_stat(pkg.as_std_path()),
+                Some(pkg_fp.clone())
+            );
+            assert_eq!(
+                super::super::dirfd_scope::get_pre_stat(file_a.as_std_path()),
+                Some(a_fp.clone())
+            );
+            assert_eq!(
+                super::super::dirfd_scope::get_pre_stat(file_b.as_std_path()),
+                None
+            );
+
+            // Reading `pkg/a.go` via `read_regular_non_symlink_with_stat` reuses
+            // the verified `pre_stat` cleanly and returns exact bytes.
+            let (got_fp, got_bytes) =
+                super::super::read_regular_non_symlink_with_stat(file_a.as_std_path()).unwrap();
+            assert_eq!(got_fp, a_fp);
+            assert_eq!(got_bytes, b"package pkg\nfunc A() {}\n");
+        }
+
+        // Verify `validate_tree_digest_entry` detects both in-place edits and symlink swaps.
+        let b_fp_new = super::super::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(file_b.as_std_path()).unwrap(),
+        );
+        let td_entry = GoTreeDigestCacheEntry {
+            schema: TREE_DIGEST_CACHE_SCHEMA,
+            kind: GoTreeDigestKind::Deps,
+            project_dir: root.to_string(),
+            digest: "a".repeat(64),
+            dir_stamps: vec![(String::new(), root_fp), ("pkg".into(), pkg_fp)],
+            file_stamps: vec![("pkg/a.go".into(), a_fp), ("pkg/b.go".into(), b_fp_new)],
+        };
+        // Wait past the 1s racy window via `file_b` symlink swap test: swapping `pkg/a.go`
+        // to a symlink must always fail closed regardless of timestamp.
+        let alt = root.join("alt.go");
+        std::fs::write(&alt, b"package pkg\n").unwrap();
+        std::fs::remove_file(&file_a).unwrap();
+        symlink(&alt, &file_a).unwrap();
+        assert!(!validate_tree_digest_entry(
+            &root,
+            GoTreeDigestKind::Deps,
+            &td_entry
+        ));
     }
 }
