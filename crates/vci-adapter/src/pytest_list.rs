@@ -163,9 +163,9 @@ impl ReadDirCache {
         ) else {
             return Vec::new();
         };
-        let mut aligned_buf = std::mem::MaybeUninit::<[u64; 4096]>::uninit();
+        let mut aligned_buf = std::mem::MaybeUninit::<[u64; 8192]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-        let buf_len = 4096 * std::mem::size_of::<u64>();
+        let buf_len = 8192 * std::mem::size_of::<u64>();
         let mut entries = Vec::new();
 
         loop {
