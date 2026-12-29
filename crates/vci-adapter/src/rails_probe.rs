@@ -13,7 +13,7 @@
 //! Every check fails closed: returning `None` falls back transparently to the
 //! full Bundler `vci_probe.rb` subprocess.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -30,9 +30,11 @@ use crate::ChildEnv;
 #[cfg(not(unix))]
 use crate::cache_util::resolve_executable_path;
 use crate::cache_util::{
-    GitRepo, PROBE_CACHE_ENVELOPE_VERSION, canonicalize_path_cached, find_git_repo,
-    looks_like_shim_path, resolve_for_containment,
+    FxBuildHasher, FxHashMap, GitRepo, PROBE_CACHE_ENVELOPE_VERSION, canonicalize_path_cached,
+    find_git_repo, looks_like_shim_path, resolve_for_containment,
 };
+
+pub(crate) type FxHashSet<T> = std::collections::HashSet<T, FxBuildHasher>;
 #[cfg(test)]
 use crate::pytest::resolve_native_executable;
 use crate::pytest::{
@@ -884,13 +886,13 @@ struct SpeculativeBundleWork {
     vendor_spec_files_by_name: BTreeMap<String, PathBuf>,
     vendor_gem_path_stats: BTreeMap<String, StatFingerprint>,
     vendor_spec_file_stats: BTreeMap<String, StatFingerprint>,
-    vendor_non_symlink_paths: HashSet<String>,
+    vendor_non_symlink_paths: FxHashSet<String>,
     remaining_spec_names: Vec<String>,
     tz_result: Option<(String, Vec<String>)>,
     tz_stats: BTreeMap<String, StatFingerprint>,
     tz_sha256s: BTreeMap<String, String>,
     tz_blake3s: BTreeMap<String, String>,
-    tz_non_symlink_paths: HashSet<String>,
+    tz_non_symlink_paths: FxHashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -921,7 +923,7 @@ struct DirectRubyOutput {
     #[serde(skip)]
     precomputed_stats: BTreeMap<String, StatFingerprint>,
     #[serde(skip)]
-    non_symlink_paths: HashSet<String>,
+    non_symlink_paths: FxHashSet<String>,
     #[serde(skip)]
     ext_files_canonical: bool,
     #[serde(skip)]
@@ -2552,7 +2554,7 @@ pub(crate) fn read_probe_file_cached_with_version(
         Failed,
     }
     type ProbeSlot = Arc<(Mutex<ProbeFlight>, Condvar)>;
-    type ProbeCacheMap = Mutex<HashMap<PathBuf, ProbeSlot>>;
+    type ProbeCacheMap = Mutex<FxHashMap<PathBuf, ProbeSlot>>;
     static PROBE_FILE_CACHE: OnceLock<ProbeCacheMap> = OnceLock::new();
 
     struct ProbeFlightGuard {
@@ -2577,7 +2579,7 @@ pub(crate) fn read_probe_file_cached_with_version(
     let now = current_unix_secs();
     let (slot, is_owner, inflight_result, cached_ready) = {
         let mut map = PROBE_FILE_CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(FxHashMap::default()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if map.len() >= 16 && !map.contains_key(path) {
@@ -2771,11 +2773,11 @@ enum ProbeMetaFlight {
     Failed,
 }
 type ProbeMetaSlot = Arc<(Mutex<ProbeMetaFlight>, Condvar)>;
-type ProbeMetaCacheMap = Mutex<HashMap<PathBuf, ProbeMetaSlot>>;
+type ProbeMetaCacheMap = Mutex<FxHashMap<PathBuf, ProbeMetaSlot>>;
 
 fn probe_script_meta_cache_map() -> &'static ProbeMetaCacheMap {
     static PROBE_SCRIPT_META_CACHE: OnceLock<ProbeMetaCacheMap> = OnceLock::new();
-    PROBE_SCRIPT_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    PROBE_SCRIPT_META_CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 fn lookup_inproc_probe_script_meta_for_coalesce(
@@ -3003,7 +3005,10 @@ fn read_probe_script_meta_cached_with_roots_at(
         if rails_readonly_plan_snapshot_mode() && missing_write_dirs.is_empty() {
             return Some((meta, None));
         }
-        let cur_stat = stat_fingerprint(path)?;
+        let cur_stat = match active_rails_warm_stat_wave() {
+            Some(wave) => wave.lstat_then_stat(path).0?,
+            None => stat_fingerprint(path)?,
+        };
         if !is_stat_racy(&cached_st, now) && cur_stat == cached_st {
             let pending = (!missing_write_dirs.is_empty()
                 && cur_stat.ino != 0
@@ -3073,7 +3078,10 @@ fn read_probe_script_meta_cached_with_roots_at(
         }
         drop(st);
         if has_xdg_reader {
-            let cur_stat = stat_fingerprint(path)?;
+            let cur_stat = match active_rails_warm_stat_wave() {
+                Some(wave) => wave.lstat_then_stat(path).0?,
+                None => stat_fingerprint(path)?,
+            };
             if let Some((_, _, xdg_meta)) = read_from_xdg(&cur_stat, now) {
                 return Some((xdg_meta, None));
             }
@@ -3085,7 +3093,10 @@ fn read_probe_script_meta_cached_with_roots_at(
     let result = inflight_result.expect("owner must have flight result");
     let guard = MetaFlightGuard::new(Arc::clone(&slot), Arc::clone(&result));
     if has_xdg_reader {
-        let cur_stat = stat_fingerprint(path)?;
+        let cur_stat = match active_rails_warm_stat_wave() {
+            Some(wave) => wave.lstat_then_stat(path).0?,
+            None => stat_fingerprint(path)?,
+        };
         if let Some((_, _, xdg_meta)) = read_from_xdg(&cur_stat, now) {
             let _ = result.set(Some(xdg_meta.clone()));
             let (lock, cv) = &*slot;
@@ -3376,8 +3387,8 @@ fn for_each_env_var(env: &ChildEnv, mut f: impl FnMut(&OsStr, &OsStr) -> bool) {
     match env {
         Some(vars) => {
             // Preserve last-wins semantics when a caller passes duplicate keys.
-            let mut seen: std::collections::HashSet<&OsStr> =
-                std::collections::HashSet::with_capacity(vars.len());
+            let mut seen: FxHashSet<&OsStr> =
+                FxHashSet::with_capacity_and_hasher(vars.len(), FxBuildHasher::default());
             for (k, v) in vars.iter().rev() {
                 if seen.insert(k.as_os_str()) && !f(k.as_os_str(), v.as_os_str()) {
                     break;
@@ -4101,7 +4112,7 @@ struct VerifiedSpecs {
     /// Verified non-symlink gem directories and gemspec paths observed during
     /// `verify_specs_on_disk` so `RelocatablePath` encoding can skip redundant
     /// leaf `symlink_metadata` syscalls.
-    non_symlink_paths: HashSet<String>,
+    non_symlink_paths: FxHashSet<String>,
 }
 
 /// Stat `path` with `symlink_metadata` first so non-symlink paths return both
@@ -4131,10 +4142,10 @@ fn stat_fingerprint_with_nonsymlink(path: &Path) -> Option<(StatFingerprint, boo
 /// always observe fresh metadata fail-closed.
 fn stat_fingerprint_inflight(path: &Path) -> Option<StatFingerprint> {
     if let Some(wave) = active_rails_warm_stat_wave() {
-        return wave.stat(path);
+        return wave.lstat_then_stat(path).0;
     }
     type StatSlot = Arc<(Mutex<Option<Option<StatFingerprint>>>, Condvar)>;
-    static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, StatSlot>>> = OnceLock::new();
+    static INFLIGHT: OnceLock<Mutex<FxHashMap<PathBuf, StatSlot>>> = OnceLock::new();
 
     struct Cleanup {
         key: PathBuf,
@@ -4160,7 +4171,7 @@ fn stat_fingerprint_inflight(path: &Path) -> Option<StatFingerprint> {
     let key = path.to_path_buf();
     let (slot, is_owner) = {
         let mut map = INFLIGHT
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(FxHashMap::default()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
@@ -4213,13 +4224,13 @@ fn stat_spec_and_gem_dir_with_nonsymlink_inflight(
         Option<(StatFingerprint, bool)>,
     );
     type PairSlot = Arc<(Mutex<Option<PairResult>>, Condvar)>;
-    static INFLIGHT: OnceLock<Mutex<HashMap<PairKey, PairSlot>>> = OnceLock::new();
-    static SNAPSHOT: OnceLock<Mutex<HashMap<PairKey, PairResult>>> = OnceLock::new();
+    static INFLIGHT: OnceLock<Mutex<FxHashMap<PairKey, PairSlot>>> = OnceLock::new();
+    static SNAPSHOT: OnceLock<Mutex<FxHashMap<PairKey, PairResult>>> = OnceLock::new();
 
     let key: PairKey = (spec_file.to_path_buf(), gem_dir.to_path_buf());
     if rails_readonly_plan_snapshot_mode()
         && let Some(hit) = SNAPSHOT
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(FxHashMap::default()))
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
@@ -4251,7 +4262,7 @@ fn stat_spec_and_gem_dir_with_nonsymlink_inflight(
 
     let (slot, is_owner) = {
         let mut map = INFLIGHT
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(FxHashMap::default()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
@@ -4288,7 +4299,7 @@ fn stat_spec_and_gem_dir_with_nonsymlink_inflight(
     let computed = (spec_res, dir_res);
     if rails_readonly_plan_snapshot_mode() {
         let mut snap = SNAPSHOT
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(FxHashMap::default()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if snap.len() >= 1024 && !snap.contains_key(&key) {
@@ -5542,11 +5553,6 @@ fn read_dir_kinds_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
 }
 
 #[cfg(unix)]
-fn read_dir_kinds_only_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
-    read_dir_kinds_inflight_mode(dir, false, OpenDirStatMode::KindsOnly)
-}
-
-#[cfg(unix)]
 fn read_dir_kinds_nofollow_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
     read_dir_kinds_inflight_mode(dir, true, open_dir_stat_mode_for_active_wave())
 }
@@ -5589,14 +5595,14 @@ fn read_dir_kinds_inflight_mode(
 /// cache promotion.
 pub(crate) fn verify_paths_exist_batched_with_non_symlink(
     paths: &[(PathBuf, bool)],
-) -> Option<HashSet<String>> {
-    let mut proven_non_symlinks = HashSet::new();
+) -> Option<FxHashSet<String>> {
+    let mut proven_non_symlinks = FxHashSet::default();
     if paths.is_empty() {
         return Some(proven_non_symlinks);
     }
     #[cfg(unix)]
     {
-        let check_single = |p: &Path, expect_dir: bool, out: &mut HashSet<String>| -> bool {
+        let check_single = |p: &Path, expect_dir: bool, out: &mut FxHashSet<String>| -> bool {
             match warm_lstat_shared(p) {
                 WarmLstatResult::Dir(_) if expect_dir => {
                     if let Some(s) = p.to_str() {
@@ -5645,7 +5651,7 @@ pub(crate) fn verify_paths_exist_batched_with_non_symlink(
             if counts.get(parent).copied().unwrap_or(0) >= DIR_SCAN_MIN_ENTRIES {
                 let listing = dir_cache
                     .entry(parent)
-                    .or_insert_with(|| read_dir_kinds_only_inflight(parent));
+                    .or_insert_with(|| read_dir_kinds_inflight(parent));
                 if let Some(map) = listing.as_ref() {
                     match map.get(name) {
                         Some(DirEntryKind::Directory) if *expect_dir => {
@@ -5723,7 +5729,7 @@ fn finish_verify_specs_on_disk(
     mut spec_files_by_name: BTreeMap<String, PathBuf>,
     mut gem_path_stats: BTreeMap<String, StatFingerprint>,
     mut spec_file_stats: BTreeMap<String, StatFingerprint>,
-    mut non_symlink_paths: HashSet<String>,
+    mut non_symlink_paths: FxHashSet<String>,
     remaining_spec_names: &[String],
     bundle_cfg: &BundleConfig,
     api_ver: &str,
@@ -5781,7 +5787,7 @@ struct PreverifiedVendorRoot {
     spec_files_by_name: BTreeMap<String, PathBuf>,
     gem_path_stats: BTreeMap<String, StatFingerprint>,
     spec_file_stats: BTreeMap<String, StatFingerprint>,
-    non_symlink_paths: HashSet<String>,
+    non_symlink_paths: FxHashSet<String>,
     remaining_spec_names: Vec<String>,
 }
 
@@ -5834,7 +5840,8 @@ fn preverify_vendor_root_specs(
     let mut spec_files_by_name = BTreeMap::new();
     let mut gem_path_stats = BTreeMap::new();
     let mut spec_file_stats = BTreeMap::new();
-    let mut non_symlink_paths = HashSet::with_capacity(selected.len() * 2);
+    let mut non_symlink_paths =
+        FxHashSet::with_capacity_and_hasher(selected.len() * 2, FxBuildHasher::default());
     let mut remaining_spec_names = Vec::new();
 
     for spec in selected.values() {
@@ -6025,7 +6032,8 @@ fn verify_specs_on_disk_impl(
     let mut spec_files_by_name = BTreeMap::new();
     let mut gem_path_stats = BTreeMap::new();
     let mut spec_file_stats = BTreeMap::new();
-    let mut non_symlink_paths = HashSet::with_capacity(selected.len() * 2);
+    let mut non_symlink_paths =
+        FxHashSet::with_capacity_and_hasher(selected.len() * 2, FxBuildHasher::default());
 
     #[cfg(unix)]
     let use_dir_scan = selected.len() >= DIR_SCAN_MIN_ENTRIES;
@@ -6282,7 +6290,7 @@ fn compute_tz_source(
     precomputed_stats: &mut BTreeMap<String, StatFingerprint>,
     precomputed_sha256s: &mut BTreeMap<String, String>,
     precomputed_blake3s: &mut BTreeMap<String, String>,
-    non_symlink_paths: &mut HashSet<String>,
+    non_symlink_paths: &mut FxHashSet<String>,
 ) -> Option<(String, Vec<String>)> {
     if !selected.contains_key("tzinfo") {
         return Some((String::new(), Vec::new()));
@@ -6509,7 +6517,7 @@ pub(crate) struct RelocatableRoots<'a> {
     repo_root: &'a Path,
     canon_project: OnceLock<Option<PathBuf>>,
     canon_repo: OnceLock<Option<PathBuf>>,
-    canon_parents: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+    canon_parents: Mutex<FxHashMap<PathBuf, Option<PathBuf>>>,
 }
 
 impl<'a> RelocatableRoots<'a> {
@@ -6529,7 +6537,7 @@ impl<'a> RelocatableRoots<'a> {
     ) -> Self {
         let canon_project = OnceLock::new();
         let canon_repo = OnceLock::new();
-        let mut parents = HashMap::new();
+        let mut parents = FxHashMap::default();
         if project_dir_canonical {
             let cp = project_dir.as_std_path().to_path_buf();
             for anc in cp.ancestors() {
@@ -6574,7 +6582,7 @@ impl<'a> RelocatableRoots<'a> {
     }
 
     fn canonicalize_dir_locked(
-        map: &mut HashMap<PathBuf, Option<PathBuf>>,
+        map: &mut FxHashMap<PathBuf, Option<PathBuf>>,
         dir: &Path,
         depth: u8,
     ) -> Option<PathBuf> {
@@ -6885,7 +6893,9 @@ fn read_exact_at_file_buf(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> 
 }
 
 /// Verify a [`SqliteTrackedWitness`] fail-closed against `path` (re-checking
-/// `fstat` on the open fd against `expected_stat` to prevent TOCTOU).
+/// `fstat` on the open fd against `expected_stat` to prevent TOCTOU, or
+/// eliding `fstat` on Linux when an active non-bypass wave already verified
+/// `expected_stat` on the exact non-symlink `O_NOFOLLOW` target).
 pub(crate) fn verify_sqlite_tracked_witness(
     path: &Path,
     expected_stat: &StatFingerprint,
@@ -6900,27 +6910,76 @@ pub(crate) fn verify_sqlite_tracked_witness(
     {
         return false;
     }
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    let actual_stat = {
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
         use std::os::unix::io::AsRawFd as _;
-        let Ok(st) = fstat_fingerprint_fd(file.as_raw_fd()) else {
+        let active_wave = active_rails_warm_stat_wave();
+        let wave_verified = active_wave.as_deref().is_some_and(|wave| {
+            wave.get_verified_regular_file_fp(path).as_ref() == Some(expected_stat)
+        });
+        let opened = if wave_verified {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+            {
+                Ok(f) => Some((f, true)),
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    std::fs::File::open(path).ok().map(|f| (f, false))
+                }
+                Err(_) => None,
+            }
+        } else {
+            std::fs::File::open(path).ok().map(|f| (f, false))
+        };
+        let Some((file, reused_wave_stat)) = opened else {
             return false;
         };
-        st
+        if !reused_wave_stat {
+            let Ok(actual_stat) = fstat_fingerprint_fd(file.as_raw_fd()) else {
+                return false;
+            };
+            if actual_stat != *expected_stat {
+                return false;
+            }
+        }
+        if let Some(wave) = active_wave.as_deref()
+            && let Some(parent) = path.parent()
+            && should_seed_ancestors_via_fd_readlink(wave, parent)
+            && readlink_proc_self_fd_linux(file.as_raw_fd()).as_deref() == Some(path)
+        {
+            wave.seed_proven_non_symlink_ancestors(parent);
+        }
+        file
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let file = {
+        use std::os::unix::io::AsRawFd as _;
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let Ok(actual_stat) = fstat_fingerprint_fd(file.as_raw_fd()) else {
+            return false;
+        };
+        if actual_stat != *expected_stat {
+            return false;
+        }
+        file
     };
     #[cfg(not(unix))]
-    let actual_stat = {
+    let file = {
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
         let Ok(meta) = file.metadata() else {
             return false;
         };
-        stat_fingerprint_from_meta(&meta)
+        if stat_fingerprint_from_meta(&meta) != *expected_stat {
+            return false;
+        }
+        file
     };
-    if actual_stat != *expected_stat {
-        return false;
-    }
     #[cfg(unix)]
     let head_ok = {
         let mut head_buf =
@@ -7163,12 +7222,12 @@ fn store_cached_inode_sha256(dirs: &[Utf8PathBuf], st: &StatFingerprint, sha256:
 fn store_cached_inode_sha256(_dirs: &[Utf8PathBuf], _st: &StatFingerprint, _sha256: &str) {}
 
 #[cfg(unix)]
-type InprocInodeSha256Map = Mutex<HashMap<(u64, u64), (StatFingerprint, String)>>;
+type InprocInodeSha256Map = Mutex<FxHashMap<(u64, u64), (StatFingerprint, String)>>;
 
 #[cfg(unix)]
 fn inproc_inode_sha256_map() -> &'static InprocInodeSha256Map {
     static MAP: OnceLock<InprocInodeSha256Map> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 #[cfg(unix)]
@@ -7229,12 +7288,12 @@ fn sha256_file_hex_inproc(path: &Path) -> Option<(StatFingerprint, String)> {
 }
 
 #[cfg(unix)]
-type InprocInodeBlake3Map = Mutex<HashMap<(u64, u64), (StatFingerprint, String)>>;
+type InprocInodeBlake3Map = Mutex<FxHashMap<(u64, u64), (StatFingerprint, String)>>;
 
 #[cfg(unix)]
 fn inproc_inode_blake3_map() -> &'static InprocInodeBlake3Map {
     static MAP: OnceLock<InprocInodeBlake3Map> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 fn blake3_file_hex_cached(path: &Path, st: &StatFingerprint) -> Option<String> {
@@ -7253,7 +7312,7 @@ fn blake3_file_hex_cached(path: &Path, st: &StatFingerprint) -> Option<String> {
         && !is_stat_racy(st, now)
         && st.size > 0
         && st.size <= SMALL_FILE_PREAD_STACK_CAP as u64
-        && active_rails_warm_stat_wave().is_some()
+        && let Some(active_wave) = active_rails_warm_stat_wave()
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         use std::os::unix::io::AsRawFd as _;
@@ -7277,6 +7336,12 @@ fn blake3_file_hex_cached(path: &Path, st: &StatFingerprint) -> Option<String> {
                     break;
                 }
                 if usize::try_from(n).ok() == Some(expected_len) {
+                    if let Some(parent) = path.parent()
+                        && should_seed_ancestors_via_fd_readlink(&active_wave, parent)
+                        && readlink_proc_self_fd_linux(raw_fd).as_deref() == Some(path)
+                    {
+                        active_wave.seed_proven_non_symlink_ancestors(parent);
+                    }
                     let slice = unsafe {
                         std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), expected_len)
                     };
@@ -9080,6 +9145,87 @@ impl RailsWarmStatWave {
         }
         results
     }
+
+    /// Verify a path `lstat`-first, returning `(stat, is_proven_non_symlink)`.
+    ///
+    /// For regular files and directories (the 99.9% non-symlink case), a single
+    /// `lstat` both returns the exact [`StatFingerprint`] AND populates
+    /// `self.lstats` / `self.verified_dir_fps` / `OWNER_CACHE` so sibling
+    /// projects and subsequent warm-envelope writers reuse the proof with zero
+    /// additional syscalls. Only actual symlinks (`WarmLstatResult::Other`)
+    /// fall back to `self.stat(path)`.
+    ///
+    /// Lock discipline: invokes `self.lstat` and releases all locks before
+    /// optionally invoking `self.stat`. Never holds two collection locks at once.
+    pub(crate) fn lstat_then_stat(&self, path: &Path) -> (Option<StatFingerprint>, bool) {
+        match self.lstat(path) {
+            WarmLstatResult::RegularFile(st) | WarmLstatResult::Dir(st) => (Some(st), true),
+            WarmLstatResult::Absent => (None, false),
+            WarmLstatResult::Other => (self.stat(path), false),
+        }
+    }
+
+    /// Batched `lstat`-first verification returning `(stat, is_proven_non_symlink)`
+    /// for each path.
+    ///
+    /// Runs `self.lstat_batch(paths)` first (releasing all locks before returning),
+    /// then falls back to `self.stat_batch` strictly for indices that resolved to
+    /// `WarmLstatResult::Other` (symlinks / special files). Zero lock inversions.
+    pub(crate) fn lstat_then_stat_batch(
+        &self,
+        paths: &[PathBuf],
+    ) -> Vec<(Option<StatFingerprint>, bool)> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        if paths.len() == 1 {
+            return vec![self.lstat_then_stat(&paths[0])];
+        }
+        let lstats = self.lstat_batch(paths);
+        let mut results: Vec<(Option<StatFingerprint>, bool)> = Vec::with_capacity(paths.len());
+        let mut symlink_indices: Vec<usize> = Vec::new();
+        let mut symlink_paths: Vec<PathBuf> = Vec::new();
+        for (idx, res) in lstats.into_iter().enumerate() {
+            match res {
+                WarmLstatResult::RegularFile(st) | WarmLstatResult::Dir(st) => {
+                    results.push((Some(st), true));
+                }
+                WarmLstatResult::Absent => {
+                    results.push((None, false));
+                }
+                WarmLstatResult::Other => {
+                    results.push((None, false));
+                    symlink_indices.push(idx);
+                    symlink_paths.push(paths[idx].clone());
+                }
+            }
+        }
+        if !symlink_paths.is_empty() {
+            let stats = self.stat_batch(&symlink_paths);
+            for (idx, st) in symlink_indices.into_iter().zip(stats) {
+                results[idx] = (st, false);
+            }
+        }
+        results
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn should_seed_ancestors_via_fd_readlink(wave: &RailsWarmStatWave, parent: &Path) -> bool {
+    if wave.bypass || !parent.is_absolute() {
+        return false;
+    }
+    let Some(grandparent) = parent.parent() else {
+        return false;
+    };
+    if grandparent == Path::new("/") {
+        return false;
+    }
+    let dir_known = |d: &Path| {
+        wave.is_proven_non_symlink_dir(d)
+            || matches!(wave.lookup_cached_lstat(d), Some(WarmLstatResult::Dir(_)))
+    };
+    !dir_known(parent) && !dir_known(grandparent)
 }
 
 /// Reference to either the process-wide single-shot read-only plan snapshot
@@ -9355,6 +9501,7 @@ pub(crate) fn seed_proven_non_symlink_ancestors_if_plan_wave(canonical_dir: &Pat
 /// The in-flight slot is removed unconditionally on completion (including on
 /// panic via `Drop`), so zero state is retained across sequential calls and
 /// any filesystem mutation between calls always observes fresh metadata.
+#[cfg(test)]
 pub(crate) fn stat_fingerprints_batch_inflight(paths: &[PathBuf]) -> Vec<Option<StatFingerprint>> {
     if let Some(wave) = active_rails_warm_stat_wave() {
         return wave.stat_batch(paths);
@@ -9362,13 +9509,14 @@ pub(crate) fn stat_fingerprints_batch_inflight(paths: &[PathBuf]) -> Vec<Option<
     stat_fingerprints_batch_inflight_live(paths)
 }
 
+#[cfg(test)]
 fn stat_fingerprints_batch_inflight_live(paths: &[PathBuf]) -> Vec<Option<StatFingerprint>> {
     if paths.len() < 2 {
         return paths.iter().map(|p| stat_fingerprint(p)).collect();
     }
     type BatchResult = Vec<Option<StatFingerprint>>;
     type BatchSlot = Arc<(Mutex<Option<BatchResult>>, Condvar)>;
-    static INFLIGHT: OnceLock<Mutex<HashMap<Vec<PathBuf>, BatchSlot>>> = OnceLock::new();
+    static INFLIGHT: OnceLock<Mutex<FxHashMap<Vec<PathBuf>, BatchSlot>>> = OnceLock::new();
 
     struct Cleanup {
         key: Vec<PathBuf>,
@@ -9394,7 +9542,7 @@ fn stat_fingerprints_batch_inflight_live(paths: &[PathBuf]) -> Vec<Option<StatFi
     let key = paths.to_vec();
     let (slot, is_owner) = {
         let mut map = INFLIGHT
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(FxHashMap::default()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
@@ -9420,6 +9568,101 @@ fn stat_fingerprints_batch_inflight_live(paths: &[PathBuf]) -> Vec<Option<StatFi
         slot: Arc::clone(&slot),
     };
     let computed: BatchResult = paths.iter().map(|p| stat_fingerprint(p)).collect();
+    {
+        let (lock, cv) = &*slot;
+        let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *res = Some(computed.clone());
+        cv.notify_all();
+    }
+    drop(cleanup);
+    computed
+}
+
+pub(crate) fn lstat_then_stat_live(path: &Path) -> (Option<StatFingerprint>, bool) {
+    match warm_lstat_live(path) {
+        WarmLstatResult::RegularFile(st) | WarmLstatResult::Dir(st) => (Some(st), true),
+        WarmLstatResult::Absent => (None, false),
+        WarmLstatResult::Other => (stat_fingerprint(path), false),
+    }
+}
+
+/// Like [`stat_fingerprints_batch_inflight`], probing `lstat` first so regular
+/// files and directories populate `RailsWarmStatWave::lstats`, `verified_dir_fps`,
+/// and `OWNER_CACHE` in a single syscall, and falling back to symlink-following
+/// `stat` strictly for `WarmLstatResult::Other` (symlinks / special files).
+///
+/// Returns `(stat, is_proven_non_symlink)` per path.
+pub(crate) fn stat_fingerprints_lstat_first_batch_inflight(
+    paths: &[PathBuf],
+) -> Vec<(Option<StatFingerprint>, bool)> {
+    if let Some(wave) = active_rails_warm_stat_wave() {
+        return wave.lstat_then_stat_batch(paths);
+    }
+    stat_fingerprints_lstat_first_batch_inflight_live(paths)
+}
+
+fn stat_fingerprints_lstat_first_batch_inflight_live(
+    paths: &[PathBuf],
+) -> Vec<(Option<StatFingerprint>, bool)> {
+    if paths.len() < 2 {
+        return paths.iter().map(|p| lstat_then_stat_live(p)).collect();
+    }
+    type BatchResult = Vec<(Option<StatFingerprint>, bool)>;
+    type BatchSlot = Arc<(Mutex<Option<BatchResult>>, Condvar)>;
+    static INFLIGHT: OnceLock<Mutex<FxHashMap<Vec<PathBuf>, BatchSlot>>> = OnceLock::new();
+
+    struct Cleanup {
+        key: Vec<PathBuf>,
+        slot: BatchSlot,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(map) = INFLIGHT.get() {
+                let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                    g.remove(&self.key);
+                }
+            }
+            let (lock, cv) = &*self.slot;
+            let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if res.is_none() {
+                *res = Some(vec![(None, false); self.key.len()]);
+            }
+            cv.notify_all();
+        }
+    }
+
+    let key = paths.to_vec();
+    let (slot, is_owner) = {
+        let mut map = INFLIGHT
+            .get_or_init(|| Mutex::new(FxHashMap::default()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            (Arc::clone(existing), false)
+        } else {
+            let fresh = Arc::new((Mutex::new(None), Condvar::new()));
+            map.insert(key.clone(), Arc::clone(&fresh));
+            (fresh, true)
+        }
+    };
+
+    if !is_owner {
+        let (lock, cv) = &*slot;
+        let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while res.is_none() {
+            res = cv.wait(res).unwrap_or_else(|e| e.into_inner());
+        }
+        return res
+            .clone()
+            .unwrap_or_else(|| vec![(None, false); paths.len()]);
+    }
+
+    let cleanup = Cleanup {
+        key,
+        slot: Arc::clone(&slot),
+    };
+    let computed: BatchResult = paths.iter().map(|p| lstat_then_stat_live(p)).collect();
     {
         let (lock, cv) = &*slot;
         let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -9460,7 +9703,7 @@ pub(crate) fn verify_relocatable_tracked_files_parallel_with_non_symlink(
     repo_root: &Utf8Path,
     written_at_sec: i64,
     digest_dirs: &[Utf8PathBuf],
-    mut proven_non_symlinks: Option<&mut HashSet<String>>,
+    mut proven_non_symlinks: Option<&mut FxHashSet<String>>,
 ) -> Option<bool> {
     #[derive(Clone, Copy)]
     enum ExpectedDigest<'a> {
@@ -9481,40 +9724,85 @@ pub(crate) fn verify_relocatable_tracked_files_parallel_with_non_symlink(
         }
     };
 
-    // Resolve paths once and batch-stat external (`!is_in_repo`, `!reject_symlinks`)
-    // entries through active-flight-only singleflight so concurrent `rails` + `rspec`
-    // warm checks coalesce duplicate `statx` calls on identical system `.so` files.
+    let active_wave = active_rails_warm_stat_wave();
+    if let Some(wave) = active_wave.as_deref() {
+        wave.register_parent_root(repo_root.as_std_path());
+        if let Some(parent) = project_dir.as_std_path().parent() {
+            wave.register_parent_root(parent);
+        }
+    }
+
+    // Resolve paths once and batch-verify `!reject_symlinks` entries
+    // `lstat`-first. Keep external paths (`!is_in_project()`) in their own
+    // batch so sibling `rails` + `rspec` threads present identical external
+    // path lists to `INFLIGHT` singleflight coalescing even when
+    // `VCI_PLAN_RECHECK=1` bypasses `RailsWarmStatWave`.
     let resolved_paths: Vec<PathBuf> = entries
         .iter()
         .map(|&(entry, _)| entry.path.resolve(project_dir, repo_root))
         .collect();
-    let mut external_indices: Vec<usize> = Vec::new();
-    let mut external_paths: Vec<PathBuf> = Vec::new();
+    let mut follow_ext_indices: Vec<usize> = Vec::new();
+    let mut follow_ext_paths: Vec<PathBuf> = Vec::new();
+    let mut follow_repo_indices: Vec<usize> = Vec::new();
+    let mut follow_repo_paths: Vec<PathBuf> = Vec::new();
+    let mut nofollow_indices: Vec<usize> = Vec::new();
+    let mut nofollow_paths: Vec<PathBuf> = Vec::new();
     for (i, &(entry, reject_symlinks)) in entries.iter().enumerate() {
-        if !reject_symlinks && !entry.path.is_in_repo() {
-            external_indices.push(i);
-            external_paths.push(resolved_paths[i].clone());
+        if reject_symlinks {
+            nofollow_indices.push(i);
+            nofollow_paths.push(resolved_paths[i].clone());
+        } else if !entry.path.is_in_repo() {
+            follow_ext_indices.push(i);
+            follow_ext_paths.push(resolved_paths[i].clone());
+        } else {
+            follow_repo_indices.push(i);
+            follow_repo_paths.push(resolved_paths[i].clone());
         }
     }
-    let mut pre_stats: Vec<Option<StatFingerprint>> = vec![None; entries.len()];
-    if external_paths.len() >= 2 {
-        let batch = stat_fingerprints_batch_inflight(&external_paths);
-        for (idx, st) in external_indices.into_iter().zip(batch) {
-            pre_stats[idx] = st;
+    let mut pre_stats: Vec<Option<(Option<StatFingerprint>, bool)>> = vec![None; entries.len()];
+    if !follow_ext_paths.is_empty() {
+        let batch = stat_fingerprints_lstat_first_batch_inflight(&follow_ext_paths);
+        for (idx, res) in follow_ext_indices.into_iter().zip(batch) {
+            pre_stats[idx] = Some(res);
+        }
+    }
+    if !follow_repo_paths.is_empty()
+        && let Some(wave) = active_wave.as_deref()
+    {
+        let batch = wave.lstat_then_stat_batch(&follow_repo_paths);
+        for (idx, res) in follow_repo_indices.into_iter().zip(batch) {
+            pre_stats[idx] = Some(res);
+        }
+    }
+    if nofollow_paths.len() >= 2
+        && let Some(wave) = active_wave.as_deref()
+    {
+        let batch = wave.lstat_batch(&nofollow_paths);
+        for (idx, res) in nofollow_indices.into_iter().zip(batch) {
+            let entry_res = match res {
+                WarmLstatResult::RegularFile(st) => (Some(st), true),
+                _ => (None, false),
+            };
+            pre_stats[idx] = Some(entry_res);
         }
     }
 
-    let active_wave = active_rails_warm_stat_wave();
     let mut relocated = false;
     let mut need_hash: Vec<(PathBuf, StatFingerprint, ExpectedDigest<'_>)> = Vec::new();
     for (i, (&(entry, reject_symlinks), resolved)) in entries.iter().zip(resolved_paths).enumerate()
     {
         let st = if reject_symlinks {
-            let WarmLstatResult::RegularFile(st) = (match active_wave.as_deref() {
-                Some(wave) => wave.lstat(&resolved),
-                None => warm_lstat_live(&resolved),
-            }) else {
-                return None;
+            let st = match pre_stats[i].take() {
+                Some((st_opt, _)) => st_opt?,
+                None => {
+                    let WarmLstatResult::RegularFile(st) = (match active_wave.as_deref() {
+                        Some(wave) => wave.lstat(&resolved),
+                        None => warm_lstat_live(&resolved),
+                    }) else {
+                        return None;
+                    };
+                    st
+                }
             };
             if let Some(out) = proven_non_symlinks.as_deref_mut()
                 && let Some(s) = resolved.to_str()
@@ -9523,20 +9811,16 @@ pub(crate) fn verify_relocatable_tracked_files_parallel_with_non_symlink(
             }
             st
         } else {
-            let st = match pre_stats[i].take() {
-                Some(st) => st,
+            let (st_opt, is_non_symlink) = match pre_stats[i].take() {
+                Some(pair) => pair,
                 None => match active_wave.as_deref() {
-                    Some(wave) => wave.stat(&resolved)?,
-                    None => stat_fingerprint(&resolved)?,
+                    Some(wave) => wave.lstat_then_stat(&resolved),
+                    None => lstat_then_stat_live(&resolved),
                 },
             };
-            if let Some(out) = proven_non_symlinks.as_deref_mut()
-                && active_wave.as_deref().is_some_and(|w| {
-                    matches!(
-                        w.lookup_cached_lstat(&resolved),
-                        Some(WarmLstatResult::RegularFile(_))
-                    )
-                })
+            let st = st_opt?;
+            if is_non_symlink
+                && let Some(out) = proven_non_symlinks.as_deref_mut()
                 && let Some(s) = resolved.to_str()
             {
                 out.insert(s.to_owned());
@@ -9689,7 +9973,7 @@ pub(crate) fn collect_relocatable_tracked_files_blake3_with_roots_and_nonsymlink
     roots: &RelocatableRoots<'_>,
     written_at_sec: i64,
     precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
-    non_symlink_paths: Option<&HashSet<String>>,
+    non_symlink_paths: Option<&FxHashSet<String>>,
     paths_canonical: bool,
 ) -> Option<Vec<RelocatableTrackedFile>> {
     collect_relocatable_tracked_files_impl(
@@ -9755,7 +10039,7 @@ fn collect_relocatable_tracked_files_impl(
     digest_dirs: &[Utf8PathBuf],
     precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
     precomputed_witnesses: Option<&BTreeMap<String, SqliteTrackedWitness>>,
-    non_symlink_paths: Option<&HashSet<String>>,
+    non_symlink_paths: Option<&FxHashSet<String>>,
     paths_canonical: bool,
     use_blake3: bool,
 ) -> Option<Vec<RelocatableTrackedFile>> {
@@ -10051,7 +10335,7 @@ pub(crate) fn verify_tracked_file(
         }
     } else {
         let Some(st) = (match active_rails_warm_stat_wave() {
-            Some(wave) => wave.stat(path),
+            Some(wave) => wave.lstat_then_stat(path).0,
             None => stat_fingerprint(path),
         }) else {
             return false;
@@ -10844,9 +11128,9 @@ fn ruby_exec_edges_stat_key(st: &StatFingerprint) -> RubyExecEdgesStatKey {
     )
 }
 
-fn ruby_native_exec_edges_cache() -> &'static Mutex<HashMap<RubyExecEdgesKey, RubyExecEdgesVal>> {
-    static CACHE: OnceLock<Mutex<HashMap<RubyExecEdgesKey, RubyExecEdgesVal>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn ruby_native_exec_edges_cache() -> &'static Mutex<FxHashMap<RubyExecEdgesKey, RubyExecEdgesVal>> {
+    static CACHE: OnceLock<Mutex<FxHashMap<RubyExecEdgesKey, RubyExecEdgesVal>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 fn store_ruby_native_exec_edges(
@@ -10890,9 +11174,10 @@ enum RubyNativeExecFlightState {
 type RubyNativeExecKey = (OsString, Option<OsString>);
 type RubyNativeExecSlot = Arc<(Mutex<RubyNativeExecFlightState>, Condvar)>;
 
-fn ruby_native_exec_cache() -> &'static Mutex<HashMap<RubyNativeExecKey, RubyNativeExecSlot>> {
-    static CACHE: OnceLock<Mutex<HashMap<RubyNativeExecKey, RubyNativeExecSlot>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn ruby_native_exec_cache() -> &'static Mutex<FxHashMap<RubyNativeExecKey, RubyNativeExecSlot>> {
+    static CACHE: OnceLock<Mutex<FxHashMap<RubyNativeExecKey, RubyNativeExecSlot>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 /// Look up the in-process [`RubyExecWarmWitness`] captured when `program` was
@@ -11086,9 +11371,9 @@ enum SharedOptFlightState {
 
 type SharedOptFlightSlot = Arc<(Mutex<SharedOptFlightState>, Condvar)>;
 
-fn shared_optional_file_cache() -> &'static Mutex<HashMap<PathBuf, SharedOptFlightSlot>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, SharedOptFlightSlot>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn shared_optional_file_cache() -> &'static Mutex<FxHashMap<PathBuf, SharedOptFlightSlot>> {
+    static CACHE: OnceLock<Mutex<FxHashMap<PathBuf, SharedOptFlightSlot>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 struct SharedOptFlightGuard {
@@ -11128,7 +11413,7 @@ impl Drop for SharedOptFlightGuard {
 
 fn memoized_dir_lstat(
     dir: &Path,
-    memo: &mut HashMap<PathBuf, Option<(StatFingerprint, bool)>>,
+    memo: &mut FxHashMap<PathBuf, Option<(StatFingerprint, bool)>>,
 ) -> Option<(StatFingerprint, bool)> {
     if let Some(hit) = memo.get(dir) {
         return hit.clone();
@@ -11172,7 +11457,7 @@ fn memoized_dir_lstat(
 ///   lookups in the same call (e.g., `$HOME/.bundle/config` + `$HOME/.gemrc`).
 pub(crate) fn read_shared_optional_file_cached(
     path: &Path,
-    dir_stat_memo: &mut HashMap<PathBuf, Option<(StatFingerprint, bool)>>,
+    dir_stat_memo: &mut FxHashMap<PathBuf, Option<(StatFingerprint, bool)>>,
 ) -> std::io::Result<Option<Arc<Vec<u8>>>> {
     let now = current_unix_secs();
 
@@ -11419,6 +11704,30 @@ fn read_optional_file_bytes_no_stat_io(path: &Path) -> std::io::Result<Option<Ve
 }
 
 fn read_file_and_stat_optional(path: &Path) -> std::io::Result<Option<(StatFingerprint, Vec<u8>)>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if active_rails_warm_stat_wave()
+            .and_then(|w| w.get_verified_regular_file_fp(path))
+            .is_some()
+        {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+            {
+                Ok(f) => {
+                    if let Some((st, buf)) =
+                        try_read_open_fd_reusing_wave_stat_linux(&f, path, None)?
+                    {
+                        return Ok(Some((st, buf)));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => {}
+            }
+        }
+    }
     match std::fs::File::open(path) {
         Ok(mut f) => {
             #[cfg(unix)]
@@ -11468,7 +11777,8 @@ pub(crate) fn probe_ancestor_version_manager_files_cached(
         ".mise/config.toml",
         ".config/mise.toml",
     ];
-    let mut dir_stat_memo: HashMap<PathBuf, Option<(StatFingerprint, bool)>> = HashMap::new();
+    let mut dir_stat_memo: FxHashMap<PathBuf, Option<(StatFingerprint, bool)>> =
+        FxHashMap::default();
     let mut out = Vec::new();
     let mut cur = Some(start_dir);
     while let Some(dir) = cur {
@@ -12800,7 +13110,7 @@ fn parse_simple_yaml_mapping(
     lines: &[(usize, &str)],
     idx: &mut usize,
     expected_indent: usize,
-    anchors: &mut HashMap<String, Vec<(String, SimpleYamlVal)>>,
+    anchors: &mut FxHashMap<String, Vec<(String, SimpleYamlVal)>>,
     depth: usize,
 ) -> Option<Vec<(String, SimpleYamlVal)>> {
     if depth > 4 {
@@ -12996,7 +13306,7 @@ fn parse_simple_database_yml(
     }
     let root_indent = lines[0].0;
     let mut idx = 0usize;
-    let mut anchors = HashMap::new();
+    let mut anchors = FxHashMap::default();
     let mut root = parse_simple_yaml_mapping(&lines, &mut idx, root_indent, &mut anchors, 0)?;
     if idx != lines.len() {
         return None;
@@ -13706,11 +14016,11 @@ enum DirectRubyFlightState {
 }
 
 type DirectRubyFlightSlot = Arc<(Mutex<DirectRubyFlightState>, Condvar)>;
-type DirectRubyFlightMap = Mutex<HashMap<(String, Option<Utf8PathBuf>), DirectRubyFlightSlot>>;
+type DirectRubyFlightMap = Mutex<FxHashMap<(String, Option<Utf8PathBuf>), DirectRubyFlightSlot>>;
 
 fn direct_ruby_flight_map() -> &'static DirectRubyFlightMap {
     static MAP: OnceLock<DirectRubyFlightMap> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 struct DirectRubyFlightGuard {
@@ -14014,11 +14324,11 @@ type CoalescedProbeScriptKey = (Utf8PathBuf, String, String, StatCacheKey);
 
 #[derive(Default)]
 struct BaseRubyCoalesceHub {
-    inflight: HashMap<String, Vec<Utf8PathBuf>>,
-    probe_scripts: HashMap<String, PendingProbeScriptCache>,
-    coalesced_probe_scripts: HashSet<CoalescedProbeScriptKey>,
-    sqlite_dsos: HashMap<String, Vec<SqliteDsoCacheEntry>>,
-    ld_sonames: HashMap<(PathBuf, StatCacheKey), BTreeMap<String, Option<String>>>,
+    inflight: FxHashMap<String, Vec<Utf8PathBuf>>,
+    probe_scripts: FxHashMap<String, PendingProbeScriptCache>,
+    coalesced_probe_scripts: FxHashSet<CoalescedProbeScriptKey>,
+    sqlite_dsos: FxHashMap<String, Vec<SqliteDsoCacheEntry>>,
+    ld_sonames: FxHashMap<(PathBuf, StatCacheKey), BTreeMap<String, Option<String>>>,
 }
 
 fn base_ruby_coalesce_hub() -> &'static Mutex<BaseRubyCoalesceHub> {
@@ -14030,9 +14340,9 @@ fn base_ruby_coalesce_hub() -> &'static Mutex<BaseRubyCoalesceHub> {
     not(all(target_os = "linux", target_arch = "x86_64")),
     allow(dead_code)
 )]
-fn sqlite_xdg_written_set() -> &'static Mutex<HashSet<(Utf8PathBuf, String, StatCacheKey)>> {
-    static SET: OnceLock<Mutex<HashSet<(Utf8PathBuf, String, StatCacheKey)>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(HashSet::new()))
+fn sqlite_xdg_written_set() -> &'static Mutex<FxHashSet<(Utf8PathBuf, String, StatCacheKey)>> {
+    static SET: OnceLock<Mutex<FxHashSet<(Utf8PathBuf, String, StatCacheKey)>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(FxHashSet::default()))
 }
 
 #[cfg_attr(
@@ -14040,20 +14350,20 @@ fn sqlite_xdg_written_set() -> &'static Mutex<HashSet<(Utf8PathBuf, String, Stat
     allow(dead_code)
 )]
 fn coalesced_sqlite_dso_cache_map()
--> &'static Mutex<HashMap<(String, StatCacheKey), SqliteDsoCacheEntry>> {
-    static MAP: OnceLock<Mutex<HashMap<(String, StatCacheKey), SqliteDsoCacheEntry>>> =
+-> &'static Mutex<FxHashMap<(String, StatCacheKey), SqliteDsoCacheEntry>> {
+    static MAP: OnceLock<Mutex<FxHashMap<(String, StatCacheKey), SqliteDsoCacheEntry>>> =
         OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 type ParsedBaseRubyXdgKey = (Vec<Utf8PathBuf>, String, StatCacheKey);
 type ParsedBaseRubyXdgVal = (Utf8PathBuf, StatFingerprint, BaseRubyCacheEntry);
 
 fn parsed_base_ruby_xdg_cache_map()
--> &'static Mutex<HashMap<ParsedBaseRubyXdgKey, ParsedBaseRubyXdgVal>> {
-    static MAP: OnceLock<Mutex<HashMap<ParsedBaseRubyXdgKey, ParsedBaseRubyXdgVal>>> =
+-> &'static Mutex<FxHashMap<ParsedBaseRubyXdgKey, ParsedBaseRubyXdgVal>> {
+    static MAP: OnceLock<Mutex<FxHashMap<ParsedBaseRubyXdgKey, ParsedBaseRubyXdgVal>>> =
         OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 #[cfg_attr(
@@ -14858,7 +15168,9 @@ pub(crate) fn read_checked_cache_with_path_and_stat<T: for<'de> Deserialize<'de>
     let fname = format!("{key}.json");
     for dir in dirs {
         let path = dir.join(&fname);
-        let Some((file_stat, bytes)) = read_regular_file_with_stat(path.as_std_path()) else {
+        let Some((file_stat, bytes, _is_non_symlink)) =
+            read_regular_file_with_stat_nonsymlink_pub(path.as_std_path())
+        else {
             continue;
         };
         let Ok(env) = serde_json::from_slice::<LocalCheckedCacheEnvelope>(&bytes) else {
@@ -14887,6 +15199,15 @@ fn read_base_ruby_cache_entry_cached(
     if dirs.is_empty() {
         return None;
     }
+    if warm_wave_recheck_bypassed_on_thread() {
+        let entry = read_checked_cache::<BaseRubyCacheEntry>(dirs, key)?;
+        if entry.ruby_canonical_path != ruby_bin.canonical_path || entry.ruby_stat != ruby_bin.stat
+        {
+            return None;
+        }
+        hydrate_coalesced_sub_caches(&entry, now_sec);
+        return Some(entry);
+    }
     let mem_key: ParsedBaseRubyXdgKey = (
         dirs.to_vec(),
         key.to_owned(),
@@ -14898,21 +15219,18 @@ fn read_base_ruby_cache_entry_cached(
         .get(&mem_key)
         .cloned()
         && !is_stat_racy(&file_stat, now_sec)
-        && stat_fingerprint(file_path.as_std_path()).as_ref() == Some(&file_stat)
+        && active_rails_warm_stat_wave()
+            .map_or_else(
+                || stat_fingerprint(file_path.as_std_path()),
+                |w| w.lstat_then_stat(file_path.as_std_path()).0,
+            )
+            .as_ref()
+            == Some(&file_stat)
         && hit.ruby_canonical_path == ruby_bin.canonical_path
         && hit.ruby_stat == ruby_bin.stat
     {
         hydrate_coalesced_sub_caches(&hit, now_sec);
         return Some(hit);
-    }
-    if rails_readonly_plan_snapshot_mode() || warm_wave_recheck_bypassed_on_thread() {
-        let entry = read_checked_cache::<BaseRubyCacheEntry>(dirs, key)?;
-        if entry.ruby_canonical_path != ruby_bin.canonical_path || entry.ruby_stat != ruby_bin.stat
-        {
-            return None;
-        }
-        hydrate_coalesced_sub_caches(&entry, now_sec);
-        return Some(entry);
     }
     let (entry, file_path, file_stat) =
         read_checked_cache_with_path_and_stat::<BaseRubyCacheEntry>(dirs, key)?;
@@ -14953,6 +15271,56 @@ fn read_base_ruby_cache(
     }
     if entry.base_ext_tracked.len() != entry.data.base_ext_files.len() {
         return None;
+    }
+    if let Some(wave) = active_rails_warm_stat_wave() {
+        let mut paths = Vec::with_capacity(1 + entry.base_ext_tracked.len());
+        paths.push(PathBuf::from(&entry.rbconfig.path));
+        for tf in &entry.base_ext_tracked {
+            paths.push(PathBuf::from(&tf.path));
+        }
+        let stats = wave.lstat_then_stat_batch(&paths);
+        let verify_one = |tf: &TrackedFileEntry, actual: Option<&StatFingerprint>| -> bool {
+            let Some(st) = actual else {
+                return false;
+            };
+            if st != &tf.stat {
+                return false;
+            }
+            if is_stat_racy(st, entry.written_at_sec) {
+                let Some(expected_sha256) = tf.sha256.as_deref() else {
+                    return false;
+                };
+                let Some(actual_sha256) = sha256_file_hex(Path::new(&tf.path)) else {
+                    return false;
+                };
+                if actual_sha256 != expected_sha256 {
+                    return false;
+                }
+            }
+            true
+        };
+        if !verify_one(&entry.rbconfig, stats.first().and_then(|(s, _)| s.as_ref())) {
+            return None;
+        }
+        let mut base_ext_stats = BTreeMap::new();
+        let mut base_ext_sha256s = BTreeMap::new();
+        for (idx, tf) in entry.base_ext_tracked.iter().enumerate() {
+            if !verify_one(tf, stats.get(idx + 1).and_then(|(s, _)| s.as_ref())) {
+                return None;
+            }
+            base_ext_stats.insert(tf.path.clone(), tf.stat.clone());
+            if let Some(sha) = tf.sha256.as_ref() {
+                base_ext_sha256s.insert(tf.path.clone(), sha.clone());
+            }
+        }
+        return Some(BaseRubyResolved {
+            data: entry.data,
+            rbconfig_path: PathBuf::from(&entry.rbconfig.path),
+            rbconfig_stat: entry.rbconfig.stat,
+            base_ext_stats,
+            base_ext_sha256s,
+            canon_dirs: Vec::new(),
+        });
     }
     if !verify_tracked_file(&entry.rbconfig, entry.written_at_sec, false) {
         return None;
@@ -15174,9 +15542,9 @@ fn write_ld_so_cache_xdg(
     // on disk we must skip the whole write rather than spilling a duplicate
     // into `.git/vci/`.
     type WrittenLdKey = (Utf8PathBuf, String, u64, u64, i64, i64);
-    type WrittenLdMap = HashMap<WrittenLdKey, BTreeMap<String, Option<String>>>;
+    type WrittenLdMap = FxHashMap<WrittenLdKey, BTreeMap<String, Option<String>>>;
     static WRITTEN_LD_CACHE: OnceLock<Mutex<WrittenLdMap>> = OnceLock::new();
-    let written_map = WRITTEN_LD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let written_map = WRITTEN_LD_CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
 
     let mut merged = if had_existing_xdg {
         if stat_fingerprint(path).as_ref() != Some(cur_stat) {
@@ -15353,10 +15721,27 @@ fn write_rbconfig_xdg(
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn verify_base_ruby_resolved_on_disk(resolved: &BaseRubyResolved) -> bool {
-    if stat_fingerprint(&resolved.rbconfig_path).as_ref() != Some(&resolved.rbconfig_stat) {
+    if resolved.base_ext_stats.len() != resolved.data.base_ext_files.len() {
         return false;
     }
-    if resolved.base_ext_stats.len() != resolved.data.base_ext_files.len() {
+    if let Some(wave) = active_rails_warm_stat_wave() {
+        let mut paths = Vec::with_capacity(1 + resolved.base_ext_stats.len());
+        paths.push(resolved.rbconfig_path.clone());
+        for p in resolved.base_ext_stats.keys() {
+            paths.push(PathBuf::from(p));
+        }
+        let stats = wave.lstat_then_stat_batch(&paths);
+        if stats.first().and_then(|(s, _)| s.as_ref()) != Some(&resolved.rbconfig_stat) {
+            return false;
+        }
+        for (idx, (_, expected)) in resolved.base_ext_stats.iter().enumerate() {
+            if stats.get(idx + 1).and_then(|(s, _)| s.as_ref()) != Some(expected) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if stat_fingerprint(&resolved.rbconfig_path).as_ref() != Some(&resolved.rbconfig_stat) {
         return false;
     }
     for (p, expected) in &resolved.base_ext_stats {
@@ -18623,9 +19008,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn ld_so_cache_disk_read_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn ld_so_cache_disk_read_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -18648,11 +19033,11 @@ mod native_ruby_elf {
     }
 
     type LdSonameCacheMap =
-        Mutex<HashMap<(PathBuf, StatCacheKey), BTreeMap<String, Option<String>>>>;
+        Mutex<FxHashMap<(PathBuf, StatCacheKey), BTreeMap<String, Option<String>>>>;
 
     fn ld_soname_cache_map() -> &'static LdSonameCacheMap {
         static MAP: OnceLock<LdSonameCacheMap> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     pub(super) fn ld_soname_inproc_snapshot(
@@ -18694,9 +19079,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn rbconfig_disk_read_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn rbconfig_disk_read_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -18719,10 +19104,10 @@ mod native_ruby_elf {
     }
 
     fn rbconfig_inproc_cache_map()
-    -> &'static Mutex<HashMap<(PathBuf, StatCacheKey), RbConfigExtracted>> {
-        static MAP: OnceLock<Mutex<HashMap<(PathBuf, StatCacheKey), RbConfigExtracted>>> =
+    -> &'static Mutex<FxHashMap<(PathBuf, StatCacheKey), RbConfigExtracted>> {
+        static MAP: OnceLock<Mutex<FxHashMap<(PathBuf, StatCacheKey), RbConfigExtracted>>> =
             OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     pub(super) fn seed_rbconfig_inproc_cache(
@@ -19683,7 +20068,9 @@ mod native_ruby_elf {
                     .and_then(|m| m.get(name))
                     .is_some_and(|k| *k == DirEntryKind::Other)
                     || Self::is_likely_soname_symlink(name)
-                    || (direct_if_parent_uncached && self.lookup_entry(parent).is_none());
+                    || (direct_if_parent_uncached
+                        && self.lookup_entry(parent).is_none()
+                        && !is_proven_non_symlink_dir_in_wave(parent));
                 #[cfg(target_os = "linux")]
                 if prefer_direct_follow_open {
                     use std::os::unix::io::AsRawFd as _;
@@ -19847,6 +20234,11 @@ mod native_ruby_elf {
             }
             if path == Path::new("/") {
                 return Some((PathBuf::from("/"), false, None));
+            }
+            if path.is_absolute() && !has_trailing_slash && is_proven_non_symlink_dir_in_wave(path)
+            {
+                self.seed_canonical_dir(path);
+                return Some((path.to_path_buf(), false, None));
             }
             #[cfg(target_os = "linux")]
             {
@@ -21379,9 +21771,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn sys_elf_meta_parse_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn sys_elf_meta_parse_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -21402,11 +21794,11 @@ mod native_ruby_elf {
 
     type SysElfMetaKey = (PathBuf, StatCacheKey);
     type SysElfMetaSlot = Arc<(Mutex<SysElfMetaFlight>, Condvar)>;
-    type SysElfMetaMap = Mutex<HashMap<SysElfMetaKey, SysElfMetaSlot>>;
+    type SysElfMetaMap = Mutex<FxHashMap<SysElfMetaKey, SysElfMetaSlot>>;
 
     fn sys_elf_meta_map() -> &'static SysElfMetaMap {
         static MAP: OnceLock<SysElfMetaMap> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     struct SysElfMetaGuard {
@@ -21484,9 +21876,9 @@ mod native_ruby_elf {
         });
     }
 
-    fn sys_elf_preopen_set() -> &'static Mutex<HashSet<PathBuf>> {
-        static PREOPEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-        PREOPEN.get_or_init(|| Mutex::new(HashSet::new()))
+    fn sys_elf_preopen_set() -> &'static Mutex<FxHashSet<PathBuf>> {
+        static PREOPEN: OnceLock<Mutex<FxHashSet<PathBuf>>> = OnceLock::new();
+        PREOPEN.get_or_init(|| Mutex::new(FxHashSet::default()))
     }
 
     pub(super) struct SysElfPreopenGuard(PathBuf);
@@ -21679,9 +22071,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn libsqlite3_elf_parse_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn libsqlite3_elf_parse_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -21702,11 +22094,11 @@ mod native_ruby_elf {
 
     type LibSqlite3Key = (PathBuf, StatCacheKey);
     type LibSqlite3Slot = Arc<(Mutex<LibSqlite3Flight>, Condvar)>;
-    type LibSqlite3Map = Mutex<HashMap<LibSqlite3Key, LibSqlite3Slot>>;
+    type LibSqlite3Map = Mutex<FxHashMap<LibSqlite3Key, LibSqlite3Slot>>;
 
     fn libsqlite3_probe_map() -> &'static LibSqlite3Map {
         static MAP: OnceLock<LibSqlite3Map> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     struct LibSqlite3Guard {
@@ -22268,8 +22660,8 @@ mod native_ruby_elf {
         // Reuse already-resolved libruby and libyaml instead of resolving them again,
         // and seed the process-wide system-DSO metadata cache so concurrent or
         // subsequent Ruby/Rails/RSpec probes reuse them without re-opening.
-        let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
-        let mut opened_files: HashMap<PathBuf, OpenedElfFile> = HashMap::new();
+        let mut mem_meta: FxHashMap<PathBuf, DynMeta> = FxHashMap::default();
+        let mut opened_files: FxHashMap<PathBuf, OpenedElfFile> = FxHashMap::default();
         if let Some((lr_needed, lr_path, le)) = libruby_owned {
             loaded_sonames.insert(lr_needed);
             if let Some(ref sn) = le.soname {
@@ -22725,9 +23117,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn sqlite_so_elf_parse_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn sqlite_so_elf_parse_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -22746,11 +23138,11 @@ mod native_ruby_elf {
     }
 
     type SqliteElfSlot = Arc<(Mutex<SqliteElfFlight>, Condvar)>;
-    type SqliteElfMap = Mutex<HashMap<StatCacheKey, SqliteElfSlot>>;
+    type SqliteElfMap = Mutex<FxHashMap<StatCacheKey, SqliteElfSlot>>;
 
     fn sqlite_elf_cache_map() -> &'static SqliteElfMap {
         static MAP: OnceLock<SqliteElfMap> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     struct SqliteElfGuard {
@@ -22814,9 +23206,9 @@ mod native_ruby_elf {
     static SQLITE_BLAKE3_NONEMPTY: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
-    fn sqlite_elf_by_blake3_map() -> &'static Mutex<HashMap<String, InspectedSqliteMeta>> {
-        static MAP: OnceLock<Mutex<HashMap<String, InspectedSqliteMeta>>> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    fn sqlite_elf_by_blake3_map() -> &'static Mutex<FxHashMap<String, InspectedSqliteMeta>> {
+        static MAP: OnceLock<Mutex<FxHashMap<String, InspectedSqliteMeta>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     struct SqliteExactWitness {
@@ -22847,9 +23239,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn sqlite_so_witness_hit_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn sqlite_so_witness_hit_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -22872,9 +23264,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn sqlite_so_blake3_reuse_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn sqlite_so_blake3_reuse_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -22893,11 +23285,11 @@ mod native_ruby_elf {
 
     type SqliteContentFlightKey = (usize, String);
     type SqliteContentFlightSlot = Arc<(Mutex<SqliteContentFlightState>, Condvar)>;
-    type SqliteContentFlightMap = Mutex<HashMap<SqliteContentFlightKey, SqliteContentFlightSlot>>;
+    type SqliteContentFlightMap = Mutex<FxHashMap<SqliteContentFlightKey, SqliteContentFlightSlot>>;
 
     fn sqlite_content_flight_map() -> &'static SqliteContentFlightMap {
         static MAP: OnceLock<SqliteContentFlightMap> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     struct SqliteContentFlightGuard {
@@ -22941,11 +23333,11 @@ mod native_ruby_elf {
     }
 
     type SqliteBlake3FlightSlot = Arc<(Mutex<SqliteContentFlightState>, Condvar)>;
-    type SqliteBlake3FlightMap = Mutex<HashMap<String, SqliteBlake3FlightSlot>>;
+    type SqliteBlake3FlightMap = Mutex<FxHashMap<String, SqliteBlake3FlightSlot>>;
 
     fn sqlite_blake3_flight_map() -> &'static SqliteBlake3FlightMap {
         static MAP: OnceLock<SqliteBlake3FlightMap> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     struct SqliteBlake3FlightGuard {
@@ -22999,9 +23391,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn sqlite_so_content_flight_wait_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn sqlite_so_content_flight_wait_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -23040,9 +23432,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn sqlite_so_xdg_hit_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn sqlite_so_xdg_hit_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -23918,17 +24310,17 @@ mod native_ruby_elf {
         Failed,
     }
     type SharedSqliteSlot = Arc<(Mutex<SharedSqliteFlight>, Condvar)>;
-    type SharedSqliteMap = Mutex<HashMap<SharedSqliteKey, SharedSqliteSlot>>;
+    type SharedSqliteMap = Mutex<FxHashMap<SharedSqliteKey, SharedSqliteSlot>>;
 
     fn shared_sqlite_resolved_map() -> &'static SharedSqliteMap {
         static MAP: OnceLock<SharedSqliteMap> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
-    fn shared_sqlite_resolve_disk_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn shared_sqlite_resolve_disk_counts() -> &'static Mutex<FxHashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -24181,9 +24573,9 @@ mod native_ruby_elf {
     }
 
     #[cfg(test)]
-    fn sqlite_needed_closure_walk_counts() -> &'static Mutex<HashMap<Vec<String>, usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<Vec<String>, usize>>> = OnceLock::new();
-        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn sqlite_needed_closure_walk_counts() -> &'static Mutex<FxHashMap<Vec<String>, usize>> {
+        static COUNTS: OnceLock<Mutex<FxHashMap<Vec<String>, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     #[cfg(test)]
@@ -24211,11 +24603,11 @@ mod native_ruby_elf {
 
     type SqliteNeededClosureKey = (String, StatCacheKey, Vec<String>);
     type SqliteNeededClosureSlot = Arc<(Mutex<SqliteNeededClosureFlight>, Condvar)>;
-    type SqliteNeededClosureMap = Mutex<HashMap<SqliteNeededClosureKey, SqliteNeededClosureSlot>>;
+    type SqliteNeededClosureMap = Mutex<FxHashMap<SqliteNeededClosureKey, SqliteNeededClosureSlot>>;
 
     fn sqlite_needed_closure_map() -> &'static SqliteNeededClosureMap {
         static MAP: OnceLock<SqliteNeededClosureMap> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     struct SqliteNeededClosureGuard {
@@ -24282,9 +24674,9 @@ mod native_ruby_elf {
             let mut visited: BTreeSet<PathBuf> =
                 base.base_ext_files.iter().map(PathBuf::from).collect();
             let mut queue: VecDeque<PathBuf> = VecDeque::new();
-            let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
-            let mut pre_stats: HashMap<PathBuf, StatFingerprint> = HashMap::new();
-            let mut opened_files: HashMap<PathBuf, OpenedElfFile> = HashMap::new();
+            let mut mem_meta: FxHashMap<PathBuf, DynMeta> = FxHashMap::default();
+            let mut pre_stats: FxHashMap<PathBuf, StatFingerprint> = FxHashMap::default();
+            let mut opened_files: FxHashMap<PathBuf, OpenedElfFile> = FxHashMap::default();
             let mut extra_ext_paths: Vec<PathBuf> = Vec::new();
             let mut dep_stats: Vec<(PathBuf, StatFingerprint)> = Vec::new();
             let mut cached_dep_metas: Vec<CachedSysElfMeta> = Vec::new();
@@ -24762,7 +25154,7 @@ mod native_ruby_elf {
         let mut tz_stats = BTreeMap::new();
         let mut tz_sha256s = BTreeMap::new();
         let mut tz_blake3s = BTreeMap::new();
-        let mut tz_non_symlink_paths = HashSet::new();
+        let mut tz_non_symlink_paths = FxHashSet::default();
         let tz_result = if !rails_app || !selected.contains_key("tzinfo") {
             Some((String::new(), Vec::new()))
         } else if !selected.contains_key("tzinfo-data")
@@ -25190,11 +25582,11 @@ mod native_ruby_elf {
 
     type BaseRubyFlightKey = (String, String);
     type BaseRubyFlightSlot = Arc<BaseRubyFlightEntry>;
-    type BaseRubyFlightMap = Mutex<HashMap<BaseRubyFlightKey, BaseRubyFlightSlot>>;
+    type BaseRubyFlightMap = Mutex<FxHashMap<BaseRubyFlightKey, BaseRubyFlightSlot>>;
 
     pub(super) fn base_ruby_flight_map() -> &'static BaseRubyFlightMap {
         static MAP: OnceLock<BaseRubyFlightMap> = OnceLock::new();
-        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     static BASE_RUBY_INFLIGHT_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -25787,7 +26179,7 @@ mod native_ruby_elf {
         let mut sqlite_loaded_full_name: Option<String> = None;
         let mut extra_ext_paths: Vec<PathBuf> = Vec::new();
         let mut ext_files_canonical = true;
-        let mut non_symlink_paths: HashSet<String> = HashSet::new();
+        let mut non_symlink_paths: FxHashSet<String> = FxHashSet::default();
         let mut sqlite_canon_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
 
         if sqlite_autoreq {
@@ -26061,9 +26453,9 @@ mod native_ruby_elf {
                 let mut visited: BTreeSet<PathBuf> =
                     base.base_ext_files.iter().map(PathBuf::from).collect();
                 let mut queue: VecDeque<PathBuf> = VecDeque::new();
-                let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
-                let mut pre_stats: HashMap<PathBuf, StatFingerprint> = HashMap::new();
-                let mut opened_files: HashMap<PathBuf, OpenedElfFile> = HashMap::new();
+                let mut mem_meta: FxHashMap<PathBuf, DynMeta> = FxHashMap::default();
+                let mut pre_stats: FxHashMap<PathBuf, StatFingerprint> = FxHashMap::default();
+                let mut opened_files: FxHashMap<PathBuf, OpenedElfFile> = FxHashMap::default();
                 if let Some((ls_path, ls_stat, ls_meta)) = pre_parsed_libsqlite {
                     mem_meta.insert(ls_path.clone(), ls_meta);
                     pre_stats.insert(ls_path, ls_stat);
@@ -26817,7 +27209,14 @@ fn hash_spec_dir_shape_portable(
         let OpenedDir::Ok {
             entries: raw_entries,
             ..
-        } = open_dir_and_read_at_shared(None, dir, false, OpenDirStatMode::KindsOnly, false).0
+        } = open_dir_and_read_at_shared(
+            None,
+            dir,
+            false,
+            open_dir_stat_mode_for_active_wave(),
+            false,
+        )
+        .0
         else {
             return None;
         };
@@ -26944,7 +27343,14 @@ fn hash_ext_dir_shape_recursive(
         let OpenedDir::Ok {
             entries: raw_entries,
             ..
-        } = open_dir_and_read_at_shared(None, dir, false, OpenDirStatMode::KindsOnly, false).0
+        } = open_dir_and_read_at_shared(
+            None,
+            dir,
+            false,
+            open_dir_stat_mode_for_active_wave(),
+            false,
+        )
+        .0
         else {
             return None;
         };
@@ -27243,7 +27649,8 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
     ] {
         hash_optional_bytes(&mut h, rel, input.project_dir.join(rel).as_std_path())?;
     }
-    let mut shared_dir_stats: HashMap<PathBuf, Option<(StatFingerprint, bool)>> = HashMap::new();
+    let mut shared_dir_stats: FxHashMap<PathBuf, Option<(StatFingerprint, bool)>> =
+        FxHashMap::default();
     let mut hash_shared_optional = |h: &mut Sha256, label: &str, path: &Path| -> Option<()> {
         h.update(label.as_bytes());
         h.update(b"\0");
@@ -27769,7 +28176,7 @@ BUNDLED WITH
             precomputed_blake3s: BTreeMap::new(),
             precomputed_elf_witnesses: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
-            non_symlink_paths: HashSet::new(),
+            non_symlink_paths: FxHashSet::default(),
             ext_files_canonical: false,
             extra_canonical_dirs: Vec::new(),
             speculative_bundle: None,
@@ -28002,7 +28409,7 @@ BUNDLED WITH
             precomputed_blake3s: BTreeMap::new(),
             precomputed_elf_witnesses: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
-            non_symlink_paths: HashSet::new(),
+            non_symlink_paths: FxHashSet::default(),
             ext_files_canonical: false,
             extra_canonical_dirs: Vec::new(),
             speculative_bundle: None,
@@ -32019,7 +32426,7 @@ end
         let mise_cfg = home.join(".mise").join("config.toml");
 
         // 1) Initial lookup on absent paths returns None and shares `home` lstat in memo.
-        let mut memo = HashMap::new();
+        let mut memo = FxHashMap::default();
         assert_eq!(
             read_shared_optional_file_cached(&bundle_cfg, &mut memo).unwrap(),
             None
@@ -32037,7 +32444,7 @@ end
         // 2) Creating a file (even within the same second!) must immediately
         //    invalidate the negative cache fail-closed.
         std::fs::write(&gemrc, b"gem: --no-document\n").unwrap();
-        let mut memo2 = HashMap::new();
+        let mut memo2 = FxHashMap::default();
         let got_gemrc = read_shared_optional_file_cached(&gemrc, &mut memo2)
             .unwrap()
             .expect("newly created .gemrc must be observed immediately");
@@ -32047,14 +32454,14 @@ end
         //    (`.mise/config.toml` and `.bundle/config`) must invalidate immediately.
         std::fs::create_dir_all(mise_cfg.parent().unwrap()).unwrap();
         std::fs::write(&mise_cfg, b"[tools]\nruby = \"3.4.9\"\n").unwrap();
-        let got_mise = read_shared_optional_file_cached(&mise_cfg, &mut HashMap::new())
+        let got_mise = read_shared_optional_file_cached(&mise_cfg, &mut FxHashMap::default())
             .unwrap()
             .expect("newly created .mise/config.toml must be observed immediately");
         assert_eq!(got_mise.as_slice(), b"[tools]\nruby = \"3.4.9\"\n");
 
         std::fs::create_dir_all(bundle_cfg.parent().unwrap()).unwrap();
         std::fs::write(&bundle_cfg, b"---\nBUNDLE_PATH: \"vendor/bundle\"\n").unwrap();
-        let got_bundle = read_shared_optional_file_cached(&bundle_cfg, &mut HashMap::new())
+        let got_bundle = read_shared_optional_file_cached(&bundle_cfg, &mut FxHashMap::default())
             .unwrap()
             .expect("newly created .bundle/config must be observed immediately");
         assert_eq!(
@@ -32064,14 +32471,14 @@ end
 
         // 4) Updating and deleting a file must invalidate positive cache fail-closed.
         std::fs::write(&gemrc, b"gem: --document\n").unwrap();
-        let updated_gemrc = read_shared_optional_file_cached(&gemrc, &mut HashMap::new())
+        let updated_gemrc = read_shared_optional_file_cached(&gemrc, &mut FxHashMap::default())
             .unwrap()
             .expect("updated .gemrc");
         assert_eq!(updated_gemrc.as_slice(), b"gem: --document\n");
 
         std::fs::remove_file(&gemrc).unwrap();
         assert_eq!(
-            read_shared_optional_file_cached(&gemrc, &mut HashMap::new()).unwrap(),
+            read_shared_optional_file_cached(&gemrc, &mut FxHashMap::default()).unwrap(),
             None
         );
 
@@ -32086,11 +32493,11 @@ end
             std::os::unix::fs::symlink(&ext_dir, sym_home.join(".bundle")).unwrap();
             let sym_cfg = sym_home.join(".bundle").join("config");
             assert_eq!(
-                read_shared_optional_file_cached(&sym_cfg, &mut HashMap::new()).unwrap(),
+                read_shared_optional_file_cached(&sym_cfg, &mut FxHashMap::default()).unwrap(),
                 None
             );
             std::fs::write(ext_dir.join("config"), b"---\nBUNDLE_FROZEN: \"true\"\n").unwrap();
-            let got_sym = read_shared_optional_file_cached(&sym_cfg, &mut HashMap::new())
+            let got_sym = read_shared_optional_file_cached(&sym_cfg, &mut FxHashMap::default())
                 .unwrap()
                 .expect("file created via symlinked intermediate dir must never be missed");
             assert_eq!(got_sym.as_slice(), b"---\nBUNDLE_FROZEN: \"true\"\n");
@@ -37827,8 +38234,8 @@ end
             "symlink segment must fail closed in try_verify_canonical_via_known_ancestors"
         );
 
-        let mut memo_a = HashMap::new();
-        let mut memo_b = HashMap::new();
+        let mut memo_a = FxHashMap::default();
+        let mut memo_b = FxHashMap::default();
         let first = memoized_dir_lstat(&canon_gems, &mut memo_a);
         let second = memoized_dir_lstat(&canon_gems, &mut memo_b);
         assert_eq!(first, second);
@@ -38165,7 +38572,7 @@ end
             collect_relocatable_tracked_file_at(&spec_b, root_utf8, root_utf8, false, written_at)
                 .unwrap();
         let tracked = vec![(&t_a, true), (&t_b, true)];
-        let mut verified_ns = HashSet::new();
+        let mut verified_ns = FxHashSet::default();
         assert!(
             verify_relocatable_tracked_files_parallel_with_non_symlink(
                 &tracked,
@@ -39025,7 +39432,7 @@ end
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
-                HashSet::new(),
+                FxHashSet::default(),
             );
             let r1 = compute_tz_source(&selected, &gem_dirs, &mut s1, &mut h1, &mut b1, &mut ns1)
                 .expect("first tz");
@@ -39035,7 +39442,7 @@ end
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
-                HashSet::new(),
+                FxHashSet::default(),
             );
             let r2 = compute_tz_source(&selected, &gem_dirs, &mut s2, &mut h2, &mut b2, &mut ns2)
                 .expect("second tz wave hit");
@@ -39054,7 +39461,7 @@ end
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
-            HashSet::new(),
+            FxHashSet::default(),
         );
         compute_tz_source(&selected, &gem_dirs, &mut s3, &mut h3, &mut b3, &mut ns3)
             .expect("mutated tz");
@@ -39386,5 +39793,343 @@ end
         );
         assert_eq!(elf.soname.as_deref(), Some("libz.so.1"));
         assert_eq!(elf.needed, vec!["libc.so.6".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rails_warm_stat_wave_lstat_then_stat_batch_promotes_regular_files_and_falls_back_on_symlinks()
+     {
+        use std::os::unix::fs::symlink;
+
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let sub_dir = root.join("sub");
+        let reg_file = sub_dir.join("libfoo.so");
+        let absent = root.join("missing.so");
+        let sym_file = root.join("libfoo_link.so");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&reg_file, b"\x7fELF-reg-file").unwrap();
+        symlink(&reg_file, &sym_file).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let wave = RailsWarmStatWave::new(false);
+        wave.register_parent_root(root);
+        let paths = vec![
+            reg_file.clone(),
+            sub_dir.clone(),
+            absent.clone(),
+            sym_file.clone(),
+        ];
+        let res = wave.lstat_then_stat_batch(&paths);
+        assert_eq!(res.len(), 4);
+        assert!(
+            res[0].0.is_some() && res[0].1,
+            "regular file proven non-symlink"
+        );
+        assert!(
+            res[1].0.is_some() && res[1].1,
+            "directory proven non-symlink"
+        );
+        assert!(res[2].0.is_none() && !res[2].1, "absent path");
+        assert_eq!(res[3].0, res[0].0, "symlink resolves target stat");
+        assert!(!res[3].1, "symlink must never be marked non-symlink");
+        assert_eq!(
+            wave.stat_live_calls(),
+            1,
+            "only the actual symlink should fall back to live stat"
+        );
+        assert_eq!(wave.lstat_live_calls(), 4);
+
+        // Subsequent lstats on reg_file and sub_dir hit wave.lstats with 0 extra syscalls.
+        assert!(matches!(
+            wave.lstat(&reg_file),
+            WarmLstatResult::RegularFile(_)
+        ));
+        assert!(matches!(wave.lstat(&sub_dir), WarmLstatResult::Dir(_)));
+        assert_eq!(wave.lstat_live_calls(), 4);
+
+        // Bypass wave (VCI_PLAN_RECHECK=1) never caches and observes live mutations.
+        let bypass = RailsWarmStatWave::new(true);
+        let before = bypass.lstat_then_stat(&reg_file);
+        std::fs::write(&reg_file, b"\x7fELF-mutated-bytes-longer").unwrap();
+        let after = bypass.lstat_then_stat(&reg_file);
+        assert_ne!(before.0, after.0);
+        assert!(after.1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rails_warm_stat_wave_lstat_then_stat_batch_concurrent_lock_order_stress() {
+        use std::os::unix::fs::symlink;
+
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let dir_a = root.join("a/b");
+        let dir_b = root.join("c/d");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let f1 = dir_a.join("one.so");
+        let f2 = dir_b.join("two.so");
+        let sym = root.join("link_one.so");
+        std::fs::write(&f1, b"alpha").unwrap();
+        std::fs::write(&f2, b"beta").unwrap();
+        symlink(&f1, &sym).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let wave = Arc::new(RailsWarmStatWave::new(false));
+        let paths = Arc::new(vec![
+            f1.clone(),
+            f2.clone(),
+            dir_a.clone(),
+            dir_b.clone(),
+            sym.clone(),
+            root.join("absent"),
+        ]);
+        let roots = Arc::new(vec![root.to_path_buf(), dir_a.clone(), dir_b.clone()]);
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let w = Arc::clone(&wave);
+            let p = Arc::clone(&paths);
+            let r = Arc::clone(&roots);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..50usize {
+                    w.register_parent_root(&r[(tid + iter) % r.len()]);
+                    let out = w.lstat_then_stat_batch(&p);
+                    assert!(out[0].0.is_some() && out[0].1);
+                    assert!(out[4].0 == out[0].0 && !out[4].1);
+                    assert!(out[5].0.is_none());
+                    let _ = w.lstat_batch(&p);
+                    let _ = w.stat_batch(&p[..2]);
+                    w.seed_proven_non_symlink_ancestors(&r[1]);
+                }
+            }));
+        }
+        for h in handles {
+            h.join()
+                .expect("no deadlock or panic under concurrent wave access");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_relocatable_tracked_files_lstat_first_populates_proven_non_symlinks_and_handles_symlinks()
+     {
+        use std::os::unix::fs::symlink;
+
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().canonicalize().unwrap();
+        let repo = Utf8PathBuf::from_path_buf(root.join("repo")).unwrap();
+        let proj = repo.join("app");
+        let ext_dir = root.join("ext");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let in_repo = proj.join("gem.rb");
+        let ext_reg = ext_dir.join("libruby.so");
+        let ext_sym = ext_dir.join("libruby_link.so");
+        std::fs::write(&in_repo, b"module Gem; end\n").unwrap();
+        std::fs::write(&ext_reg, b"\x7fELF-ext").unwrap();
+        symlink(&ext_reg, &ext_sym).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let roots = RelocatableRoots::new(&proj, &repo);
+        let mk = |p: &Path| {
+            let st = stat_fingerprint(p).unwrap();
+            let bytes = std::fs::read(p).unwrap();
+            RelocatableTrackedFile {
+                path: RelocatablePath::from_path_with_roots(p, &roots).unwrap(),
+                origin_path: p.to_string_lossy().into_owned(),
+                stat: st,
+                sha256: None,
+                blake3: Some(vci_core::blake3_hex(&bytes)),
+                elf_witness: None,
+            }
+        };
+        let e_repo = mk(in_repo.as_std_path());
+        let e_ext = mk(&ext_reg);
+        let e_sym = mk(&ext_sym);
+        let entries = vec![(&e_repo, false), (&e_ext, false), (&e_sym, false)];
+
+        let _guard = enter_rails_warm_stat_wave(&None);
+        let mut proven = FxHashSet::default();
+        let relocated = verify_relocatable_tracked_files_parallel_with_non_symlink(
+            &entries,
+            &proj,
+            &repo,
+            current_unix_secs(),
+            &[],
+            Some(&mut proven),
+        )
+        .expect("all entries must verify");
+        assert!(!relocated);
+        assert!(proven.contains(in_repo.as_str()));
+        assert!(proven.contains(ext_reg.to_str().unwrap()));
+        assert!(
+            !proven.contains(ext_sym.to_str().unwrap()),
+            "symlink must not be added to proven_non_symlinks"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_sqlite_tracked_witness_reuses_wave_stat_and_seeds_deep_ancestors_fail_closed() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().canonicalize().unwrap();
+        let deep = root.join("v/bundle/ruby/3.4.0/gems/sqlite3/lib/3.4");
+        std::fs::create_dir_all(&deep).unwrap();
+        let so = deep.join("sqlite3_native.so");
+        let mut payload = vec![0x5Au8; 4096];
+        payload[..4].copy_from_slice(b"\x7fELF");
+        payload[2048..2064].copy_from_slice(b"SQLITE3_WITNESS!");
+        std::fs::write(&so, &payload).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let st = stat_fingerprint(&so).unwrap();
+        let witness = SqliteTrackedWitness {
+            file_len: payload.len() as u64,
+            head_len: 128,
+            head_blake3: vci_core::blake3_hex(&payload[..128]),
+            extra_slices: vec![(2048, hex::encode(&payload[2048..2064]))],
+        };
+
+        let _guard = enter_rails_warm_stat_wave(&None);
+        let wave = active_rails_warm_stat_wave().expect("scoped wave active");
+        assert!(matches!(wave.lstat(&so), WarmLstatResult::RegularFile(_)));
+        assert!(verify_sqlite_tracked_witness(&so, &st, &witness));
+        assert!(
+            wave.is_proven_non_symlink_dir(&deep),
+            "verified open fd must seed canonical non-symlink ancestor dirs into wave"
+        );
+
+        // Mutating a byte inside an extra slice must fail closed even with same size.
+        payload[2050] ^= 0xFF;
+        std::fs::write(&so, &payload).unwrap();
+        assert!(!verify_sqlite_tracked_witness(&so, &st, &witness));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_and_stat_optional_wave_reuse_and_missing_fail_closed() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().canonicalize().unwrap();
+        let cfg = root.join("config.toml");
+        let missing = root.join("absent.toml");
+        std::fs::write(&cfg, b"ruby = '3.4.9'\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        {
+            let _guard = enter_rails_warm_stat_wave(&None);
+            let wave = active_rails_warm_stat_wave().expect("wave");
+            let WarmLstatResult::RegularFile(expected_st) = wave.lstat(&cfg) else {
+                panic!("expected regular file");
+            };
+            let (got_st, got_bytes) = read_file_and_stat_optional(&cfg)
+                .unwrap()
+                .expect("config present");
+            assert_eq!(got_st, expected_st);
+            assert_eq!(got_bytes, b"ruby = '3.4.9'\n");
+            assert!(read_file_and_stat_optional(&missing).unwrap().is_none());
+        }
+
+        // Under VCI_PLAN_RECHECK=1, live mutations are always observed.
+        let env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        let _recheck = enter_rails_warm_stat_wave(&env);
+        std::fs::write(&cfg, b"ruby = '3.4.10'\n").unwrap();
+        let (_, updated) = read_file_and_stat_optional(&cfg)
+            .unwrap()
+            .expect("updated config");
+        assert_eq!(updated, b"ruby = '3.4.10'\n");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn stat_fingerprint_inflight_and_verify_base_ruby_promote_wave_lstats() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().canonicalize().unwrap();
+        let rbconfig = root.join("rbconfig.rb");
+        let libruby = root.join("libruby.so");
+        let ld_cache = root.join("ld.so.cache");
+        let sym_target = root.join("target.so");
+        let sym_link = root.join("sym.so");
+        std::fs::write(&rbconfig, b"RbConfig\n").unwrap();
+        std::fs::write(&libruby, b"ELF").unwrap();
+        std::fs::write(&ld_cache, b"ldcache").unwrap();
+        std::fs::write(&sym_target, b"target").unwrap();
+        std::os::unix::fs::symlink(&sym_target, &sym_link).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let rb_st = stat_fingerprint(&rbconfig).unwrap();
+        let lib_st = stat_fingerprint(&libruby).unwrap();
+        let sym_st = stat_fingerprint(&sym_link).unwrap();
+        let ld_st = stat_fingerprint(&ld_cache).unwrap();
+
+        let mut base_ext_stats = BTreeMap::new();
+        base_ext_stats.insert(libruby.to_string_lossy().into_owned(), lib_st.clone());
+        base_ext_stats.insert(sym_link.to_string_lossy().into_owned(), sym_st.clone());
+        let resolved = BaseRubyResolved {
+            data: BaseRubyProbeData {
+                ruby_version: "3.4.9".into(),
+                ruby_patchlevel: 0,
+                ruby_engine: "ruby".into(),
+                ruby_engine_version: "3.4.9".into(),
+                platform: "x86_64-linux".into(),
+                arch: "x86_64-linux".into(),
+                host_cpu: "x86_64".into(),
+                host_os: "linux".into(),
+                ruby_api_version: "3.4.0".into(),
+                minor_ver: "3.4".into(),
+                default_gem_dir: root.to_string_lossy().into_owned(),
+                yaml_version: "0.2.5".into(),
+                base_ext_files: vec![
+                    libruby.to_string_lossy().into_owned(),
+                    sym_link.to_string_lossy().into_owned(),
+                ],
+                base_loaded_sonames: Vec::new(),
+            },
+            rbconfig_path: rbconfig.clone(),
+            rbconfig_stat: rb_st.clone(),
+            base_ext_stats,
+            base_ext_sha256s: BTreeMap::new(),
+            canon_dirs: Vec::new(),
+        };
+
+        let _guard = enter_rails_warm_stat_wave(&None);
+        let wave = active_rails_warm_stat_wave().expect("scoped wave active");
+        assert_eq!(stat_fingerprint_inflight(&ld_cache), Some(ld_st.clone()));
+        assert!(verify_base_ruby_resolved_on_disk(&resolved));
+
+        // Regular files (`ld_cache`, `rbconfig`, `libruby`) must already be in `wave.lstats`
+        // with 0 live lstat and 0 live stat calls on follow-up `lstat_then_stat_batch`.
+        let before_lstat = wave.lstat_live_calls();
+        let before_stat = wave.stat_live_calls();
+        let follow =
+            wave.lstat_then_stat_batch(&[ld_cache.clone(), rbconfig.clone(), libruby.clone()]);
+        assert_eq!(
+            follow,
+            vec![
+                (Some(ld_st), true),
+                (Some(rb_st), true),
+                (Some(lib_st), true),
+            ]
+        );
+        assert_eq!(wave.lstat_live_calls(), before_lstat);
+        assert_eq!(wave.stat_live_calls(), before_stat);
+
+        // Symlink entry resolves via `wave.stats` without extra `stat` syscalls.
+        let follow_sym = wave.lstat_then_stat_batch(std::slice::from_ref(&sym_link));
+        assert_eq!(follow_sym, vec![(Some(sym_st), false)]);
+        assert_eq!(wave.stat_live_calls(), before_stat);
+
+        // Mutating `libruby` must fail closed under `VCI_PLAN_RECHECK=1`.
+        std::fs::write(&libruby, b"ELF-UPDATED").unwrap();
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        let _recheck = enter_rails_warm_stat_wave(&recheck_env);
+        assert!(!verify_base_ruby_resolved_on_disk(&resolved));
     }
 }

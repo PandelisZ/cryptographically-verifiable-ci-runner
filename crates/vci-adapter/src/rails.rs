@@ -35,7 +35,7 @@
 //! setup, and both when both are present (each file runs with its own
 //! runner, as long as RSpec's file pattern lists no Minitest file).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -48,8 +48,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::cache_util::{
-    GitRepo, canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo_from_canonical,
-    find_git_repo_with_raw_root, stat_fingerprint_from_meta,
+    FxHashMap, GitRepo, canonicalize_path_cached, canonicalize_utf8_cached,
+    find_git_repo_from_canonical, find_git_repo_with_raw_root, stat_fingerprint_from_meta,
 };
 use crate::pytest::{
     NativeBinaryIdentity, OneRun, StatFingerprint, env_var_pub, hash_env_matching,
@@ -59,7 +59,7 @@ use crate::pytest::{
 #[cfg(test)]
 use crate::rails_probe::warm_lstat_live;
 use crate::rails_probe::{
-    DirectProbeData, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
+    DirectProbeData, FxHashSet, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
     RAILS_BASE_RUBY_CACHE_BUCKET, RailsExternalCacheRoots, RailsWarmStatWave, RelocatablePath,
     RelocatableRoots, RelocatableTrackedFile, RubyExecWarmWitness, SqliteTrackedWitness,
     WarmLstatKind, WarmLstatResult, active_rails_warm_stat_wave, any_base_ruby_flight_in_flight,
@@ -70,17 +70,18 @@ use crate::rails_probe::{
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     enter_rails_warm_stat_wave, fast_rails_xdg_bucket_dir, hash_dir_immediate_entries,
     inode_sha256_cache_dirs, is_readonly_external_sys_prefix, is_stat_racy,
-    lookup_inproc_probe_script_stat, lookup_ruby_exec_warm_witness, probe_script_meta_is_in_flight,
-    rails_readonly_plan_snapshot_mode, rails_xdg_cache_dirs, rails_xdg_cache_roots_for_git_repo,
-    read_probe_script_meta_cached, read_probe_script_meta_cached_with_roots_for_ruby,
-    read_rails_checked_cache_no_stat, read_regular_file_bytes_follow_no_stat,
-    read_regular_file_bytes_follow_or_missing_no_stat, read_regular_file_with_stat_nonsymlink_pub,
-    read_regular_file_with_stat_or_missing_nonsymlink, read_shared_optional_file_cached,
-    register_warm_parent_root_if_plan_wave, resolve_ruby_native_executable,
-    resolve_ruby_native_executable_with_roots, ruby_exec_warm_witness_batch_lstat_paths_folded,
-    ruby_native_executable_is_in_flight, seed_warm_lstat_if_plan_wave,
-    stat_fingerprints_batch_inflight, try_deposit_coalesced_probe_script_for_ruby,
-    verify_paths_exist_batched_with_non_symlink, verify_relocatable_tracked_files_parallel,
+    lookup_inproc_probe_script_stat, lookup_ruby_exec_warm_witness, lstat_then_stat_live,
+    probe_script_meta_is_in_flight, rails_readonly_plan_snapshot_mode, rails_xdg_cache_dirs,
+    rails_xdg_cache_roots_for_git_repo, read_probe_script_meta_cached,
+    read_probe_script_meta_cached_with_roots_for_ruby, read_rails_checked_cache_no_stat,
+    read_regular_file_bytes_follow_no_stat, read_regular_file_bytes_follow_or_missing_no_stat,
+    read_regular_file_with_stat_nonsymlink_pub, read_regular_file_with_stat_or_missing_nonsymlink,
+    read_shared_optional_file_cached, register_warm_parent_root_if_plan_wave,
+    resolve_ruby_native_executable, resolve_ruby_native_executable_with_roots,
+    ruby_exec_warm_witness_batch_lstat_paths_folded, ruby_native_executable_is_in_flight,
+    seed_warm_lstat_if_plan_wave, stat_fingerprints_lstat_first_batch_inflight,
+    try_deposit_coalesced_probe_script_for_ruby, verify_paths_exist_batched_with_non_symlink,
+    verify_relocatable_tracked_files_parallel,
     verify_relocatable_tracked_files_parallel_with_non_symlink,
     verify_ruby_exec_warm_witness_with_lstats_folded, verify_ruby_exec_warm_witness_with_wave,
     warm_lstat_kind_shared, warm_lstat_shared, write_rails_checked_cache,
@@ -1110,7 +1111,7 @@ fn resolve_explicit_collector_dir(
         std::sync::Condvar,
     )>;
     type ExplicitCollectorMap =
-        std::sync::Mutex<HashMap<EnvCollectorFlightKey, ExplicitCollectorSlot>>;
+        std::sync::Mutex<FxHashMap<EnvCollectorFlightKey, ExplicitCollectorSlot>>;
     static EXPLICIT_COLLECTOR_DIR: OnceLock<ExplicitCollectorMap> = OnceLock::new();
 
     struct ExplicitCollectorGuard {
@@ -1156,7 +1157,7 @@ fn resolve_explicit_collector_dir(
         Some(std::env::current_dir()?)
     };
     let key: EnvCollectorFlightKey = (raw.to_owned(), cwd.clone());
-    let map = EXPLICIT_COLLECTOR_DIR.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let map = EXPLICIT_COLLECTOR_DIR.get_or_init(|| std::sync::Mutex::new(FxHashMap::default()));
     let (slot, is_owner, cached_ready) = {
         let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() >= 32 && !g.contains_key(&key) {
@@ -3329,8 +3330,8 @@ impl RailsAdapter {
             }
         }
 
-        let mut shared_dir_stats: HashMap<PathBuf, Option<(StatFingerprint, bool)>> =
-            HashMap::new();
+        let mut shared_dir_stats: FxHashMap<PathBuf, Option<(StatFingerprint, bool)>> =
+            FxHashMap::default();
         let mut hash_shared_optional_file_capture =
             |h: &mut Sha256,
              label: &str,
@@ -5827,9 +5828,9 @@ struct WarmEnvelopeBuildCtx {
 }
 
 #[cfg(test)]
-fn rails_light_warm_hit_counts() -> &'static std::sync::Mutex<HashMap<Utf8PathBuf, usize>> {
-    static COUNTS: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
-    COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn rails_light_warm_hit_counts() -> &'static std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>> {
+    static COUNTS: OnceLock<std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(FxHashMap::default()))
 }
 
 fn rails_light_warm_cache_key(
@@ -5884,7 +5885,7 @@ fn record_optional_file_warm_watch(
     path: &Path,
     present: bool,
     is_two_level: bool,
-    shared_dir_stats: Option<&HashMap<PathBuf, Option<(StatFingerprint, bool)>>>,
+    shared_dir_stats: Option<&FxHashMap<PathBuf, Option<(StatFingerprint, bool)>>>,
     warm: &mut WarmLocalInputs,
 ) {
     let Some(path_str) = path.to_str() else {
@@ -6177,7 +6178,7 @@ where
 #[cfg(test)]
 fn fold_external_stats_into_dirs<F, A>(
     stats: Vec<WarmExternalStat>,
-    non_symlink_hint: Option<&HashSet<String>>,
+    non_symlink_hint: Option<&FxHashSet<String>>,
     check_stat: &F,
     allow_dir: A,
 ) -> (Vec<WarmExternalStat>, Vec<FoldedExternalDir>)
@@ -6203,7 +6204,7 @@ where
 
 fn fold_external_stats_into_dirs_with_toolchain_root<F, L, R>(
     stats: Vec<WarmExternalStat>,
-    non_symlink_hint: Option<&HashSet<String>>,
+    non_symlink_hint: Option<&FxHashSet<String>>,
     check_stat: &F,
     lstat_dir: &L,
     toolchain_root_for: R,
@@ -7026,7 +7027,7 @@ fn verify_rails_light_warm_envelope_inner(
 fn build_rails_light_warm_envelope(
     ctx: &WarmEnvelopeBuildCtx,
     entry: &RailsLightCacheEntry,
-    non_symlink_hint: Option<&HashSet<String>>,
+    non_symlink_hint: Option<&FxHashSet<String>>,
 ) -> Option<RailsLightWarmEnvelope> {
     build_rails_light_warm_envelope_at(ctx, entry, non_symlink_hint, current_unix_secs())
 }
@@ -7034,7 +7035,7 @@ fn build_rails_light_warm_envelope(
 fn build_rails_light_warm_envelope_at(
     ctx: &WarmEnvelopeBuildCtx,
     entry: &RailsLightCacheEntry,
-    non_symlink_hint: Option<&HashSet<String>>,
+    non_symlink_hint: Option<&FxHashSet<String>>,
     now: i64,
 ) -> Option<RailsLightWarmEnvelope> {
     let written_at_sec = entry.written_at_sec.max(now);
@@ -7571,7 +7572,7 @@ pub(crate) struct RailsLightDeps {
     #[serde(skip)]
     pub(crate) spec_file_stats: BTreeMap<String, StatFingerprint>,
     #[serde(skip)]
-    pub(crate) non_symlink_gem_and_spec_paths: HashSet<String>,
+    pub(crate) non_symlink_gem_and_spec_paths: FxHashSet<String>,
     #[serde(skip)]
     pub(crate) precomputed_sha256s: BTreeMap<String, String>,
     #[serde(skip)]
@@ -7713,7 +7714,7 @@ fn verify_rails_light_cache_entry(
     repo_root: &Utf8Path,
     gemfile: &Utf8Path,
     rails_app: bool,
-) -> Option<(Probe, HashSet<String>)> {
+) -> Option<(Probe, FxHashSet<String>)> {
     let same_clone = entry.origin_project_dir == project_dir.as_str();
     if !same_clone && !entry.from_direct_probe {
         return None;
@@ -7722,15 +7723,27 @@ fn verify_rails_light_cache_entry(
         return None;
     }
 
-    let verify_dirs_specs_zones = || -> Option<HashSet<String>> {
+    let verify_dirs_specs_zones = || -> Option<FxHashSet<String>> {
+        let active_wave = active_rails_warm_stat_wave();
+        if let Some(wave) = active_wave.as_deref() {
+            wave.register_parent_root(repo_root.as_std_path());
+            if let Some(parent) = project_dir.as_std_path().parent() {
+                wave.register_parent_root(parent);
+            }
+        }
         let mut batched_exist: Vec<(PathBuf, bool)> = Vec::new();
-        let mut stat_checks: Vec<(PathBuf, &StatFingerprint)> = Vec::new();
+        let mut ext_stat_checks: Vec<(PathBuf, &StatFingerprint)> = Vec::new();
+        let mut repo_stat_checks: Vec<(PathBuf, &StatFingerprint)> = Vec::new();
         for (rp, expected) in &entry.gem_paths {
             let p = rp.resolve(project_dir, repo_root);
             if let Some(exp) = expected.as_ref()
                 && (same_clone || !rp.is_in_repo())
             {
-                stat_checks.push((p, exp));
+                if rp.is_in_repo() {
+                    repo_stat_checks.push((p, exp));
+                } else {
+                    ext_stat_checks.push((p, exp));
+                }
             } else {
                 batched_exist.push((p, true));
             }
@@ -7740,22 +7753,51 @@ fn verify_rails_light_cache_entry(
             if let Some(exp) = expected.as_ref()
                 && (same_clone || !rp.is_in_repo())
             {
-                stat_checks.push((p, exp));
+                if rp.is_in_repo() {
+                    repo_stat_checks.push((p, exp));
+                } else {
+                    ext_stat_checks.push((p, exp));
+                }
             } else {
                 batched_exist.push((p, false));
             }
         }
-        if !stat_checks.is_empty() {
-            let paths: Vec<PathBuf> = stat_checks.iter().map(|(p, _)| p.clone()).collect();
-            let got = stat_fingerprints_batch_inflight(&paths);
-            for ((_, exp), st) in stat_checks.into_iter().zip(got) {
+        let mut proven_from_stats: Vec<String> = Vec::new();
+        if !ext_stat_checks.is_empty() {
+            let paths: Vec<PathBuf> = ext_stat_checks.iter().map(|(p, _)| p.clone()).collect();
+            let got = stat_fingerprints_lstat_first_batch_inflight(&paths);
+            for ((p, exp), (st, is_non_symlink)) in ext_stat_checks.into_iter().zip(got) {
                 if st.as_ref() != Some(exp) {
                     return None;
                 }
+                if is_non_symlink && let Some(s) = p.to_str() {
+                    proven_from_stats.push(s.to_owned());
+                }
             }
         }
-        let proven_non_symlinks = verify_paths_exist_batched_with_non_symlink(&batched_exist)?;
-        let active_wave = active_rails_warm_stat_wave();
+        if !repo_stat_checks.is_empty() {
+            let got = match active_wave.as_deref() {
+                Some(w) => {
+                    let paths: Vec<PathBuf> =
+                        repo_stat_checks.iter().map(|(p, _)| p.clone()).collect();
+                    w.lstat_then_stat_batch(&paths)
+                }
+                None => repo_stat_checks
+                    .iter()
+                    .map(|(p, _)| lstat_then_stat_live(p))
+                    .collect(),
+            };
+            for ((p, exp), (st, is_non_symlink)) in repo_stat_checks.into_iter().zip(got) {
+                if st.as_ref() != Some(exp) {
+                    return None;
+                }
+                if is_non_symlink && let Some(s) = p.to_str() {
+                    proven_from_stats.push(s.to_owned());
+                }
+            }
+        }
+        let mut proven_non_symlinks = verify_paths_exist_batched_with_non_symlink(&batched_exist)?;
+        proven_non_symlinks.extend(proven_from_stats);
         for zf in &entry.zoneinfo_files {
             let p = Path::new(&zf.path);
             match zf.state.as_ref() {
@@ -7765,10 +7807,14 @@ fn verify_rails_light_cache_entry(
                     }
                 }
                 Some((expected_stat, expected_sha)) => {
-                    let st = match active_wave.as_deref() {
-                        Some(w) => w.stat(p)?,
-                        None => stat_fingerprint(p)?,
+                    let (st_opt, is_non_symlink) = match active_wave.as_deref() {
+                        Some(w) => w.lstat_then_stat(p),
+                        None => lstat_then_stat_live(p),
                     };
+                    let st = st_opt?;
+                    if is_non_symlink && let Some(s) = p.to_str() {
+                        proven_non_symlinks.insert(s.to_owned());
+                    }
                     if st == *expected_stat && !is_stat_racy(&st, entry.written_at_sec) {
                         continue;
                     }
@@ -7848,7 +7894,7 @@ fn read_rails_light_cache_with_entry(
     repo_root: &Utf8Path,
     gemfile: &Utf8Path,
     rails_app: bool,
-) -> Option<(Probe, RailsLightCacheEntry, HashSet<String>)> {
+) -> Option<(Probe, RailsLightCacheEntry, FxHashSet<String>)> {
     let entry: RailsLightCacheEntry = read_rails_checked_cache_no_stat(dirs, key)?;
     let digest_dirs = inode_sha256_cache_dirs(dirs);
     let (probe, proven_non_symlinks) = verify_rails_light_cache_entry(
@@ -8732,9 +8778,9 @@ fn write_boot_check_cache(
 }
 
 #[cfg(test)]
-fn minitest_walk_disk_counts() -> &'static std::sync::Mutex<HashMap<Utf8PathBuf, usize>> {
-    static COUNTS: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
-    COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn minitest_walk_disk_counts() -> &'static std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>> {
+    static COUNTS: OnceLock<std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(FxHashMap::default()))
 }
 
 #[cfg(test)]
@@ -8748,9 +8794,9 @@ fn minitest_walk_disk_count(project_dir: &Utf8Path) -> usize {
 }
 
 #[cfg(test)]
-fn rspec_walk_disk_counts() -> &'static std::sync::Mutex<HashMap<Utf8PathBuf, usize>> {
-    static COUNTS: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
-    COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn rspec_walk_disk_counts() -> &'static std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>> {
+    static COUNTS: OnceLock<std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(FxHashMap::default()))
 }
 
 #[cfg(test)]
@@ -9076,15 +9122,15 @@ fn rspec_walk_cache_key(project_dir: &Utf8Path) -> String {
 }
 
 #[cfg(test)]
-fn minitest_walk_xdg_hit_counts() -> &'static std::sync::Mutex<HashMap<Utf8PathBuf, usize>> {
-    static COUNTS: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
-    COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn minitest_walk_xdg_hit_counts() -> &'static std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>> {
+    static COUNTS: OnceLock<std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(FxHashMap::default()))
 }
 
 #[cfg(test)]
-fn rspec_walk_xdg_hit_counts() -> &'static std::sync::Mutex<HashMap<Utf8PathBuf, usize>> {
-    static COUNTS: OnceLock<std::sync::Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
-    COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn rspec_walk_xdg_hit_counts() -> &'static std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>> {
+    static COUNTS: OnceLock<std::sync::Mutex<FxHashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(FxHashMap::default()))
 }
 
 fn read_minitest_walk_xdg_cache_with_seed(
@@ -9286,6 +9332,29 @@ fn list_minitest_with_snapshot(
     bg_writer: Option<WalkCacheWriter<'_>>,
     project_dir_snapshot: Option<ProjectDirWalkSnapshot>,
 ) -> Result<Vec<ListedFile>, AdapterError> {
+    list_minitest_with_snapshot_skip(
+        project_dir,
+        env,
+        project_entries,
+        project_dir_fd,
+        cache_roots,
+        bg_writer,
+        project_dir_snapshot,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_minitest_with_snapshot_skip(
+    project_dir: &Utf8Path,
+    env: &ChildEnv,
+    project_entries: Option<&BTreeSet<OsString>>,
+    project_dir_fd: Option<&std::fs::File>,
+    cache_roots: Option<&RailsExternalCacheRoots>,
+    bg_writer: Option<WalkCacheWriter<'_>>,
+    project_dir_snapshot: Option<ProjectDirWalkSnapshot>,
+    skip_xdg_dir: Option<&Utf8Path>,
+) -> Result<Vec<ListedFile>, AdapterError> {
     if project_entries.is_some_and(|e| !e.contains(OsStr::new("test"))) {
         return Ok(Vec::new());
     }
@@ -9305,13 +9374,26 @@ fn list_minitest_with_snapshot(
 
     let xdg_key = (!recheck && !cache_disabled).then(|| minitest_walk_cache_key(project_dir));
     if let Some(ref key) = xdg_key {
-        let xdg_hit = if let Some(roots) = cache_roots {
-            roots.read_bucket_with_lazy_fallback(RAILS_WALK_CACHE_BUCKET, |dirs| {
+        let read_filtered = |dirs: &[Utf8PathBuf]| {
+            if let Some(skip) = skip_xdg_dir {
+                let rem: Vec<Utf8PathBuf> = dirs
+                    .iter()
+                    .filter(|d| d.as_path() != skip)
+                    .cloned()
+                    .collect();
+                if rem.is_empty() {
+                    return None;
+                }
+                read_minitest_walk_xdg_cache(&rem, key, project_dir, now)
+            } else {
                 read_minitest_walk_xdg_cache(dirs, key, project_dir, now)
-            })
+            }
+        };
+        let xdg_hit = if let Some(roots) = cache_roots {
+            roots.read_bucket_with_lazy_fallback(RAILS_WALK_CACHE_BUCKET, read_filtered)
         } else {
             let dirs = rails_xdg_cache_dirs(project_dir, project_dir, env, RAILS_WALK_CACHE_BUCKET);
-            read_minitest_walk_xdg_cache(&dirs, key, project_dir, now)
+            read_filtered(&dirs)
         };
         if let Some(hit) = xdg_hit {
             #[cfg(test)]
@@ -9751,6 +9833,29 @@ fn default_rspec_files_with_snapshot(
     bg_writer: Option<WalkCacheWriter<'_>>,
     project_dir_snapshot: Option<ProjectDirWalkSnapshot>,
 ) -> Option<Vec<ListedFile>> {
+    default_rspec_files_with_snapshot_skip(
+        project_dir,
+        env,
+        project_entries,
+        project_dir_fd,
+        cache_roots,
+        bg_writer,
+        project_dir_snapshot,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn default_rspec_files_with_snapshot_skip(
+    project_dir: &Utf8Path,
+    env: &ChildEnv,
+    project_entries: Option<&BTreeSet<OsString>>,
+    project_dir_fd: Option<&std::fs::File>,
+    cache_roots: Option<&RailsExternalCacheRoots>,
+    bg_writer: Option<WalkCacheWriter<'_>>,
+    project_dir_snapshot: Option<ProjectDirWalkSnapshot>,
+    skip_xdg_dir: Option<&Utf8Path>,
+) -> Option<Vec<ListedFile>> {
     if child_env_set(env, "SPEC_OPTS") {
         return None;
     }
@@ -9773,13 +9878,26 @@ fn default_rspec_files_with_snapshot(
 
     let xdg_key = (!recheck && !cache_disabled).then(|| rspec_walk_cache_key(project_dir));
     if let Some(ref key) = xdg_key {
-        let xdg_hit = if let Some(roots) = cache_roots {
-            roots.read_bucket_with_lazy_fallback(RAILS_WALK_CACHE_BUCKET, |dirs| {
+        let read_filtered = |dirs: &[Utf8PathBuf]| {
+            if let Some(skip) = skip_xdg_dir {
+                let rem: Vec<Utf8PathBuf> = dirs
+                    .iter()
+                    .filter(|d| d.as_path() != skip)
+                    .cloned()
+                    .collect();
+                if rem.is_empty() {
+                    return None;
+                }
+                read_rspec_walk_xdg_cache(&rem, key, project_dir, project_entries, now)
+            } else {
                 read_rspec_walk_xdg_cache(dirs, key, project_dir, project_entries, now)
-            })
+            }
+        };
+        let xdg_hit = if let Some(roots) = cache_roots {
+            roots.read_bucket_with_lazy_fallback(RAILS_WALK_CACHE_BUCKET, read_filtered)
         } else {
             let dirs = rails_xdg_cache_dirs(project_dir, project_dir, env, RAILS_WALK_CACHE_BUCKET);
-            read_rspec_walk_xdg_cache(&dirs, key, project_dir, project_entries, now)
+            read_filtered(&dirs)
         };
         if let Some(hit) = xdg_hit {
             #[cfg(test)]
@@ -10325,9 +10443,19 @@ impl RailsAdapter {
         entries: Option<&BTreeSet<OsString>>,
         project_dir_fd: Option<&std::fs::File>,
     ) -> Result<Vec<ListedFile>, AdapterError> {
+        self.list_minitest_cached_skip(env, entries, project_dir_fd, None)
+    }
+
+    fn list_minitest_cached_skip(
+        &self,
+        env: &ChildEnv,
+        entries: Option<&BTreeSet<OsString>>,
+        project_dir_fd: Option<&std::fs::File>,
+        skip_xdg_dir: Option<&Utf8Path>,
+    ) -> Result<Vec<ListedFile>, AdapterError> {
         let roots = self.external_cache_roots(env, entries);
         let bg = |work: Box<dyn FnOnce() + Send>| self.spawn_cache_write(work);
-        list_minitest_with_snapshot(
+        list_minitest_with_snapshot_skip(
             &self.project_dir,
             env,
             entries,
@@ -10335,6 +10463,7 @@ impl RailsAdapter {
             roots.as_deref(),
             Some(&bg),
             self.project_dir_walk_snapshot(),
+            skip_xdg_dir,
         )
     }
 
@@ -10349,9 +10478,19 @@ impl RailsAdapter {
         entries: Option<&BTreeSet<OsString>>,
         project_dir_fd: Option<&std::fs::File>,
     ) -> Result<Vec<ListedFile>, AdapterError> {
+        self.list_rspec_with_entries_skip(env, entries, project_dir_fd, None)
+    }
+
+    fn list_rspec_with_entries_skip(
+        &self,
+        env: &ChildEnv,
+        entries: Option<&BTreeSet<OsString>>,
+        project_dir_fd: Option<&std::fs::File>,
+        skip_xdg_dir: Option<&Utf8Path>,
+    ) -> Result<Vec<ListedFile>, AdapterError> {
         let roots = self.external_cache_roots(env, entries);
         let bg = |work: Box<dyn FnOnce() + Send>| self.spawn_cache_write(work);
-        if let Some(files) = default_rspec_files_with_snapshot(
+        if let Some(files) = default_rspec_files_with_snapshot_skip(
             &self.project_dir,
             env,
             entries,
@@ -10359,6 +10498,7 @@ impl RailsAdapter {
             roots.as_deref(),
             Some(&bg),
             self.project_dir_walk_snapshot(),
+            skip_xdg_dir,
         ) {
             return Ok(files);
         }
@@ -10476,6 +10616,8 @@ impl Adapter for RailsAdapter {
         if let Some(project_parent) = self.project_dir.as_std_path().parent() {
             register_warm_parent_root_if_plan_wave(project_parent);
         }
+        let mut checked_minitest_fast_dir: Option<Utf8PathBuf> = None;
+        let mut checked_rspec_fast_dir: Option<Utf8PathBuf> = None;
         if !plan_recheck_enabled(env)
             && !probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE")
             && let Some(fast_dir) = fast_rails_xdg_bucket_dir(
@@ -10516,53 +10658,71 @@ impl Adapter for RailsAdapter {
                     cache.insert(self.project_dir.clone(), hit);
                     return Ok(files);
                 }
+                checked_rspec_fast_dir = Some(fast_dir);
             } else if self.runner != Some(RailsRunner::Rspec) {
                 let key = minitest_walk_cache_key(&self.project_dir);
-                if let Some((hit, Some((st, entries)))) = read_minitest_walk_xdg_cache_with_seed(
+                if let Some((hit, seed)) = read_minitest_walk_xdg_cache_with_seed(
                     std::slice::from_ref(&fast_dir),
                     &key,
                     &self.project_dir,
                     now,
-                ) && (self.runner == Some(RailsRunner::Minitest)
-                    || (!entries.contains(OsStr::new("spec"))
-                        && !entries.contains(OsStr::new(".rspec"))))
-                {
-                    #[cfg(test)]
+                ) {
+                    let entries = match seed {
+                        Some((st, entries)) => {
+                            self.seed_project_dir_entries(st, Arc::clone(&entries));
+                            Some(entries)
+                        }
+                        None => self.project_dir_entries_with_fd().0,
+                    };
+                    if self.runner == Some(RailsRunner::Minitest)
+                        || entries.as_deref().is_some_and(|e| {
+                            !e.contains(OsStr::new("spec")) && !e.contains(OsStr::new(".rspec"))
+                        })
                     {
-                        *minitest_walk_xdg_hit_counts()
+                        #[cfg(test)]
+                        {
+                            *minitest_walk_xdg_hit_counts()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .entry(self.project_dir.clone())
+                                .or_insert(0) += 1;
+                        }
+                        let _ = self.mode.set(Ok(Mode::Minitest));
+                        let files = hit.files.clone();
+                        let mut cache = minitest_walk_cache()
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .entry(self.project_dir.clone())
-                            .or_insert(0) += 1;
+                            .unwrap_or_else(|e| e.into_inner());
+                        if cache.len() >= 64 && !cache.contains_key(&self.project_dir) {
+                            cache.clear();
+                        }
+                        cache.insert(self.project_dir.clone(), hit);
+                        self.require_bin_rails_with_entries(entries.as_deref())?;
+                        self.check_rspec_with_entries(files.len(), entries.as_deref())?;
+                        return Ok(files);
                     }
-                    self.seed_project_dir_entries(st, Arc::clone(&entries));
-                    let _ = self.mode.set(Ok(Mode::Minitest));
-                    let files = hit.files.clone();
-                    let mut cache = minitest_walk_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if cache.len() >= 64 && !cache.contains_key(&self.project_dir) {
-                        cache.clear();
-                    }
-                    cache.insert(self.project_dir.clone(), hit);
-                    self.require_bin_rails_with_entries(Some(entries.as_ref()))?;
-                    self.check_rspec_with_entries(files.len(), Some(entries.as_ref()))?;
-                    return Ok(files);
                 }
+                checked_minitest_fast_dir = Some(fast_dir);
             }
         }
         let (entries, project_dir_fd) = self.project_dir_entries_with_fd();
         match self.mode_with_entries(env, entries.as_deref())? {
             Mode::Minitest => {
                 self.require_bin_rails_with_entries(entries.as_deref())?;
-                let files =
-                    self.list_minitest_cached(env, entries.as_deref(), project_dir_fd.as_deref())?;
+                let files = self.list_minitest_cached_skip(
+                    env,
+                    entries.as_deref(),
+                    project_dir_fd.as_deref(),
+                    checked_minitest_fast_dir.as_deref(),
+                )?;
                 self.check_rspec_with_entries(files.len(), entries.as_deref())?;
                 Ok(files)
             }
-            Mode::Rspec => {
-                self.list_rspec_with_entries(env, entries.as_deref(), project_dir_fd.as_deref())
-            }
+            Mode::Rspec => self.list_rspec_with_entries_skip(
+                env,
+                entries.as_deref(),
+                project_dir_fd.as_deref(),
+                checked_rspec_fast_dir.as_deref(),
+            ),
             Mode::Both => {
                 self.require_bin_rails_with_entries(entries.as_deref())?;
                 self.list_both(env, entries.as_deref(), project_dir_fd.as_deref())
@@ -13258,7 +13418,7 @@ end
             panic!("expected OpenedDir::Ok for real dir");
         };
         assert_ne!(stat.ino, 0);
-        let map: HashMap<String, DirentKind> = entries
+        let map: FxHashMap<String, DirentKind> = entries
             .into_iter()
             .map(|(n, k)| (n.to_string_lossy().into_owned(), k))
             .collect();
@@ -13360,7 +13520,7 @@ end
 
         let mut gem_paths = Vec::new();
         let mut spec_files = Vec::new();
-        let mut non_symlink = std::collections::HashSet::new();
+        let mut non_symlink = FxHashSet::default();
         for i in 0..8 {
             let gdir = ext_vb.join(format!("gems/gem{i}-1.0.0"));
             let sfile = ext_vb.join(format!("specifications/gem{i}-1.0.0.gemspec"));
@@ -15991,5 +16151,88 @@ end
             Some(false)
         );
         assert!(sym_stat_free.db_yml_stat.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_test_files_minitest_walk_cache_hit_without_project_dir_stat_avoids_double_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canon_tmp = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let proj = canon_tmp.join("rails-app");
+        let xdg = canon_tmp.join("xdg");
+        std::fs::create_dir_all(proj.join("bin")).unwrap();
+        std::fs::create_dir_all(proj.join("test/models")).unwrap();
+        std::fs::write(proj.join("bin/rails"), "#!/usr/bin/env ruby\n").unwrap();
+        let test_file = proj.join("test/models/user_test.rb");
+        std::fs::write(&test_file, "class UserTest; end\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let test_dir = proj.join("test");
+        let models_dir = proj.join("test/models");
+        let now = current_unix_secs();
+        let entry = MinitestWalkXdgEntry {
+            schema: RAILS_WALK_CACHE_SCHEMA_VERSION,
+            project_dir: proj.to_string(),
+            written_at_sec: now,
+            dir_stats: vec![
+                (
+                    test_dir.to_string(),
+                    stat_fingerprint(test_dir.as_std_path()).unwrap(),
+                ),
+                (
+                    models_dir.to_string(),
+                    stat_fingerprint(models_dir.as_std_path()).unwrap(),
+                ),
+            ],
+            files: vec![test_file.to_string()],
+            project_dir_stat: None,
+            project_entries: Vec::new(),
+        };
+        let bucket_dir = xdg.join("vci").join(RAILS_WALK_CACHE_BUCKET);
+        let key = minitest_walk_cache_key(&proj);
+        write_rails_checked_cache(std::slice::from_ref(&bucket_dir), &key, &entry);
+
+        // Clear any in-process memory cache for this path and reset test counters.
+        minitest_walk_cache().lock().unwrap().remove(&proj);
+        let before_xdg = minitest_walk_xdg_hit_counts()
+            .lock()
+            .unwrap()
+            .get(&proj)
+            .copied()
+            .unwrap_or(0);
+        let before_disk = minitest_walk_disk_counts()
+            .lock()
+            .unwrap()
+            .get(&proj)
+            .copied()
+            .unwrap_or(0);
+
+        let env: ChildEnv = Some(vec![(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from(xdg.as_str()),
+        )]);
+        let adapter = RailsAdapter::new(&proj);
+        let listed = adapter.list_test_files(&env).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].abs, test_file);
+
+        let after_xdg = minitest_walk_xdg_hit_counts()
+            .lock()
+            .unwrap()
+            .get(&proj)
+            .copied()
+            .unwrap_or(0);
+        let after_disk = minitest_walk_disk_counts()
+            .lock()
+            .unwrap()
+            .get(&proj)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            after_xdg - before_xdg,
+            1,
+            "walk cache entry with project_dir_stat=None must hit on first read without re-reading"
+        );
+        assert_eq!(after_disk - before_disk, 0);
     }
 }
