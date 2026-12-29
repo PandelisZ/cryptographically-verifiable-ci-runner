@@ -2178,6 +2178,8 @@ tar_bytes = subprocess.check_output(["tar", "-cf", "-", *paths])
 raw_len = len(tar_bytes)
 digest16 = hashlib.sha256(tar_bytes).hexdigest()[:16]
 wlog = 29
+level = int(os.environ.get("VCI_WS_PACK_LEVEL", "3"))
+workers = max(1, min(int(os.environ.get("VCI_WS_PACK_WORKERS", "2")), os.cpu_count() or 2))
 out_cap = zstd.ZSTD_compressBound(raw_len)
 out_buf = ctypes.create_string_buffer(out_cap)
 in_buf = ctypes.create_string_buffer(tar_bytes, raw_len)
@@ -2186,8 +2188,10 @@ if not cctx:
     raise RuntimeError("ZSTD_createCCtx returned NULL")
 try:
     # 512 MiB LDM window deduplicates libvci_*.rmeta against embedded lib.rmeta
-    # inside libvci_*.rlib and shared CGU monomorphizations across workspace crates.
-    for pid, val in ((100, 6), (400, min(4, os.cpu_count() or 4)), (101, wlog), (160, 1)):
+    # inside libvci_*.rlib and shared CGU monomorphizations across workspace
+    # crates; level 3 with 2 workers keeps the archive ~25-27 MiB while cutting
+    # compression CPU ~3x so overlapped tests/saves never starve on 4 vCPU.
+    for pid, val in ((100, level), (400, workers), (101, wlog), (160, 1)):
         check_zstd(zstd.ZSTD_CCtx_setParameter(cctx, pid, val), f"set param {pid}")
     csz = check_zstd(
         zstd.ZSTD_compress2(cctx, out_buf, out_cap, ctypes.addressof(in_buf), raw_len),
@@ -2209,7 +2213,7 @@ dt = time.monotonic() - t0
 print(
     f"ci-ws-cache: packed {label} ({len(paths)} root(s)): "
     f"{raw_len / 1048576:.1f} MiB -> {csz / 1048576:.1f} MiB "
-    f"({100.0 * csz / raw_len:.1f}%, wlog={wlog}) in {dt:.2f}s"
+    f"({100.0 * csz / raw_len:.1f}%, level={level}, workers={workers}, wlog={wlog}) in {dt:.2f}s"
 )
 PY
 }
@@ -2398,7 +2402,8 @@ def pack_one(idx):
         raise RuntimeError("ZSTD_createCCtx returned NULL")
     try:
         if idx == 0:
-            check_zstd(zstd.ZSTD_CCtx_setParameter(cctx, 100, 6), "set level")
+            base_level = int(os.environ.get("VCI_PACK_BINS_BASE_LEVEL", "3"))
+            check_zstd(zstd.ZSTD_CCtx_setParameter(cctx, 100, base_level), "set level")
         else:
             for pid, val in ((100, 1), (101, wlog), (102, 23), (103, 23), (107, 1)):
                 check_zstd(zstd.ZSTD_CCtx_setParameter(cctx, pid, val), f"set param {pid}")
@@ -2415,7 +2420,7 @@ def pack_one(idx):
         f.write(memoryview(out_buf)[:csz])
     return (kind, name, len(raw), digest16, arc_name, csz)
 
-workers = min(4, os.cpu_count() or 4, len(entries))
+workers = max(1, min(int(os.environ.get("VCI_PACK_BINS_WORKERS", "2")), os.cpu_count() or 2, len(entries)))
 with ThreadPoolExecutor(max_workers=workers) as ex:
     results = list(ex.map(pack_one, range(len(entries))))
 
@@ -2431,7 +2436,7 @@ dt = time.monotonic() - t0
 print(
     f"ci-ws-cache: packed {len(results)} binary(ies): "
     f"{raw_total / 1048576:.1f} MiB -> {packed_total / 1048576:.1f} MiB "
-    f"({100.0 * packed_total / raw_total:.1f}%, wlog={wlog}) in {dt:.2f}s"
+    f"({100.0 * packed_total / raw_total:.1f}%, workers={workers}, wlog={wlog}) in {dt:.2f}s"
 )
 PY
 }
