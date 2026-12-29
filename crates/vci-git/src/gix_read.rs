@@ -37436,9 +37436,14 @@ mod tests {
         let after_rep = open_cached_packs_uncached(&objects_dir, false, true, None, None).unwrap();
         assert_eq!(after_rep.packs.len(), 10);
 
-        // 5. Racy pack (freshly created with live `now` mtime, NOT backdated) must NOT be cached
-        //    until settled, while the 10 settled packs stay cached.
-        let racy = make_pack("pack-inc-racy", "inc-payload-racy\n", None);
+        // 5. Racy/unsettled pack (future mtime = now + 60s, deterministic even under CI load)
+        //    must NOT be cached until settled, while the 10 settled packs stay cached.
+        let future_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+        let racy = make_pack("pack-inc-racy", "inc-payload-racy\n", Some(future_sec));
         clear_odb_and_packed_caches_for_common_dir(&common_dir);
         let with_racy = open_cached_packs_uncached(&objects_dir, false, true, None, None).unwrap();
         assert_eq!(with_racy.packs.len(), 11);
@@ -37453,8 +37458,15 @@ mod tests {
                 "racy pack must be excluded from cached records until settled"
             );
         }
-        // Once settled (> 20 ms), re-opening stores all 11 records as an exact settled snapshot.
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        // Once settled (backdated to past and > 20 ms after dir mtime/ctime update), re-opening
+        // stores all 11 records as an exact settled snapshot.
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&racy.0)
+            .unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(base_ts + 1000))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(35));
         clear_odb_and_packed_caches_for_common_dir(&common_dir);
         let after_settle =
             open_cached_packs_uncached(&objects_dir, false, true, None, None).unwrap();
