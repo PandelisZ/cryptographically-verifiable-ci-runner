@@ -442,8 +442,17 @@ mod linux_x86_64 {
     /// Open a regular non-symlink file atomically with `O_NOFOLLOW | O_NONBLOCK`
     /// so a symlink swap cannot bypass the check and a FIFO cannot stall open.
     /// Hints `POSIX_FADV_RANDOM` so sparse `pread64`s do not trigger speculative
+    /// Minimum file size (bytes) above which `POSIX_FADV_RANDOM` suppresses
     /// kernel sequential read-ahead pages on evicted toolchain ELFs.
-    fn open_regular_file_no_symlink(path: &Path) -> Option<(File, StatFingerprint)> {
+    const FADVISE_RANDOM_MIN_BYTES: u64 = 16_384;
+
+    /// Open a regular non-symlink file and apply `POSIX_FADV_RANDOM` when
+    /// `random_access` is requested and the file exceeds
+    /// [`FADVISE_RANDOM_MIN_BYTES`].
+    fn open_regular_file_no_symlink_with_fadvise(
+        path: &Path,
+        random_access: bool,
+    ) -> Option<(File, StatFingerprint)> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -457,7 +466,81 @@ mod linux_x86_64 {
             path,
             super::super::WaveStampLstat::RegularFile(stat.clone()),
         );
-        fadvise_random(&file);
+        if random_access && stat.size > FADVISE_RANDOM_MIN_BYTES {
+            fadvise_random(&file);
+        }
+        Some((file, stat))
+    }
+
+    /// kernel sequential read-ahead pages on evicted toolchain ELFs.
+    fn open_regular_file_no_symlink(path: &Path) -> Option<(File, StatFingerprint)> {
+        open_regular_file_no_symlink_with_fadvise(path, true)
+    }
+
+    /// Open a regular non-symlink file without `POSIX_FADV_RANDOM` (used for
+    /// non-ELF files such as `multirust-channel-manifest.toml` where `mincore`
+    /// confirms ELF residency stays unaffected).
+    fn open_regular_file_no_symlink_no_fadvise(path: &Path) -> Option<(File, StatFingerprint)> {
+        open_regular_file_no_symlink_with_fadvise(path, false)
+    }
+
+    /// Open a regular non-symlink direct child of an already-open directory fd
+    /// (`dir_fd`) via `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`.
+    fn open_regular_file_at_no_symlink(
+        dir_fd: std::os::unix::io::RawFd,
+        name: &str,
+        full_path: &Path,
+        random_access: bool,
+    ) -> Option<(File, StatFingerprint)> {
+        use std::os::unix::io::FromRawFd as _;
+
+        let raw = name.as_bytes();
+        if raw.is_empty() || raw.contains(&0) || raw.contains(&b'/') {
+            return None;
+        }
+        let open_cstr = |c: &std::ffi::CStr| -> Option<File> {
+            let fd = loop {
+                // SAFETY: `dir_fd` is an open directory fd and `c` is NUL-terminated.
+                let r = unsafe {
+                    libc::openat(
+                        dir_fd,
+                        c.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if r >= 0 {
+                    break r;
+                }
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            };
+            // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
+            Some(unsafe { File::from_raw_fd(fd) })
+        };
+        let file = if raw.len() < 256 {
+            let mut buf = [0u8; 256];
+            buf[..raw.len()].copy_from_slice(raw);
+            buf[raw.len()] = 0;
+            // SAFETY: `buf[..=raw.len()]` has no interior NUL and ends with NUL.
+            let c = unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&buf[..=raw.len()]) };
+            open_cstr(c)?
+        } else {
+            let c = std::ffi::CString::new(raw).ok()?;
+            open_cstr(&c)?
+        };
+        let (stat, ftype) = super::super::fstat_fd_with_mode(file.as_raw_fd())?;
+        if ftype != libc::S_IFREG {
+            return None;
+        }
+        super::super::seed_wave_stamp_lstat(
+            full_path,
+            super::super::WaveStampLstat::RegularFile(stat.clone()),
+        );
+        if random_access && stat.size > FADVISE_RANDOM_MIN_BYTES {
+            fadvise_random(&file);
+        }
         Some((file, stat))
     }
 
@@ -811,6 +894,17 @@ mod linux_x86_64 {
         /// pages `0..1`, `4096` for `libLLVM.so`).
         fn open_phdrs(path: &Path, head_bytes: usize) -> Option<Self> {
             let (file, stat) = open_regular_file_no_symlink(path)?;
+            let plan = Self::plan_phdrs_from_open(&file, stat.size, head_bytes)?;
+            Self::finish_phdrs(file, stat, plan)
+        }
+
+        fn open_phdrs_at(
+            dir_fd: std::os::unix::io::RawFd,
+            name: &str,
+            full_path: &Path,
+            head_bytes: usize,
+        ) -> Option<Self> {
+            let (file, stat) = open_regular_file_at_no_symlink(dir_fd, name, full_path, true)?;
             let plan = Self::plan_phdrs_from_open(&file, stat.size, head_bytes)?;
             Self::finish_phdrs(file, stat, plan)
         }
@@ -1757,7 +1851,7 @@ mod linux_x86_64 {
     fn read_manifest_versions_with_tier(
         manifest_path: &Path,
     ) -> Option<(ManifestVersionTuple, StatFingerprint, ManifestRustcTier)> {
-        let (file, stat) = open_regular_file_no_symlink(manifest_path)?;
+        let (file, stat) = open_regular_file_no_symlink_no_fadvise(manifest_path)?;
         read_manifest_versions_from_open(&file, stat)
     }
 
@@ -2666,7 +2760,7 @@ mod linux_x86_64 {
         std::str::from_utf8(short).ok().map(str::to_owned)
     }
 
-    type LlvmDirScan = (StatFingerprint, Option<(u32, u32, String)>);
+    type LlvmDirScan = (StatFingerprint, Option<(u32, u32, String)>, File);
 
     /// Open `lib_dir` once with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, collect
     /// its [`StatFingerprint`] via `fstat`, and scan directory entries directly
@@ -2740,7 +2834,7 @@ mod linux_x86_64 {
                 break;
             }
         }
-        Some((lib_dir_stat, llvm_cand))
+        Some((lib_dir_stat, llvm_cand, dir_file))
     }
 
     pub(super) fn inspect_with_proof(
@@ -3092,7 +3186,7 @@ mod linux_x86_64 {
             let main_out = (|| {
                 let parsed = (|| {
                     let (manifest_file, manifest_open_stat) =
-                        open_regular_file_no_symlink(manifest_path.as_std_path())?;
+                        open_regular_file_no_symlink_no_fadvise(manifest_path.as_std_path())?;
                     let ((cver, cshort, cdate, rver, rshort, rdate), manifest_stat, _) =
                         read_manifest_versions_from_open(&manifest_file, manifest_open_stat)?;
                     drop(manifest_file);
@@ -3125,11 +3219,16 @@ mod linux_x86_64 {
                     }
                 };
 
-                let (lib_dir_stat, llvm_cand) =
+                let (lib_dir_stat, llvm_cand, lib_dir_file) =
                     scan_lib_dir_for_llvm_and_stat(lib_dir.as_std_path(), &m.rver)?;
                 let llvm_spec_res = llvm_cand.and_then(|(maj, min, name)| {
-                    let llvm_elf =
-                        Elf64::open_phdrs(lib_dir.join(&name).as_std_path(), LLVM_HEAD_BYTES)?;
+                    let llvm_path = lib_dir.join(&name);
+                    let llvm_elf = Elf64::open_phdrs_at(
+                        lib_dir_file.as_raw_fd(),
+                        &name,
+                        llvm_path.as_std_path(),
+                        LLVM_HEAD_BYTES,
+                    )?;
                     let pre_page =
                         llvm_elf
                             .llvm_data_producer_page_range()
@@ -3145,6 +3244,7 @@ mod linux_x86_64 {
                         )?;
                     Some((name, llvm_maj, llvm_min, llvm_pat, llvm_elf.stat))
                 });
+                drop(lib_dir_file);
 
                 let sysroot_stat = match precomputed {
                     Some(p) => p.sysroot_stat.clone(),
@@ -5542,7 +5642,7 @@ mod linux_x86_64 {
             let lib_dir = tmp.path().join("lib");
             std::fs::create_dir_all(&lib_dir).unwrap();
             std::fs::write(lib_dir.join("libLLVM.so.22.1-rust-1.95.0-stable"), b"").unwrap();
-            let (st, cand) = scan_lib_dir_for_llvm_and_stat(&lib_dir, "1.95.0").unwrap();
+            let (st, cand, _dir_file) = scan_lib_dir_for_llvm_and_stat(&lib_dir, "1.95.0").unwrap();
             assert_eq!(st, stat_dir_no_symlink(&lib_dir).unwrap());
             assert_eq!(
                 cand,
@@ -5551,7 +5651,7 @@ mod linux_x86_64 {
 
             // Second matching LLVM shared library must fail closed (`cand == None`).
             std::fs::write(lib_dir.join("libLLVM.so.21.1-rust-1.95.0-stable"), b"").unwrap();
-            let (_, cand_multi) = scan_lib_dir_for_llvm_and_stat(&lib_dir, "1.95.0").unwrap();
+            let (_, cand_multi, _) = scan_lib_dir_for_llvm_and_stat(&lib_dir, "1.95.0").unwrap();
             assert_eq!(cand_multi, None);
 
             // Symlinked `lib/` directory must fail closed (`None`).
@@ -5583,8 +5683,9 @@ mod linux_x86_64 {
             let llvm_path = lib_dir.join(llvm_name);
             std::fs::write(&llvm_path, b"elf").unwrap();
 
-            let (lib_st, cand) = scan_lib_dir_for_llvm_and_stat(lib_dir.as_std_path(), "1.95.0")
-                .expect("32 KiB lib dir scan must succeed");
+            let (lib_st, cand, _lib_dir_f) =
+                scan_lib_dir_for_llvm_and_stat(lib_dir.as_std_path(), "1.95.0")
+                    .expect("32 KiB lib dir scan must succeed");
             assert_eq!(cand, Some((22, 1, llvm_name.to_owned())));
 
             // Seed a valid DirectVersionsCacheEntry on disk.
@@ -5700,6 +5801,67 @@ mod linux_x86_64 {
                 !crate::cargo::cargo_probe_wave().contains_stamp_lstat(llvm_path.as_std_path())
             );
             assert!(!crate::cargo::cargo_probe_wave().contains_stamp_lstat(lib_dir.as_std_path()));
+        }
+
+        #[test]
+        fn open_regular_file_no_fadvise_and_lib_dir_fd_handoff_preserve_manifest_and_elf_checks() {
+            use std::os::unix::fs::symlink;
+            use std::os::unix::io::AsRawFd as _;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+            let lib_dir = root.join("lib");
+            std::fs::create_dir_all(&lib_dir).unwrap();
+
+            let manifest = root.join("multirust-channel-manifest.toml");
+            std::fs::write(&manifest, b"manifest-body").unwrap();
+            let llvm_name = "libLLVM.so.22.1-rust-1.95.0-stable";
+            let llvm_file = lib_dir.join(llvm_name);
+            std::fs::write(&llvm_file, b"\x7fELFstub").unwrap();
+            let sym_manifest = root.join("sym-manifest.toml");
+            symlink(manifest.as_std_path(), sym_manifest.as_std_path()).unwrap();
+            let sym_llvm = lib_dir.join("libLLVM.so.sym");
+            symlink(llvm_file.as_std_path(), sym_llvm.as_std_path()).unwrap();
+
+            // `open_regular_file_no_symlink_no_fadvise` reads regular files and rejects symlinks/dirs.
+            let (_mf, m_stat) =
+                open_regular_file_no_symlink_no_fadvise(manifest.as_std_path()).unwrap();
+            assert_eq!(m_stat.size, b"manifest-body".len() as u64);
+            assert!(open_regular_file_no_symlink_no_fadvise(sym_manifest.as_std_path()).is_none());
+            assert!(open_regular_file_no_symlink_no_fadvise(lib_dir.as_std_path()).is_none());
+
+            // `scan_lib_dir_for_llvm_and_stat` hands off open `lib_dir` fd into `open_regular_file_at_no_symlink`.
+            let (_lib_st, cand, lib_dir_file) =
+                scan_lib_dir_for_llvm_and_stat(lib_dir.as_std_path(), "1.95.0").unwrap();
+            assert_eq!(cand, Some((22, 1, llvm_name.to_owned())));
+            let (_lf, l_stat) = open_regular_file_at_no_symlink(
+                lib_dir_file.as_raw_fd(),
+                llvm_name,
+                llvm_file.as_std_path(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(l_stat.size, b"\x7fELFstub".len() as u64);
+
+            // Symlink and traversal names must fail closed via `openat(O_NOFOLLOW)` + slash rejection.
+            assert!(
+                open_regular_file_at_no_symlink(
+                    lib_dir_file.as_raw_fd(),
+                    "libLLVM.so.sym",
+                    sym_llvm.as_std_path(),
+                    true,
+                )
+                .is_none()
+            );
+            assert!(
+                open_regular_file_at_no_symlink(
+                    lib_dir_file.as_raw_fd(),
+                    "../multirust-channel-manifest.toml",
+                    manifest.as_std_path(),
+                    true,
+                )
+                .is_none()
+            );
         }
 
         use camino::Utf8PathBuf;
