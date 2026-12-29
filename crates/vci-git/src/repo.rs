@@ -1071,8 +1071,11 @@ impl Repo {
                 Utf8PathBuf::from(info)
             }
         };
-        if info.join("commit-graph").exists()
-            || info.join("commit-graphs/commit-graph-chain").exists()
+        if gix_read::file_stamp_scoped_for_meta(info.join("commit-graph").as_std_path()).is_some()
+            || gix_read::file_stamp_scoped_for_meta(
+                info.join("commit-graphs/commit-graph-chain").as_std_path(),
+            )
+            .is_some()
         {
             return false;
         }
@@ -1428,7 +1431,9 @@ impl Repo {
             if let Some(gitlinks) = gitlinks {
                 for path in gitlinks {
                     let dir = root.join(path);
-                    if dir.join(".git").exists() {
+                    if gix_read::file_stamp_scoped_for_meta(dir.join(".git").as_std_path())
+                        .is_some()
+                    {
                         todo.push(dir.clone());
                         out.push(dir);
                     }
@@ -1451,7 +1456,7 @@ impl Repo {
                     continue;
                 };
                 let dir = root.join(path);
-                if dir.join(".git").exists() {
+                if gix_read::file_stamp_scoped_for_meta(dir.join(".git").as_std_path()).is_some() {
                     todo.push(dir.clone());
                     out.push(dir);
                 }

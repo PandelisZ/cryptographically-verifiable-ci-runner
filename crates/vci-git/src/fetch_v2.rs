@@ -18,12 +18,14 @@
 //! SHA-256 repository, or protocol error returns `None` so `meta.rs` falls
 //! back cleanly to `git fetch`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+
+use crate::gix_read::{FxHashMap as HashMap, fx_map, fx_map_cap};
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -234,7 +236,7 @@ pub(crate) fn try_local_push(
         return None;
     };
 
-    let mut advertised: HashMap<String, String> = HashMap::with_capacity(adv_raw.len());
+    let mut advertised: HashMap<String, String> = fx_map_cap(adv_raw.len());
     let mut caps_str = String::new();
     for (idx, line) in adv_raw.iter().enumerate() {
         let (head, tail) = match line.iter().position(|&b| b == 0) {
@@ -554,7 +556,7 @@ fn resolve_local_remote(root: &Utf8Path, url: &str) -> Option<PathBuf> {
     } else {
         return None;
     };
-    candidate.is_dir().then_some(candidate)
+    crate::gix_read::dir_exists_scoped(&candidate).then_some(candidate)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -858,10 +860,9 @@ fn decode_self_contained_pack(pack: &[u8]) -> Option<DecodedPack> {
         return None;
     }
 
-    let mut by_offset: HashMap<u64, gix::ObjectId> = HashMap::with_capacity(count);
-    let mut by_oid: HashMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)> =
-        HashMap::with_capacity(count);
-    let mut oid_to_offset: HashMap<gix::ObjectId, u64> = HashMap::with_capacity(count);
+    let mut by_offset: HashMap<u64, gix::ObjectId> = fx_map_cap(count);
+    let mut by_oid: HashMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)> = fx_map_cap(count);
+    let mut oid_to_offset: HashMap<gix::ObjectId, u64> = fx_map_cap(count);
     let mut idx_entries: Vec<(gix::ObjectId, u32, u32)> = Vec::with_capacity(count);
     let mut has_blobs = false;
     let mut decompressor = gix::zlib::Decompress::new();
@@ -979,7 +980,7 @@ fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
             })
             .collect()
     } else {
-        HashMap::new()
+        fx_map()
     };
     Some(TipPackInfo {
         has_parents,
@@ -1028,7 +1029,7 @@ fn inspect_inc_pack(pack: &[u8], tip: &str) -> Option<IncPackInfo> {
             })
             .collect()
     } else {
-        HashMap::new()
+        fx_map()
     };
     Some(IncPackInfo {
         has_blobs,
@@ -1193,9 +1194,9 @@ impl ColdPackMerger {
             }
         }
         let mut src_by_offset: HashMap<u64, (gix::objs::Kind, gix::ObjectId, Vec<u8>)> =
-            HashMap::with_capacity(src_count);
-        let mut src_oid_to_offset: HashMap<gix::ObjectId, u64> = HashMap::with_capacity(src_count);
-        let mut src_to_out_offset: HashMap<u64, u64> = HashMap::with_capacity(src_count);
+            fx_map_cap(src_count);
+        let mut src_oid_to_offset: HashMap<gix::ObjectId, u64> = fx_map_cap(src_count);
+        let mut src_to_out_offset: HashMap<u64, u64> = fx_map_cap(src_count);
         let mut offset = 12usize;
 
         for _ in 0..src_count {
@@ -1888,7 +1889,7 @@ fn local_cold_fetch(
             gix_read::DirectLocalFetch::UpToDate { tip } => ColdFetchOutcome::Fetched {
                 tip,
                 tree_listing: None,
-                tombstone_blobs: HashMap::new(),
+                tombstone_blobs: fx_map(),
             },
             gix_read::DirectLocalFetch::Fetched {
                 tip,
@@ -1947,7 +1948,7 @@ fn local_cold_fetch(
             return Some(ColdFetchOutcome::Fetched {
                 tip,
                 tree_listing: None,
-                tombstone_blobs: HashMap::new(),
+                tombstone_blobs: fx_map(),
             });
         }
 
@@ -2025,7 +2026,7 @@ fn local_cold_fetch(
                     persist_preindexed_or_index(root, pre, true, sync, index_pack)?
                 } else {
                     index_non_empty_pack(&pack, true, index_pack)?;
-                    HashMap::new()
+                    fx_map()
                 };
                 let (tree_listing, missing_tomb) =
                     match gix_read::commit_ls_tree_and_missing_tombstones(
@@ -2161,7 +2162,7 @@ fn local_cold_fetch(
 
             ensure_promisor().ok()?;
 
-            let mut tombstone_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut tombstone_blobs: HashMap<String, Vec<u8>> = fx_map();
             let merged_indexed = if let Some(info) = &tip_info {
                 if second_pack.is_none() {
                     let pre = PreindexedPack {
@@ -2294,7 +2295,7 @@ fn local_cold_fetch(
             Some(ColdFetchOutcome::Fetched {
                 tip,
                 tree_listing: None,
-                tombstone_blobs: HashMap::new(),
+                tombstone_blobs: fx_map(),
             })
         }
     })();
@@ -3117,7 +3118,7 @@ fn https_cold_fetch(
                 NetPhase::AlreadyHave { tip } => Some(ColdFetchOutcome::Fetched {
                     tip,
                     tree_listing: None,
-                    tombstone_blobs: HashMap::new(),
+                    tombstone_blobs: fx_map(),
                 }),
                 NetPhase::Incremental {
                     tip,
@@ -3129,7 +3130,7 @@ fn https_cold_fetch(
                         persist_preindexed_or_index(root, pre, true, sync, index_pack)?
                     } else {
                         index_non_empty_pack(&pack, true, index_pack)?;
-                        HashMap::new()
+                        fx_map()
                     };
                     let (tree_listing, missing_tomb) =
                         match gix_read::commit_ls_tree_and_missing_tombstones(
@@ -3171,7 +3172,7 @@ fn https_cold_fetch(
                     Some(ColdFetchOutcome::Fetched {
                         tip,
                         tree_listing: None,
-                        tombstone_blobs: HashMap::new(),
+                        tombstone_blobs: fx_map(),
                     })
                 }
                 NetPhase::Partial {
@@ -3184,7 +3185,7 @@ fn https_cold_fetch(
                     tombstones_started,
                 } => {
                     ensure_promisor().ok()?;
-                    let mut tombstone_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+                    let mut tombstone_blobs: HashMap<String, Vec<u8>> = fx_map();
                     let indexed = std::thread::scope(|idx_scope| {
                         let (tip_handle, commits_handle) = if let Some(merged) = &merged_pack {
                             (
