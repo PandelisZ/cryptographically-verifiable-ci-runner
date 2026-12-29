@@ -1090,6 +1090,10 @@ fn validate_externals_section(
             if !verify_regular_non_symlink_rel(project_dir, "go.sum", fp, now) {
                 return false;
             }
+            super::dirfd_scope::record_pre_stat(
+                project_dir.join("go.sum").as_std_path(),
+                fp.clone(),
+            );
         }
     }
     for dep in &section.dep_stamps {
@@ -1099,6 +1103,7 @@ fn validate_externals_section(
         if !verify_regular_non_symlink_shared(Path::new(&dep.mod_path), &dep.mod_stat, now) {
             return false;
         }
+        super::dirfd_scope::record_pre_stat(Path::new(&dep.mod_path), dep.mod_stat.clone());
     }
     true
 }
@@ -3026,5 +3031,78 @@ mod tests {
             GoTreeDigestKind::Deps,
             &td_entry
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn validate_externals_section_seeds_verified_pre_stat_on_partial_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let mod_dir = root.join("modcache/@v");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+
+        let go_sum = root.join("go.sum");
+        let info_ok = mod_dir.join("v1.0.0.info");
+        let mod_ok = mod_dir.join("v1.0.0.mod");
+        let info_stale = mod_dir.join("v2.0.0.info");
+        let mod_stale = mod_dir.join("v2.0.0.mod");
+
+        std::fs::write(&go_sum, b"example.com/a v1.0.0/go.mod h1:abc=\n").unwrap();
+        std::fs::write(&info_ok, b"{\"Version\":\"v1.0.0\"}").unwrap();
+        std::fs::write(&mod_ok, b"module example.com/a\n").unwrap();
+        std::fs::write(&info_stale, b"{\"Version\":\"v2.0.0\"}").unwrap();
+        std::fs::write(&mod_stale, b"module example.com/b\n").unwrap();
+
+        let fp_of = |p: &Utf8Path| {
+            super::super::stat_fingerprint_from_meta(&std::fs::symlink_metadata(p).unwrap())
+        };
+        let go_sum_fp = fp_of(&go_sum);
+        let info_ok_fp = fp_of(&info_ok);
+        let mod_ok_fp = fp_of(&mod_ok);
+        let info_stale_fp = fp_of(&info_stale);
+        let mod_stale_fp = fp_of(&mod_stale);
+        let future_now = (go_sum_fp.mtime_sec.saturating_add(10), 0);
+
+        // Mutate `mod_stale` after recording its cached fingerprint.
+        std::fs::write(&mod_stale, b"module example.com/b\n// changed\n").unwrap();
+
+        let section = DirectExternalsSection {
+            go_sum_stat: Some(go_sum_fp.clone()),
+            dep_stamps: vec![
+                DirectModDepStamp {
+                    info_path: info_ok.to_string(),
+                    info_stat: info_ok_fp,
+                    mod_path: mod_ok.to_string(),
+                    mod_stat: mod_ok_fp.clone(),
+                },
+                DirectModDepStamp {
+                    info_path: info_stale.to_string(),
+                    info_stat: info_stale_fp,
+                    mod_path: mod_stale.to_string(),
+                    mod_stat: mod_stale_fp,
+                },
+            ],
+            modules: BTreeMap::new(),
+        };
+
+        let _scope = super::super::dirfd_scope::GoDirFdScope::enter();
+        assert!(super::super::dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some());
+        assert!(!validate_externals_section(
+            &root, &section, true, future_now
+        ));
+        // Verified `go.sum` and `v1.0.0.mod` were seeded into `dirfd_scope`,
+        // while stale `v2.0.0.mod` was NOT seeded.
+        assert_eq!(
+            super::super::dirfd_scope::get_pre_stat(go_sum.as_std_path()),
+            Some(go_sum_fp)
+        );
+        assert_eq!(
+            super::super::dirfd_scope::get_pre_stat(mod_ok.as_std_path()),
+            Some(mod_ok_fp)
+        );
+        assert_eq!(
+            super::super::dirfd_scope::get_pre_stat(mod_stale.as_std_path()),
+            None
+        );
     }
 }

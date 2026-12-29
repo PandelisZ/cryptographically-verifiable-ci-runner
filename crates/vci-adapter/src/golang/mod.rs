@@ -2649,11 +2649,11 @@ fn open_dir_entries_fast_linux(
         None
     };
 
-    // 16 KiB aligned buffer reduces `getdents64` round-trips on larger Go
+    // 64 KiB aligned buffer reduces `getdents64` round-trips on larger Go
     // packages without heap allocation.
-    let mut aligned_buf = MaybeUninit::<[u64; 2048]>::uninit();
+    let mut aligned_buf = MaybeUninit::<[u64; 8192]>::uninit();
     let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-    let buf_len = std::mem::size_of::<[u64; 2048]>();
+    let buf_len = std::mem::size_of::<[u64; 8192]>();
     let mut out = Vec::new();
 
     loop {
@@ -4623,6 +4623,7 @@ impl GoAdapter {
         if gomodcache.is_empty() || !Utf8Path::new(gomodcache).is_absolute() {
             return Err("invalid GOMODCACHE");
         }
+        wave::register_wave_gomodcache(&self.project_dir, Path::new(gomodcache));
         let owned_sum;
         let sum_bytes = match preloaded_go_sum {
             Some(bytes) => bytes,
@@ -4655,7 +4656,7 @@ impl GoAdapter {
                 _ => return Err("cached .info not regular file"),
             };
             let mod_file = mod_dir.join(format!("{esc_ver}.mod"));
-            let (mod_stat, mod_bytes) = read_regular_non_symlink_with_stat(mod_file.as_std_path())
+            let (mod_stat, mod_bytes) = wave::probe_cached_mod_file_shared(mod_file.as_std_path())
                 .map_err(|e| match e {
                     RegularReadErr::NotFound => "cached .mod missing",
                     RegularReadErr::NotRegular => "cached .mod not regular file",
@@ -6612,7 +6613,7 @@ impl GoAdapter {
         let elide_stats = scan_cache::caches_disabled(env)
             || !self.project_dir.is_absolute()
             || !self.project_dir_is_canonical;
-        let _stat_scope = elide_stats.then(dirfd_scope::GoDirFdScope::enter_stat_elided);
+        let _stat_scope = dirfd_scope::GoDirFdScope::enter_with_stat_elision(elide_stats);
         let cached_go_mod = if preloaded_go_mod.is_none() {
             self.direct_go_mod_with_stat()
         } else {
@@ -6698,7 +6699,7 @@ impl GoAdapter {
         let elide_stats = scan_cache::caches_disabled(env)
             || !self.project_dir.is_absolute()
             || !self.project_dir_is_canonical;
-        let _stat_scope = elide_stats.then(dirfd_scope::GoDirFdScope::enter_stat_elided);
+        let _stat_scope = dirfd_scope::GoDirFdScope::enter_with_stat_elision(elide_stats);
         self.fast_list_env_ok_cached(env).ok()?;
         let (go_mod_stat, go_mod_bytes) = self.direct_go_mod_with_stat()?;
         let go_mod_text = std::str::from_utf8(&go_mod_bytes).ok()?;
@@ -12113,5 +12114,42 @@ replace ( example.com/inline => ./inline )
         std::fs::rename(dir.join(GO_OVERLAY_STAT_FILE), &real_stat).unwrap();
         symlink(&real_stat, dir.join(GO_OVERLAY_STAT_FILE)).unwrap();
         assert!(!verify_cached_overlay_stat(&dir, key, goroot));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_dir_entries_fast_linux_64kib_large_dir_and_stat_elision() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+
+        // Populate >450 entries (exceeds old 16 KiB `getdents64` scratch buffer,
+        // fits cleanly in the widened 64 KiB buffer in a single kernel round-trip).
+        let mut expected: BTreeMap<String, DirEntryKind> = BTreeMap::new();
+        for i in 0..460 {
+            let name = format!("pkg_source_file_{i:04}.go");
+            std::fs::write(dir.join(&name), b"package p\n").unwrap();
+            expected.insert(name, DirEntryKind::File);
+        }
+        std::fs::create_dir(dir.join("subdir_alpha")).unwrap();
+        expected.insert("subdir_alpha".into(), DirEntryKind::Dir);
+        symlink(dir.join("subdir_alpha"), dir.join("sym_beta")).unwrap();
+        expected.insert("sym_beta".into(), DirEntryKind::Symlink);
+
+        let (dir_fp, entries) = read_dir_entries_fast_with_stat(&dir).unwrap();
+        let got: BTreeMap<String, DirEntryKind> = entries.into_iter().collect();
+        assert_eq!(got, expected);
+        assert_ne!(dir_fp, ELIDED_STAT_FINGERPRINT);
+        assert_eq!(dir_fp.mode & libc::S_IFMT, libc::S_IFDIR);
+
+        // Stat-elided scope returns `ELIDED_STAT_FINGERPRINT` and identical entries.
+        {
+            let _scope = dirfd_scope::GoDirFdScope::enter_stat_elided();
+            let (elided_fp, elided_entries) = read_dir_entries_fast_with_stat(&dir).unwrap();
+            assert_eq!(elided_fp, ELIDED_STAT_FINGERPRINT);
+            let got_elided: BTreeMap<String, DirEntryKind> = elided_entries.into_iter().collect();
+            assert_eq!(got_elided, expected);
+        }
     }
 }
