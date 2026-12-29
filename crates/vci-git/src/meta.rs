@@ -877,7 +877,7 @@ fn failpoint(name: &str) {
 /// The commit ids `path` lists, one a line (none when it is missing or
 /// unreadable).
 fn read_tips(path: &Utf8Path) -> Vec<String> {
-    std::fs::read_to_string(path)
+    crate::gix_read::read_small_text_file_fast(path.as_std_path())
         .map(|s| {
             s.lines()
                 .map(str::trim)
@@ -895,9 +895,18 @@ fn read_tips(path: &Utf8Path) -> Vec<String> {
 fn write_tips(path: &Utf8Path, tips: &[String]) {
     let tmp = Utf8PathBuf::from(format!("{path}.tmp"));
     let body: String = tips.iter().map(|t| format!("{t}\n")).collect();
-    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if std::fs::write(&tmp, body).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            crate::gix_read::invalidate_scoped_file_entry(path.as_std_path());
+        }
     }
+}
+
+fn remove_tips_file(path: &Utf8Path) {
+    let _ = std::fs::remove_file(path);
+    crate::gix_read::invalidate_scoped_file_entry(path.as_std_path());
 }
 
 /// Print a note about where the store lives (once per process), and keep
@@ -1000,7 +1009,8 @@ fn local_meta_commit_fast(store: &AttestStore<'_>) -> Option<String> {
     let ns = store.namespace().ok()?;
     let local_ref = format!("refs/{ns}/local/main");
     if let Ok(store_dir) = store.store_dir()
-        && let Ok(text) = std::fs::read_to_string(store_dir.join(&local_ref))
+        && let Ok(text) =
+            crate::gix_read::read_small_text_file_fast(store_dir.join(&local_ref).as_std_path())
     {
         let trimmed = text.trim();
         if is_oid(trimmed) {
@@ -11143,9 +11153,11 @@ impl<'a> AttestStore<'a> {
                 == Some(stamped_sig.as_str())
         {
             let local_ref = format!("refs/{}/local/main", self.namespace()?);
-            let loose_matches = std::fs::read_to_string(store_dir.join(&local_ref))
-                .ok()
-                .is_some_and(|s| s.trim() == stamped_commit);
+            let loose_matches = crate::gix_read::read_small_text_file_fast(
+                store_dir.join(&local_ref).as_std_path(),
+            )
+            .ok()
+            .is_some_and(|s| s.trim() == stamped_commit);
             if loose_matches
                 || self.read_ref(&local_ref).ok().flatten().as_deref()
                     == Some(stamped_commit.as_str())
@@ -22798,7 +22810,7 @@ impl<'a> AttestStore<'a> {
         // is listed below when the merge runs after all. (2.10: also the
         // commit this clone's last push published, see `push_impl`.)
         let marker = self.materialized_marker(&tracking)?;
-        let previous = std::fs::read_to_string(&marker)
+        let previous = crate::gix_read::read_small_text_file_fast(marker.as_std_path())
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| is_oid(s));
@@ -23975,7 +23987,7 @@ impl<'a> AttestStore<'a> {
             }
             if let Some(tip) = &tip_now {
                 write_tips(&marker, std::slice::from_ref(tip));
-                let _ = std::fs::remove_file(&unmerged_file);
+                remove_tips_file(&unmerged_file);
             }
             if let Some(m) = lazy {
                 cold_lazy_done = (store_empty || cold_ff_active) && !m.merged && restored_refs == 0;
@@ -24023,7 +24035,7 @@ impl<'a> AttestStore<'a> {
                     write_tips(&marker, std::slice::from_ref(tip));
                 }
                 if !unmerged.is_empty() {
-                    let _ = std::fs::remove_file(&unmerged_file);
+                    remove_tips_file(&unmerged_file);
                 }
             }
         }
@@ -29463,7 +29475,7 @@ impl<'a> AttestStore<'a> {
                 if moved {
                     let marker = self.materialized_marker(&tracking)?;
                     write_tips(&marker, std::slice::from_ref(&pushed));
-                    let _ = std::fs::remove_file(Self::unmerged_tips_file(&marker));
+                    remove_tips_file(&Self::unmerged_tips_file(&marker));
                 }
                 Ok(done(status, report, rewrite_now))
             };

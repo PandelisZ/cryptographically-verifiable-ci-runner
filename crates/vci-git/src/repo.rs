@@ -550,6 +550,7 @@ impl Repo {
     /// not count, as for [`Self::moved_on`]: the same line of work, not yet
     /// pushed; nor does a remote's `HEAD`.
     pub fn live_trees(&self) -> Result<BTreeSet<String>, GitError> {
+        let _scope = gix_read::repo_scope(&self.root);
         let namesakes = self.branch_namesakes()?;
         if let Some(git_dir) = self.git_dir.get()
             && let Some(linked) = self.linked_common.get()
@@ -601,6 +602,7 @@ impl Repo {
     /// its contents are not here (a partial clone), so that a caller that
     /// needs every tip's file can tell it does not have them all.
     pub fn top_file_at_ref_tips(&self, name: &str) -> Result<Vec<Option<Vec<u8>>>, GitError> {
+        let _scope = gix_read::repo_scope(&self.root);
         if let Some(res) = self
             .gix_repo()
             .and_then(|r| gix_read::top_file_at_ref_tips_in_repo(&r, name))
@@ -947,6 +949,7 @@ impl Repo {
 
     /// The best common ancestor of two revisions.
     pub fn merge_base(&self, a: &str, b: &str) -> Result<String, GitError> {
+        let _scope = gix_read::repo_scope(&self.root);
         let ca = self.resolve(a)?;
         let cb = self.resolve(b)?;
         if let Some(git_dir) = self.git_dir.get()
@@ -1072,6 +1075,7 @@ impl Repo {
                 reason: "not an object id",
             });
         }
+        let _scope = gix_read::repo_scope(&self.root);
         let namesakes = self.branch_namesakes()?;
         if let Some(commits) = self
             .gix_repo()
@@ -1165,6 +1169,7 @@ impl Repo {
         if !is_oid(old) || !is_oid(new) || old == new {
             return Ok(false);
         }
+        let _scope = gix_read::repo_scope(&self.root);
         if !self.has_object(old)? {
             return Ok(false);
         }
@@ -1258,6 +1263,7 @@ impl Repo {
             return Ok(Vec::new());
         }
         validate::rev(rev)?;
+        let _scope = gix_read::repo_scope(&self.root);
         if let Some(res) = self
             .git_dir
             .get()
