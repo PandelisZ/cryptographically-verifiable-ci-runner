@@ -24497,6 +24497,7 @@ impl<'a> AttestStore<'a> {
         let (old, _) = Self::old_deletion_records(&path, &db, cutoff)?;
         out.old = old.len();
         if !old.is_empty() {
+            let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
             let ns = self.namespace()?;
             let local_ref = format!("refs/{ns}/local/main");
             let remote_ref = format!("refs/{ns}/remotes/main");
@@ -25306,8 +25307,11 @@ impl<'a> AttestStore<'a> {
             let needs_vacuum = sqlite_vacuum_plan(&ro).map_err(e_ro)?.is_some();
             (has_old_log, needs_vacuum)
         };
-        let wal_empty = std::fs::metadata(format!("{path}-wal")).is_ok_and(|m| m.len() == 0)
-            || !std::path::Path::new(&format!("{path}-wal")).exists();
+        let wal_empty = match std::fs::metadata(format!("{path}-wal")) {
+            Ok(m) => m.len() == 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
         drop(ro);
         if !has_old_log && !needs_vacuum && wal_empty {
             return Ok(out);

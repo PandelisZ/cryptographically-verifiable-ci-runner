@@ -735,7 +735,7 @@ pub(crate) fn invalidate_git_dir_info(dir: &Path) {
                 entry.extra_packed_refs.retain(|(d, _)| d != dir);
                 entry
                     .inspected_local_remotes
-                    .retain(|(p, c)| p != dir && c != dir);
+                    .retain(|(p, c, _)| p != dir && c != dir);
                 entry.remote_dir_flags.retain(|(d, _, _)| d != dir);
                 entry.remote_alternates.retain(|(d, _)| d != dir);
                 entry.remote_objects_fanout_masks.retain(|(d, _)| d != dir);
@@ -2412,9 +2412,7 @@ pub(crate) struct LinuxRegFileMeta {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(crate) fn fstat_regular_file_meta_linux(
-    fd: std::os::fd::RawFd,
-) -> std::io::Result<LinuxRegFileMeta> {
+fn fstat_raw_linux(fd: std::os::fd::RawFd) -> std::io::Result<LinuxKernelStat> {
     use std::ffi::c_long;
     use std::mem::MaybeUninit;
 
@@ -2435,7 +2433,17 @@ pub(crate) fn fstat_regular_file_meta_linux(
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `SYS_fstat` initialized `st` on success.
-    let st = unsafe { st.assume_init() };
+    Ok(unsafe { st.assume_init() })
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn fstat_regular_file_meta_linux(
+    fd: std::os::fd::RawFd,
+) -> std::io::Result<LinuxRegFileMeta> {
+    let st = fstat_raw_linux(fd)?;
     const S_IFMT: u32 = 0o170_000;
     const S_IFREG: u32 = 0o100_000;
     if (st.st_mode & S_IFMT) != S_IFREG {
@@ -2526,7 +2534,9 @@ struct GitDirQuickScan {
     has_remotes: Option<bool>,
     has_branches: Option<bool>,
     has_head: bool,
+    head_is_reg: Option<bool>,
     has_config: bool,
+    config_is_reg: Option<bool>,
     objects_is_dir: Option<bool>,
     refs_is_dir: Option<bool>,
 }
@@ -2546,6 +2556,7 @@ fn scan_git_dir_entries_linux_with_fd(
 ) -> std::io::Result<(GitDirQuickScan, std::fs::File)> {
     use std::os::fd::AsRawFd as _;
 
+    const LINUX_DT_REG: u8 = 8;
     const LINUX_DT_LNK: u8 = 10;
 
     let file = open_dir_nofollow_linux(dot_git)?;
@@ -2560,7 +2571,9 @@ fn scan_git_dir_entries_linux_with_fd(
         has_remotes: Some(false),
         has_branches: Some(false),
         has_head: false,
+        head_is_reg: Some(false),
         has_config: false,
+        config_is_reg: Some(false),
         objects_is_dir: Some(false),
         refs_is_dir: Some(false),
     };
@@ -2569,6 +2582,13 @@ fn scan_git_dir_entries_linux_with_fd(
             None
         } else {
             Some(true)
+        }
+    };
+    let reg_flag_for = |d_type: u8| -> Option<bool> {
+        match d_type {
+            LINUX_DT_REG => Some(true),
+            LINUX_DT_LNK | LINUX_DT_UNKNOWN => None,
+            _ => Some(false),
         }
     };
     let dir_flag_for = |d_type: u8| -> Option<bool> {
@@ -2586,8 +2606,14 @@ fn scan_git_dir_entries_linux_with_fd(
             b"shallow" => scan.has_shallow = flag_for(d_type),
             b"remotes" => scan.has_remotes = flag_for(d_type),
             b"branches" => scan.has_branches = flag_for(d_type),
-            b"HEAD" => scan.has_head = true,
-            b"config" => scan.has_config = true,
+            b"HEAD" => {
+                scan.has_head = true;
+                scan.head_is_reg = reg_flag_for(d_type);
+            }
+            b"config" => {
+                scan.has_config = true;
+                scan.config_is_reg = reg_flag_for(d_type);
+            }
             b"objects" => scan.objects_is_dir = dir_flag_for(d_type),
             b"refs" => scan.refs_is_dir = dir_flag_for(d_type),
             _ => {}
@@ -3438,6 +3464,38 @@ fn read_file_and_stamp_from_file(
         }
         let cap = usize::try_from(expected_len).unwrap_or(0).saturating_add(1);
         let mut buf = Vec::with_capacity(cap.min(16 * 1024 * 1024));
+        if expected_len < 32_768 && buf.capacity() > expected_len as usize {
+            let want = (expected_len as usize) + 1;
+            let spare = &mut buf.spare_capacity_mut()[..want];
+            let n = pread64_uninit_linux(fd, spare, 0)?;
+            // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes of `spare`.
+            unsafe {
+                buf.set_len(n);
+            }
+            if n == expected_len as usize {
+                scoped_file_stamp_put(path, Some(stamp));
+                return Ok((stamp, buf));
+            }
+            if n == 0 {
+                scoped_file_stamp_put(path, Some(stamp));
+                return Ok((stamp, buf));
+            }
+            let mut off = n as u64;
+            let mut chunk = [MaybeUninit::<u8>::uninit(); 32_768];
+            loop {
+                let m = pread64_uninit_linux(fd, &mut chunk, off)?;
+                if m == 0 {
+                    break;
+                }
+                // SAFETY: `pread64_uninit_linux` initialized the first `m` bytes.
+                buf.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), m)
+                });
+                off += m as u64;
+            }
+            scoped_file_stamp_put(path, Some(stamp));
+            return Ok((stamp, buf));
+        }
         let mut chunk = [MaybeUninit::<u8>::uninit(); 32_768];
         let mut off = 0u64;
         loop {
@@ -7179,7 +7237,7 @@ struct ScopedRepoEntry {
     local_config: Option<CachedLocalConfigBytes>,
     extra_local_configs: Vec<(std::path::PathBuf, CachedLocalConfigBytes)>,
     extra_fast_configs: Vec<ScopedExtraFastConfig>,
-    inspected_local_remotes: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    inspected_local_remotes: Vec<(std::path::PathBuf, std::path::PathBuf, bool)>,
     remote_dir_flags: Vec<(std::path::PathBuf, Option<bool>, Option<bool>)>,
     config_stamp: Option<(Vec<u8>, Option<Vec<u8>>)>,
     has_reftable: Option<bool>,
@@ -10750,6 +10808,141 @@ fn normalize_abs_utf8(path: &Path) -> Option<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(norm.into_owned()).ok()
 }
 
+/// Resolve a path to its kernel-exact canonical path on Linux via
+/// `openat(O_PATH | O_CLOEXEC)` + `readlinkat("/proc/self/fd/<fd>")` + `close`
+/// (3 syscalls regardless of depth), with fail-closed fallback to
+/// `std::fs::canonicalize` on `/proc` unavailability, fd-limit errors, long
+/// paths, or `" (deleted)"` suffixes.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn canonicalize_opath_linux(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::c_long;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    const AT_FDCWD: RawFd = -100;
+    // `O_PATH` (`0o10000000`) | `O_CLOEXEC` (`0o2000000`) on Linux x86_64 & aarch64.
+    const O_PATH_CLOEXEC: c_long = 0x0020_0000 | 0x0008_0000;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_OPENAT: c_long = 257;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_OPENAT: c_long = 56;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_READLINKAT: c_long = 267;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_READLINKAT: c_long = 78;
+
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return std::fs::canonicalize(path);
+    }
+
+    let open_nul = |nul: &[u8]| -> Result<OwnedFd, Option<std::io::Error>> {
+        // SAFETY: `nul` is NUL-terminated; `O_PATH | O_CLOEXEC` resolves all
+        // path components and symlinks in-kernel without requiring read access.
+        let rc = unsafe {
+            syscall(
+                SYS_OPENAT,
+                AT_FDCWD,
+                nul.as_ptr(),
+                O_PATH_CLOEXEC,
+                0 as c_long,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            // EMFILE(24), ENFILE(23), ENOSYS(38), EINVAL(22): fall back to std.
+            if matches!(err.raw_os_error(), Some(22 | 23 | 24 | 38)) {
+                return Err(None);
+            }
+            return Err(Some(err));
+        }
+        // SAFETY: kernel returned a newly opened valid fd >= 0.
+        Ok(unsafe { OwnedFd::from_raw_fd(rc as RawFd) })
+    };
+
+    let fd = match with_stack_name_nul(bytes, open_nul) {
+        Some(Ok(fd)) => fd,
+        Some(Err(Some(err))) => return Err(err),
+        Some(Err(None)) | None => return std::fs::canonicalize(path),
+    };
+
+    // Format `/proc/self/fd/<fd>\0` on stack with zero heap allocations.
+    let mut proc_path = [0u8; 32];
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    proc_path[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut pos = PREFIX.len();
+    let mut digits = [0u8; 12];
+    let mut dlen = 0usize;
+    let Ok(mut v) = u32::try_from(fd.as_raw_fd()) else {
+        drop(fd);
+        return std::fs::canonicalize(path);
+    };
+    if v == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while v > 0 {
+            digits[dlen] = b'0' + (v % 10) as u8;
+            v /= 10;
+            dlen += 1;
+        }
+    }
+    for i in (0..dlen).rev() {
+        proc_path[pos] = digits[i];
+        pos += 1;
+    }
+    proc_path[pos] = 0;
+
+    let mut out = MaybeUninit::<[u8; 4096]>::uninit();
+    // SAFETY: `proc_path` is NUL-terminated and `out` is writable for 4096 bytes.
+    let n = unsafe {
+        syscall(
+            SYS_READLINKAT,
+            AT_FDCWD,
+            proc_path.as_ptr(),
+            out.as_mut_ptr(),
+            4096usize,
+        )
+    };
+    drop(fd);
+    if n > 0 && (n as usize) < 4096 {
+        let len = n as usize;
+        // SAFETY: `SYS_readlinkat` initialized the first `len` bytes of `out`.
+        let slice = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), len) };
+        if slice[0] == b'/' && !slice.ends_with(b" (deleted)") {
+            return Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+                slice.to_vec(),
+            )));
+        }
+    }
+    std::fs::canonicalize(path)
+}
+
+fn canonicalize_fast(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        canonicalize_opath_linux(path)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        std::fs::canonicalize(path)
+    }
+}
+
 pub(crate) fn git_dirs_in_repo(repo: &gix::Repository) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
     let git_dir = normalize_abs_utf8(repo.git_dir())?;
     let common_dir = normalize_abs_utf8(repo.common_dir())?;
@@ -10923,7 +11116,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         );
     }
 
-    // Fast exact-root hit in `LIVE_SHARED_REPOS` before `std::fs::canonicalize`
+    // Fast exact-root hit in `LIVE_SHARED_REPOS` before `canonicalize_fast`
     // (eliminates `readlink` chains when worker threads call `Repo::discover`
     // with an already-canonical repository root).
     let shared_exact_hit = {
@@ -10931,7 +11124,9 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         let pos = shared.iter().rposition(|e| e.root == dir_path);
         if let Some(pos) = pos {
             let entry = &shared[pos];
-            if !entry.git_dir.exists() {
+            let exists = scoped_file_stamp_get(&entry.git_dir)
+                .map_or_else(|| entry.git_dir.exists(), |st| st.is_some());
+            if !exists {
                 shared.remove(pos);
                 None
             } else {
@@ -10965,7 +11160,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         });
     }
 
-    let canon_dir = std::fs::canonicalize(dir_path).ok()?;
+    let canon_dir = canonicalize_fast(dir_path).ok()?;
     if canon_dir != dir_path
         && let Some((repo, has_full_config, root_p, git_dir_p, common_dir_p, bare, pack_stamp)) =
             lookup_tls(&canon_dir, true)
@@ -11006,7 +11201,9 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         });
         if let Some(pos) = pos {
             let entry = &shared[pos];
-            if !entry.git_dir.exists() {
+            let exists = scoped_file_stamp_get(&entry.git_dir)
+                .map_or_else(|| entry.git_dir.exists(), |st| st.is_some());
+            if !exists {
                 shared.remove(pos);
                 None
             } else {
@@ -11323,7 +11520,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
     }
     let (git_path, _trust) = gix::discover::upwards(&canon_dir).ok()?;
     let inside_git_dir = matches!(git_path, gix::discover::repository::Path::Repository(_));
-    let git_dir_cand = std::fs::canonicalize(git_path.as_ref()).ok();
+    let git_dir_cand = canonicalize_fast(git_path.as_ref()).ok();
     let cached_git_dir = git_dir_cand.as_deref().and_then(|gd| {
         ISOLATED_REPO_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
@@ -11379,7 +11576,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
     } else if raw_git_dir == canon_dir {
         canon_dir.clone()
     } else {
-        std::fs::canonicalize(raw_git_dir).ok()?
+        canonicalize_fast(raw_git_dir).ok()?
     };
     if !bare && (inside_git_dir || canon_dir.starts_with(&git_dir_path)) {
         return None;
@@ -11388,7 +11585,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
     let common_dir_path = if raw_common_dir == raw_git_dir {
         git_dir_path.clone()
     } else {
-        std::fs::canonicalize(raw_common_dir).ok()?
+        canonicalize_fast(raw_common_dir).ok()?
     };
     let git_dir = Utf8PathBuf::from_path_buf(git_dir_path).ok()?;
     let common_dir = Utf8PathBuf::from_path_buf(common_dir_path).ok()?;
@@ -11399,7 +11596,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         let wt_path = if wt == canon_dir || wt == dir_path {
             canon_dir.clone()
         } else {
-            std::fs::canonicalize(wt).ok()?
+            canonicalize_fast(wt).ok()?
         };
         Utf8PathBuf::from_path_buf(wt_path).ok()?
     };
@@ -12099,10 +12296,6 @@ fn load_config_fast_for_common_dir_at(
 
     let env_overrides = parse_git_config_env_overrides()?;
     let local_path = common_dir.join("config");
-    let (local_stamp, local_bytes) = read_local_config_bytes_cached_at(common_dir, dir_fd)?;
-    let mut stamps: Vec<(std::path::PathBuf, Option<FileStamp>)> = Vec::with_capacity(4);
-    stamps.push((local_path, Some(local_stamp)));
-
     let mut extra_paths: Vec<std::path::PathBuf> = Vec::with_capacity(3);
     if !env_is_truthy("GIT_CONFIG_NOSYSTEM") {
         let sys_path = std::env::var_os("GIT_CONFIG_SYSTEM")
@@ -12124,6 +12317,123 @@ fn load_config_fast_for_common_dir_at(
             extra_paths.push(std::path::PathBuf::from(home).join(".gitconfig"));
         }
     }
+
+    // Stat-free `RepoScope` fast path: when an active `RepoScope` is present
+    // and neither `GIT_DIR_INFO_CACHE` nor `FAST_CONFIG_CACHE` has a warm
+    // entry for `common_dir` yet (e.g. cold CLI command or remote bare repo
+    // inspected once inside `fetch`/`push`), read `config` and any global/system
+    // configs via stat-free `pread64` and cache the parsed config strictly
+    // inside `REPO_SCOPE` (saving 1 `fstat` on `config` + 1 `statx` per
+    // existing global config file).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if has_any_active_repo_scope() {
+        let has_git_dir_cached = {
+            let cache = GIT_DIR_INFO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .iter()
+                .rev()
+                .find(|e| e.dir == common_dir)
+                .is_some_and(|e| e.local_config.is_some())
+        };
+        if !has_git_dir_cached {
+            let local_bytes = read_small_file_no_stamp_linux::<32_768, Vec<u8>>(
+                &local_path,
+                dir_fd.map(|fd| (fd, b"config\0".as_slice())),
+                |b| Some(b.to_vec()),
+            )
+            .ok()??;
+            let mut extra_buffers: Vec<Vec<u8>> = Vec::with_capacity(extra_paths.len());
+            let mut needs_full = config_bytes_need_full_gix(local_bytes.as_slice());
+            if !needs_full {
+                for p in &extra_paths {
+                    match read_small_file_no_stamp_linux::<32_768, Vec<u8>>(p, None, |b| {
+                        Some(b.to_vec())
+                    }) {
+                        Ok(Some(bytes)) if !bytes.is_empty() => {
+                            if config_bytes_need_full_gix(&bytes) {
+                                needs_full = true;
+                                break;
+                            }
+                            extra_buffers.push(bytes);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let parsed = if needs_full {
+                None
+            } else {
+                (|| -> Option<std::rc::Rc<gix::config::File>> {
+                    let mut merged = gix::config::File::new(gix::config::file::Metadata::api());
+                    for bytes in &extra_buffers {
+                        let parsed = gix::config::File::from_bytes_no_includes(
+                            bytes,
+                            gix::config::file::Metadata::api(),
+                            gix::config::file::init::Options::default(),
+                        )
+                        .ok()?;
+                        merged.append(parsed).ok()?;
+                    }
+                    let local_parsed = gix::config::File::from_bytes_no_includes(
+                        local_bytes.as_slice(),
+                        gix::config::file::Metadata::api(),
+                        gix::config::file::init::Options::default(),
+                    )
+                    .ok()?;
+                    merged.append(local_parsed).ok()?;
+                    if let Some(overrides) = &env_overrides {
+                        let ov_parsed = gix::config::File::from_bytes_no_includes(
+                            overrides,
+                            gix::config::file::Metadata::api(),
+                            gix::config::file::init::Options::default(),
+                        )
+                        .ok()?;
+                        merged.append(ov_parsed).ok()?;
+                    }
+                    Some(std::rc::Rc::new(merged))
+                })()
+            };
+            REPO_SCOPE.with(|cell| {
+                if let Ok(mut scopes) = cell.try_borrow_mut() {
+                    let mut matched_primary = false;
+                    for entry in scopes
+                        .iter_mut()
+                        .filter(|e| e.common_dir.as_deref() == Some(common_dir))
+                    {
+                        entry.fast_config = Some((env_key.clone(), parsed.clone()));
+                        matched_primary = true;
+                    }
+                    if !matched_primary && let Some(entry) = scopes.last_mut() {
+                        if let Some(slot) = entry
+                            .extra_fast_configs
+                            .iter_mut()
+                            .find(|(d, _, _)| d == common_dir)
+                        {
+                            slot.1 = env_key;
+                            slot.2 = parsed.clone();
+                        } else {
+                            if entry.extra_fast_configs.len() >= 8 {
+                                entry.extra_fast_configs.remove(0);
+                            }
+                            entry.extra_fast_configs.push((
+                                common_dir.to_path_buf(),
+                                env_key,
+                                parsed.clone(),
+                            ));
+                        }
+                    }
+                }
+            });
+            return parsed;
+        }
+    }
+
+    let (local_stamp, local_bytes) = read_local_config_bytes_cached_at(common_dir, dir_fd)?;
+    let mut stamps: Vec<(std::path::PathBuf, Option<FileStamp>)> = Vec::with_capacity(4);
+    stamps.push((local_path, Some(local_stamp)));
 
     let mut extra_buffers: Vec<Vec<u8>> = Vec::with_capacity(extra_paths.len());
     let mut needs_full = config_bytes_need_full_gix(local_bytes.as_slice());
@@ -14527,9 +14837,64 @@ fn direct_dag_safe(git_dir: &Path, common_dir: &Path) -> Option<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct LazyObjectsDirFd(Option<Option<std::fs::File>>);
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+struct LazyObjectsDirFd;
+
+impl LazyObjectsDirFd {
+    fn new() -> Self {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            Self(None)
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            Self
+        }
+    }
+
+    fn get(&mut self, objects_dir: &Path) -> DirFdOpt {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            use std::os::fd::AsRawFd as _;
+            self.0
+                .get_or_insert_with(|| open_dir_nofollow_linux(objects_dir).ok())
+                .as_ref()
+                .map(|f| f.as_raw_fd())
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = objects_dir;
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_commit_parents_cached(
     common_dir: &Path,
     objects_dir: &Path,
+    objects_dir_fd: &mut LazyObjectsDirFd,
     pack_reader: &mut Option<Option<PackCommitHeaderReader>>,
     loose_inflate: &mut gix::zlib::Decompress,
     loose_in: &mut Vec<u8>,
@@ -14556,8 +14921,9 @@ fn read_commit_parents_cached(
         odb_cache_put_commit_parents(common_dir, id, tree_opt, out);
         return true;
     }
+    let fd = objects_dir_fd.get(objects_dir);
     if let Some(tree_opt) =
-        read_loose_commit_parents(objects_dir, id, loose_inflate, loose_in, loose_out, out)
+        read_loose_commit_parents_at(objects_dir, fd, id, loose_inflate, loose_in, loose_out, out)
     {
         odb_cache_put_commit_parents(common_dir, id, tree_opt, out);
         return true;
@@ -14578,6 +14944,7 @@ fn is_ancestor_direct(git_dir: &Path, common_dir: &Path, a: &str, b: &str) -> Op
         return (has_commit_object_direct(common_dir, a) == Some(true)).then_some(true);
     }
     let objects_dir = common_dir.join("objects");
+    let mut objects_dir_fd = LazyObjectsDirFd::new();
     let mut pack_reader: Option<Option<PackCommitHeaderReader>> = None;
     let mut loose_inflate = gix::zlib::Decompress::new();
     let mut loose_in = Vec::with_capacity(512);
@@ -14586,6 +14953,7 @@ fn is_ancestor_direct(git_dir: &Path, common_dir: &Path, a: &str, b: &str) -> Op
     if !read_commit_parents_cached(
         common_dir,
         &objects_dir,
+        &mut objects_dir_fd,
         &mut pack_reader,
         &mut loose_inflate,
         &mut loose_in,
@@ -14599,6 +14967,7 @@ fn is_ancestor_direct(git_dir: &Path, common_dir: &Path, a: &str, b: &str) -> Op
     if !read_commit_parents_cached(
         common_dir,
         &objects_dir,
+        &mut objects_dir_fd,
         &mut pack_reader,
         &mut loose_inflate,
         &mut loose_in,
@@ -14630,6 +14999,7 @@ fn is_ancestor_direct(git_dir: &Path, common_dir: &Path, a: &str, b: &str) -> Op
         if !read_commit_parents_cached(
             common_dir,
             &objects_dir,
+            &mut objects_dir_fd,
             &mut pack_reader,
             &mut loose_inflate,
             &mut loose_in,
@@ -14671,6 +15041,7 @@ pub(crate) fn merge_base_direct(
         return (has_commit_object_direct(common_dir, a) == Some(true)).then(|| Some(a.to_owned()));
     }
     let objects_dir = common_dir.join("objects");
+    let mut objects_dir_fd = LazyObjectsDirFd::new();
     let mut pack_reader: Option<Option<PackCommitHeaderReader>> = None;
     let mut loose_inflate = gix::zlib::Decompress::new();
     let mut loose_in = Vec::with_capacity(512);
@@ -14680,6 +15051,7 @@ pub(crate) fn merge_base_direct(
     if !read_commit_parents_cached(
         common_dir,
         &objects_dir,
+        &mut objects_dir_fd,
         &mut pack_reader,
         &mut loose_inflate,
         &mut loose_in,
@@ -14693,6 +15065,7 @@ pub(crate) fn merge_base_direct(
     if !read_commit_parents_cached(
         common_dir,
         &objects_dir,
+        &mut objects_dir_fd,
         &mut pack_reader,
         &mut loose_inflate,
         &mut loose_in,
@@ -14748,6 +15121,7 @@ pub(crate) fn merge_base_direct(
             if !read_commit_parents_cached(
                 common_dir,
                 &objects_dir,
+                &mut objects_dir_fd,
                 &mut pack_reader,
                 &mut loose_inflate,
                 &mut loose_in,
@@ -17403,34 +17777,95 @@ pub(crate) fn show_files_direct(
 /// Read a loose SHA-1 commit object's header from `objects/<xx>/<yy>` and
 /// extract its parent OIDs (plus optionally its tree OID) without opening
 /// `gix::Repository`.
-fn read_loose_commit_parents(
+fn read_loose_commit_parents_at(
     objects_dir: &Path,
+    objects_dir_fd: DirFdOpt,
     id: gix::ObjectId,
     inflate: &mut gix::zlib::Decompress,
     compressed: &mut Vec<u8>,
     out: &mut Vec<u8>,
     parents: &mut Vec<gix::ObjectId>,
 ) -> Option<Option<gix::ObjectId>> {
-    use std::io::Read as _;
-    let hex = id.to_hex();
-    let hex_s = hex.to_string();
-    let path = objects_dir.join(&hex_s[..2]).join(&hex_s[2..]);
-    let mut f = std::fs::File::open(path).ok()?;
-    compressed.clear();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match f.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                compressed.extend_from_slice(&chunk[..n]);
-                if n < chunk.len() {
+    let f = match open_loose_object_file(objects_dir, objects_dir_fd, id) {
+        Ok(f) => f,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound
+                && let Some(cd) = objects_dir.parent()
+            {
+                scoped_mark_missing_loose(cd, id);
+            }
+            return None;
+        }
+    };
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let mut stack_buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let src: &[u8] = {
+        use std::os::fd::AsRawFd as _;
+        let fd = f.as_raw_fd();
+        let first_n = pread64_uninit_linux(fd, &mut stack_buf, 0).ok()?;
+        if first_n == 0 {
+            return None;
+        }
+        if first_n < stack_buf.len() {
+            // SAFETY: `pread64_uninit_linux` initialized the first `first_n` bytes.
+            unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), first_n) }
+        } else {
+            compressed.clear();
+            // SAFETY: `pread64_uninit_linux` initialized the first `first_n` bytes.
+            compressed.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), first_n)
+            });
+            let mut off = first_n as u64;
+            loop {
+                let n = pread64_uninit_linux(fd, &mut stack_buf, off).ok()?;
+                if n == 0 {
+                    break;
+                }
+                // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+                compressed.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n)
+                });
+                off += n as u64;
+                if n < stack_buf.len() {
                     break;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            compressed.as_slice()
         }
-    }
+    };
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let src: &[u8] = {
+        use std::io::Read as _;
+        let mut f = f;
+        compressed.clear();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match f.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    compressed.extend_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        compressed.as_slice()
+    };
+
     inflate.reset();
     let mut in_pos = 0usize;
     let mut filled = 0usize;
@@ -17443,7 +17878,7 @@ fn read_loose_commit_parents(
         let before_out = inflate.total_out();
         let status = inflate
             .decompress(
-                &compressed[in_pos..],
+                &src[in_pos..],
                 &mut out[filled..cap],
                 gix::zlib::FlushDecompress::None,
             )
@@ -17483,6 +17918,17 @@ fn read_loose_commit_parents(
             }
         }
     }
+}
+
+fn read_loose_commit_parents(
+    objects_dir: &Path,
+    id: gix::ObjectId,
+    inflate: &mut gix::zlib::Decompress,
+    compressed: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    parents: &mut Vec<gix::ObjectId>,
+) -> Option<Option<gix::ObjectId>> {
+    read_loose_commit_parents_at(objects_dir, None, id, inflate, compressed, out, parents)
 }
 
 /// Path-based [`Repo::repo_id`] that checks caches first and, on a cold miss,
@@ -17527,6 +17973,7 @@ pub(crate) fn repo_id_from_paths_cached(
     let mut stack = vec![head_id];
     visited.insert(head_id);
     let mut min_root: Option<gix::ObjectId> = None;
+    let mut objects_dir_fd = LazyObjectsDirFd::new();
     let mut pack_reader = PackCommitHeaderReader::open(&objects_dir);
     let mut loose_inflate = gix::zlib::Decompress::new();
     let mut loose_in = Vec::with_capacity(512);
@@ -17548,8 +17995,9 @@ pub(crate) fn repo_id_from_paths_cached(
                 odb_cache_put_commit_tree(common_dir, id, tree_id);
             }
             true
-        } else if let Some(tree_opt) = read_loose_commit_parents(
+        } else if let Some(tree_opt) = read_loose_commit_parents_at(
             &objects_dir,
+            objects_dir_fd.get(&objects_dir),
             id,
             &mut loose_inflate,
             &mut loose_in,
@@ -19831,39 +20279,23 @@ impl Drop for PooledSha1ReadBuf {
     }
 }
 
+/// Sentinel `expected_len` in `WorkerAccum::need_hash` signalling that Phase 4
+/// should open with `O_NOFOLLOW`, `fstat(fd)` to validate `S_IFREG` + exec bit
+/// + exact size, and hash via `pread64` without a preceding `newfstatat`.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn read_fd_uninit_linux(
-    fd: std::os::fd::RawFd,
-    buf: &mut [std::mem::MaybeUninit<u8>],
-) -> std::io::Result<usize> {
-    use std::ffi::c_long;
+const HASH_LEN_FSTAT_ON_OPEN: u64 = u64::MAX;
 
-    #[cfg(target_arch = "x86_64")]
-    const SYS_READ: c_long = 0;
-    #[cfg(target_arch = "aarch64")]
-    const SYS_READ: c_long = 63;
-
-    unsafe extern "C" {
-        fn syscall(number: c_long, ...) -> c_long;
-    }
-
-    loop {
-        // SAFETY: `fd` is a valid open file descriptor, `buf` is writable for
-        // `buf.len()` bytes, and Linux `read(2)` initializes only the returned
-        // `rc` prefix bytes.
-        let rc = unsafe { syscall(SYS_READ, fd, buf.as_mut_ptr(), buf.len()) };
-        if rc >= 0 {
-            return Ok(rc as usize);
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
-    }
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[derive(Debug, PartialEq, Eq)]
+enum FstatBlobHash {
+    Oid(gix::ObjectId),
+    Dirty,
 }
 
 #[cfg(all(
@@ -19885,7 +20317,7 @@ fn sha1_blob_from_file_uninit_linux(
     hasher.update(header);
     if expected_len == 0 {
         let mut probe = [MaybeUninit::<u8>::uninit(); 1];
-        let n = read_fd_uninit_linux(fd, &mut probe)?;
+        let n = pread64_uninit_linux(fd, &mut probe, 0)?;
         if n != 0 {
             return Err(std::io::Error::other("file size changed during read"));
         }
@@ -19902,7 +20334,7 @@ fn sha1_blob_from_file_uninit_linux(
         } else {
             &mut buf[..]
         };
-        let n = read_fd_uninit_linux(fd, read_slice)?;
+        let n = pread64_uninit_linux(fd, read_slice, total)?;
         if n == 0 {
             break;
         }
@@ -19910,7 +20342,7 @@ fn sha1_blob_from_file_uninit_linux(
         if total > expected_len {
             return Err(std::io::Error::other("file size changed during read"));
         }
-        // SAFETY: `read_fd_uninit_linux` initialized the first `n` bytes of `read_slice`.
+        // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes of `read_slice`.
         let init_bytes = unsafe { std::slice::from_raw_parts(read_slice.as_ptr().cast::<u8>(), n) };
         hasher.update(init_bytes);
         if single_eof_probe && n == remaining as usize {
@@ -19942,6 +20374,57 @@ fn sha1_blob_file_at_with_uninit_buf_linux(
         open_file_nofollow(full_path)?
     };
     sha1_blob_from_file_uninit_linux(&mut file, expected_len, buf)
+}
+
+/// Open a regular worktree file with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
+/// validate `S_IFREG` + `0o100` exec mode via `fstat(fd)`, and compute its Git
+/// blob SHA-1 via single-shot `pread64` (`<= 64 KiB` blobs), eliminating the
+/// separate `fstatat_nofollow_linux` `newfstatat` for racy/zero-stat entries.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn sha1_blob_file_at_fstat_uninit_buf_linux(
+    dir_fd: DirFdOpt,
+    rel_path: &[u8],
+    full_path: &Path,
+    expect_exec: bool,
+    buf: &mut [std::mem::MaybeUninit<u8>],
+) -> std::io::Result<FstatBlobHash> {
+    use std::os::fd::AsRawFd as _;
+
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFREG: u32 = 0o100_000;
+
+    let open_res = if let Some(fd) = dir_fd {
+        open_file_at_nofollow_linux(fd, rel_path)
+    } else {
+        open_file_nofollow(full_path)
+    };
+    let mut file = match open_res {
+        Ok(f) => f,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || matches!(e.raw_os_error(), Some(21 /* EISDIR */ | 40 /* ELOOP */)) =>
+        {
+            return Ok(FstatBlobHash::Dirty);
+        }
+        Err(e) => return Err(e),
+    };
+    let st = fstat_raw_linux(file.as_raw_fd())?;
+    if (st.st_mode & S_IFMT) != S_IFREG {
+        return Ok(FstatBlobHash::Dirty);
+    }
+    let is_exec = (st.st_mode & 0o100) != 0;
+    if is_exec != expect_exec {
+        return Ok(FstatBlobHash::Dirty);
+    }
+    let len = u64::try_from(st.st_size)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "negative file size"))?;
+    if len == 0 {
+        return Ok(FstatBlobHash::Oid(EMPTY_BLOB_ID));
+    }
+    sha1_blob_from_file_uninit_linux(&mut file, len, buf).map(FstatBlobHash::Oid)
 }
 
 #[cfg_attr(
@@ -20025,6 +20508,46 @@ fn stat_matches_non_racy(
         let idx_ns = i128::from(idx_mtime_sec) * 1_000_000_000 + i128::from(idx_mtime_nsec);
         let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
         let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        return (idx_ns - mtime_ns) >= RACY_MARGIN_NS && (idx_ns - ctime_ns) >= RACY_MARGIN_NS;
+    }
+    false
+}
+
+/// Returns `false` when `entry.stat` is guaranteed to fail
+/// [`stat_matches_non_racy_linux`] purely from the index metadata (zero-sized
+/// stat or racy `mtime`/`ctime` relative to `idx_mtime`), so Linux tracked-dir
+/// scans can skip `fstatat_nofollow_linux` and defer to `openat(O_NOFOLLOW)` +
+/// `fstat(fd)` + `pread64` in Phase 4.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn entry_can_trust_stat_linux(
+    entry: &gix::index::Entry,
+    idx_mtime_sec: i64,
+    idx_mtime_nsec: i64,
+) -> bool {
+    // An empty tracked blob is verified clean by `st_size == 0` in `fstatat`
+    // alone without opening the file.
+    if entry.id == EMPTY_BLOB_ID {
+        return true;
+    }
+    if entry.stat.size == 0 {
+        return false;
+    }
+    if idx_mtime_sec < 0 || idx_mtime_sec > i64::from(u32::MAX) {
+        return true;
+    }
+    let em_sec = i64::from(entry.stat.mtime.secs);
+    let ec_sec = i64::from(entry.stat.ctime.secs);
+    if em_sec < idx_mtime_sec && ec_sec < idx_mtime_sec {
+        return true;
+    }
+    if idx_mtime_nsec != 0 && entry.stat.mtime.nsecs != 0 && entry.stat.ctime.nsecs != 0 {
+        const RACY_MARGIN_NS: i128 = 10_000_000;
+        let idx_ns = i128::from(idx_mtime_sec) * 1_000_000_000 + i128::from(idx_mtime_nsec);
+        let mtime_ns = i128::from(em_sec) * 1_000_000_000 + i128::from(entry.stat.mtime.nsecs);
+        let ctime_ns = i128::from(ec_sec) * 1_000_000_000 + i128::from(entry.stat.ctime.nsecs);
         return (idx_ns - mtime_ns) >= RACY_MARGIN_NS && (idx_ns - ctime_ns) >= RACY_MARGIN_NS;
     }
     false
@@ -20760,6 +21283,17 @@ fn scan_one_tracked_dir_fd_linux(
                         }
                         _ => {}
                     }
+                }
+                // For regular files whose index stat is already known racy or
+                // zeroed, skip the separate `fstatat_nofollow_linux` here and
+                // fold `openat(O_NOFOLLOW)` + `fstat(fd)` + `pread64` in Phase 4.
+                if pre_stat.is_none()
+                    && d_type == LINUX_DT_REG
+                    && matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
+                    && !entry_can_trust_stat_linux(entry, idx_mtime_sec, idx_mtime_nsec)
+                {
+                    accum.push_need_hash(entry_idx, HASH_LEN_FSTAT_ON_OPEN);
+                    return true;
                 }
                 let st = match pre_stat {
                     Some(st) => st,
@@ -21961,8 +22495,26 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
                 None
             }
         };
-        let total_bytes: u64 = need_hash.iter().map(|&(_, sz)| sz).sum();
-        let max_expected_len: u64 = need_hash.iter().map(|&(_, sz)| sz).max().unwrap_or(0);
+        let hint_len = |idx: usize, sz: u64| -> u64 {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if sz == HASH_LEN_FSTAT_ON_OPEN {
+                return u64::from(entries[idx].stat.size);
+            }
+            let _ = idx;
+            sz
+        };
+        let total_bytes: u64 = need_hash
+            .iter()
+            .map(|&(idx, sz)| hint_len(idx, sz))
+            .fold(0u64, u64::saturating_add);
+        let max_expected_len: u64 = need_hash
+            .iter()
+            .map(|&(idx, sz)| hint_len(idx, sz))
+            .max()
+            .unwrap_or(0);
         let desired_buf_len = sha1_read_buf_size_for_max_len(max_expected_len);
         let hash_threads =
             if need_hash.len() > 1 && (need_hash.len() >= 8 || total_bytes >= 128 * 1024) {
@@ -22002,21 +22554,37 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
                     } else {
                         path_buf.set_rel(rel_bytes)
                     };
-                    let oid = sha1_blob_file_at_with_uninit_buf_linux(
-                        open_fd,
-                        open_rel,
-                        full,
-                        expected_len,
-                        read_buf.as_mut_slice(),
-                    )
-                    .ok()?;
-                    if oid != entry.id {
-                        return Some(true);
+                    if expected_len == HASH_LEN_FSTAT_ON_OPEN {
+                        match sha1_blob_file_at_fstat_uninit_buf_linux(
+                            open_fd,
+                            open_rel,
+                            full,
+                            entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE,
+                            read_buf.as_mut_slice(),
+                        )
+                        .ok()?
+                        {
+                            FstatBlobHash::Dirty => return Some(true),
+                            FstatBlobHash::Oid(oid) if oid != entry.id => return Some(true),
+                            FstatBlobHash::Oid(_) => {}
+                        }
+                    } else {
+                        let oid = sha1_blob_file_at_with_uninit_buf_linux(
+                            open_fd,
+                            open_rel,
+                            full,
+                            expected_len,
+                            read_buf.as_mut_slice(),
+                        )
+                        .ok()?;
+                        if oid != entry.id {
+                            return Some(true);
+                        }
                     }
                 }
             } else {
                 if need_items.len() >= 4 {
-                    need_items.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+                    need_items.sort_unstable_by_key(|a| std::cmp::Reverse(hint_len(a.0, a.1)));
                 }
                 let dirty = AtomicBool::new(false);
                 let io_err = AtomicBool::new(false);
@@ -22052,21 +22620,45 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
                             } else {
                                 path_buf.set_rel(rel_bytes)
                             };
-                            match sha1_blob_file_at_with_uninit_buf_linux(
-                                open_fd,
-                                open_rel,
-                                full,
-                                expected_len,
-                                read_buf.as_mut_slice(),
-                            ) {
-                                Ok(oid) if oid != entry.id => {
-                                    dirty.store(true, AtomicOrdering::Relaxed);
-                                    return;
+                            if expected_len == HASH_LEN_FSTAT_ON_OPEN {
+                                match sha1_blob_file_at_fstat_uninit_buf_linux(
+                                    open_fd,
+                                    open_rel,
+                                    full,
+                                    entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE,
+                                    read_buf.as_mut_slice(),
+                                ) {
+                                    Ok(FstatBlobHash::Dirty) => {
+                                        dirty.store(true, AtomicOrdering::Relaxed);
+                                        return;
+                                    }
+                                    Ok(FstatBlobHash::Oid(oid)) if oid != entry.id => {
+                                        dirty.store(true, AtomicOrdering::Relaxed);
+                                        return;
+                                    }
+                                    Ok(FstatBlobHash::Oid(_)) => {}
+                                    Err(_) => {
+                                        io_err.store(true, AtomicOrdering::Relaxed);
+                                        return;
+                                    }
                                 }
-                                Ok(_) => {}
-                                Err(_) => {
-                                    io_err.store(true, AtomicOrdering::Relaxed);
-                                    return;
+                            } else {
+                                match sha1_blob_file_at_with_uninit_buf_linux(
+                                    open_fd,
+                                    open_rel,
+                                    full,
+                                    expected_len,
+                                    read_buf.as_mut_slice(),
+                                ) {
+                                    Ok(oid) if oid != entry.id => {
+                                        dirty.store(true, AtomicOrdering::Relaxed);
+                                        return;
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => {
+                                        io_err.store(true, AtomicOrdering::Relaxed);
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -25168,142 +25760,169 @@ pub(crate) fn direct_local_fetch_pack(
         }
     }
 
-    let (tip_id, tip_hex, mut remote_reader) = if let Some((remote_common, cfg)) =
-        inspect_local_repo_fast(remote_path)
-    {
-        if has_shallow_file_cached(&remote_common)
-            || alternates_stamp_for_common_dir(&remote_common).is_some()
-            || !matches!(cfg.boolean("uploadpack.allowFilter"), Ok(Some(true)))
-            || !matches!(cfg.boolean("uploadpackfilter.allow"), Ok(None | Some(true)))
-            || !matches!(
-                cfg.boolean("uploadpackfilter.blob:none.allow"),
-                Ok(None | Some(true))
-            )
-            || !matches!(
-                cfg.boolean("uploadpackfilter.tree.allow"),
-                Ok(None | Some(true))
-            )
-            || cfg.string("uploadpackfilter.tree.maxDepth").is_some()
-            || cfg.string("uploadpack.hideRefs").is_some()
-            || cfg.string("transfer.hideRefs").is_some()
-            || cfg.string("uploadpack.packObjectsHook").is_some()
+    let (tip_id, tip_hex, mut remote_reader) =
+        if let Some((remote_common, cfg, nofollow_verified)) =
+            inspect_local_repo_fast_checked(remote_path)
         {
-            return None;
-        }
-        match read_local_repo_direct_ref(&remote_common, remote_ref) {
-            Some(None) => return Some(DirectLocalFetch::MissingRef),
-            Some(Some(tip_id)) => {
-                let tip_hex = tip_id.to_hex().to_string();
-                if have_commits.iter().any(|&h| h == tip_hex) {
-                    return Some(DirectLocalFetch::UpToDate { tip: tip_hex });
-                }
-                let objects_dir = remote_common.join("objects");
-                let packs = open_cached_packs(&objects_dir);
-                (
-                    tip_id,
-                    tip_hex,
-                    LocalFetchRemote::Direct {
-                        objects_dir,
-                        #[cfg(all(
-                            target_os = "linux",
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        ))]
-                        objects_dir_fd: None,
-                        packs,
-                        inflate: gix::zlib::Decompress::new(),
-                    },
-                )
+            if has_shallow_file_cached(&remote_common)
+                || alternates_stamp_for_common_dir(&remote_common).is_some()
+                || cfg.string("uploadpack.hideRefs").is_some()
+                || cfg.string("transfer.hideRefs").is_some()
+                || cfg.string("uploadpack.packObjectsHook").is_some()
+                || cfg.string("protocol.version").is_some_and(|v| &*v != b"2")
+                || !is_valid_direct_remote_ref(remote_ref)
+            {
+                return None;
             }
-            None => {
-                let remote_repo = gix::open_opts(remote_path, full_config_open_options()).ok()?;
-                if remote_repo.object_hash() != gix::hash::Kind::Sha1 {
+            let allow_filter_ok = matches!(cfg.boolean("uploadpack.allowFilter"), Ok(Some(true)))
+                && matches!(cfg.boolean("uploadpackfilter.allow"), Ok(None | Some(true)))
+                && matches!(
+                    cfg.boolean("uploadpackfilter.blob:none.allow"),
+                    Ok(None | Some(true))
+                )
+                && matches!(
+                    cfg.boolean("uploadpackfilter.tree.allow"),
+                    Ok(None | Some(true))
+                )
+                && cfg.string("uploadpackfilter.tree.maxDepth").is_none();
+            if !allow_filter_ok {
+                // Zero-spawn local no-op / missing-ref fast path for standard
+                // local bare/worktree repos without `uploadpack.allowFilter`:
+                // fail closed to `git upload-pack` on any symlink, invalid HEAD,
+                // unreadable/symbolic ref, or diverged/updated remote tip.
+                if !nofollow_verified || !has_valid_local_head(&remote_common) {
                     return None;
                 }
-                let tip_id = match remote_repo.try_find_reference(remote_ref).ok()? {
+                return match read_local_repo_direct_ref_strict(&remote_common, remote_ref) {
+                    Some(None) => Some(DirectLocalFetch::MissingRef),
+                    Some(Some(tip_id)) => {
+                        let tip_hex = tip_id.to_hex().to_string();
+                        have_commits
+                            .iter()
+                            .any(|&h| h == tip_hex)
+                            .then_some(DirectLocalFetch::UpToDate { tip: tip_hex })
+                    }
+                    None => None,
+                };
+            }
+            match read_local_repo_direct_ref(&remote_common, remote_ref) {
+                Some(None) => return Some(DirectLocalFetch::MissingRef),
+                Some(Some(tip_id)) => {
+                    let tip_hex = tip_id.to_hex().to_string();
+                    if have_commits.iter().any(|&h| h == tip_hex) {
+                        return Some(DirectLocalFetch::UpToDate { tip: tip_hex });
+                    }
+                    let objects_dir = remote_common.join("objects");
+                    let packs = open_cached_packs(&objects_dir);
+                    (
+                        tip_id,
+                        tip_hex,
+                        LocalFetchRemote::Direct {
+                            objects_dir,
+                            #[cfg(all(
+                                target_os = "linux",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            ))]
+                            objects_dir_fd: None,
+                            packs,
+                            inflate: gix::zlib::Decompress::new(),
+                        },
+                    )
+                }
+                None => {
+                    let remote_repo =
+                        gix::open_opts(remote_path, full_config_open_options()).ok()?;
+                    if remote_repo.object_hash() != gix::hash::Kind::Sha1 {
+                        return None;
+                    }
+                    let tip_id = match remote_repo.try_find_reference(remote_ref).ok()? {
+                        None => return Some(DirectLocalFetch::MissingRef),
+                        Some(r) => match r.target() {
+                            gix::refs::TargetRef::Object(id) => id.to_owned(),
+                            gix::refs::TargetRef::Symbolic(_) => return None,
+                        },
+                    };
+                    let tip_hex = tip_id.to_hex().to_string();
+                    if have_commits.iter().any(|&h| h == tip_hex) {
+                        return Some(DirectLocalFetch::UpToDate { tip: tip_hex });
+                    }
+                    let mut odb = remote_repo.objects.clone();
+                    odb.refresh_never();
+                    (
+                        tip_id,
+                        tip_hex,
+                        LocalFetchRemote::Gix {
+                            odb: Box::new(odb),
+                            buf: Vec::new(),
+                        },
+                    )
+                }
+            }
+        } else {
+            let remote_repo = gix::open_opts(remote_path, full_config_open_options()).ok()?;
+            if remote_repo.object_hash() != gix::hash::Kind::Sha1 {
+                return None;
+            }
+            if remote_repo.common_dir().join("shallow").exists()
+                || has_alternates_cached(remote_repo.common_dir())
+            {
+                return None;
+            }
+            {
+                let cfg = remote_repo.config_snapshot();
+                if cfg.boolean("uploadpack.allowFilter") != Some(true) {
+                    return None;
+                }
+                if cfg.boolean("uploadpackfilter.allow") == Some(false)
+                    || cfg.boolean("uploadpackfilter.blob:none.allow") == Some(false)
+                    || cfg.boolean("uploadpackfilter.tree.allow") == Some(false)
+                    || cfg.string("uploadpackfilter.tree.maxDepth").is_some()
+                {
+                    return None;
+                }
+                if cfg.string("uploadpack.hideRefs").is_some()
+                    || cfg.string("transfer.hideRefs").is_some()
+                    || cfg.string("uploadpack.packObjectsHook").is_some()
+                {
+                    return None;
+                }
+            }
+            let direct_tip = if !has_reftable_cached(remote_repo.common_dir())
+                && is_direct_full_refname(
+                    remote_repo.git_dir(),
+                    remote_repo.common_dir(),
+                    remote_ref,
+                ) {
+                read_local_repo_direct_ref(remote_repo.common_dir(), remote_ref)
+            } else {
+                None
+            };
+            let tip_id = match direct_tip {
+                Some(None) => return Some(DirectLocalFetch::MissingRef),
+                Some(Some(id)) => id,
+                None => match remote_repo.try_find_reference(remote_ref).ok()? {
                     None => return Some(DirectLocalFetch::MissingRef),
                     Some(r) => match r.target() {
                         gix::refs::TargetRef::Object(id) => id.to_owned(),
                         gix::refs::TargetRef::Symbolic(_) => return None,
                     },
-                };
-                let tip_hex = tip_id.to_hex().to_string();
-                if have_commits.iter().any(|&h| h == tip_hex) {
-                    return Some(DirectLocalFetch::UpToDate { tip: tip_hex });
-                }
-                let mut odb = remote_repo.objects.clone();
-                odb.refresh_never();
-                (
-                    tip_id,
-                    tip_hex,
-                    LocalFetchRemote::Gix {
-                        odb: Box::new(odb),
-                        buf: Vec::new(),
-                    },
-                )
-            }
-        }
-    } else {
-        let remote_repo = gix::open_opts(remote_path, full_config_open_options()).ok()?;
-        if remote_repo.object_hash() != gix::hash::Kind::Sha1 {
-            return None;
-        }
-        if remote_repo.common_dir().join("shallow").exists()
-            || has_alternates_cached(remote_repo.common_dir())
-        {
-            return None;
-        }
-        {
-            let cfg = remote_repo.config_snapshot();
-            if cfg.boolean("uploadpack.allowFilter") != Some(true) {
-                return None;
-            }
-            if cfg.boolean("uploadpackfilter.allow") == Some(false)
-                || cfg.boolean("uploadpackfilter.blob:none.allow") == Some(false)
-                || cfg.boolean("uploadpackfilter.tree.allow") == Some(false)
-                || cfg.string("uploadpackfilter.tree.maxDepth").is_some()
-            {
-                return None;
-            }
-            if cfg.string("uploadpack.hideRefs").is_some()
-                || cfg.string("transfer.hideRefs").is_some()
-                || cfg.string("uploadpack.packObjectsHook").is_some()
-            {
-                return None;
-            }
-        }
-        let direct_tip = if !has_reftable_cached(remote_repo.common_dir())
-            && is_direct_full_refname(remote_repo.git_dir(), remote_repo.common_dir(), remote_ref)
-        {
-            read_local_repo_direct_ref(remote_repo.common_dir(), remote_ref)
-        } else {
-            None
-        };
-        let tip_id = match direct_tip {
-            Some(None) => return Some(DirectLocalFetch::MissingRef),
-            Some(Some(id)) => id,
-            None => match remote_repo.try_find_reference(remote_ref).ok()? {
-                None => return Some(DirectLocalFetch::MissingRef),
-                Some(r) => match r.target() {
-                    gix::refs::TargetRef::Object(id) => id.to_owned(),
-                    gix::refs::TargetRef::Symbolic(_) => return None,
                 },
-            },
+            };
+            let tip_hex = tip_id.to_hex().to_string();
+            if have_commits.iter().any(|&h| h == tip_hex) {
+                return Some(DirectLocalFetch::UpToDate { tip: tip_hex });
+            }
+            let mut odb = remote_repo.objects.clone();
+            odb.refresh_never();
+            (
+                tip_id,
+                tip_hex,
+                LocalFetchRemote::Gix {
+                    odb: Box::new(odb),
+                    buf: Vec::new(),
+                },
+            )
         };
-        let tip_hex = tip_id.to_hex().to_string();
-        if have_commits.iter().any(|&h| h == tip_hex) {
-            return Some(DirectLocalFetch::UpToDate { tip: tip_hex });
-        }
-        let mut odb = remote_repo.objects.clone();
-        odb.refresh_never();
-        (
-            tip_id,
-            tip_hex,
-            LocalFetchRemote::Gix {
-                odb: Box::new(odb),
-                buf: Vec::new(),
-            },
-        )
-    };
 
     struct LocalHasChecker<'a> {
         root: &'a Path,
@@ -29575,13 +30194,19 @@ fn percent_decode_file_url(input: &str) -> String {
 fn inspect_local_repo_fast(
     repo_path: &Path,
 ) -> Option<(std::path::PathBuf, std::rc::Rc<gix::config::File>)> {
+    inspect_local_repo_fast_checked(repo_path).map(|(cd, cfg, _)| (cd, cfg))
+}
+
+fn inspect_local_repo_fast_checked(
+    repo_path: &Path,
+) -> Option<(std::path::PathBuf, std::rc::Rc<gix::config::File>, bool)> {
     let scoped_common = REPO_SCOPE.with(|cell| {
         cell.borrow().iter().rev().find_map(|e| {
             e.inspected_local_remotes
                 .iter()
                 .rev()
-                .find(|(p, _)| p == repo_path)
-                .map(|(_, c)| c.clone())
+                .find(|(p, _, _)| p == repo_path)
+                .map(|(_, c, nf)| (c.clone(), *nf))
         })
     });
     #[cfg(all(
@@ -29589,42 +30214,57 @@ fn inspect_local_repo_fast(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     let mut scanned_dir_file: Option<std::fs::File> = None;
-    let common_dir = if let Some(cd) = scoped_common {
-        cd
+    let (common_dir, nofollow_verified) = if let Some(hit) = scoped_common {
+        hit
     } else {
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let linux_cd = scan_git_dir_entries_linux_with_fd(repo_path)
-            .ok()
-            .and_then(|(scan, dir_file)| {
+        let linux_cd = match scan_git_dir_entries_linux_with_fd(repo_path) {
+            Ok((scan, dir_file)) => {
                 let objs_ok = scan
                     .objects_is_dir
                     .unwrap_or_else(|| repo_path.join("objects").is_dir());
                 if scan.has_config && objs_ok && scan.has_head {
-                    Some((repo_path.to_path_buf(), scan, dir_file))
+                    Some((repo_path.to_path_buf(), scan, dir_file, true))
                 } else {
-                    None
+                    let dot_git = repo_path.join(".git");
+                    scan_git_dir_entries_linux_with_fd(&dot_git).ok().and_then(
+                        |(scan, dir_file)| {
+                            let objs_ok = scan
+                                .objects_is_dir
+                                .unwrap_or_else(|| dot_git.join("objects").is_dir());
+                            if scan.has_config && objs_ok && scan.has_head {
+                                Some((dot_git, scan, dir_file, true))
+                            } else {
+                                None
+                            }
+                        },
+                    )
                 }
-            })
-            .or_else(|| {
+            }
+            Err(_) => {
                 let dot_git = repo_path.join(".git");
                 scan_git_dir_entries_linux_with_fd(&dot_git)
                     .ok()
                     .and_then(|(scan, dir_file)| {
-                        if scan.has_config && scan.has_head {
-                            Some((dot_git, scan, dir_file))
+                        let objs_ok = scan
+                            .objects_is_dir
+                            .unwrap_or_else(|| dot_git.join("objects").is_dir());
+                        if scan.has_config && objs_ok && scan.has_head {
+                            Some((dot_git, scan, dir_file, false))
                         } else {
                             None
                         }
                     })
-            });
+            }
+        };
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if let Some((cd, scan, dir_file)) = linux_cd {
+        if let Some((cd, scan, dir_file, repo_path_is_real_dir)) = linux_cd {
             let has_commondir = scan
                 .has_commondir
                 .unwrap_or_else(|| cd.join("commondir").exists());
@@ -29661,10 +30301,19 @@ fn inspect_local_repo_fast(
                     }
                 });
             }
+            let nf_ok = repo_path_is_real_dir
+                && scan.head_is_reg == Some(true)
+                && scan.config_is_reg == Some(true)
+                && scan.objects_is_dir == Some(true)
+                && scan.refs_is_dir == Some(true)
+                && scan.has_commondir == Some(false)
+                && scan.has_reftable == Some(false)
+                && scan.has_shallow == Some(false)
+                && scan.has_packed_refs.is_some();
             seed_scoped_git_dir_scan(&cd, &scan);
             scoped_has_reftable_set(&cd, false);
             scanned_dir_file = Some(dir_file);
-            cd
+            (cd, nf_ok)
         } else {
             let cd = if repo_path.join("config").is_file()
                 && repo_path.join("objects").is_dir()
@@ -29675,6 +30324,7 @@ fn inspect_local_repo_fast(
                 let dot_git = repo_path.join(".git");
                 if dot_git.is_dir()
                     && dot_git.join("config").is_file()
+                    && dot_git.join("objects").is_dir()
                     && dot_git.join("HEAD").is_file()
                 {
                     dot_git
@@ -29686,13 +30336,17 @@ fn inspect_local_repo_fast(
                 return None;
             }
             scoped_has_reftable_set(&cd, false);
-            cd
+            (cd, false)
         }
         #[cfg(not(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         )))]
         {
+            let is_real_dir =
+                |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+            let is_real_file =
+                |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
             let cd = if repo_path.join("config").is_file()
                 && repo_path.join("objects").is_dir()
                 && repo_path.join("HEAD").is_file()
@@ -29702,6 +30356,7 @@ fn inspect_local_repo_fast(
                 let dot_git = repo_path.join(".git");
                 if dot_git.is_dir()
                     && dot_git.join("config").is_file()
+                    && dot_git.join("objects").is_dir()
                     && dot_git.join("HEAD").is_file()
                 {
                     dot_git
@@ -29712,8 +30367,14 @@ fn inspect_local_repo_fast(
             if cd.join("commondir").exists() || cd.join("reftable").exists() {
                 return None;
             }
+            let nf_ok = is_real_dir(repo_path)
+                && is_real_dir(&cd)
+                && is_real_file(&cd.join("HEAD"))
+                && is_real_file(&cd.join("config"))
+                && is_real_dir(&cd.join("objects"))
+                && is_real_dir(&cd.join("refs"));
             scoped_has_reftable_set(&cd, false);
-            cd
+            (cd, nf_ok)
         }
     };
     let dir_fd: DirFdOpt = {
@@ -29780,17 +30441,150 @@ fn inspect_local_repo_fast(
             && !entry
                 .inspected_local_remotes
                 .iter()
-                .any(|(p, _)| p == repo_path)
+                .any(|(p, _, _)| p == repo_path)
         {
             if entry.inspected_local_remotes.len() >= 8 {
                 entry.inspected_local_remotes.remove(0);
             }
-            entry
-                .inspected_local_remotes
-                .push((repo_path.to_path_buf(), common_dir.clone()));
+            entry.inspected_local_remotes.push((
+                repo_path.to_path_buf(),
+                common_dir.clone(),
+                nofollow_verified,
+            ));
         }
     });
-    Some((common_dir, cfg))
+    Some((common_dir, cfg, nofollow_verified))
+}
+
+fn is_valid_direct_remote_ref(remote_ref: &str) -> bool {
+    remote_ref.starts_with("refs/")
+        && !remote_ref.ends_with('/')
+        && !remote_ref.contains("//")
+        && !remote_ref.contains('*')
+        && !remote_ref.contains('?')
+        && !remote_ref.contains('[')
+        && !remote_ref.contains("..")
+        && !remote_ref
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == 0)
+}
+
+fn has_valid_local_head(git_dir: &Path) -> bool {
+    let dir_fd: DirFdOpt = {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            use std::os::fd::AsRawFd as _;
+            REPO_SCOPE.with(|cell| {
+                let scopes = cell.borrow();
+                for entry in scopes.iter().rev() {
+                    for (base_dir, file) in entry.git_dir_fds.iter().rev() {
+                        if base_dir == git_dir {
+                            return Some(file.as_raw_fd());
+                        }
+                    }
+                }
+                None
+            })
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            None
+        }
+    };
+    let Some(raw) = read_head_raw_cached_at(git_dir, dir_fd) else {
+        return false;
+    };
+    let t = raw.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = t.strip_prefix("ref:") {
+        let target = rest.trim();
+        !target.is_empty() && target.starts_with("refs/")
+    } else {
+        t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
+/// Strict no-follow direct ref lookup used by the zero-spawn local no-op /
+/// missing-ref fetch fast path: rejects symlinked loose refs, symbolic refs,
+/// directories, and permission errors (returning `None` so callers fail closed
+/// to `git upload-pack`).
+fn read_local_repo_direct_ref_strict(
+    common_dir: &Path,
+    refname: &str,
+) -> Option<Option<gix::ObjectId>> {
+    if !is_valid_direct_remote_ref(refname) {
+        return None;
+    }
+    let ref_path = common_dir.join(refname);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd as _;
+
+        let dir_fd = REPO_SCOPE.with(|cell| {
+            let scopes = cell.borrow();
+            for entry in scopes.iter().rev() {
+                for (base_dir, file) in entry.git_dir_fds.iter().rev() {
+                    if base_dir == common_dir {
+                        return Some(file.as_raw_fd());
+                    }
+                }
+            }
+            None
+        });
+        let open_res = if let Some(fd) = dir_fd {
+            open_file_at_nofollow_linux(fd, refname.as_bytes())
+        } else {
+            open_file_nofollow(&ref_path)
+        };
+        match open_res {
+            Ok(f) => {
+                let mut stack = [MaybeUninit::<u8>::uninit(); 256];
+                let n = pread64_uninit_linux(f.as_raw_fd(), &mut stack, 0).ok()?;
+                if n >= stack.len() {
+                    return None;
+                }
+                // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n) };
+                let text = std::str::from_utf8(bytes).ok()?;
+                let trimmed = text.trim_end_matches(['\r', '\n']);
+                if trimmed.len() == 40 {
+                    gix::ObjectId::from_hex(trimmed.as_bytes()).ok().map(Some)
+                } else {
+                    None
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let packed = read_packed_refs_cached(common_dir)?;
+                Some(packed.refs.get(refname).copied())
+            }
+            Err(_) => None,
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        match std::fs::symlink_metadata(&ref_path) {
+            Ok(m) if m.file_type().is_file() => {}
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let packed = read_packed_refs_cached(common_dir)?;
+                return Some(packed.refs.get(refname).copied());
+            }
+            Err(_) => return None,
+        }
+        read_local_repo_direct_ref(common_dir, refname)
+    }
 }
 
 /// Resolve a direct (non-symbolic) `refs/...` ref from `<common_dir>`'s loose
@@ -38638,5 +39432,265 @@ mod tests {
         assert_eq!(reused.packs[0].idx_path, r15);
         assert_eq!(reused.packs[1].idx_path, r14);
         assert_eq!(reused.packs[2].idx_path, r13);
+    }
+
+    #[test]
+    fn canonicalize_fast_matches_std_across_symlinks_and_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("a/b/c");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let file = real_dir.join("leaf.txt");
+        std::fs::write(&file, "hi\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link1 = tmp.path().join("link1");
+            let link2 = tmp.path().join("link2");
+            let dangling = tmp.path().join("dangling");
+            std::os::unix::fs::symlink(&real_dir, &link1).unwrap();
+            std::os::unix::fs::symlink(&link1, &link2).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("missing"), &dangling).unwrap();
+
+            for p in [&real_dir, &file, &link1, &link2, &link2.join("leaf.txt")] {
+                assert_eq!(
+                    canonicalize_fast(p).unwrap(),
+                    std::fs::canonicalize(p).unwrap(),
+                    "mismatch for {}",
+                    p.display()
+                );
+            }
+            assert!(canonicalize_fast(&dangling).is_err());
+        }
+        assert!(canonicalize_fast(&tmp.path().join("no-such-dir")).is_err());
+    }
+
+    #[test]
+    fn read_loose_commit_parents_at_matches_git_with_and_without_dir_fd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        run_git(dir, &["config", "user.name", "vci-test"]);
+        run_git(dir, &["config", "user.email", "vci-test@example.com"]);
+        run_git(dir, &["config", "gc.auto", "0"]);
+
+        std::fs::write(dir.join("f.txt"), "root\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "root"]);
+        let root_hex = run_git(dir, &["rev-parse", "HEAD"]);
+
+        run_git(dir, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("s.txt"), "side\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "side"]);
+        let side_hex = run_git(dir, &["rev-parse", "HEAD"]);
+
+        run_git(dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("m.txt"), "main\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "main"]);
+        let main_hex = run_git(dir, &["rev-parse", "HEAD"]);
+
+        run_git(dir, &["merge", "-q", "--no-ff", "side", "-m", "merge"]);
+        let merge_hex = run_git(dir, &["rev-parse", "HEAD"]);
+
+        let objects_dir = dir.join(".git/objects");
+        let root_id = gix::ObjectId::from_hex(root_hex.as_bytes()).unwrap();
+        let side_id = gix::ObjectId::from_hex(side_hex.as_bytes()).unwrap();
+        let main_id = gix::ObjectId::from_hex(main_hex.as_bytes()).unwrap();
+        let merge_id = gix::ObjectId::from_hex(merge_hex.as_bytes()).unwrap();
+
+        let mut dir_fd = LazyObjectsDirFd::new();
+        let mut inflate = gix::zlib::Decompress::new();
+        let mut compressed = Vec::new();
+        let mut out = Vec::new();
+        let mut parents = Vec::new();
+        assert!(
+            read_loose_commit_parents_at(
+                &objects_dir,
+                None,
+                root_id,
+                &mut inflate,
+                &mut compressed,
+                &mut out,
+                &mut parents,
+            )
+            .is_some()
+        );
+        assert_eq!(parents, Vec::<gix::ObjectId>::new());
+        assert!(
+            read_loose_commit_parents_at(
+                &objects_dir,
+                dir_fd.get(&objects_dir),
+                root_id,
+                &mut inflate,
+                &mut compressed,
+                &mut out,
+                &mut parents,
+            )
+            .is_some()
+        );
+        assert_eq!(parents, Vec::<gix::ObjectId>::new());
+        assert!(
+            read_loose_commit_parents_at(
+                &objects_dir,
+                dir_fd.get(&objects_dir),
+                main_id,
+                &mut inflate,
+                &mut compressed,
+                &mut out,
+                &mut parents,
+            )
+            .is_some()
+        );
+        assert_eq!(parents, vec![root_id]);
+        assert!(
+            read_loose_commit_parents_at(
+                &objects_dir,
+                dir_fd.get(&objects_dir),
+                merge_id,
+                &mut inflate,
+                &mut compressed,
+                &mut out,
+                &mut parents,
+            )
+            .is_some()
+        );
+        assert_eq!(parents, vec![main_id, side_id]);
+        // Nonexistent object returns None cleanly.
+        let missing = gix::ObjectId::from_hex(b"0000000000000000000000000000000000000001").unwrap();
+        assert!(
+            read_loose_commit_parents_at(
+                &objects_dir,
+                dir_fd.get(&objects_dir),
+                missing,
+                &mut inflate,
+                &mut compressed,
+                &mut out,
+                &mut parents,
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn sha1_blob_file_at_fstat_handles_regular_exec_symlink_dir_and_large() {
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("empty.bin"), b"").unwrap();
+        std::fs::write(dir.join("small.txt"), b"hello\n").unwrap();
+        let large = vec![b'z'; 90 * 1024];
+        std::fs::write(dir.join("large.bin"), &large).unwrap();
+        std::fs::write(dir.join("exec.sh"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dir.join("exec.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink("small.txt", dir.join("sym.txt")).unwrap();
+        std::fs::create_dir(dir.join("subdir")).unwrap();
+
+        let dir_fd = open_dir_nofollow_linux(dir).unwrap();
+        let dfd = Some(dir_fd.as_raw_fd());
+        let mut buf = [MaybeUninit::<u8>::uninit(); 64 * 1024];
+
+        // 0-byte regular file
+        assert_eq!(
+            sha1_blob_file_at_fstat_uninit_buf_linux(
+                dfd,
+                b"empty.bin",
+                &dir.join("empty.bin"),
+                false,
+                &mut buf
+            )
+            .unwrap(),
+            FstatBlobHash::Oid(EMPTY_BLOB_ID)
+        );
+        // Small regular file
+        assert_eq!(
+            sha1_blob_file_at_fstat_uninit_buf_linux(
+                dfd,
+                b"small.txt",
+                &dir.join("small.txt"),
+                false,
+                &mut buf
+            )
+            .unwrap(),
+            FstatBlobHash::Oid(sha1_blob_bytes(b"hello\n").unwrap())
+        );
+        // Exec bit mismatch -> Dirty
+        assert_eq!(
+            sha1_blob_file_at_fstat_uninit_buf_linux(
+                dfd,
+                b"small.txt",
+                &dir.join("small.txt"),
+                true,
+                &mut buf
+            )
+            .unwrap(),
+            FstatBlobHash::Dirty
+        );
+        // Matching exec file -> Oid
+        assert_eq!(
+            sha1_blob_file_at_fstat_uninit_buf_linux(
+                dfd,
+                b"exec.sh",
+                &dir.join("exec.sh"),
+                true,
+                &mut buf
+            )
+            .unwrap(),
+            FstatBlobHash::Oid(sha1_blob_bytes(b"#!/bin/sh\n").unwrap())
+        );
+        // Large (> 64 KiB) regular file -> Oid
+        assert_eq!(
+            sha1_blob_file_at_fstat_uninit_buf_linux(
+                dfd,
+                b"large.bin",
+                &dir.join("large.bin"),
+                false,
+                &mut buf
+            )
+            .unwrap(),
+            FstatBlobHash::Oid(sha1_blob_bytes(&large).unwrap())
+        );
+        // Symlink, directory, and missing file -> Dirty
+        assert_eq!(
+            sha1_blob_file_at_fstat_uninit_buf_linux(
+                dfd,
+                b"sym.txt",
+                &dir.join("sym.txt"),
+                false,
+                &mut buf
+            )
+            .unwrap(),
+            FstatBlobHash::Dirty
+        );
+        assert_eq!(
+            sha1_blob_file_at_fstat_uninit_buf_linux(
+                dfd,
+                b"subdir",
+                &dir.join("subdir"),
+                false,
+                &mut buf
+            )
+            .unwrap(),
+            FstatBlobHash::Dirty
+        );
+        assert_eq!(
+            sha1_blob_file_at_fstat_uninit_buf_linux(
+                dfd,
+                b"missing.txt",
+                &dir.join("missing.txt"),
+                false,
+                &mut buf
+            )
+            .unwrap(),
+            FstatBlobHash::Dirty
+        );
     }
 }
