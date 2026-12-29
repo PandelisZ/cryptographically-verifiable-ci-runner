@@ -715,6 +715,7 @@ pub(crate) fn invalidate_git_dir_info(dir: &Path) {
                     entry.resolved_simple_refs.clear();
                     entry.missing_files.clear();
                     entry.file_stamps.clear();
+                    entry.real_dir_stamps.clear();
                     entry.has_loose_replace = None;
                 } else {
                     if !entry.missing_files.is_empty() {
@@ -722,6 +723,9 @@ pub(crate) fn invalidate_git_dir_info(dir: &Path) {
                     }
                     if !entry.file_stamps.is_empty() {
                         entry.file_stamps.retain(|p, _| !p.starts_with(dir));
+                    }
+                    if !entry.real_dir_stamps.is_empty() {
+                        entry.real_dir_stamps.retain(|p, _| !p.starts_with(dir));
                     }
                 }
                 entry.extra_local_configs.retain(|(d, _)| d != dir);
@@ -770,6 +774,9 @@ fn invalidate_ref_cache_for_dir(dir: &Path, refname: &str, invalidate_packed: bo
             }
             if !entry.file_stamps.is_empty() {
                 entry.file_stamps.retain(|p, _| !p.starts_with(dir));
+            }
+            if !entry.real_dir_stamps.is_empty() {
+                entry.real_dir_stamps.retain(|p, _| !p.starts_with(dir));
             }
             if refname == "HEAD" {
                 entry.extra_heads.retain(|(d, _)| d != dir);
@@ -1199,6 +1206,9 @@ pub(crate) fn has_shallow_file_cached(common_dir: &Path) -> bool {
         return cached;
     }
     if has_any_active_repo_scope() {
+        if let Some((_, Some(sh), _)) = hydrate_scoped_dir_flags_from_cache(common_dir) {
+            return sh;
+        }
         let val = file_stamp_scoped(&common_dir.join("shallow")).is_some();
         scoped_has_shallow_set(common_dir, val);
         return val;
@@ -1286,6 +1296,28 @@ fn has_reftable_or_shallow_cached(common_dir: &Path) -> bool {
 fn has_non_empty_shallow_cached(common_dir: &Path) -> Option<bool> {
     if let Some(cached) = scoped_has_non_empty_shallow_get(common_dir) {
         return Some(cached);
+    }
+    if scoped_has_shallow_get(common_dir) == Some(false) {
+        scoped_has_non_empty_shallow_set(common_dir, false);
+        return Some(false);
+    }
+    if has_any_active_repo_scope() {
+        if let Some((_, Some(false), _)) = hydrate_scoped_dir_flags_from_cache(common_dir) {
+            return Some(false);
+        }
+        let shallow_path = common_dir.join("shallow");
+        if let Some(cached_stamp) = scoped_file_stamp_get(&shallow_path) {
+            let val = cached_stamp.is_some_and(|st| st.len > 0);
+            scoped_has_non_empty_shallow_set(common_dir, val);
+            return Some(val);
+        }
+        let st = file_stamp_scoped(&shallow_path);
+        let val = st.is_some_and(|s| s.len > 0);
+        if st.is_none() {
+            scoped_has_shallow_set(common_dir, false);
+        }
+        scoped_has_non_empty_shallow_set(common_dir, val);
+        return Some(val);
     }
     let res = match std::fs::metadata(common_dir.join("shallow")) {
         Ok(m) => Some(m.len() > 0),
@@ -1557,11 +1589,7 @@ fn has_info_grafts_cached(common_dir: &Path) -> bool {
         }
     }
     let grafts_path = info_dir.join("grafts");
-    let exists = if in_scope {
-        file_stamp_scoped(&grafts_path).is_some()
-    } else {
-        grafts_path.exists()
-    };
+    let exists = file_stamp_scoped(&grafts_path).is_some();
     if let Some(stamp) = info_stamp {
         with_git_dir_info_mut(common_dir, |entry| {
             entry.sync_info_dir_stamp(stamp);
@@ -2105,8 +2133,10 @@ fn open_loose_object_file(
     use std::ffi::c_long;
     use std::os::unix::ffi::OsStrExt as _;
 
-    // O_RDONLY (0) | O_CLOEXEC (allows symlinked fanout dirs like `File::open`).
-    const O_CLOEXEC_FLAGS: c_long = 0x0008_0000;
+    // O_RDONLY (0) | O_NONBLOCK | O_CLOEXEC (allows symlinked fanout dirs like
+    // `File::open`, while preventing FIFOs from blocking on open and letting
+    // `pread64` fail immediately with `ESPIPE`).
+    const O_NONBLOCK_CLOEXEC: c_long = 0x0000_0800 | 0x0008_0000;
     const AT_FDCWD: std::os::fd::RawFd = -100;
 
     let Some(rel) = format_loose_rel_nul(id) else {
@@ -2116,7 +2146,7 @@ fn open_loose_object_file(
         ));
     };
     if let Some(dir_fd) = objects_dir_fd {
-        return open_file_at_linux(dir_fd, &rel, O_CLOEXEC_FLAGS);
+        return open_file_at_linux(dir_fd, &rel, O_NONBLOCK_CLOEXEC);
     }
     let base = objects_dir.as_os_str().as_bytes();
     if !base.is_empty() && !base.contains(&0) {
@@ -2131,7 +2161,7 @@ fn open_loose_object_file(
                 pos += 1;
             }
             buf[pos..pos + rel.len()].copy_from_slice(&rel);
-            return open_file_at_linux(AT_FDCWD, &buf[..total], O_CLOEXEC_FLAGS);
+            return open_file_at_linux(AT_FDCWD, &buf[..total], O_NONBLOCK_CLOEXEC);
         }
     }
     let Ok(rel_str) = std::str::from_utf8(&rel[..41]) else {
@@ -2954,6 +2984,75 @@ fn scoped_file_stamp_put(path: &Path, stamp: Option<FileStamp>) {
     });
 }
 
+/// Cached non-following real-directory (`S_IFDIR`) check result inside an
+/// active `RepoScope`:
+/// - `Some(Some(stamp))` -> real directory with `stamp`
+/// - `Some(None)` -> `NotFound`
+/// - `None` -> non-directory (symlink, regular file) or unexpected error
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopedRealDirStamp {
+    Dir(FileStamp),
+    NotFound,
+    FailClosed,
+}
+
+fn scoped_real_dir_stamp_get(path: &Path) -> Option<ScopedRealDirStamp> {
+    REPO_SCOPE.with(|cell| {
+        let scopes = cell.borrow();
+        if scopes.is_empty() {
+            return None;
+        }
+        for entry in scopes.iter().rev() {
+            if let Some(&res) = entry.real_dir_stamps.get(path) {
+                return Some(res);
+            }
+        }
+        None
+    })
+}
+
+fn scoped_real_dir_stamp_put(path: &Path, res: ScopedRealDirStamp) {
+    REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if scopes.is_empty() {
+            return;
+        }
+        let target = scopes.iter_mut().rev().find(|e| {
+            e.common_dir.as_deref().is_some_and(|d| path.starts_with(d))
+                || e.git_dir.as_deref().is_some_and(|d| path.starts_with(d))
+        });
+        let entry = match target {
+            Some(e) => e,
+            None => match scopes.last_mut() {
+                Some(e) => e,
+                None => return,
+            },
+        };
+        if entry.real_dir_stamps.len() < SCOPED_FILE_STAMPS_MAX
+            || entry.real_dir_stamps.contains_key(path)
+        {
+            entry.real_dir_stamps.insert(path.to_path_buf(), res);
+        }
+        if let ScopedRealDirStamp::Dir(st) = res {
+            if entry.file_stamps.len() < SCOPED_FILE_STAMPS_MAX
+                || entry.file_stamps.contains_key(path)
+            {
+                entry.file_stamps.insert(path.to_path_buf(), Some(st));
+            }
+            entry.missing_files.remove(path);
+        } else if res == ScopedRealDirStamp::NotFound {
+            if entry.file_stamps.len() < SCOPED_FILE_STAMPS_MAX
+                || entry.file_stamps.contains_key(path)
+            {
+                entry.file_stamps.insert(path.to_path_buf(), None);
+            }
+            if entry.missing_files.len() < SCOPED_MISSING_FILES_MAX {
+                entry.missing_files.insert(path.to_path_buf());
+            }
+        }
+    });
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -3152,7 +3251,36 @@ fn scoped_stat_via_dir_fd(path: &Path) -> Option<Option<FileStamp>> {
 /// Returns `Some(Ok(stamp))` only when `<dir>/<rel>` is an actual directory
 /// (never a symlink or regular file), `Some(Err(NotFound))` when absent, and
 /// `None` for symlinks, regular files, or unexpected errors (fail-closed).
+///
+/// Strictly memoized inside an active `RepoScope` (evicted on any ref, config,
+/// pack, or repo-scope mutation and discarded when the scope drops).
 fn stat_real_dir_stamp_scoped(dir: &Path, rel: &str) -> Option<std::io::Result<FileStamp>> {
+    let in_scope = has_any_active_repo_scope();
+    let full_path = in_scope.then(|| dir.join(rel));
+    if let Some(ref full) = full_path
+        && let Some(hit) = scoped_real_dir_stamp_get(full)
+    {
+        return match hit {
+            ScopedRealDirStamp::Dir(st) => Some(Ok(st)),
+            ScopedRealDirStamp::NotFound => {
+                Some(Err(std::io::Error::from(std::io::ErrorKind::NotFound)))
+            }
+            ScopedRealDirStamp::FailClosed => None,
+        };
+    }
+    let record = |res: Option<std::io::Result<FileStamp>>| -> Option<std::io::Result<FileStamp>> {
+        if let Some(ref full) = full_path {
+            let entry = match &res {
+                Some(Ok(st)) => ScopedRealDirStamp::Dir(*st),
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ScopedRealDirStamp::NotFound
+                }
+                _ => ScopedRealDirStamp::FailClosed,
+            };
+            scoped_real_dir_stamp_put(full, entry);
+        }
+        res
+    };
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -3161,10 +3289,10 @@ fn stat_real_dir_stamp_scoped(dir: &Path, rel: &str) -> Option<std::io::Result<F
         use std::os::fd::AsRawFd as _;
         const S_IFMT: u32 = 0o170_000;
         const S_IFDIR: u32 = 0o040_000;
-        let check_fd = |dir_fd: std::os::fd::RawFd| -> Option<std::io::Result<FileStamp>> {
+        let check_fd = |dir_fd: std::os::fd::RawFd| -> Option<Option<std::io::Result<FileStamp>>> {
             let res =
                 with_stack_name_nul(rel.as_bytes(), |nul| fstatat_nofollow_linux(dir_fd, nul))?;
-            match res {
+            Some(match res {
                 Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => Some(Ok(FileStamp {
                     dev: st.st_dev,
                     ino: st.st_ino,
@@ -3175,7 +3303,7 @@ fn stat_real_dir_stamp_scoped(dir: &Path, rel: &str) -> Option<std::io::Result<F
                 Ok(_) => None,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Err(e)),
                 Err(_) => None,
-            }
+            })
         };
         if let Some(res) = REPO_SCOPE.with(|cell| {
             let scopes = cell.borrow();
@@ -3188,7 +3316,7 @@ fn stat_real_dir_stamp_scoped(dir: &Path, rel: &str) -> Option<std::io::Result<F
             }
             None
         }) {
-            return Some(res);
+            return record(res);
         }
         if let Some(res) = ISOLATED_REPO_CACHE.with(|cell| {
             let Ok(cache) = cell.try_borrow() else {
@@ -3203,7 +3331,7 @@ fn stat_real_dir_stamp_scoped(dir: &Path, rel: &str) -> Option<std::io::Result<F
             }
             None
         }) {
-            return Some(res);
+            return record(res);
         }
         if let Some(res) = PENDING_GIT_DIR_FD.with(|cell| {
             let Ok(slot) = cell.try_borrow() else {
@@ -3213,15 +3341,42 @@ fn stat_real_dir_stamp_scoped(dir: &Path, rel: &str) -> Option<std::io::Result<F
                 .filter(|(base_dir, _)| base_dir == dir)
                 .and_then(|(_, file)| check_fd(file.as_raw_fd()))
         }) {
-            return Some(res);
+            return record(res);
+        }
+        use std::os::unix::ffi::OsStrExt as _;
+        const AT_FDCWD: std::os::fd::RawFd = -100;
+        let full_owned;
+        let full_ref: &Path = match full_path.as_deref() {
+            Some(p) => p,
+            None => {
+                full_owned = dir.join(rel);
+                &full_owned
+            }
+        };
+        if let Some(res) = with_stack_name_nul(full_ref.as_os_str().as_bytes(), |nul| {
+            fstatat_nofollow_linux(AT_FDCWD, nul)
+        }) {
+            return record(match res {
+                Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => Some(Ok(FileStamp {
+                    dev: st.st_dev,
+                    ino: st.st_ino,
+                    len: u64::try_from(st.st_size).unwrap_or(0),
+                    mtime: system_time_from_timespec(st.st_mtime, st.st_mtime_nsec),
+                    ctime: (st.st_ctime, st.st_ctime_nsec),
+                })),
+                Ok(_) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Err(e)),
+                Err(_) => None,
+            });
         }
     }
-    match std::fs::symlink_metadata(dir.join(rel)) {
+    let res = match std::fs::symlink_metadata(full_path.as_deref().unwrap_or(&dir.join(rel))) {
         Ok(m) if m.file_type().is_dir() => Some(Ok(file_stamp_from_meta(&m))),
         Ok(_) => None,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Err(e)),
         Err(_) => None,
-    }
+    };
+    record(res)
 }
 
 /// Like [`file_stamp`], but memoizes both positive and negative (`None`)
@@ -3519,6 +3674,53 @@ fn read_small_file_no_stamp_linux<const STACK: usize, T>(
     Ok(parse(&buf))
 }
 
+/// Drop any active `RepoScope` file-stamp or negative `NotFound` entry for
+/// `path` (e.g., after writing or unlinking a marker file under `.git`).
+pub(crate) fn invalidate_scoped_file_entry(path: &Path) {
+    REPO_SCOPE.with(|cell| {
+        if let Ok(mut stack) = cell.try_borrow_mut() {
+            for entry in stack.iter_mut() {
+                entry.file_stamps.remove(path);
+                entry.missing_files.remove(path);
+            }
+        }
+    });
+}
+
+/// Read a small UTF-8 text file (such as `.git/vci-materialized-*` markers or
+/// loose ref files) via a single stat-free `pread64` into an uninitialized
+/// 32 KiB stack buffer on Linux, reusing open `.git` directory fds and scoped
+/// negative `NotFound` entries inside an active `RepoScope`.
+///
+/// Falls back cleanly to streaming `pread64` (validated `S_IFREG`) for files
+/// `>= 32 KiB` and to `std::fs::read_to_string` on non-Linux platforms, while
+/// failing closed without blocking on FIFOs and non-regular files.
+pub(crate) fn read_small_text_file_fast(path: &Path) -> std::io::Result<String> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let parsed = read_small_file_no_stamp_linux::<32_768, Result<String, std::str::Utf8Error>>(
+            path,
+            None,
+            |bytes| Some(std::str::from_utf8(bytes).map(str::to_owned)),
+        )?;
+        match parsed {
+            Some(Ok(s)) => Ok(s),
+            Some(Err(e)) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            None => unreachable!("closure always returns Some"),
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        std::fs::read_to_string(path)
+    }
+}
+
 fn read_small_ref_from_file(mut f: std::fs::File) -> std::io::Result<String> {
     use std::io::Read as _;
     let mut stack = [0u8; 256];
@@ -3652,11 +3854,14 @@ fn read_local_config_bytes_cached_at(
             ))]
             {
                 if let Some(fd) = dir_fd {
-                    scoped_file_stamp_get(&cfg_path).flatten().or_else(|| {
-                        let st = fstatat_file_stamp_linux(fd, b"config\0");
-                        scoped_file_stamp_put(&cfg_path, st);
-                        st
-                    })?
+                    match scoped_file_stamp_get(&cfg_path) {
+                        Some(st) => st?,
+                        None => {
+                            let st = fstatat_file_stamp_linux(fd, b"config\0");
+                            scoped_file_stamp_put(&cfg_path, st);
+                            st?
+                        }
+                    }
                 } else {
                     file_stamp_scoped(&cfg_path)?
                 }
@@ -3881,11 +4086,14 @@ fn read_head_raw_cached_at(git_dir: &Path, dir_fd: DirFdOpt) -> Option<String> {
             ))]
             {
                 if let Some(fd) = dir_fd {
-                    scoped_file_stamp_get(&head_path).flatten().or_else(|| {
-                        let st = fstatat_file_stamp_linux(fd, b"HEAD\0");
-                        scoped_file_stamp_put(&head_path, st);
-                        st
-                    })?
+                    match scoped_file_stamp_get(&head_path) {
+                        Some(st) => st?,
+                        None => {
+                            let st = fstatat_file_stamp_linux(fd, b"HEAD\0");
+                            scoped_file_stamp_put(&head_path, st);
+                            st?
+                        }
+                    }
                 } else {
                     file_stamp_scoped(&head_path)?
                 }
@@ -4060,10 +4268,19 @@ fn read_ref_dir_cached(
                     Ok(file) => {
                         if let Ok(stamp) = fstat_dir_stamp_linux(file.as_raw_fd()) {
                             stamp_opt = Some(stamp);
+                            if has_any_active_repo_scope() {
+                                scoped_real_dir_stamp_put(
+                                    &dir_path,
+                                    ScopedRealDirStamp::Dir(stamp),
+                                );
+                            }
                             preopened_dir = Some(file);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if has_any_active_repo_scope() {
+                            scoped_real_dir_stamp_put(&dir_path, ScopedRealDirStamp::NotFound);
+                        }
                         local_cache.insert(rel_dir.to_owned(), None);
                         return None;
                     }
@@ -5825,10 +6042,20 @@ fn clear_pack_dir_sig_cache_for_common_dir(common_dir: &Path) {
 /// that re-validate via [`open_cached_packs`] only on an object miss.
 fn peek_cached_packs(objects_dir: &Path) -> Option<std::sync::Arc<CachedPacks>> {
     if let Some(cached) = REPO_SCOPE.with(|cell| {
-        cell.borrow().iter().find_map(|e| {
+        let scopes = cell.borrow();
+        if let Some(p) = scopes.iter().rev().find_map(|e| {
             e.packs
                 .as_ref()
                 .filter(|(dir, _)| dir == objects_dir)
+                .map(|(_, p)| p.clone())
+        }) {
+            return Some(p);
+        }
+        scopes.iter().rev().find_map(|e| {
+            e.extra_packs
+                .iter()
+                .rev()
+                .find(|(dir, _)| dir == objects_dir)
                 .map(|(_, p)| p.clone())
         })
     }) {
@@ -5845,6 +6072,7 @@ fn peek_cached_packs(objects_dir: &Path) -> Option<std::sync::Arc<CachedPacks>> 
 fn update_scoped_packs(objects_dir: &Path, result: &Option<std::sync::Arc<CachedPacks>>) {
     REPO_SCOPE.with(|cell| {
         if let Ok(mut scopes) = cell.try_borrow_mut() {
+            let mut matched_primary = false;
             for entry in scopes.iter_mut() {
                 if entry
                     .common_dir
@@ -5852,6 +6080,23 @@ fn update_scoped_packs(objects_dir: &Path, result: &Option<std::sync::Arc<Cached
                     .is_some_and(|cd| objects_dir.parent() == Some(cd))
                 {
                     entry.packs = Some((objects_dir.to_path_buf(), result.clone()));
+                    matched_primary = true;
+                }
+            }
+            if !matched_primary && let Some(entry) = scopes.last_mut() {
+                if let Some(slot) = entry
+                    .extra_packs
+                    .iter_mut()
+                    .find(|(dir, _)| dir == objects_dir)
+                {
+                    slot.1 = result.clone();
+                } else {
+                    if entry.extra_packs.len() >= 8 {
+                        entry.extra_packs.remove(0);
+                    }
+                    entry
+                        .extra_packs
+                        .push((objects_dir.to_path_buf(), result.clone()));
                 }
             }
         }
@@ -5860,10 +6105,20 @@ fn update_scoped_packs(objects_dir: &Path, result: &Option<std::sync::Arc<Cached
 
 fn open_cached_packs(objects_dir: &Path) -> Option<std::sync::Arc<CachedPacks>> {
     if let Some(cached) = REPO_SCOPE.with(|cell| {
-        cell.borrow().iter().find_map(|e| {
+        let scopes = cell.borrow();
+        if let Some(p) = scopes.iter().rev().find_map(|e| {
             e.packs
                 .as_ref()
                 .filter(|(dir, _)| dir == objects_dir)
+                .map(|(_, p)| p.clone())
+        }) {
+            return Some(p);
+        }
+        scopes.iter().rev().find_map(|e| {
+            e.extra_packs
+                .iter()
+                .rev()
+                .find(|(dir, _)| dir == objects_dir)
                 .map(|(_, p)| p.clone())
         })
     }) {
@@ -5941,6 +6196,7 @@ fn open_cached_packs_uncached(
                         live_stamp_opt = Some(Some(st));
                         if has_any_active_repo_scope() {
                             scoped_file_stamp_put(&pack_dir, Some(st));
+                            scoped_real_dir_stamp_put(&pack_dir, ScopedRealDirStamp::Dir(st));
                         }
                         preopened_pack_dir = Some(file);
                     }
@@ -5948,6 +6204,7 @@ fn open_cached_packs_uncached(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     if has_any_active_repo_scope() {
                         scoped_file_stamp_put(&pack_dir, None);
+                        scoped_real_dir_stamp_put(&pack_dir, ScopedRealDirStamp::NotFound);
                     }
                     if let Some(cd) = common_dir {
                         scoped_set_pack_dir_stamp_for_common_dir(cd, None);
@@ -6279,8 +6536,7 @@ fn open_cached_packs_uncached(
         #[cfg(unix)]
         let mut newly_opened_slots: Vec<std::sync::Arc<CachedPackSlot>> = {
             let lookup = if need_mtime_stat
-                && !force_rescan
-                && reuse_source.is_none()
+                && !newly_opened_raw.is_empty()
                 && let Some(live_stamp) = stamp
                 && let Some(live_keys) = newly_opened_raw
                     .iter()
@@ -6301,8 +6557,9 @@ fn open_cached_packs_uncached(
             };
             let cached_mtimes = match lookup {
                 Some(res) => {
-                    pack_mtime_exact_hit = res.exact_settled_hit;
-                    pack_mtime_xdg_basis = res.xdg_basis;
+                    pack_mtime_exact_hit =
+                        !force_rescan && reused.is_empty() && res.exact_settled_hit;
+                    pack_mtime_xdg_basis = reused.is_empty().then_some(res.xdg_basis).flatten();
                     Some(res.mtimes)
                 }
                 None => None,
@@ -6492,6 +6749,13 @@ fn try_append_cached_pack(
     }
     if has_any_active_repo_scope() {
         scoped_file_stamp_put(&pack_dir, post_stamp);
+        scoped_real_dir_stamp_put(
+            &pack_dir,
+            match post_stamp {
+                Some(st) => ScopedRealDirStamp::Dir(st),
+                None => ScopedRealDirStamp::NotFound,
+            },
+        );
     }
     Some((arc, post_stamp))
 }
@@ -6527,6 +6791,9 @@ fn clear_odb_and_packed_caches_for_common_dir(common_dir: &Path) {
                     entry.ref_dirs.clear();
                     entry.resolved_simple_refs.clear();
                     entry.file_stamps.retain(|p, _| !p.starts_with(common_dir));
+                    entry
+                        .real_dir_stamps
+                        .retain(|p, _| !p.starts_with(common_dir));
                     entry.missing_files.retain(|p| !p.starts_with(common_dir));
                     #[cfg(all(
                         target_os = "linux",
@@ -6539,10 +6806,16 @@ fn clear_odb_and_packed_caches_for_common_dir(common_dir: &Path) {
                     entry.clear_objects_and_loose_for_common_dir(common_dir);
                     entry.recent_written = RecentWrittenCache::default();
                 } else {
+                    let objects_dir = common_dir.join("objects");
                     entry.file_stamps.retain(|p, _| !p.starts_with(common_dir));
+                    entry
+                        .real_dir_stamps
+                        .retain(|p, _| !p.starts_with(common_dir));
                     entry.missing_files.retain(|p| !p.starts_with(common_dir));
                     entry.extra_loose_refs.retain(|(d, _)| d != common_dir);
                     entry.extra_packed_refs.retain(|(d, _)| d != common_dir);
+                    entry.extra_packs.retain(|(d, _)| d != &objects_dir);
+                    entry.extra_pack_dir_stamps.retain(|(d, _)| d != common_dir);
                     #[cfg(all(
                         target_os = "linux",
                         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -6930,6 +7203,7 @@ struct ScopedRepoEntry {
     resolved_simple_refs: HashMap<String, Option<gix::ObjectId>>,
     missing_files: HashSet<std::path::PathBuf>,
     file_stamps: HashMap<std::path::PathBuf, Option<FileStamp>>,
+    real_dir_stamps: HashMap<std::path::PathBuf, ScopedRealDirStamp>,
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -6938,7 +7212,9 @@ struct ScopedRepoEntry {
     objects_fanout_mask: Option<[u64; 4]>,
     remote_objects_fanout_masks: Vec<(std::path::PathBuf, [u64; 4])>,
     packs: Option<(std::path::PathBuf, Option<std::sync::Arc<CachedPacks>>)>,
+    extra_packs: Vec<(std::path::PathBuf, Option<std::sync::Arc<CachedPacks>>)>,
     pack_dir_stamp: Option<Option<FileStamp>>,
+    extra_pack_dir_stamps: Vec<(std::path::PathBuf, Option<FileStamp>)>,
     /// Compact per-scope IDs for secondary/remote `common_dir`s (`0` is reserved
     /// for `self.common_dir`), keeping object/bucket keys allocation-free.
     extra_common_dir_ids: Vec<(std::path::PathBuf, u32)>,
@@ -7179,6 +7455,7 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 resolved_simple_refs: HashMap::new(),
                 missing_files: HashSet::new(),
                 file_stamps: HashMap::new(),
+                real_dir_stamps: HashMap::new(),
                 #[cfg(all(
                     target_os = "linux",
                     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -7187,7 +7464,9 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 objects_fanout_mask: None,
                 remote_objects_fanout_masks: Vec::new(),
                 packs: None,
+                extra_packs: Vec::new(),
                 pack_dir_stamp: None,
+                extra_pack_dir_stamps: Vec::new(),
                 extra_common_dir_ids: Vec::new(),
                 next_common_dir_id: 1,
                 missing_loose: std::collections::HashSet::new(),
@@ -7387,23 +7666,55 @@ fn scoped_object_put(common_dir: &Path, oid: gix::ObjectId, kind: Kind, data: &[
 fn scoped_pack_dir_stamp_for_common_dir(common_dir: &Path) -> Option<Option<FileStamp>> {
     REPO_SCOPE.with(|cell| {
         let scopes = cell.borrow();
-        scopes
+        if let Some(st) = scopes
             .iter()
             .rev()
             .find(|e| e.common_dir.as_deref() == Some(common_dir))
             .and_then(|e| e.pack_dir_stamp)
+        {
+            return Some(st);
+        }
+        scopes.iter().rev().find_map(|e| {
+            e.extra_pack_dir_stamps
+                .iter()
+                .rev()
+                .find(|(d, _)| d == common_dir)
+                .map(|(_, st)| *st)
+        })
     })
 }
 
 fn scoped_set_pack_dir_stamp_for_common_dir(common_dir: &Path, stamp: Option<FileStamp>) {
     REPO_SCOPE.with(|cell| {
         if let Ok(mut scopes) = cell.try_borrow_mut() {
+            let mut matched_primary = false;
             for entry in scopes.iter_mut() {
                 if entry.common_dir.as_deref() == Some(common_dir) {
                     if entry.pack_dir_stamp.is_some_and(|prev| prev != stamp) {
                         entry.clear_objects_and_loose_for_common_dir(common_dir);
                     }
                     entry.pack_dir_stamp = Some(stamp);
+                    matched_primary = true;
+                }
+            }
+            if !matched_primary && let Some(entry) = scopes.last_mut() {
+                if let Some(pos) = entry
+                    .extra_pack_dir_stamps
+                    .iter()
+                    .position(|(d, _)| d == common_dir)
+                {
+                    let changed = entry.extra_pack_dir_stamps[pos].1 != stamp;
+                    entry.extra_pack_dir_stamps[pos].1 = stamp;
+                    if changed {
+                        entry.clear_objects_and_loose_for_common_dir(common_dir);
+                    }
+                } else {
+                    if entry.extra_pack_dir_stamps.len() >= 8 {
+                        entry.extra_pack_dir_stamps.remove(0);
+                    }
+                    entry
+                        .extra_pack_dir_stamps
+                        .push((common_dir.to_path_buf(), stamp));
                 }
             }
         }
@@ -7720,11 +8031,7 @@ pub(crate) fn refresh_repo_scope_refs(root: &Utf8Path) {
             entry.resolved_simple_refs.clear();
             entry.missing_files.clear();
             entry.file_stamps.clear();
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            entry.git_dir_fds.clear();
+            entry.real_dir_stamps.clear();
             entry.packed_refs = None;
             entry.extra_packed_refs.clear();
             entry.has_loose_replace = None;
@@ -7751,14 +8058,10 @@ pub(crate) fn refresh_repo_scope_refs(root: &Utf8Path) {
                         .file_stamps
                         .retain(|p, _| !dirs_to_clear.iter().any(|d| p.starts_with(d)));
                 }
-                #[cfg(all(
-                    target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
-                if !entry.git_dir_fds.is_empty() {
+                if !entry.real_dir_stamps.is_empty() {
                     entry
-                        .git_dir_fds
-                        .retain(|(d, _)| !dirs_to_clear.iter().any(|c| d == c));
+                        .real_dir_stamps
+                        .retain(|p, _| !dirs_to_clear.iter().any(|d| p.starts_with(d)));
                 }
             }
         }
@@ -7778,13 +8081,6 @@ pub(crate) fn refresh_repo_scope_refs(root: &Utf8Path) {
             entry.refs_dir_stamp = None;
             entry.has_replace_dir = None;
         }
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    for dir in &dirs_to_clear {
-        clear_cached_git_dir_fd(dir);
     }
 }
 
@@ -7838,6 +8134,7 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
             entry.resolved_simple_refs.clear();
             entry.missing_files.clear();
             entry.file_stamps.clear();
+            entry.real_dir_stamps.clear();
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -7846,7 +8143,9 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
             entry.objects_fanout_mask = None;
             entry.remote_objects_fanout_masks.clear();
             entry.packs = None;
+            entry.extra_packs.clear();
             entry.pack_dir_stamp = None;
+            entry.extra_pack_dir_stamps.clear();
             entry.extra_common_dir_ids.clear();
             entry.next_common_dir_id = 1;
             entry.missing_loose.clear();
@@ -7901,13 +8200,18 @@ fn notify_pack_added_with_idx(
                 if entry.file_stamps.contains_key(pack_dir) {
                     entry.file_stamps.insert(pack_dir.clone(), *post_stamp);
                 }
+                entry.real_dir_stamps.remove(pack_dir);
             } else {
                 entry.packs = None;
                 entry.pack_dir_stamp = None;
                 if let Some((objects_dir, _, _)) = added_idx {
-                    entry.file_stamps.remove(&objects_dir.join("pack"));
+                    let pd = objects_dir.join("pack");
+                    entry.file_stamps.remove(&pd);
+                    entry.real_dir_stamps.remove(&pd);
                 } else if let Some(cd) = entry.common_dir.as_ref() {
-                    entry.file_stamps.remove(&cd.join("objects").join("pack"));
+                    let pd = cd.join("objects").join("pack");
+                    entry.file_stamps.remove(&pd);
+                    entry.real_dir_stamps.remove(&pd);
                 }
             }
             let loaded = entry
@@ -9838,10 +10142,13 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
                         s.resolved_simple_refs.clear();
                         s.missing_files.clear();
                         s.file_stamps.clear();
+                        s.real_dir_stamps.clear();
                         s.packed_refs = None;
                         s.extra_packed_refs.clear();
                         s.has_loose_replace = None;
                         s.objects_fanout_mask = None;
+                        s.extra_packs.clear();
+                        s.extra_pack_dir_stamps.clear();
                         s.clear_objects_and_loose_for_common_dir(&stale_common);
                     }
                 });
@@ -9890,10 +10197,13 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
                     entry.resolved_simple_refs.clear();
                     entry.missing_files.clear();
                     entry.file_stamps.clear();
+                    entry.real_dir_stamps.clear();
                     entry.packed_refs = None;
                     entry.extra_packed_refs.clear();
                     entry.has_loose_replace = None;
                     entry.objects_fanout_mask = None;
+                    entry.extra_packs.clear();
+                    entry.extra_pack_dir_stamps.clear();
                     entry.extra_common_dir_ids.clear();
                     entry.next_common_dir_id = 1;
                     entry.missing_loose.clear();
@@ -11157,7 +11467,12 @@ fn read_loose_object_header_and_maybe_cache_at(
     id: gix::ObjectId,
     inflate: &mut gix::zlib::Decompress,
 ) -> LooseHeader {
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     use std::io::Read as _;
+    #[allow(unused_mut)]
     let mut f = match open_loose_object_file(objects_dir, objects_dir_fd, id) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LooseHeader::NotFound,
@@ -11169,14 +11484,46 @@ fn read_loose_object_header_and_maybe_cache_at(
     } else {
         512
     };
-    let mut compressed = [0u8; LOOSE_HEADER_CACHE_READ_CAP];
-    let n = loop {
-        match f.read(&mut compressed[..read_cap]) {
-            Ok(n) => break n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return LooseHeader::Invalid,
-        }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let (mut compressed_uninit, n) = {
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd as _;
+        let mut buf = [MaybeUninit::<u8>::uninit(); LOOSE_HEADER_CACHE_READ_CAP];
+        let Ok(n) = pread64_uninit_linux(f.as_raw_fd(), &mut buf[..read_cap], 0) else {
+            return LooseHeader::Invalid;
+        };
+        (buf, n)
     };
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    // SAFETY: `pread64_uninit_linux` initialized `compressed_uninit[..n]`.
+    let compressed: &[u8] =
+        unsafe { std::slice::from_raw_parts(compressed_uninit.as_mut_ptr().cast::<u8>(), n) };
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let (compressed_buf, n) = {
+        let mut buf = [0u8; LOOSE_HEADER_CACHE_READ_CAP];
+        let n = loop {
+            match f.read(&mut buf[..read_cap]) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return LooseHeader::Invalid,
+            }
+        };
+        (buf, n)
+    };
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let compressed: &[u8] = &compressed_buf[..n];
     if n == 0 {
         return LooseHeader::Invalid;
     }
@@ -11282,13 +11629,32 @@ fn read_loose_object_header_and_maybe_cache_at(
             return LooseHeader::Found(kind, size);
         }
         if n < read_cap {
-            let mut probe = [0u8; 1];
-            loop {
-                match f.read(&mut probe) {
-                    Ok(0) => return LooseHeader::Invalid,
-                    Ok(_) => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return LooseHeader::Invalid,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                use std::mem::MaybeUninit;
+                use std::os::fd::AsRawFd as _;
+                let mut probe = [MaybeUninit::<u8>::uninit(); 1];
+                match pread64_uninit_linux(f.as_raw_fd(), &mut probe, n as u64) {
+                    Ok(0) | Err(_) => return LooseHeader::Invalid,
+                    Ok(_) => {}
+                }
+            }
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            {
+                let mut probe = [0u8; 1];
+                loop {
+                    match f.read(&mut probe) {
+                        Ok(0) => return LooseHeader::Invalid,
+                        Ok(_) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return LooseHeader::Invalid,
+                    }
                 }
             }
         }
@@ -13394,6 +13760,7 @@ fn pack_dir_signature_with_stamps_for_common_dir(
                     live_stamp = Some(Some(st));
                     if has_any_active_repo_scope() {
                         scoped_file_stamp_put(&pack_dir, Some(st));
+                        scoped_real_dir_stamp_put(&pack_dir, ScopedRealDirStamp::Dir(st));
                     }
                 }
                 let mut scan_ok = true;
@@ -16470,13 +16837,41 @@ pub(crate) fn resolve_commit_direct(
     Some(Ok(id.to_hex().to_string()))
 }
 
+fn parse_loose_object_header_bytes(header: &[u8]) -> Option<(Kind, usize)> {
+    const MAX_LOOSE_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+    let (kind, size_bytes) = if let Some(rest) = header.strip_prefix(b"commit ") {
+        (Kind::Commit, rest)
+    } else if let Some(rest) = header.strip_prefix(b"tree ") {
+        (Kind::Tree, rest)
+    } else if let Some(rest) = header.strip_prefix(b"blob ") {
+        (Kind::Blob, rest)
+    } else {
+        let rest = header.strip_prefix(b"tag ")?;
+        (Kind::Tag, rest)
+    };
+    if size_bytes.is_empty() || !size_bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let expected_len: usize = std::str::from_utf8(size_bytes).ok()?.parse().ok()?;
+    if expected_len > MAX_LOOSE_OBJECT_BYTES {
+        return None;
+    }
+    Some((kind, expected_len))
+}
+
 fn read_loose_object_full_at(
     objects_dir: &Path,
     objects_dir_fd: DirFdOpt,
     id: gix::ObjectId,
     inflate: &mut gix::zlib::Decompress,
 ) -> Option<(Kind, Vec<u8>)> {
+    const DIRECT_BODY_MAX: usize = 64 * 1024;
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     use std::io::Read as _;
+    #[allow(unused_mut)]
     let mut file = match open_loose_object_file(objects_dir, objects_dir_fd, id) {
         Ok(f) => f,
         Err(e) => {
@@ -16489,75 +16884,248 @@ fn read_loose_object_full_at(
         }
     };
     inflate.reset();
-    let mut compressed = [0u8; 8192];
-    let mut chunk = [0u8; 8192];
-    let mut out = Vec::with_capacity(512);
-    let mut stream_end = false;
-    while !stream_end {
-        let n = loop {
-            match file.read(&mut compressed) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
-        };
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let read_chunk = {
+        use std::os::fd::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        move |buf: &mut [std::mem::MaybeUninit<u8>; 32_768], off: &mut u64| -> Option<usize> {
+            let n = pread64_uninit_linux(fd, buf, *off).ok()?;
+            *off = off.checked_add(n as u64)?;
+            Some(n)
+        }
+    };
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::mem::MaybeUninit;
+        let mut compressed = [MaybeUninit::<u8>::uninit(); 32_768];
+        let mut off = 0u64;
+        let mut n = read_chunk(&mut compressed, &mut off)?;
         if n == 0 {
             return None;
         }
         let mut in_pos = 0usize;
-        loop {
+        let mut hdr_out = [0u8; 64];
+        let mut hdr_filled = 0usize;
+        let mut stream_end = false;
+        let nul = loop {
+            if in_pos >= n {
+                if stream_end {
+                    return None;
+                }
+                n = read_chunk(&mut compressed, &mut off)?;
+                if n == 0 {
+                    return None;
+                }
+                in_pos = 0;
+            }
+            // SAFETY: `pread64_uninit_linux` initialized `compressed[..n]`.
+            let slice = unsafe { std::slice::from_raw_parts(compressed.as_ptr().cast::<u8>(), n) };
             let before_in = inflate.total_in();
             let before_out = inflate.total_out();
             let status = inflate
                 .decompress(
-                    &compressed[in_pos..n],
-                    &mut chunk,
+                    &slice[in_pos..n],
+                    &mut hdr_out[hdr_filled..],
                     gix::zlib::FlushDecompress::None,
                 )
                 .ok()?;
             let consumed = (inflate.total_in() - before_in) as usize;
             let produced = (inflate.total_out() - before_out) as usize;
             in_pos += consumed;
-            if produced > 0 {
-                out.extend_from_slice(&chunk[..produced]);
-                if out.len() > 64 * 1024 * 1024 {
-                    return None;
-                }
-            }
+            hdr_filled += produced;
             if matches!(status, gix::zlib::Status::StreamEnd) {
                 stream_end = true;
-                break;
+            }
+            if let Some(pos) = hdr_out[..hdr_filled].iter().position(|&b| b == 0) {
+                break pos;
+            }
+            if stream_end || hdr_filled == hdr_out.len() {
+                return None;
             }
             if consumed == 0 && produced == 0 {
-                if in_pos < n {
+                return None;
+            }
+        };
+
+        let (kind, expected_len) = parse_loose_object_header_bytes(&hdr_out[..nul])?;
+        let initial_body = &hdr_out[nul + 1..hdr_filled];
+        if initial_body.len() > expected_len {
+            return None;
+        }
+        if stream_end {
+            return (initial_body.len() == expected_len).then(|| (kind, initial_body.to_vec()));
+        }
+
+        if expected_len <= DIRECT_BODY_MAX {
+            let cap = expected_len + 1;
+            let mut out = vec![0u8; cap];
+            out[..initial_body.len()].copy_from_slice(initial_body);
+            let mut body_filled = initial_body.len();
+            while !stream_end {
+                if in_pos >= n {
+                    n = read_chunk(&mut compressed, &mut off)?;
+                    if n == 0 {
+                        return None;
+                    }
+                    in_pos = 0;
+                }
+                // SAFETY: `pread64_uninit_linux` initialized `compressed[..n]`.
+                let slice =
+                    unsafe { std::slice::from_raw_parts(compressed.as_ptr().cast::<u8>(), n) };
+                loop {
+                    let before_in = inflate.total_in();
+                    let before_out = inflate.total_out();
+                    let status = inflate
+                        .decompress(
+                            &slice[in_pos..n],
+                            &mut out[body_filled..cap],
+                            gix::zlib::FlushDecompress::None,
+                        )
+                        .ok()?;
+                    let consumed = (inflate.total_in() - before_in) as usize;
+                    let produced = (inflate.total_out() - before_out) as usize;
+                    in_pos += consumed;
+                    body_filled += produced;
+                    if body_filled > expected_len {
+                        return None;
+                    }
+                    if matches!(status, gix::zlib::Status::StreamEnd) {
+                        stream_end = true;
+                        break;
+                    }
+                    if consumed == 0 && produced == 0 {
+                        if in_pos < n {
+                            return None;
+                        }
+                        break;
+                    }
+                }
+            }
+            if body_filled != expected_len {
+                return None;
+            }
+            out.truncate(expected_len);
+            return Some((kind, out));
+        }
+
+        let mut out = Vec::with_capacity(expected_len.min(256 * 1024));
+        out.extend_from_slice(initial_body);
+        let mut chunk = [0u8; 8192];
+        while !stream_end {
+            if in_pos >= n {
+                n = read_chunk(&mut compressed, &mut off)?;
+                if n == 0 {
                     return None;
                 }
-                break;
+                in_pos = 0;
+            }
+            // SAFETY: `pread64_uninit_linux` initialized `compressed[..n]`.
+            let slice = unsafe { std::slice::from_raw_parts(compressed.as_ptr().cast::<u8>(), n) };
+            loop {
+                let before_in = inflate.total_in();
+                let before_out = inflate.total_out();
+                let status = inflate
+                    .decompress(
+                        &slice[in_pos..n],
+                        &mut chunk,
+                        gix::zlib::FlushDecompress::None,
+                    )
+                    .ok()?;
+                let consumed = (inflate.total_in() - before_in) as usize;
+                let produced = (inflate.total_out() - before_out) as usize;
+                in_pos += consumed;
+                if produced > 0 {
+                    if out.len().saturating_add(produced) > expected_len {
+                        return None;
+                    }
+                    out.extend_from_slice(&chunk[..produced]);
+                }
+                if matches!(status, gix::zlib::Status::StreamEnd) {
+                    stream_end = true;
+                    break;
+                }
+                if consumed == 0 && produced == 0 {
+                    if in_pos < n {
+                        return None;
+                    }
+                    break;
+                }
             }
         }
+        (out.len() == expected_len).then_some((kind, out))
     }
-    let nul = out.iter().position(|&b| b == 0)?;
-    let (kind, expected_len) = {
-        let header = std::str::from_utf8(&out[..nul]).ok()?;
-        let (kind_str, len_str) = header.split_once(' ')?;
-        let expected_len: usize = len_str.parse().ok()?;
-        let kind = match kind_str {
-            "commit" => Kind::Commit,
-            "tree" => Kind::Tree,
-            "blob" => Kind::Blob,
-            "tag" => Kind::Tag,
-            _ => return None,
-        };
-        (kind, expected_len)
-    };
-    let body_start = nul + 1;
-    let body_len = out.len() - body_start;
-    if body_len != expected_len {
-        return None;
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let mut compressed = [0u8; 8192];
+        let mut chunk = [0u8; 8192];
+        let mut out = Vec::with_capacity(512);
+        let mut stream_end = false;
+        while !stream_end {
+            let n = loop {
+                match file.read(&mut compressed) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            };
+            if n == 0 {
+                return None;
+            }
+            let mut in_pos = 0usize;
+            loop {
+                let before_in = inflate.total_in();
+                let before_out = inflate.total_out();
+                let status = inflate
+                    .decompress(
+                        &compressed[in_pos..n],
+                        &mut chunk,
+                        gix::zlib::FlushDecompress::None,
+                    )
+                    .ok()?;
+                let consumed = (inflate.total_in() - before_in) as usize;
+                let produced = (inflate.total_out() - before_out) as usize;
+                in_pos += consumed;
+                if produced > 0 {
+                    out.extend_from_slice(&chunk[..produced]);
+                    if out.len() > 64 * 1024 * 1024 {
+                        return None;
+                    }
+                }
+                if matches!(status, gix::zlib::Status::StreamEnd) {
+                    stream_end = true;
+                    break;
+                }
+                if consumed == 0 && produced == 0 {
+                    if in_pos < n {
+                        return None;
+                    }
+                    break;
+                }
+            }
+        }
+        let nul = out.iter().position(|&b| b == 0)?;
+        let (kind, expected_len) = parse_loose_object_header_bytes(&out[..nul])?;
+        let body_start = nul + 1;
+        let body_len = out.len() - body_start;
+        if body_len != expected_len {
+            return None;
+        }
+        out.copy_within(body_start.., 0);
+        out.truncate(body_len);
+        Some((kind, out))
     }
-    out.copy_within(body_start.., 0);
-    out.truncate(body_len);
-    Some((kind, out))
 }
 
 fn read_loose_object_full(
@@ -37620,5 +38188,455 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    fn zlib_compress_raw(raw: &[u8]) -> Vec<u8> {
+        let mut comp =
+            gix::zlib::stream::deflate::Compress::new(gix::zlib::Compression::BEST_SPEED);
+        let mut out = Vec::with_capacity(raw.len() + 64);
+        let mut in_off = 0usize;
+        let mut buf = [0u8; 8192];
+        loop {
+            let before_in = comp.total_in();
+            let before_out = comp.total_out();
+            let status = comp
+                .compress(
+                    &raw[in_off..],
+                    &mut buf,
+                    gix::zlib::stream::deflate::FlushCompress::Finish,
+                )
+                .unwrap();
+            let consumed = (comp.total_in() - before_in) as usize;
+            let produced = (comp.total_out() - before_out) as usize;
+            in_off += consumed;
+            out.extend_from_slice(&buf[..produced]);
+            if matches!(status, gix::zlib::Status::StreamEnd) {
+                break;
+            }
+        }
+        out
+    }
+
+    fn zlib_compress_loose(kind: &str, body: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(kind.len() + 24 + body.len());
+        raw.extend_from_slice(kind.as_bytes());
+        raw.push(b' ');
+        raw.extend_from_slice(body.len().to_string().as_bytes());
+        raw.push(0);
+        raw.extend_from_slice(body);
+        zlib_compress_raw(&raw)
+    }
+
+    /// Build a valid zlib stream (stored/uncompressed blocks) whose total
+    /// compressed byte length equals `exact_total_len` (when `exact_total_len`
+    /// is big enough for the header + zlib wrapper).
+    fn zlib_stored_loose_exact_len(kind: &str, exact_total_len: usize) -> (Vec<u8>, Vec<u8>) {
+        // A single RFC 1950/1951 stored block for `raw_len <= 65_535` bytes has:
+        // 2-byte zlib header + 5-byte stored-block header + raw_len + 4-byte adler32
+        // = raw_len + 11 bytes.
+        let hdr_len = kind.len() + 1 + 5 + 1; // e.g. "blob 32746\0" -> 11 bytes
+        let body_len = exact_total_len - 11 - hdr_len;
+        let header = format!("{kind} {body_len}\0");
+        assert_eq!(header.len(), hdr_len);
+        let body: Vec<u8> = (0..body_len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let mut raw = Vec::with_capacity(header.len() + body.len());
+        raw.extend_from_slice(header.as_bytes());
+        raw.extend_from_slice(&body);
+        let raw_len_u16 = u16::try_from(raw.len()).unwrap();
+        let mut out = Vec::with_capacity(exact_total_len);
+        out.extend_from_slice(&[0x78, 0x01]); // zlib CMF/FLG (no preset dict)
+        out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        out.extend_from_slice(&raw_len_u16.to_le_bytes());
+        out.extend_from_slice(&(!raw_len_u16).to_le_bytes());
+        out.extend_from_slice(&raw);
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        let adler = (s2 << 16) | s1;
+        out.extend_from_slice(&adler.to_be_bytes());
+        assert_eq!(out.len(), exact_total_len);
+        (body, out)
+    }
+
+    fn write_loose_at_oid(obj_dir: &Path, seed: u8, bytes: &[u8]) -> gix::ObjectId {
+        let hex = format!("{seed:02x}{seed:038x}");
+        let oid = gix::ObjectId::from_hex(hex.as_bytes()).unwrap();
+        let fanout = obj_dir.join(&hex[..2]);
+        std::fs::create_dir_all(&fanout).unwrap();
+        std::fs::write(fanout.join(&hex[2..]), bytes).unwrap();
+        oid
+    }
+
+    #[test]
+    fn loose_object_pread64_boundaries_corrupt_and_fifo_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let obj_dir = tmp.path().join("objects");
+        std::fs::create_dir_all(&obj_dir).unwrap();
+
+        let mut inf = gix::zlib::Decompress::new();
+        let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_bytes = |len: usize| -> Vec<u8> {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                v.push((prng >> 24) as u8);
+            }
+            v
+        };
+
+        // 1. 0 B, tiny (< 64 B header fast path), compressible 4 KiB (< 32 KiB
+        //    pread64 single-shot, <= 64 KiB direct body), > 32 KiB compressed &
+        //    > 64 KiB uncompressed (streaming fallback + 8 KiB chunk loop).
+        let cases: Vec<(&str, Vec<u8>, Kind)> = vec![
+            ("empty", Vec::new(), Kind::Blob),
+            ("tiny", b"hello\n".to_vec(), Kind::Blob),
+            ("med_comp", vec![b'z'; 4096], Kind::Blob),
+            ("incomp_20k", next_bytes(20_000), Kind::Blob),
+            ("incomp_40k", next_bytes(40_000), Kind::Blob),
+            ("incomp_90k", next_bytes(90_000), Kind::Blob),
+        ];
+        for (idx, (name, body, expected_kind)) in cases.iter().enumerate() {
+            let compressed = zlib_compress_loose("blob", body);
+            let oid = write_loose_at_oid(&obj_dir, 0x10 + idx as u8, &compressed);
+            let (kind, got) = read_loose_object_full_at(&obj_dir, None, oid, &mut inf)
+                .unwrap_or_else(|| panic!("full {name}"));
+            assert_eq!(kind, *expected_kind);
+            assert_eq!(got, *body, "full mismatch for {name}");
+            let hdr = read_loose_object_header_and_maybe_cache_at(
+                None,
+                LooseCachePolicy::None,
+                &obj_dir,
+                None,
+                oid,
+                &mut inf,
+            );
+            assert_eq!(
+                hdr,
+                LooseHeader::Found(*expected_kind, body.len() as u64),
+                "header mismatch for {name}"
+            );
+        }
+
+        // 2. Exact 32_767 B, 32_768 B, and 32_769 B compressed boundaries via stored zlib blocks.
+        for (idx, exact_len) in [32_767usize, 32_768, 32_769].into_iter().enumerate() {
+            let (body, compressed) = zlib_stored_loose_exact_len("blob", exact_len);
+            let oid = write_loose_at_oid(&obj_dir, 0x30 + idx as u8, &compressed);
+            let (kind, got) = read_loose_object_full_at(&obj_dir, None, oid, &mut inf)
+                .unwrap_or_else(|| panic!("exact {exact_len}"));
+            assert_eq!(kind, Kind::Blob);
+            assert_eq!(got, body);
+        }
+
+        // 3. Corrupt / truncated / wrong-length / bad-kind / missing objects all fail closed.
+        let missing_oid =
+            gix::ObjectId::from_hex(b"ffffffffffffffffffffffffffffffffffffffff").unwrap();
+        assert!(read_loose_object_full_at(&obj_dir, None, missing_oid, &mut inf).is_none());
+        assert_eq!(
+            read_loose_object_header_and_maybe_cache_at(
+                None,
+                LooseCachePolicy::None,
+                &obj_dir,
+                None,
+                missing_oid,
+                &mut inf,
+            ),
+            LooseHeader::NotFound
+        );
+
+        let oid_corrupt = write_loose_at_oid(&obj_dir, 0x41, b"not-zlib-at-all");
+        assert!(read_loose_object_full_at(&obj_dir, None, oid_corrupt, &mut inf).is_none());
+
+        let good_small = zlib_compress_loose("blob", b"abcdef0123456789");
+        let oid_trunc = write_loose_at_oid(&obj_dir, 0x42, &good_small[..good_small.len() - 3]);
+        assert!(read_loose_object_full_at(&obj_dir, None, oid_trunc, &mut inf).is_none());
+
+        // Mismatched declared length (header claims 10 bytes, body has 3).
+        let bad_len = zlib_compress_raw(b"blob 10\0abc");
+        let oid_bad_len = write_loose_at_oid(&obj_dir, 0x43, &bad_len);
+        assert!(read_loose_object_full_at(&obj_dir, None, oid_bad_len, &mut inf).is_none());
+
+        // Unknown object kind.
+        let bad_kind = zlib_compress_loose("bogus", b"hi");
+        let oid_bad_kind = write_loose_at_oid(&obj_dir, 0x44, &bad_kind);
+        assert!(read_loose_object_full_at(&obj_dir, None, oid_bad_kind, &mut inf).is_none());
+
+        // 4. Linux FIFO must fail closed without blocking.
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let fifo_hex = format!("{:02x}{:038x}", 0x55u8, 0x55u8);
+            let fifo_oid = gix::ObjectId::from_hex(fifo_hex.as_bytes()).unwrap();
+            let fanout = obj_dir.join(&fifo_hex[..2]);
+            std::fs::create_dir_all(&fanout).unwrap();
+            let fifo = fanout.join(&fifo_hex[2..]);
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(read_loose_object_full_at(&obj_dir, None, fifo_oid, &mut inf).is_none());
+            assert_eq!(
+                read_loose_object_header_and_maybe_cache_at(
+                    None,
+                    LooseCachePolicy::None,
+                    &obj_dir,
+                    None,
+                    fifo_oid,
+                    &mut inf,
+                ),
+                LooseHeader::Invalid
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_real_dir_stamp_memo_symlink_fail_closed_and_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        run_git(&dir, &["add", "a.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "c1"]);
+
+        let root = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+        let git_dir = dir.join(".git");
+        let real_sub = git_dir.join("refs").join("heads");
+        let missing_sub = git_dir.join("refs").join("custom-missing");
+        let reg_file = git_dir.join("refs").join("reg-file");
+        std::fs::write(&reg_file, b"x").unwrap();
+
+        #[cfg(unix)]
+        let sym_dir = {
+            let s = git_dir.join("refs").join("sym-heads");
+            std::os::unix::fs::symlink(&real_sub, &s).unwrap();
+            s
+        };
+
+        {
+            let _scope = repo_scope(&root);
+            // Real dir -> Some(Ok(st)), memoized in `real_dir_stamps`.
+            let st1 = stat_real_dir_stamp_scoped(&git_dir, "refs/heads")
+                .expect("real dir")
+                .expect("real dir ok");
+            assert_eq!(
+                scoped_real_dir_stamp_get(&real_sub),
+                Some(ScopedRealDirStamp::Dir(st1))
+            );
+            assert_eq!(
+                stat_real_dir_stamp_scoped(&git_dir, "refs/heads").and_then(Result::ok),
+                Some(st1)
+            );
+
+            // Missing dir -> Some(Err(NotFound)), memoized as NotFound.
+            assert_eq!(
+                stat_real_dir_stamp_scoped(&git_dir, "refs/custom-missing")
+                    .expect("missing result")
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                scoped_real_dir_stamp_get(&missing_sub),
+                Some(ScopedRealDirStamp::NotFound)
+            );
+
+            // Regular file -> None (fail closed), memoized as FailClosed.
+            assert!(stat_real_dir_stamp_scoped(&git_dir, "refs/reg-file").is_none());
+            assert_eq!(
+                scoped_real_dir_stamp_get(&reg_file),
+                Some(ScopedRealDirStamp::FailClosed)
+            );
+
+            // Symlink to dir -> None (fail closed), memoized as FailClosed.
+            #[cfg(unix)]
+            {
+                assert!(stat_real_dir_stamp_scoped(&git_dir, "refs/sym-heads").is_none());
+                assert_eq!(
+                    scoped_real_dir_stamp_get(&sym_dir),
+                    Some(ScopedRealDirStamp::FailClosed)
+                );
+            }
+
+            // Creating `missing_sub` + invalidating refs must expose the new real dir immediately.
+            std::fs::create_dir_all(&missing_sub).unwrap();
+            invalidate_ref_cache_for_dir(&git_dir, "refs/custom-missing", true);
+            assert_eq!(scoped_real_dir_stamp_get(&missing_sub), None);
+            assert!(
+                stat_real_dir_stamp_scoped(&git_dir, "refs/custom-missing")
+                    .is_some_and(|r| r.is_ok())
+            );
+
+            // `refresh_repo_scope_refs` also clears `real_dir_stamps`.
+            refresh_repo_scope_refs(&root);
+            assert_eq!(scoped_real_dir_stamp_get(&real_sub), None);
+            assert!(stat_real_dir_stamp_scoped(&git_dir, "refs/heads").is_some_and(|r| r.is_ok()));
+        }
+
+        // After scope drop, direct `stat_real_dir_stamp_scoped` sees live state.
+        std::fs::remove_dir(&missing_sub).unwrap();
+        assert_eq!(
+            stat_real_dir_stamp_scoped(&git_dir, "refs/custom-missing")
+                .expect("after drop")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn read_small_text_file_fast_boundaries_utf8_invalidation_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let root = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+        let git_dir = dir.join(".git");
+
+        for &len in &[0usize, 1, 41, 32_767, 32_768, 32_769, 70_000] {
+            let p = git_dir.join(format!("marker-{len}"));
+            let text: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+            std::fs::write(&p, &text).unwrap();
+            assert_eq!(read_small_text_file_fast(&p).unwrap(), text);
+        }
+
+        // Invalid UTF-8 returns InvalidData matching `std::fs::read_to_string`.
+        let bad_utf8 = git_dir.join("marker-bad-utf8");
+        std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd]).unwrap();
+        let err = read_small_text_file_fast(&bad_utf8).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Negative caching inside RepoScope + exact invalidation via `invalidate_scoped_file_entry`.
+        let dyn_marker = git_dir.join("vci-materialized-test");
+        {
+            let _scope = repo_scope(&root);
+            let err = read_small_text_file_fast(&dyn_marker).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(scoped_file_stamp_get(&dyn_marker), Some(None));
+
+            std::fs::write(&dyn_marker, "1111111111111111111111111111111111111111\n").unwrap();
+            invalidate_scoped_file_entry(&dyn_marker);
+            assert_eq!(
+                read_small_text_file_fast(&dyn_marker).unwrap(),
+                "1111111111111111111111111111111111111111\n"
+            );
+
+            std::fs::remove_file(&dyn_marker).unwrap();
+            invalidate_scoped_file_entry(&dyn_marker);
+            assert_eq!(
+                read_small_text_file_fast(&dyn_marker).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let fifo = git_dir.join("marker.fifo");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(read_small_text_file_fast(&fifo).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dual_repo_extra_packs_and_force_rescan_pack_mtime_diff_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local_repo = tmp.path().join("local");
+        let bare_remote = tmp.path().join("origin.git");
+        std::fs::create_dir_all(&local_repo).unwrap();
+        std::fs::create_dir_all(&bare_remote).unwrap();
+        run_git(&local_repo, &["init", "-q", "-b", "main"]);
+        run_git(&bare_remote, &["init", "-q", "--bare"]);
+
+        let local_common = local_repo.join(".git");
+        let local_objects = local_common.join("objects");
+        let remote_objects = bare_remote.join("objects");
+        let local_pack_dir = local_objects.join("pack");
+        let remote_pack_dir = remote_objects.join("pack");
+        std::fs::create_dir_all(&local_pack_dir).unwrap();
+        std::fs::create_dir_all(&remote_pack_dir).unwrap();
+
+        let base_ts = 1_700_000_000u64;
+        let mk_pack = |dir: &Path, name: &str, ts: u64| {
+            let idx = dir.join(format!("pack-{name}.idx"));
+            let pack = dir.join(format!("pack-{name}.pack"));
+            std::fs::write(&idx, b"idx").unwrap();
+            std::fs::write(&pack, b"pack").unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&idx).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts))
+                .unwrap();
+            idx
+        };
+
+        for i in 0..12u64 {
+            mk_pack(&local_pack_dir, &format!("l{i:039}"), base_ts + i * 10);
+            mk_pack(&remote_pack_dir, &format!("r{i:039}"), base_ts + i * 10);
+        }
+
+        let root = Utf8PathBuf::from_path_buf(local_repo.clone()).unwrap();
+        let _scope = repo_scope(&root);
+
+        // Open BOTH primary local repo and secondary bare remote repo inside one RepoScope.
+        let lp = open_cached_packs(&local_objects).expect("local packs");
+        let rp = open_cached_packs(&remote_objects).expect("remote packs");
+        assert_eq!(lp.packs.len(), 12);
+        assert_eq!(rp.packs.len(), 12);
+
+        // Verify `extra_packs` caches remote alongside primary `packs`.
+        assert!(peek_cached_packs(&local_objects).is_some());
+        assert!(peek_cached_packs(&remote_objects).is_some());
+        assert!(scoped_pack_dir_stamp_for_common_dir(&local_common).is_some());
+        assert!(scoped_pack_dir_stamp_for_common_dir(&bare_remote).is_some());
+
+        // Clearing remote ODB cache must clear remote `extra_packs` without dropping primary `packs`.
+        clear_odb_and_packed_caches_for_common_dir(&bare_remote);
+        assert!(peek_cached_packs(&local_objects).is_some());
+        assert!(peek_cached_packs(&remote_objects).is_none());
+        assert!(scoped_pack_dir_stamp_for_common_dir(&bare_remote).is_none());
+
+        // Add 2 new backdated packs to remote and invoke `open_cached_packs_uncached`
+        // with `force_rescan = true`: must still reuse cached `VCIPMT02` mtimes for the
+        // 12 existing packs and sort all 14 packs newest-first deterministically.
+        let r12 = mk_pack(&remote_pack_dir, &format!("r{:039}", 12u64), base_ts + 500);
+        let r13 = mk_pack(&remote_pack_dir, &format!("r{:039}", 13u64), base_ts + 600);
+        let live_stamp = file_stamp(&remote_pack_dir);
+        let rescanned =
+            open_cached_packs_uncached(&remote_objects, true, true, Some(live_stamp), None)
+                .expect("force_rescan remote");
+        assert_eq!(rescanned.packs.len(), 14);
+        assert_eq!(rescanned.packs[0].idx_path, r13);
+        assert_eq!(rescanned.packs[1].idx_path, r12);
+        for w in rescanned.packs.windows(2) {
+            assert!(w[0].idx_mtime >= w[1].idx_mtime);
+        }
+
+        // Also verify partial `reuse_source` via `refresh_cached_packs` (which sets
+        // `force_rescan = true` on unsettled dirs) keeps exact newest-first order.
+        let r14 = mk_pack(&remote_pack_dir, &format!("r{:039}", 14u64), base_ts + 700);
+        let r15 = mk_pack(&remote_pack_dir, &format!("r{:039}", 15u64), base_ts + 800);
+        let reused =
+            refresh_cached_packs(&remote_objects, Some(&rescanned)).expect("partial reuse remote");
+        assert_eq!(reused.packs.len(), 16);
+        assert_eq!(reused.packs[0].idx_path, r15);
+        assert_eq!(reused.packs[1].idx_path, r14);
+        assert_eq!(reused.packs[2].idx_path, r13);
     }
 }
