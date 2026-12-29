@@ -25,8 +25,9 @@ use super::resolve_wave_stamp_parent_fd;
 use super::{
     CARGO_DIRECT_WORKSPACE_CACHE_BUCKET, CARGO_PROBE_CACHE_ENV, CargoAdapter, Dependency, Metadata,
     Package, SharedEnvCtx, SharedToolchainDirFiles, Target, WaveChildStampKind, WaveStampLstat,
-    Workspace, canonical, cargo_wave_active, cargo_wave_recheck_active, child_vars, config,
-    is_clean_portable_ws_root, lookup_wave_stamp_dir, lookup_wave_stamp_regular_file,
+    Workspace, canonical, cargo_plan_snapshot_wave_active, cargo_wave_active,
+    cargo_wave_recheck_active, child_vars, config, is_clean_portable_ws_root,
+    lookup_plan_snapshot_lstat_kind, lookup_wave_stamp_dir, lookup_wave_stamp_regular_file,
     now_unix_timespec, probe_enclosing_cargo_toml_absent_shared,
     read_checked_cargo_cache_entry_fast, record_wave_stamps_batch, record_wave_verified_dir_fp,
     register_wave_workspace_root, seed_wave_stamp_lstat, seed_wave_stamp_lstats_batch,
@@ -542,8 +543,12 @@ fn validate_and_seed_root_snapshot_inner(
         WaveStampLstat::probe_live(p)
     };
 
+    let plan_snapshot_active = !recheck && cargo_plan_snapshot_wave_active();
     let probe_path = |rel: &str, p: &Path| -> WaveStampLstat {
         if batch_disjoint {
+            if plan_snapshot_active && let Some(snap) = lookup_plan_snapshot_lstat_kind(p) {
+                return snap.to_stamp_lstat();
+            }
             return probe_live_rel(rel, p);
         }
         if use_shared {
@@ -924,6 +929,14 @@ fn validate_direct_workspace_cache_entry_with_pending(
         }};
     }
 
+    let plan_snapshot_active = !recheck && cargo_plan_snapshot_wave_active();
+    let probe_batch = |rel: &str, p: &Path| -> WaveStampLstat {
+        if plan_snapshot_active && let Some(snap) = lookup_plan_snapshot_lstat_kind(p) {
+            return snap.to_stamp_lstat();
+        }
+        probe_with_parent(rel, p)
+    };
+
     if !recheck {
         // Phase 1: verify all `DirStrict` parent directories (workspace root,
         // member directories, `src`, `tests`, `examples`, `benches`) before
@@ -958,7 +971,7 @@ fn validate_direct_workspace_cache_entry_with_pending(
             }
             let p = rel_to_path!(rel);
             let lstat = if batch_disjoint {
-                let v = probe_with_parent(rel, p);
+                let v = probe_batch(rel, p);
                 batch_lstats.push((p.to_path_buf(), v.clone()));
                 v
             } else if use_shared {
@@ -1047,7 +1060,7 @@ fn validate_direct_workspace_cache_entry_with_pending(
                     return false;
                 }
                 let lstat = if batch_disjoint {
-                    let v = probe_with_parent(rel, p);
+                    let v = probe_batch(rel, p);
                     batch_lstats.push((p.to_path_buf(), v.clone()));
                     v
                 } else if use_shared {
@@ -1064,7 +1077,7 @@ fn validate_direct_workspace_cache_entry_with_pending(
             }
             DirectStampKind::RegularFile => {
                 if batch_disjoint {
-                    let v = probe_with_parent(rel, p);
+                    let v = probe_batch(rel, p);
                     let ok = matches!(v, WaveStampLstat::RegularFile(_));
                     batch_lstats.push((p.to_path_buf(), v));
                     if !ok {
@@ -1105,7 +1118,7 @@ fn validate_direct_workspace_cache_entry_with_pending(
             }
             DirectStampKind::DirNonSymlink => {
                 if batch_disjoint {
-                    let v = probe_with_parent(rel, p);
+                    let v = probe_batch(rel, p);
                     let ok = matches!(v, WaveStampLstat::Dir(_));
                     batch_lstats.push((p.to_path_buf(), v));
                     if !ok {
@@ -1133,7 +1146,7 @@ fn validate_direct_workspace_cache_entry_with_pending(
             }
             DirectStampKind::Absent => {
                 if batch_disjoint {
-                    let v = probe_with_parent(rel, p);
+                    let v = probe_batch(rel, p);
                     let ok = matches!(v, WaveStampLstat::NotFound);
                     batch_lstats.push((p.to_path_buf(), v));
                     if !ok {
@@ -1723,7 +1736,7 @@ fn try_load_direct_workspace_with_source(
                 read_regular_file_at_no_symlink_to_string_opt_stat_with_prestat(
                     scan.dir_file.as_raw_fd(),
                     c"Cargo.toml",
-                    false,
+                    tracker.is_cacheable(),
                     Some(pre),
                 )?
             } else {
@@ -1871,7 +1884,7 @@ fn try_load_direct_workspace_with_source(
             && let Some(recorded_at) = parse_start
             && let Some(stamps) = tracker.finalize(recorded_at)
         {
-            if cargo_wave_active() {
+            if cargo_wave_active() || cargo_plan_snapshot_wave_active() {
                 let mut wave_lstats: Vec<(std::path::PathBuf, WaveStampLstat)> =
                     Vec::with_capacity(stamps.len());
                 for (path_str, kind) in &stamps {
@@ -2808,6 +2821,10 @@ fn resolve_workspace_members(
                             if ftype != libc::S_IFDIR {
                                 return None;
                             }
+                            seed_wave_stamp_lstat(
+                                base_dir.as_std_path(),
+                                WaveStampLstat::Dir(base_fp.clone()),
+                            );
                             member_dir_fds
                                 .parent_dir_fps
                                 .insert(base_dir.clone(), base_fp.clone());
@@ -3174,7 +3191,7 @@ fn parse_member_package(
                     read_regular_file_at_no_symlink_to_string_opt_stat_with_prestat(
                         dir_f.as_raw_fd(),
                         c"Cargo.toml",
-                        false,
+                        tracker.is_cacheable(),
                         Some(pre),
                     )?
                 } else {
@@ -3266,7 +3283,7 @@ fn parse_member_package(
         || autobenches;
     if tracker.is_cacheable() {
         if pkg_dir_needs_strict {
-            if let Some(fp) = dir_fp {
+            if let Some(fp) = dir_fp.or_else(|| lookup_wave_stamp_dir(pkg_dir.as_std_path())) {
                 tracker.record_dir_strict(pkg_dir, fp);
             } else {
                 #[cfg(target_os = "linux")]
@@ -3884,6 +3901,7 @@ fn discover_targets(
                     let pre_src_fp = need_src_dir_fp
                         .then(|| lookup_wave_stamp_dir(src_dir.as_std_path()))
                         .flatten();
+                    let had_pre_src_fp = pre_src_fp.is_some();
                     match scan_src_dir_at_no_symlink(
                         dir_f.as_raw_fd(),
                         src_hint,
@@ -3896,6 +3914,12 @@ fn discover_targets(
                             dir_file,
                         } => {
                             if let Some(fp) = dir_fp {
+                                if !had_pre_src_fp {
+                                    seed_wave_stamp_lstat(
+                                        src_dir.as_std_path(),
+                                        WaveStampLstat::Dir(fp.clone()),
+                                    );
+                                }
                                 tracker.record_dir_strict(&src_dir, fp);
                             } else {
                                 tracker.record_dir_non_symlink(&src_dir);
@@ -4836,6 +4860,7 @@ fn scan_auto_target_dir(
                 if ftype != libc::S_IFDIR {
                     return None;
                 }
+                seed_wave_stamp_lstat(dir.as_std_path(), WaveStampLstat::Dir(dir_fp.clone()));
                 tracker.record_dir_strict(&dir, dir_fp);
             }
         }
@@ -8490,5 +8515,108 @@ path = "tests/integration/run.rs"
             .is_none(),
             "symlinked member Cargo.toml must fail closed"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_disjoint_reads_plan_snapshot_lstat_and_bypasses_under_recheck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let ws_fp = crate::cache_util::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.as_std_path()).unwrap(),
+        );
+        let a_fp = crate::cache_util::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("a").as_std_path()).unwrap(),
+        );
+        let toml_fp = crate::cache_util::stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("Cargo.toml").as_std_path()).unwrap(),
+        );
+        let future_ts = (ws_fp.mtime_sec.saturating_add(60), 0);
+
+        let entry = DirectWorkspaceCacheEntry {
+            workspace_root: ws.as_str().to_owned(),
+            is_standalone: false,
+            recorded_at_sec: future_ts.0,
+            recorded_at_nsec: future_ts.1,
+            meta: Metadata {
+                packages: Vec::new(),
+                workspace_members: Vec::new(),
+                workspace_root: ws.to_string(),
+                target_directory: ws.join("target").to_string(),
+            },
+            root_snapshot: None,
+            stamps: vec![
+                (String::new(), DirectStampKind::DirStrict(ws_fp.clone())),
+                ("a".into(), DirectStampKind::DirStrict(a_fp.clone())),
+                ("Cargo.toml".into(), DirectStampKind::File(toml_fp.clone())),
+                ("missing.rs".into(), DirectStampKind::Absent),
+            ],
+        };
+
+        let env: ChildEnv = None;
+        let recheck_env: ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
+
+        {
+            let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+            let _wg = crate::cargo::CargoWaveGuard::enter(&ws, std::ffi::OsStr::new("cargo"), &env);
+
+            // Seed PlanSnapshotLstat with `a` as a regular file (divergent from live dir)
+            // to prove `batch_disjoint` consults PlanSnapshotLstat when `!recheck`.
+            let mut fake_reg = a_fp.clone();
+            fake_reg.mode = (fake_reg.mode & !libc::S_IFMT) | libc::S_IFREG;
+            crate::cache_util::record_plan_snapshot_non_symlink_lstat(
+                ws.join("a").as_std_path(),
+                &fake_reg,
+            );
+
+            assert!(
+                !validate_direct_workspace_cache_entry_with_pending(
+                    &ws,
+                    &entry,
+                    future_ts,
+                    Some(&ws_fp),
+                    None,
+                    None,
+                ),
+                "batch_disjoint must observe PlanSnapshotLstat during active plan snapshot wave"
+            );
+
+            // Under `VCI_PLAN_RECHECK=1`, PlanSnapshotLstat must be strictly bypassed and
+            // the live directory stat must validate cleanly.
+            let ok_recheck = {
+                let _rg = crate::cargo::CargoWaveGuard::enter(
+                    &ws,
+                    std::ffi::OsStr::new("cargo"),
+                    &recheck_env,
+                );
+                validate_direct_workspace_cache_entry_with_pending(
+                    &ws,
+                    &entry,
+                    future_ts,
+                    Some(&ws_fp),
+                    None,
+                    None,
+                )
+            };
+            assert!(
+                ok_recheck,
+                "VCI_PLAN_RECHECK=1 must bypass PlanSnapshotLstat in batch_disjoint"
+            );
+            crate::cargo::evict_cargo_process_wave_lstats();
+        }
     }
 }
