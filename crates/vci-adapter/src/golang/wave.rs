@@ -17,7 +17,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 
 use super::scan_cache;
 use crate::ChildEnv;
-use crate::cache_util::{StatFingerprint, env_var_pub, stat_fingerprint_from_meta};
+#[cfg(not(target_os = "linux"))]
+use crate::cache_util::stat_fingerprint_from_meta;
+use crate::cache_util::{StatFingerprint, env_var_pub};
 
 thread_local! {
     static GO_WAVE_RECHECK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -141,6 +143,11 @@ pub(super) enum GoWaveLstat {
 
 impl GoWaveLstat {
     pub(super) fn probe_live(path: &Path) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            super::dirfd_scope::lstat_via_scope(path)
+        }
+        #[cfg(not(target_os = "linux"))]
         match std::fs::symlink_metadata(path) {
             Ok(meta) => {
                 let ft = meta.file_type();
@@ -181,17 +188,17 @@ pub(super) enum AncestorProbe {
 
 impl AncestorProbe {
     pub(super) fn probe_live(anc: &Utf8Path) -> Self {
-        let Ok(meta) = std::fs::symlink_metadata(anc) else {
-            return Self::Invalid;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Self::Invalid;
+        if let Some((fp, has_go_work)) =
+            super::dirfd_scope::cached_dir_go_work_snapshot(anc.as_std_path())
+        {
+            return Self::Dir { fp, has_go_work };
         }
-        let fp = stat_fingerprint_from_meta(&meta);
-        let has_go_work = !matches!(
-            std::fs::symlink_metadata(anc.join("go.work")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        );
+        let fp = match wave_lstat_shared(anc.as_std_path()) {
+            GoWaveLstat::Dir(fp) => fp,
+            _ => return Self::Invalid,
+        };
+        let go_work = anc.as_std_path().join("go.work");
+        let has_go_work = !matches!(wave_lstat_shared(&go_work), GoWaveLstat::NotFound);
         Self::Dir { fp, has_go_work }
     }
 }
@@ -205,11 +212,9 @@ pub(super) enum WaveUserGoEnv {
 
 impl WaveUserGoEnv {
     pub(super) fn probe_live(path: &Path) -> Self {
-        match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Absent,
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() && meta.len() == 0 => {
-                Self::EmptyRegular(stat_fingerprint_from_meta(&meta))
-            }
+        match GoWaveLstat::probe_live(path) {
+            GoWaveLstat::NotFound => Self::Absent,
+            GoWaveLstat::RegularFile { fp, .. } if fp.size == 0 => Self::EmptyRegular(fp),
             _ => Self::Invalid,
         }
     }
@@ -273,6 +278,10 @@ impl GoWaveScope {
     fn owns_path(&self, path: &Path) -> bool {
         let pd = self.project_dir.as_std_path();
         // Ancestor directory (including project_dir itself) or `anc/go.work`.
+        // Project-private descendants (`project_dir/...`) are intentionally
+        // excluded so concurrent Go projects never contend on the global wave
+        // mutex / singleflight table for unshared files; they use thread-local
+        // `GoDirFdScope` (`newfstatat`) directly.
         if pd.starts_with(path) {
             return true;
         }
@@ -933,6 +942,41 @@ pub(super) fn wave_lstat_shared(path: &Path) -> GoWaveLstat {
     wave_lstat_shared_with(path, GoWaveLstat::probe_live)
 }
 
+pub(super) fn get_lstat_if_cached(path: &Path) -> Option<GoWaveLstat> {
+    go_probe_wave().get_lstat(path)
+}
+
+pub(super) fn record_lstat_if_active(path: &Path, val: &GoWaveLstat) {
+    go_probe_wave().insert_lstat(path, val);
+}
+
+/// Fold a completed `open_dir_entries_fast_linux` directory listing into the
+/// active `GoProbeWave` so subsequent `AncestorProbe` and `wave_lstat_shared`
+/// lookups on `dir` or `dir/go.work` hit with 0 extra syscalls.
+pub(super) fn record_ancestor_dir_snapshot(
+    dir: &Utf8Path,
+    fp: &StatFingerprint,
+    has_go_work: bool,
+) {
+    let wave = go_probe_wave();
+    if !wave.has_active_scope() {
+        return;
+    }
+    wave.insert_lstat(dir.as_std_path(), &GoWaveLstat::Dir(fp.clone()));
+    if !has_go_work {
+        wave.insert_lstat(&dir.as_std_path().join("go.work"), &GoWaveLstat::NotFound);
+    }
+    if wave.owns_ancestor(dir) {
+        wave.insert_ancestor(
+            dir,
+            &AncestorProbe::Dir {
+                fp: fp.clone(),
+                has_go_work,
+            },
+        );
+    }
+}
+
 pub(super) fn probe_ancestor_dir_and_go_work_shared(anc: &Utf8Path) -> AncestorProbe {
     let wave = go_probe_wave();
     if !wave.has_active_scope() {
@@ -1205,5 +1249,75 @@ mod tests {
             !go_probe_wave().contains_toolchain(&key),
             "toolchain bundle must evict when wave guards drop"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestor_probe_folds_open_dir_go_work_snapshot_and_bypasses_on_recheck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_canon(tmp.path());
+        let parent = root.join("ws");
+        let proj = parent.join("app");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("go.mod"), "module example.com/app\n\ngo 1.25.0\n").unwrap();
+
+        let env: ChildEnv = Some(Vec::new());
+        let recheck_env: ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
+        {
+            let _wg = GoWaveGuard::enter(&proj, OsStr::new("go"), &env);
+            let _scope = super::super::dirfd_scope::GoDirFdScope::enter();
+
+            // Listing `parent` records its `(StatFingerprint, has_go_work=false)`
+            // snapshot in both `GoDirFdScope` and `GoProbeWave`.
+            let (parent_fp, _) = super::super::read_dir_entries_fast_with_stat(&parent).unwrap();
+            assert_eq!(
+                super::super::dirfd_scope::cached_dir_go_work_snapshot(parent.as_std_path()),
+                Some((parent_fp.clone(), false))
+            );
+            let expected_clean = AncestorProbe::Dir {
+                fp: parent_fp.clone(),
+                has_go_work: false,
+            };
+            assert_eq!(
+                go_probe_wave().get_ancestor(&parent),
+                Some(expected_clean.clone())
+            );
+            assert_eq!(
+                probe_ancestor_dir_and_go_work_shared(&parent),
+                expected_clean
+            );
+            assert_eq!(
+                get_lstat_if_cached(&parent.join("go.work").into_std_path_buf()),
+                Some(GoWaveLstat::NotFound)
+            );
+
+            // Creating `go.work` while the wave is active is observed live when
+            // `VCI_PLAN_RECHECK=1` bypasses the wave & dirfd snapshot.
+            std::fs::write(parent.join("go.work"), "go 1.25.0\n\nuse ./app\n").unwrap();
+            {
+                let _recheck = GoWaveGuard::enter(&proj, OsStr::new("go"), &recheck_env);
+                assert!(
+                    super::super::dirfd_scope::cached_dir_go_work_snapshot(parent.as_std_path())
+                        .is_none()
+                );
+                assert!(matches!(
+                    probe_ancestor_dir_and_go_work_shared(&parent),
+                    AncestorProbe::Dir {
+                        has_go_work: true,
+                        ..
+                    }
+                ));
+            }
+        }
+
+        // After wave + scope drop, `parent` is evicted and a fresh probe sees `has_go_work: true`.
+        assert!(go_probe_wave().get_ancestor(&parent).is_none());
+        assert!(matches!(
+            probe_ancestor_dir_and_go_work_shared(&parent),
+            AncestorProbe::Dir {
+                has_go_work: true,
+                ..
+            }
+        ));
     }
 }

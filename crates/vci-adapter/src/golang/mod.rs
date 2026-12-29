@@ -44,7 +44,7 @@ pub(crate) mod scan_cache;
 pub(crate) mod testlog;
 pub(crate) mod wave;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -1692,11 +1692,10 @@ fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
 }
 
 fn stat_fingerprint_no_follow(path: &Path) -> Option<StatFingerprint> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
+    match wave::wave_lstat_shared(path) {
+        wave::GoWaveLstat::RegularFile { fp, .. } => Some(fp),
+        _ => None,
     }
-    Some(stat_fingerprint_from_meta(&meta))
 }
 
 #[cfg(target_os = "linux")]
@@ -1819,19 +1818,82 @@ pub(crate) fn stat_fingerprint_from_libc_stat(st: &libc::stat) -> StatFingerprin
 }
 
 #[cfg(target_os = "linux")]
+fn lstat_from_libc_stat(st: &libc::stat) -> wave::GoWaveLstat {
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFLNK => wave::GoWaveLstat::Symlink,
+        libc::S_IFDIR => wave::GoWaveLstat::Dir(stat_fingerprint_from_libc_stat(st)),
+        libc::S_IFREG => wave::GoWaveLstat::RegularFile {
+            fp: stat_fingerprint_from_libc_stat(st),
+            exec: (st.st_mode & 0o111) != 0,
+        },
+        _ => wave::GoWaveLstat::Other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fstatat_nofollow_linux(dir_fd: libc::c_int, c_name: &std::ffi::CStr) -> wave::GoWaveLstat {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is `AT_FDCWD` or an open `O_DIRECTORY` fd, `c_name` is
+    // NUL-terminated, and `st` is writable.
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            c_name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::ENOENT) {
+            wave::GoWaveLstat::NotFound
+        } else {
+            wave::GoWaveLstat::Other
+        };
+    }
+    // SAFETY: `fstatat` returned 0 so `st` is initialized.
+    lstat_from_libc_stat(&unsafe { st.assume_init() })
+}
+
+#[cfg(target_os = "linux")]
+fn clean_rel_subpath_bytes(rel: &Path) -> Option<&[u8]> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = rel.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/' || bytes.contains(&0)
+    {
+        return None;
+    }
+    for seg in bytes.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." || seg == b".." {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+#[cfg(target_os = "linux")]
 mod dirfd_scope {
     use std::cell::RefCell;
-    use std::os::fd::{AsRawFd as _, RawFd};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
     use std::path::{Path, PathBuf};
 
+    use crate::cache_util::StatFingerprint;
+
     const RECENT_SLOTS: usize = 3;
+
+    struct CachedDirEntry {
+        path: PathBuf,
+        file: std::fs::File,
+        stat: Option<StatFingerprint>,
+        has_go_work: Option<bool>,
+    }
 
     #[derive(Default)]
     struct ScopeState {
         depth: usize,
         stat_elide_depth: usize,
-        root: Option<(PathBuf, std::fs::File)>,
-        recent: [Option<(PathBuf, std::fs::File)>; RECENT_SLOTS],
+        root: Option<CachedDirEntry>,
+        recent: [Option<CachedDirEntry>; RECENT_SLOTS],
     }
 
     thread_local! {
@@ -1890,56 +1952,218 @@ mod dirfd_scope {
                 return f(None);
             }
             for slot in &st.recent {
-                if let Some((p, file)) = slot.as_ref()
-                    && p.as_path() == parent
+                if let Some(entry) = slot.as_ref()
+                    && entry.path.as_path() == parent
                 {
-                    return f(Some(file.as_raw_fd()));
+                    return f(Some(entry.file.as_raw_fd()));
                 }
             }
-            if let Some((p, file)) = st.root.as_ref()
-                && p.as_path() == parent
+            if let Some(entry) = st.root.as_ref()
+                && entry.path.as_path() == parent
             {
-                return f(Some(file.as_raw_fd()));
+                return f(Some(entry.file.as_raw_fd()));
             }
             f(None)
         })
     }
 
-    pub(super) fn store_open_dir(dir: &Path, file: std::fs::File) {
+    pub(super) fn store_open_dir_with_snapshot(
+        dir: &Path,
+        file: std::fs::File,
+        stat: Option<StatFingerprint>,
+        has_go_work: Option<bool>,
+    ) {
         STATE.with(|cell| {
             let mut st = cell.borrow_mut();
             if st.depth == 0 {
                 return;
             }
-            if st.root.is_none() || st.root.as_ref().is_some_and(|(p, _)| p.as_path() == dir) {
-                st.root = Some((dir.to_path_buf(), file));
+            let entry = CachedDirEntry {
+                path: dir.to_path_buf(),
+                file,
+                stat,
+                has_go_work,
+            };
+            if st.root.is_none() || st.root.as_ref().is_some_and(|e| e.path.as_path() == dir) {
+                st.root = Some(entry);
                 return;
             }
             let existing = st
                 .recent
                 .iter()
-                .position(|slot| slot.as_ref().is_some_and(|(p, _)| p.as_path() == dir));
+                .position(|slot| slot.as_ref().is_some_and(|e| e.path.as_path() == dir));
             let shift_end = existing.unwrap_or(RECENT_SLOTS - 1);
             st.recent[..=shift_end].rotate_right(1);
-            st.recent[0] = Some((dir.to_path_buf(), file));
+            st.recent[0] = Some(entry);
         });
+    }
+
+    /// Open `dir` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY`,
+    /// verify `S_IFDIR` via `fstat`, and store it as the active scope's root
+    /// dir-fd so subsequent descendant `lstat` calls execute via relative
+    /// `fstatat(root_fd, rel, AT_SYMLINK_NOFOLLOW)` without walking `/...`.
+    pub(super) fn open_and_store_root_dir(dir: &Path) -> Option<StatFingerprint> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
+        let fd = super::with_stack_cstr(dir.as_os_str().as_bytes(), |c_path| {
+            // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY`
+            // rejects symlinks and non-directories atomically.
+            unsafe { libc::open(c_path.as_ptr(), flags) }
+        })?;
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
+        let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let st = super::fstat_fd_linux(fd)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return None;
+        }
+        let fp = super::stat_fingerprint_from_libc_stat(&st);
+        store_open_dir_with_snapshot(dir, dir_file, Some(fp.clone()), None);
+        Some(fp)
+    }
+
+    /// Return `(StatFingerprint, has_go_work)` when `dir` was already listed by
+    /// `open_dir_entries_fast_linux` in the current `GoDirFdScope` (avoiding
+    /// redundant `statx(anc)` and `statx(anc/go.work)` calls).
+    pub(super) fn cached_dir_go_work_snapshot(dir: &Path) -> Option<(StatFingerprint, bool)> {
+        if super::wave::go_wave_recheck_active() {
+            return None;
+        }
+        STATE.with(|cell| {
+            let st = cell.borrow();
+            if st.depth == 0 {
+                return None;
+            }
+            let find_entry = |entry: &CachedDirEntry| -> Option<(StatFingerprint, bool)> {
+                if entry.path.as_path() != dir {
+                    return None;
+                }
+                let has_gw = entry.has_go_work?;
+                if let Some(ref fp) = entry.stat {
+                    return Some((fp.clone(), has_gw));
+                }
+                let raw = super::fstat_fd_linux(entry.file.as_raw_fd())?;
+                if (raw.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                    return None;
+                }
+                Some((super::stat_fingerprint_from_libc_stat(&raw), has_gw))
+            };
+            for slot in &st.recent {
+                if let Some(entry) = slot.as_ref()
+                    && let Some(hit) = find_entry(entry)
+                {
+                    return Some(hit);
+                }
+            }
+            st.root.as_ref().and_then(find_entry)
+        })
+    }
+
+    /// Perform `AT_SYMLINK_NOFOLLOW` `fstatat` (`newfstatat`) for `path`,
+    /// preferring an open cached `dir_fd` in the active `GoDirFdScope` before
+    /// falling back to `fstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW)`.
+    pub(super) fn lstat_via_scope(path: &Path) -> super::wave::GoWaveLstat {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let recheck = super::wave::go_wave_recheck_active();
+        let scoped = STATE.with(|cell| {
+            let st = cell.borrow();
+            if st.depth == 0 {
+                return None;
+            }
+            let check_exact = |entry: &CachedDirEntry| -> Option<super::wave::GoWaveLstat> {
+                if entry.path.as_path() != path {
+                    return None;
+                }
+                if !recheck && let Some(ref fp) = entry.stat {
+                    return Some(super::wave::GoWaveLstat::Dir(fp.clone()));
+                }
+                let raw = super::fstat_fd_linux(entry.file.as_raw_fd())?;
+                Some(super::lstat_from_libc_stat(&raw))
+            };
+            for slot in &st.recent {
+                if let Some(entry) = slot.as_ref()
+                    && let Some(hit) = check_exact(entry)
+                {
+                    return Some(hit);
+                }
+            }
+            if let Some(entry) = st.root.as_ref()
+                && let Some(hit) = check_exact(entry)
+            {
+                return Some(hit);
+            }
+
+            if let (Some(parent), Some(fname)) = (path.parent(), path.file_name())
+                && let Some(entry_bytes) = super::clean_single_entry_bytes(fname)
+            {
+                let check_parent = |entry: &CachedDirEntry| -> Option<super::wave::GoWaveLstat> {
+                    if entry.path.as_path() != parent {
+                        return None;
+                    }
+                    if !recheck && entry_bytes == b"go.work" && entry.has_go_work == Some(false) {
+                        return Some(super::wave::GoWaveLstat::NotFound);
+                    }
+                    super::with_stack_cstr(entry_bytes, |c_name| {
+                        super::fstatat_nofollow_linux(entry.file.as_raw_fd(), c_name)
+                    })
+                };
+                for slot in &st.recent {
+                    if let Some(entry) = slot.as_ref()
+                        && let Some(hit) = check_parent(entry)
+                    {
+                        return Some(hit);
+                    }
+                }
+                if let Some(entry) = st.root.as_ref()
+                    && let Some(hit) = check_parent(entry)
+                {
+                    return Some(hit);
+                }
+            }
+
+            if let Some(root) = st.root.as_ref()
+                && let Ok(rel) = path.strip_prefix(&root.path)
+                && let Some(rel_bytes) = super::clean_rel_subpath_bytes(rel)
+                && let Some(hit) = super::with_stack_cstr(rel_bytes, |c_rel| {
+                    super::fstatat_nofollow_linux(root.file.as_raw_fd(), c_rel)
+                })
+            {
+                return Some(hit);
+            }
+            None
+        });
+        if let Some(hit) = scoped {
+            return hit;
+        }
+        super::with_stack_cstr(path.as_os_str().as_bytes(), |c_path| {
+            super::fstatat_nofollow_linux(libc::AT_FDCWD, c_path)
+        })
+        .unwrap_or(super::wave::GoWaveLstat::Other)
     }
 
     #[cfg(test)]
     pub(super) fn has_cached_dir(dir: &Path) -> bool {
         STATE.with(|cell| {
             let st = cell.borrow();
-            st.root.as_ref().is_some_and(|(p, _)| p.as_path() == dir)
+            st.root.as_ref().is_some_and(|e| e.path.as_path() == dir)
                 || st
                     .recent
                     .iter()
-                    .any(|slot| slot.as_ref().is_some_and(|(p, _)| p.as_path() == dir))
+                    .any(|slot| slot.as_ref().is_some_and(|e| e.path.as_path() == dir))
         })
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod dirfd_scope {
+    use std::path::Path;
+
+    use crate::cache_util::{StatFingerprint, stat_fingerprint_from_meta};
+
     pub(super) struct GoDirFdScope;
 
     impl GoDirFdScope {
@@ -1958,6 +2182,18 @@ mod dirfd_scope {
 
     pub(super) fn stat_elided() -> bool {
         false
+    }
+
+    pub(super) fn open_and_store_root_dir(dir: &Path) -> Option<StatFingerprint> {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        Some(stat_fingerprint_from_meta(&meta))
+    }
+
+    pub(super) fn cached_dir_go_work_snapshot(_dir: &Path) -> Option<(StatFingerprint, bool)> {
+        None
     }
 }
 
@@ -1981,6 +2217,7 @@ fn read_regular_non_symlink_at_fd_linux(
     dir_fd: libc::c_int,
     c_name: &std::ffi::CStr,
     need_stat: bool,
+    pre_stat: Option<&StatFingerprint>,
 ) -> Result<(Option<StatFingerprint>, Vec<u8>), RegularReadErr> {
     use std::mem::MaybeUninit;
     use std::os::fd::FromRawFd as _;
@@ -2029,6 +2266,19 @@ fn read_regular_non_symlink_at_fd_linux(
 
     if !need_stat && first_n > 0 && first_n < SMALL_STACK_CAP {
         return Ok((None, first_slice.to_vec()));
+    }
+
+    // Elide `fstat_fd_linux` when the caller already holds a verified non-symlink
+    // regular `StatFingerprint` for a non-empty `< 32 KiB` file and the
+    // single-shot `pread` returned the exact expected byte length. Any empty
+    // file, size mismatch, or `>= 32 KiB` file falls through to live `fstat` +
+    // tail drain.
+    if let Some(fp) = pre_stat
+        && first_n > 0
+        && first_n < SMALL_STACK_CAP
+        && (first_n as u64) == fp.size
+    {
+        return Ok((need_stat.then(|| fp.clone()), first_slice.to_vec()));
     }
 
     let st = fstat_fd_linux(fd).ok_or(RegularReadErr::Io)?;
@@ -2107,7 +2357,7 @@ fn read_regular_non_symlink_bytes_at_fd_linux(
     dir_fd: libc::c_int,
     c_name: &std::ffi::CStr,
 ) -> Result<Vec<u8>, RegularReadErr> {
-    read_regular_non_symlink_at_fd_linux(dir_fd, c_name, false).map(|(_, bytes)| bytes)
+    read_regular_non_symlink_at_fd_linux(dir_fd, c_name, false, None).map(|(_, bytes)| bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -2164,24 +2414,41 @@ pub(crate) fn read_regular_non_symlink_with_stat(
             let bytes = read_regular_non_symlink_bytes_err(path)?;
             return Ok((ELIDED_STAT_FINGERPRINT, bytes));
         }
+        let pre_stat = match wave::get_lstat_if_cached(path) {
+            Some(wave::GoWaveLstat::RegularFile { fp, .. }) if fp.size < SMALL_STACK_CAP as u64 => {
+                Some(fp)
+            }
+            _ => None,
+        };
+        let had_pre_stat = pre_stat.is_some();
         let read_with_stat = |dir_fd: libc::c_int, c_name: &std::ffi::CStr| {
-            read_regular_non_symlink_at_fd_linux(dir_fd, c_name, true)
+            read_regular_non_symlink_at_fd_linux(dir_fd, c_name, true, pre_stat.as_ref())
                 .map(|(st, bytes)| (st.unwrap_or(ELIDED_STAT_FINGERPRINT), bytes))
         };
-        if let (Some(parent), Some(fname)) = (path.parent(), path.file_name())
+        let res = if let (Some(parent), Some(fname)) = (path.parent(), path.file_name())
             && let Some(entry_bytes) = clean_single_entry_bytes(fname)
             && let Some(res) = dirfd_scope::with_parent_fd(parent, |fd_opt| {
                 fd_opt.and_then(|dir_fd| {
                     with_stack_cstr(entry_bytes, |c_name| read_with_stat(dir_fd, c_name))
                 })
+            }) {
+            res
+        } else {
+            with_stack_cstr(path.as_os_str().as_bytes(), |c_path| {
+                read_with_stat(libc::AT_FDCWD, c_path)
             })
-        {
-            return res;
+            .ok_or(RegularReadErr::Io)?
+        };
+        if !had_pre_stat && let Ok((ref fp, _)) = res {
+            wave::record_lstat_if_active(
+                path,
+                &wave::GoWaveLstat::RegularFile {
+                    fp: fp.clone(),
+                    exec: (fp.mode & 0o111) != 0,
+                },
+            );
         }
-        with_stack_cstr(path.as_os_str().as_bytes(), |c_path| {
-            read_with_stat(libc::AT_FDCWD, c_path)
-        })
-        .ok_or(RegularReadErr::Io)?
+        res
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2216,6 +2483,7 @@ type OpenDirEntriesFast = (
     Option<StatFingerprint>,
     Vec<(String, DirEntryKind)>,
     std::fs::File,
+    bool,
 );
 
 #[cfg(target_os = "linux")]
@@ -2256,11 +2524,17 @@ fn open_dir_entries_fast_linux(
     // SAFETY: `fd` is a freshly opened owned directory descriptor; `File` closes on drop.
     let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
     let dir_stat = if need_stat {
-        let st = fstat_fd_linux(fd).ok_or("read_dir failed")?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-            return Err("read_dir failed");
+        if let Some(wave::GoWaveLstat::Dir(fp)) = wave::get_lstat_if_cached(std_dir) {
+            Some(fp)
+        } else {
+            let st = fstat_fd_linux(fd).ok_or("read_dir failed")?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                return Err("read_dir failed");
+            }
+            let fp = stat_fingerprint_from_libc_stat(&st);
+            wave::record_lstat_if_active(std_dir, &wave::GoWaveLstat::Dir(fp.clone()));
+            Some(fp)
         }
-        Some(stat_fingerprint_from_libc_stat(&st))
     } else {
         None
     };
@@ -2356,7 +2630,11 @@ fn open_dir_entries_fast_linux(
             out.push((name.to_owned(), kind));
         }
     }
-    Ok((dir_stat, out, dir_file))
+    let has_go_work = out.iter().any(|(name, _)| name == "go.work");
+    if let Some(ref fp) = dir_stat {
+        wave::record_ancestor_dir_snapshot(dir, fp, has_go_work);
+    }
+    Ok((dir_stat, out, dir_file, has_go_work))
 }
 
 pub(crate) fn read_dir_entries_fast(
@@ -2364,8 +2642,13 @@ pub(crate) fn read_dir_entries_fast(
 ) -> Result<Vec<(String, DirEntryKind)>, &'static str> {
     #[cfg(target_os = "linux")]
     {
-        let (_, entries, dir_file) = open_dir_entries_fast_linux(dir, false)?;
-        dirfd_scope::store_open_dir(dir.as_std_path(), dir_file);
+        let (_, entries, dir_file, has_go_work) = open_dir_entries_fast_linux(dir, false)?;
+        dirfd_scope::store_open_dir_with_snapshot(
+            dir.as_std_path(),
+            dir_file,
+            None,
+            Some(has_go_work),
+        );
         Ok(entries)
     }
     #[cfg(not(target_os = "linux"))]
@@ -2380,8 +2663,14 @@ pub(crate) fn read_dir_entries_fast_with_stat(
     #[cfg(target_os = "linux")]
     {
         let need_stat = !dirfd_scope::stat_elided();
-        let (dir_stat, entries, dir_file) = open_dir_entries_fast_linux(dir, need_stat)?;
-        dirfd_scope::store_open_dir(dir.as_std_path(), dir_file);
+        let (dir_stat, entries, dir_file, has_go_work) =
+            open_dir_entries_fast_linux(dir, need_stat)?;
+        dirfd_scope::store_open_dir_with_snapshot(
+            dir.as_std_path(),
+            dir_file,
+            dir_stat.clone(),
+            Some(has_go_work),
+        );
         Ok((dir_stat.unwrap_or(ELIDED_STAT_FINGERPRINT), entries))
     }
     #[cfg(not(target_os = "linux"))]
@@ -5385,17 +5674,18 @@ struct CachedCleanAncestor {
     no_go_work_sum: bool,
 }
 
-fn ancestor_clean_cache() -> &'static RwLock<HashMap<Utf8PathBuf, CachedCleanAncestor>> {
-    static CACHE: OnceLock<RwLock<HashMap<Utf8PathBuf, CachedCleanAncestor>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn ancestor_clean_cache()
+-> &'static RwLock<crate::cache_util::FxHashMap<Utf8PathBuf, CachedCleanAncestor>> {
+    static CACHE: OnceLock<RwLock<crate::cache_util::FxHashMap<Utf8PathBuf, CachedCleanAncestor>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(crate::cache_util::FxHashMap::default()))
 }
 
 fn stat_non_symlink_dir(path: &Path) -> Option<StatFingerprint> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+    match wave::wave_lstat_shared(path) {
+        wave::GoWaveLstat::Dir(fp) => Some(fp),
+        _ => None,
     }
-    Some(stat_fingerprint_from_meta(&meta))
 }
 
 fn lookup_verified_clean_ancestor(
@@ -11542,5 +11832,61 @@ replace ( example.com/inline => ./inline )
         assert!(go_module_tree_digest_with_stamps(&root).is_none());
         assert!(go_deps_tree_digest(&root).is_none());
         assert!(go_deps_tree_digest_with_stamps(&root).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pre_statted_small_file_pread_elides_fstat_and_falls_back_on_mismatch_or_large() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let small = root.join("go.mod");
+        let empty = root.join("empty.go");
+        let large = root.join("large.go");
+        let small_bytes = b"module example.com/prestat\n\ngo 1.25.0\n";
+        let mut large_bytes = b"package p\n// ".to_vec();
+        large_bytes.resize(SMALL_STACK_CAP + 512, b'z');
+        large_bytes.push(b'\n');
+
+        std::fs::write(&small, small_bytes).unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&large, &large_bytes).unwrap();
+
+        let env: ChildEnv = Some(Vec::new());
+        let _wg = wave::GoWaveGuard::enter(&root, std::ffi::OsStr::new("go"), &env);
+        wave::register_wave_gomodcache(&root, root.as_std_path());
+        let _scope = dirfd_scope::GoDirFdScope::enter();
+        assert!(dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some());
+
+        // Seed wave lstat for `small`, then read via `read_regular_non_symlink_with_stat`.
+        let seeded_small = match wave::wave_lstat_shared(small.as_std_path()) {
+            wave::GoWaveLstat::RegularFile { fp, .. } => fp,
+            other => panic!("expected RegularFile, got {other:?}"),
+        };
+        let (got_st, got_bytes) = read_regular_non_symlink_with_stat(small.as_std_path()).unwrap();
+        assert_eq!(got_st, seeded_small);
+        assert_eq!(got_bytes, small_bytes);
+
+        // Mutate `small` to a different length while the stale `seeded_small` is
+        // still in the wave: size mismatch must fall through to live `fstat` and
+        // return the fresh `StatFingerprint` and new contents.
+        let mutated = b"module example.com/prestat/longer\n\ngo 1.25.0\n";
+        std::fs::write(&small, mutated).unwrap();
+        let (mut_st, mut_bytes) = read_regular_non_symlink_with_stat(small.as_std_path()).unwrap();
+        assert_eq!(mut_bytes, mutated);
+        assert_eq!(mut_st.size, mutated.len() as u64);
+        assert_ne!(mut_st.size, seeded_small.size);
+
+        // Empty (0 B) and `>= 32 KiB` files always fall through to live `fstat` + tail drain.
+        let _ = wave::wave_lstat_shared(empty.as_std_path());
+        let (empty_st, empty_bytes) =
+            read_regular_non_symlink_with_stat(empty.as_std_path()).unwrap();
+        assert_eq!(empty_st.size, 0);
+        assert!(empty_bytes.is_empty());
+
+        let _ = wave::wave_lstat_shared(large.as_std_path());
+        let (large_st, got_large) =
+            read_regular_non_symlink_with_stat(large.as_std_path()).unwrap();
+        assert_eq!(large_st.size, large_bytes.len() as u64);
+        assert_eq!(got_large, large_bytes);
     }
 }

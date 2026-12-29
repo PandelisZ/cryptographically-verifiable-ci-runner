@@ -12,7 +12,7 @@
 //! / `go.env`, or unsupported platform bails out cleanly so the caller falls
 //! back to live `go env -json`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use sha2::{Digest as _, Sha256};
 
 use crate::ChildEnv;
-use crate::cache_util::{StatFingerprint, stat_fingerprint_from_meta};
+use crate::cache_util::{FxHashSet, StatFingerprint, stat_fingerprint_from_meta};
 
 use super::scan_cache::{
     AncestorCheckOutcome, DirectEnvStamps, ZDefaultCcStamp,
@@ -140,7 +140,7 @@ fn probe_path_dir_raw_stamp_and_missing(dir: &Path) -> (Option<StatFingerprint>,
 type ResolvedExecNonLinux = (
     PathBuf,
     Vec<(String, Option<StatFingerprint>)>,
-    HashSet<String>,
+    FxHashSet<String>,
 );
 
 #[cfg(not(target_os = "linux"))]
@@ -157,15 +157,15 @@ fn resolve_executable_in_path_with_raw_stamps(
         if !is_executable_regular_file(p) {
             return Err("go binary not executable");
         }
-        return Ok((p.to_path_buf(), Vec::new(), HashSet::new()));
+        return Ok((p.to_path_buf(), Vec::new(), FxHashSet::default()));
     }
     let path_env = path_env.ok_or("PATH unset")?;
     if path_env.is_empty() {
         return Err("PATH empty");
     }
     let mut earlier_dirs = Vec::new();
-    let mut seen_dirs = HashSet::new();
-    let mut missing_dirs = HashSet::new();
+    let mut seen_dirs = FxHashSet::default();
+    let mut missing_dirs = FxHashSet::default();
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             return Err("empty or relative PATH entry");
@@ -196,7 +196,7 @@ fn find_cc_on_path_with_raw_stamps(
     cc: &str,
     path_env: Option<&OsStr>,
     prior_path_dirs: &[(String, Option<StatFingerprint>)],
-    known_missing_dirs: &HashSet<String>,
+    known_missing_dirs: &FxHashSet<String>,
 ) -> Result<CcPathSearch, &'static str> {
     let Some(path_env) = path_env else {
         return Ok((None, Vec::new()));
@@ -206,7 +206,7 @@ fn find_cc_on_path_with_raw_stamps(
     }
     let stat_elided = super::dirfd_scope::stat_elided();
     let mut checked_dirs = Vec::new();
-    let mut seen_dirs = HashSet::new();
+    let mut seen_dirs = FxHashSet::default();
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             return Err("empty or relative PATH entry");
@@ -220,25 +220,29 @@ fn find_cc_on_path_with_raw_stamps(
             continue;
         }
         let cand = dir.join(cc);
-        if let Ok(meta) = std::fs::metadata(&cand)
-            && meta.is_file()
-            && {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    meta.permissions().mode() & 0o111 != 0
-                }
-                #[cfg(not(unix))]
-                {
-                    false
-                }
-            }
-        {
+        let found_fp = match wave_lstat_shared(&cand) {
+            GoWaveLstat::RegularFile { fp, exec } if exec => Some(fp),
+            GoWaveLstat::Symlink => std::fs::metadata(&cand)
+                .ok()
+                .filter(|meta| {
+                    meta.is_file() && {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            meta.permissions().mode() & 0o111 != 0
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            false
+                        }
+                    }
+                })
+                .map(|meta| stat_fingerprint_from_meta(&meta)),
+            _ => None,
+        };
+        if let Some(fp) = found_fp {
             let cand_str = cand.to_str().ok_or("non-utf8 CC path")?.to_owned();
-            return Ok((
-                Some((cand_str, stat_fingerprint_from_meta(&meta))),
-                checked_dirs,
-            ));
+            return Ok((Some((cand_str, fp)), checked_dirs));
         }
         let raw_stamp = if stat_elided {
             None
@@ -352,7 +356,7 @@ type ResolvedGoBin = (
     PathBuf,
     StatFingerprint,
     Vec<(String, Option<StatFingerprint>)>,
-    HashSet<String>,
+    FxHashSet<String>,
 );
 
 #[cfg(target_os = "linux")]
@@ -365,7 +369,7 @@ fn resolve_and_verify_go_binary_linux(
     let p = Path::new(program);
     let ps = program.to_string_lossy();
     let mut earlier_dirs = Vec::new();
-    let mut missing_dirs = HashSet::new();
+    let mut missing_dirs = FxHashSet::default();
     let (resolved_bin, mut file, fd, canon_stat) = if ps.contains('/') || ps.contains('\\') {
         if !p.is_absolute() {
             return Err("relative go binary path");
@@ -377,7 +381,7 @@ fn resolve_and_verify_go_binary_linux(
         if path_env.is_empty() {
             return Err("PATH empty");
         }
-        let mut seen_dirs = HashSet::new();
+        let mut seen_dirs = FxHashSet::default();
         let mut found = None;
         for dir in std::env::split_paths(path_env) {
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
@@ -917,12 +921,18 @@ fn resolve_go_toolchain_bundle_live(
         .join("pkg")
         .join("tool")
         .join(format!("{host_goos}_{host_goarch}"));
-    let tool_meta =
-        std::fs::metadata(&tool_dir).map_err(|_| "missing GOROOT/pkg/tool/<os>_<arch>")?;
-    if !tool_meta.is_dir() {
-        return Err("missing GOROOT/pkg/tool/<os>_<arch>");
-    }
-    let tool_dir_stat = stat_fingerprint_from_meta(&tool_meta);
+    let tool_dir_stat = match wave_lstat_shared(&tool_dir) {
+        GoWaveLstat::Dir(fp) => fp,
+        GoWaveLstat::Symlink => {
+            let tool_meta =
+                std::fs::metadata(&tool_dir).map_err(|_| "missing GOROOT/pkg/tool/<os>_<arch>")?;
+            if !tool_meta.is_dir() {
+                return Err("missing GOROOT/pkg/tool/<os>_<arch>");
+            }
+            stat_fingerprint_from_meta(&tool_meta)
+        }
+        _ => return Err("missing GOROOT/pkg/tool/<os>_<arch>"),
+    };
 
     // Read <goroot>/VERSION and verify strictly against zbootstrap.go.
     let (version_stat, version_bytes) =
