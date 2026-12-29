@@ -4,16 +4,21 @@
 #   - vci-core (1 bucket)
 #   - vci-adapter (7 pairwise-disjoint buckets whose union is 100% of all tests):
 #       1. nodetest::
-#       2. golang::tests::go_deps_ (skip nodetest::)
-#       3. golang:: (skip nodetest::, golang::tests::go_deps_)
-#       4. cargo::receipt:: (skip nodetest::, golang::)
-#       5. cargo::workspace:: (skip nodetest::, golang::, cargo::receipt::)
-#       6. cargo:: (skip nodetest::, golang::, cargo::receipt::, cargo::workspace::)
+#       2. golang::tests::go_deps_cache_{fail_closed_invalidations,partial_hit_}
+#          (skip nodetest::)
+#       3. golang:: (skip nodetest:: and bucket 2)
+#       4. cargo::receipt:: (skip nodetest::, golang::, cargo::workspace::,
+#          cargo::tests::fast_clean_, and the two receipt tests moved to bucket 5)
+#       5. cargo::workspace:: + cargo::tests::fast_clean_ +
+#          cargo::receipt::tests::{receipt_preserves_,receipt_invalidates_on_build_script_}
+#          (skip nodetest::, golang::)
+#       6. cargo:: (skip nodetest::, golang::, cargo::receipt::,
+#          cargo::workspace::, cargo::tests::fast_clean_)
 #       7. all remaining adapter tests (skip nodetest::, golang::, cargo::)
-# Splitting cargo::workspace:: (whose racy-mtime sleep tests otherwise sit at
-# the alphabetical tail of cargo:: behind CPU-heavy cargo::lane::/cargo::tests::
-# builds) starts every heavy Go/Cargo/sleep test at t=0 without dropping or
-# duplicating any test.
+# Isolating the two longest go_deps_ tests into bucket 2 (2 threads instead of
+# 5x2=10 contending Go threads) and shifting fast_clean_ + two receipt tests
+# into sleep-dominated cargo::workspace:: (6.6 s pure racy-mtime sleep) keeps
+# all 8 shards tightly grouped without dropping or duplicating any test.
 set -euo pipefail
 
 adapter_bin="target/debug/.vci-ci-unit-adapter"
@@ -96,28 +101,46 @@ else
   ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
 fi
 
-# Prioritize only the two proven tail shards (golang::tests::go_deps_ and
-# cargo::receipt::) at nice 0 on 4 vCPU, giving go_deps_ GOMAXPROCS=2 for its
-# serial go list/test invocations and cargo::receipt:: --test-threads=6 so all
-# 6 heavy workspace receipt tests launch at t=0 without a second wave. Place
-# the medium buckets (nodetest::, golang::, cargo::) at nice 3, and put the
-# fast/sleep-heavy buckets (vci-core, cargo::workspace::, adapter_rest) at
-# nice 4 so they finish cleanly under the tail ceiling without preempting Tier 0.
-nice -n 3 "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
+# Keep CFS priority tiers tight (nice 0 / 1 / 2) so no shard gets starved into
+# a multi-second tail while the two serial critical paths (go_deps_ tail and
+# doc_receipt_ in cargo::receipt::) still run uncontended at Tier 0.
+nice -n 1 "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
-GOMAXPROCS=2 "$adapter_bin" golang::tests::go_deps_ --skip nodetest:: --test-threads=5 >"$out_golang_deps" 2>&1 &
+GOMAXPROCS=2 "$adapter_bin" \
+  golang::tests::go_deps_cache_fail_closed_invalidations \
+  golang::tests::go_deps_cache_partial_hit_ \
+  --skip nodetest:: --test-threads=2 >"$out_golang_deps" 2>&1 &
 p_golang_deps=$!
-nice -n 3 "$adapter_bin" golang:: --skip nodetest:: --skip golang::tests::go_deps_ --test-threads=3 >"$out_golang_rest" 2>&1 &
+GOMAXPROCS=2 nice -n 1 "$adapter_bin" golang:: \
+  --skip nodetest:: \
+  --skip golang::tests::go_deps_cache_fail_closed_invalidations \
+  --skip golang::tests::go_deps_cache_partial_hit_ \
+  --test-threads=4 >"$out_golang_rest" 2>&1 &
 p_golang_rest=$!
-CARGO_BUILD_JOBS=2 "$adapter_bin" cargo::receipt:: --skip nodetest:: --skip golang:: --test-threads=6 >"$out_cargo_receipt" 2>&1 &
+CARGO_BUILD_JOBS=2 "$adapter_bin" cargo::receipt:: \
+  --skip nodetest:: --skip golang:: \
+  --skip cargo::workspace:: --skip cargo::tests::fast_clean_ \
+  --skip cargo::receipt::tests::receipt_preserves_ \
+  --skip cargo::receipt::tests::receipt_invalidates_on_build_script_ \
+  --test-threads=4 >"$out_cargo_receipt" 2>&1 &
 p_cargo_receipt=$!
-CARGO_BUILD_JOBS=2 nice -n 4 "$adapter_bin" cargo::workspace:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=4 >"$out_cargo_workspace" 2>&1 &
+CARGO_BUILD_JOBS=2 nice -n 2 "$adapter_bin" \
+  cargo::workspace:: \
+  cargo::tests::fast_clean_ \
+  cargo::receipt::tests::receipt_preserves_ \
+  cargo::receipt::tests::receipt_invalidates_on_build_script_ \
+  --skip nodetest:: --skip golang:: \
+  --test-threads=6 >"$out_cargo_workspace" 2>&1 &
 p_cargo_workspace=$!
-CARGO_BUILD_JOBS=2 nice -n 3 "$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --skip cargo::workspace:: --test-threads=3 >"$out_cargo_rest" 2>&1 &
+CARGO_BUILD_JOBS=2 nice -n 1 "$adapter_bin" cargo:: \
+  --skip nodetest:: --skip golang:: \
+  --skip cargo::receipt:: --skip cargo::workspace:: \
+  --skip cargo::tests::fast_clean_ \
+  --test-threads=4 >"$out_cargo_rest" 2>&1 &
 p_cargo_rest=$!
-nice -n 4 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=8 >"$out_adapter_rest" 2>&1 &
+nice -n 2 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=6 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
-nice -n 4 "$core_bin" --test-threads=4 >"$out_core" 2>&1 &
+nice -n 1 "$core_bin" --test-threads=3 >"$out_core" 2>&1 &
 p_core=$!
 
 if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
@@ -125,12 +148,14 @@ if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
     boost_tree() {
       local prio=$1
       shift
-      local pids=() p c
-      for p in "$@"; do
+      local queue=("$@") pids=() p c
+      while [ "${#queue[@]}" -gt 0 ]; do
+        p="${queue[0]}"
+        queue=("${queue[@]:1}")
         if kill -0 "$p" 2>/dev/null; then
           pids+=("$p")
           for c in $(pgrep -P "$p" 2>/dev/null || true); do
-            pids+=("$c")
+            queue+=("$c")
           done
         fi
       done
@@ -147,8 +172,8 @@ if [ "${VCI_WS_SAVE:-0}" = "1" ]; then
       sleep 0.10
     done
     boost_tree -6 "$p_golang_deps" "$p_cargo_receipt"
-    boost_tree -3 "$p_nodetest" "$p_golang_rest" "$p_cargo_rest"
-    boost_tree -2 "$p_core" "$p_cargo_workspace" "$p_adapter_rest"
+    boost_tree -5 "$p_nodetest" "$p_golang_rest" "$p_cargo_rest" "$p_core"
+    boost_tree -4 "$p_cargo_workspace" "$p_adapter_rest"
   ) &
   p_boost=$!
 fi
