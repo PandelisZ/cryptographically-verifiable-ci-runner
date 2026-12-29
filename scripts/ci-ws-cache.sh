@@ -17,8 +17,11 @@
 #   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh otel-start
 #   scripts/ci-ws-cache.sh otel-wait
+#   scripts/ci-ws-cache.sh otel-restore-mtimes
 #   scripts/ci-ws-cache.sh pack-otel-ws [dst-dir]
 #   scripts/ci-ws-cache.sh unpack-otel-ws [src-dir]
+#   scripts/ci-ws-cache.sh pack-store-cli-ws [dst-dir]
+#   scripts/ci-ws-cache.sh unpack-store-cli-ws [src-dir]
 #   scripts/ci-ws-cache.sh pack-bins <src-dir> <dst-dir>
 #   scripts/ci-ws-cache.sh unpack-bins <src-dir> <dst-dir>
 set -euo pipefail
@@ -583,6 +586,7 @@ clean_ws_mode() {
     rm -rf \
       target/debug/vci \
       target/debug/vci.d \
+      target/debug/.vci-ci-store-cli-ws-pack \
       target/debug/.vci-ci-store-backends \
       target/debug/.vci-ci-cred-* \
       target/debug/.vci-ci-unit-* \
@@ -1201,9 +1205,10 @@ elif mode == "otel":
     if os.path.isdir("target/release/incremental"):
         rm_tree("target/release/incremental")
 else:
-    # store-cli-ws-v14 drops target/debug/incremental (vci_git + vci
+    # store-cli-ws-v15 drops target/debug/incremental (vci_git + vci
     # incremental dirs; all crates build with CARGO_INCREMENTAL=0 at debug=0,
-    # codegen-units=64 while cutting store-cli-ws from ~173 MiB to ~35 MiB).
+    # codegen-units=64 while zstd --long=29 packing keeps the library overlay
+    # around ~25 MiB).
     if os.path.isdir("target/debug/incremental"):
         rm_tree("target/debug/incremental")
 
@@ -2022,32 +2027,41 @@ PY
 otel_start() {
   local dir="${RUNNER_TEMP:-/tmp}/otel-build"
   mkdir -p "$dir"
-  local tc_bin="${VCI_RUSTUP_TOOLCHAIN_BIN:-}"
-  local rustup_pid=""
-  if [ -n "$tc_bin" ] && [ -x "$tc_bin/cargo" ] && [ -x "$tc_bin/rustc" ]; then
-    export PATH="${tc_bin}:${PATH}"
-  elif [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
-    rustup default stable --force-non-host >/dev/null &
-    rustup_pid=$!
-  fi
-  rm -rf target/release/incremental
-  if [ -f target/release/.vci-ci-otel-ws-pack/manifest.tsv ]; then
-    unpack_otel_ws target/release/.vci-ci-otel-ws-pack || true
-  fi
-  otel_restore_mtimes
-  if [ -n "$rustup_pid" ]; then
-    wait "$rustup_pid"
-  fi
+  local self
+  self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
   : >"$dir/build.log"
   rm -f "$dir/build.status"
+  # Move unpack-otel-ws, otel-restore-mtimes, and optional rustup activation
+  # into the background build subshell so Start returns immediately and
+  # overlaps 100% of zstd unpack (~0.44 s) + mtime restoration (~0.04 s) with
+  # otel-runtime-v4's Cache API handshake (disjoint paths: target/release/ +
+  # crates/ vs demo/ + toolcache).
   nohup bash -c '
     set +e
     sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
     ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
-    export CARGO_INCREMENTAL=0
     status_file=$1
     log_file=$2
     offline=$3
+    self_script=$4
+    tc_bin="${VCI_RUSTUP_TOOLCHAIN_BIN:-}"
+    rustup_pid=""
+    if [ -n "$tc_bin" ] && [ -x "$tc_bin/cargo" ] && [ -x "$tc_bin/rustc" ]; then
+      export PATH="${tc_bin}:${PATH}"
+    elif [ "${VCI_ACTIVATE_RUSTUP:-0}" = "1" ]; then
+      rustup default stable --force-non-host >/dev/null &
+      rustup_pid=$!
+    fi
+    rm -rf target/release/vci target/release/vci.d target/release/incremental
+    if [ -f target/release/.vci-ci-otel-ws-pack/manifest.tsv ]; then
+      "$self_script" unpack-otel-ws target/release/.vci-ci-otel-ws-pack || true
+    fi
+    "$self_script" otel-restore-mtimes || true
+    if [ -n "$rustup_pid" ]; then
+      wait "$rustup_pid"
+    fi
+    export CARGO_INCREMENTAL=0
+    export CARGO_BUILD_PIPELINING=true
     args=(
       build --locked --release -p vci-cli --features otel
       --config profile.release.package.vci-cli.opt-level=0
@@ -2071,7 +2085,7 @@ otel_start() {
       rc=$?
     fi
     echo "$rc" >"$status_file"
-  ' _ "$dir/build.status" "$dir/build.log" "${VCI_CARGO_OFFLINE:-0}" >"$dir/build.log" 2>&1 &
+  ' _ "$dir/build.status" "$dir/build.log" "${VCI_CARGO_OFFLINE:-0}" "$self" >"$dir/build.log" 2>&1 &
   echo $! >"$dir/build.pid"
   echo "ci-ws-cache: started otel release build pid $(cat "$dir/build.pid") (offline=${VCI_CARGO_OFFLINE:-0}, incremental=0)"
 }
@@ -2114,26 +2128,30 @@ otel_wait() {
   fi
 }
 
-pack_otel_ws() {
-  local dst_dir=${1:-target/release/.vci-ci-otel-ws-pack}
-  python3 - "$dst_dir" <<'PY'
+pack_ws_archive() {
+  local profile=$1
+  local label=$2
+  local dst_dir=$3
+  python3 - "$profile" "$label" "$dst_dir" <<'PY'
 import ctypes, glob, hashlib, os, shutil, subprocess, sys, time
 
-dst_dir = sys.argv[1]
+profile, label, dst_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+base = f"target/{profile}"
 paths = []
-for p in sorted(glob.glob("target/release/build/vci-*")):
+for p in sorted(glob.glob(f"{base}/build/vci-*")):
     if os.path.basename(p) != "vci-cli":
         paths.append(p)
-for p in sorted(glob.glob("target/release/deps/libvci_*")):
+for p in sorted(glob.glob(f"{base}/deps/libvci_*")):
     paths.append(p)
-for p in sorted(glob.glob("target/release/.fingerprint/vci-*")):
+for p in sorted(glob.glob(f"{base}/.fingerprint/vci-*")):
     if not os.path.basename(p).startswith("vci-cli-"):
         paths.append(p)
-if os.path.isfile("target/release/.vci-ci-src-manifest.tsv"):
-    paths.append("target/release/.vci-ci-src-manifest.tsv")
+manifest_tsv = f"{base}/.vci-ci-src-manifest.tsv"
+if os.path.isfile(manifest_tsv):
+    paths.append(manifest_tsv)
 
 if not paths:
-    sys.exit("ci-ws-cache: pack-otel-ws found no workspace artifacts to pack")
+    sys.exit(f"ci-ws-cache: pack {label} found no workspace artifacts to pack")
 
 zstd = ctypes.CDLL("libzstd.so.1")
 zstd.ZSTD_createCCtx.restype = ctypes.c_void_p
@@ -2173,7 +2191,7 @@ try:
         check_zstd(zstd.ZSTD_CCtx_setParameter(cctx, pid, val), f"set param {pid}")
     csz = check_zstd(
         zstd.ZSTD_compress2(cctx, out_buf, out_cap, ctypes.addressof(in_buf), raw_len),
-        "compress otel-ws",
+        f"compress {label}",
     )
 finally:
     zstd.ZSTD_freeCCtx(cctx)
@@ -2189,19 +2207,20 @@ with open(manifest_path, "w", encoding="utf-8") as f:
 
 dt = time.monotonic() - t0
 print(
-    f"ci-ws-cache: packed otel ws ({len(paths)} root(s)): "
+    f"ci-ws-cache: packed {label} ({len(paths)} root(s)): "
     f"{raw_len / 1048576:.1f} MiB -> {csz / 1048576:.1f} MiB "
     f"({100.0 * csz / raw_len:.1f}%, wlog={wlog}) in {dt:.2f}s"
 )
 PY
 }
 
-unpack_otel_ws() {
-  local src_dir=${1:-target/release/.vci-ci-otel-ws-pack}
-  python3 - "$src_dir" <<'PY'
+unpack_ws_archive() {
+  local label=$1
+  local src_dir=$2
+  python3 - "$label" "$src_dir" <<'PY'
 import ctypes, hashlib, os, shutil, subprocess, sys, time
 
-src_dir = sys.argv[1]
+label, src_dir = sys.argv[1], sys.argv[2]
 manifest_path = os.path.join(src_dir, "manifest.tsv")
 if not os.path.isfile(manifest_path):
     sys.exit(0)
@@ -2211,7 +2230,7 @@ try:
         line = f.readline().rstrip("\n")
     parts = line.split("\t")
     if len(parts) != 5 or parts[0] != "V1":
-        raise RuntimeError(f"invalid otel-ws manifest header: {line!r}")
+        raise RuntimeError(f"invalid {label} manifest header: {line!r}")
     wlog = int(parts[1])
     raw_len = int(parts[2])
     expected_sha16 = parts[3]
@@ -2248,7 +2267,7 @@ try:
         check_zstd(zstd.ZSTD_DCtx_setParameter(dctx, 100, wlog), "set windowLogMax")
         dsz = check_zstd(
             zstd.ZSTD_decompressDCtx(dctx, out_buf, raw_len, ctypes.addressof(comp_buf), len(comp)),
-            "decompress otel-ws",
+            f"decompress {label}",
         )
     finally:
         zstd.ZSTD_freeDCtx(dctx)
@@ -2267,14 +2286,30 @@ try:
 
     dt = time.monotonic() - t0
     print(
-        f"ci-ws-cache: unpacked otel ws ({len(comp) / 1048576:.1f} MiB -> "
+        f"ci-ws-cache: unpacked {label} ({len(comp) / 1048576:.1f} MiB -> "
         f"{raw_len / 1048576:.1f} MiB raw) in {dt:.2f}s"
     )
 except Exception as exc:
-    print(f"ci-ws-cache: unpack-otel-ws failed closed ({exc}); falling back to clean ws build", file=sys.stderr)
+    print(f"ci-ws-cache: unpack {label} failed closed ({exc}); falling back to clean ws build", file=sys.stderr)
 finally:
     shutil.rmtree(src_dir, ignore_errors=True)
 PY
+}
+
+pack_otel_ws() {
+  pack_ws_archive release "otel ws" "${1:-target/release/.vci-ci-otel-ws-pack}"
+}
+
+unpack_otel_ws() {
+  unpack_ws_archive "otel ws" "${1:-target/release/.vci-ci-otel-ws-pack}"
+}
+
+pack_store_cli_ws() {
+  pack_ws_archive debug "store-cli ws" "${1:-target/debug/.vci-ci-store-cli-ws-pack}"
+}
+
+unpack_store_cli_ws() {
+  unpack_ws_archive "store-cli ws" "${1:-target/debug/.vci-ci-store-cli-ws-pack}"
 }
 
 pack_bins() {
@@ -2591,6 +2626,10 @@ case "$cmd" in
     shift
     otel_wait "$@"
     ;;
+  otel-restore-mtimes)
+    shift
+    otel_restore_mtimes "$@"
+    ;;
   pack-otel-ws)
     shift
     pack_otel_ws "$@"
@@ -2598,6 +2637,14 @@ case "$cmd" in
   unpack-otel-ws)
     shift
     unpack_otel_ws "$@"
+    ;;
+  pack-store-cli-ws)
+    shift
+    pack_store_cli_ws "$@"
+    ;;
+  unpack-store-cli-ws)
+    shift
+    unpack_store_cli_ws "$@"
     ;;
   pack-bins)
     shift
@@ -2608,7 +2655,7 @@ case "$cmd" in
     unpack_bins "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|go-env [--overlay-hash <hash>] [--export-gocache]|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux|--vci-git|--otel]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]|otel-start|otel-wait|pack-otel-ws [dst-dir]|unpack-otel-ws [src-dir]|pack-bins <src-dir> <dst-dir>|unpack-bins <src-dir> <dst-dir>" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-check-prefetch|rustup-minimal|go-env [--overlay-hash <hash>] [--export-gocache]|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|bump-preserved|prune-ws [--unit-linux|--vci-git|--otel]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]|otel-start|otel-wait|otel-restore-mtimes|pack-otel-ws [dst-dir]|unpack-otel-ws [src-dir]|pack-store-cli-ws [dst-dir]|unpack-store-cli-ws [src-dir]|pack-bins <src-dir> <dst-dir>|unpack-bins <src-dir> <dst-dir>" >&2
     exit 2
     ;;
 esac

@@ -108,11 +108,61 @@ ws_src_inputs = [
 ws_lock_hash = hash_files(lock_inputs)
 ws_src_hash = hash_files(ws_src_inputs)
 
+# Skip the exact-only otel-bin-v11 restore probe on first-attempt PR/push runs
+# whose diff against HEAD^1 modifies any otel-bin input (since PRs never save
+# caches and a new non-revert code commit on main cannot exact-hit). Keep
+# probing on CI-only/non-code runs, test-only runs, reverts, workflow_dispatch,
+# and run_attempt > 1 so exact-hit behavior is preserved.
+probe_bin = "1"
+event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+if event_name in ("pull_request", "push") and run_attempt == "1":
+    try:
+        subj = subprocess.check_output(
+            ["git", "log", "--no-merges", "-n", "1", "--format=%s"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if not subj.startswith("Revert "):
+            changed = set(
+                subprocess.check_output(
+                    ["git", "diff", "--name-only", "-z", "HEAD^1", "HEAD"],
+                    stderr=subprocess.DEVNULL,
+                )
+                .decode("utf-8", "replace")
+                .split("\0")
+            )
+            changed.discard("")
+            src_set = set(src_inputs)
+
+            def is_bin_input(rel):
+                if rel in src_set or rel in (
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    "js/vitest-plugin/src/node-test/list.js",
+                ):
+                    return True
+                if rel.startswith("examples/") or rel.startswith(
+                    "crates/vci-attest/tests/fixtures/"
+                ):
+                    return True
+                if rel.startswith("crates/"):
+                    parts = rel.split("/")
+                    if len(parts) >= 3 and parts[2] in ("Cargo.toml", "build.rs", "src"):
+                        return True
+                return False
+
+            if any(is_bin_input(rel) for rel in changed):
+                probe_bin = "0"
+    except Exception:
+        pass
+
 runner_os = os.environ.get("RUNNER_OS", "Linux")
 runner_arch = os.environ.get("RUNNER_ARCH", "X64")
 print(f"key={prefix}-{runner_os}-{runner_arch}-{env_hash}-{src_hash}")
 print(f"ws_lock_hash={ws_lock_hash}")
 print(f"ws_src_hash={ws_src_hash}")
+print(f"probe_bin={probe_bin}")
 PY
 }
 
