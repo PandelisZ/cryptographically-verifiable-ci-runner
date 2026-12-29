@@ -12,7 +12,7 @@
 //! / `go.env`, or unsupported platform bails out cleanly so the caller falls
 //! back to live `go env -json`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -29,9 +29,9 @@ use super::scan_cache::{
     stat_is_stable_for_cache,
 };
 use super::wave::{
-    CachedGoToolchainBundle, CachedZDefaultCcRaw, GoToolchainWaveKey, WaveUserGoEnv,
+    CachedGoToolchainBundle, CachedZDefaultCcRaw, GoToolchainWaveKey, GoWaveLstat, WaveUserGoEnv,
     probe_go_toolchain_bundle_shared, probe_user_go_env_shared, register_wave_gomodcache,
-    register_wave_goroot,
+    register_wave_goroot, wave_lstat_shared,
 };
 use super::{GO_ENV_VARS, golist, lex_gomod_line, user_go_env_path};
 
@@ -120,11 +120,34 @@ fn is_executable_regular_file(path: &Path) -> bool {
     }
 }
 
+/// Probe a missed `$PATH` directory via the wave-coalesced `lstat` cache.
+/// Returns `(raw_dir_stamp, is_missing)` and skips the syscall entirely when
+/// `GoDirFdScope` stat elision is active (non-caching recheck runs).
+fn probe_path_dir_raw_stamp_and_missing(dir: &Path) -> (Option<StatFingerprint>, bool) {
+    if super::dirfd_scope::stat_elided() {
+        return (None, false);
+    }
+    match wave_lstat_shared(dir) {
+        GoWaveLstat::Dir(fp) => (Some(fp), false),
+        GoWaveLstat::NotFound => (None, true),
+        GoWaveLstat::RegularFile { .. } | GoWaveLstat::Symlink | GoWaveLstat::Other => {
+            (None, false)
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+type ResolvedExecNonLinux = (
+    PathBuf,
+    Vec<(String, Option<StatFingerprint>)>,
+    HashSet<String>,
+);
+
 #[cfg(not(target_os = "linux"))]
 fn resolve_executable_in_path_with_raw_stamps(
     program: &OsStr,
     path_env: Option<&OsStr>,
-) -> Result<(PathBuf, Vec<(String, Option<StatFingerprint>)>), &'static str> {
+) -> Result<ResolvedExecNonLinux, &'static str> {
     let p = Path::new(program);
     let ps = program.to_string_lossy();
     if ps.contains('/') || ps.contains('\\') {
@@ -134,26 +157,32 @@ fn resolve_executable_in_path_with_raw_stamps(
         if !is_executable_regular_file(p) {
             return Err("go binary not executable");
         }
-        return Ok((p.to_path_buf(), Vec::new()));
+        return Ok((p.to_path_buf(), Vec::new(), HashSet::new()));
     }
     let path_env = path_env.ok_or("PATH unset")?;
     if path_env.is_empty() {
         return Err("PATH empty");
     }
     let mut earlier_dirs = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    let mut missing_dirs = HashSet::new();
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             return Err("empty or relative PATH entry");
         }
+        let dir_str = dir.to_str().ok_or("non-utf8 PATH entry")?.to_owned();
+        if !seen_dirs.insert(dir_str.clone()) {
+            continue;
+        }
         let cand = dir.join(p);
         if is_executable_regular_file(&cand) {
-            return Ok((cand, earlier_dirs));
+            return Ok((cand, earlier_dirs, missing_dirs));
         }
-        if let Some(dir_str) = dir.to_str() {
-            earlier_dirs.push((dir_str.to_owned(), capture_path_dir_raw_stamp(&dir)));
-        } else {
-            return Err("non-utf8 PATH entry");
+        let (raw_stamp, is_missing) = probe_path_dir_raw_stamp_and_missing(&dir);
+        if is_missing {
+            missing_dirs.insert(dir_str.clone());
         }
+        earlier_dirs.push((dir_str, raw_stamp));
     }
     Err("go binary not found on PATH")
 }
@@ -166,6 +195,8 @@ type CcPathSearch = (
 fn find_cc_on_path_with_raw_stamps(
     cc: &str,
     path_env: Option<&OsStr>,
+    prior_path_dirs: &[(String, Option<StatFingerprint>)],
+    known_missing_dirs: &HashSet<String>,
 ) -> Result<CcPathSearch, &'static str> {
     let Some(path_env) = path_env else {
         return Ok((None, Vec::new()));
@@ -173,10 +204,20 @@ fn find_cc_on_path_with_raw_stamps(
     if path_env.is_empty() {
         return Ok((None, Vec::new()));
     }
+    let stat_elided = super::dirfd_scope::stat_elided();
     let mut checked_dirs = Vec::new();
+    let mut seen_dirs = HashSet::new();
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             return Err("empty or relative PATH entry");
+        }
+        let dir_str = dir.to_str().ok_or("non-utf8 PATH entry")?.to_owned();
+        if !seen_dirs.insert(dir_str.clone()) {
+            continue;
+        }
+        if known_missing_dirs.contains(&dir_str) {
+            checked_dirs.push((dir_str, None));
+            continue;
         }
         let cand = dir.join(cc);
         if let Ok(meta) = std::fs::metadata(&cand)
@@ -199,8 +240,14 @@ fn find_cc_on_path_with_raw_stamps(
                 checked_dirs,
             ));
         }
-        let dir_str = dir.to_str().ok_or("non-utf8 PATH entry")?.to_owned();
-        checked_dirs.push((dir_str, capture_path_dir_raw_stamp(&dir)));
+        let raw_stamp = if stat_elided {
+            None
+        } else if let Some((_, fp)) = prior_path_dirs.iter().find(|(d, _)| d == &dir_str) {
+            fp.clone()
+        } else {
+            capture_path_dir_raw_stamp(&dir)
+        };
+        checked_dirs.push((dir_str, raw_stamp));
     }
     Ok((None, checked_dirs))
 }
@@ -272,20 +319,20 @@ fn verify_native_go_binary_arch(
 fn try_open_exec_file_linux(
     path: &Path,
 ) -> Option<(std::fs::File, std::os::fd::RawFd, StatFingerprint)> {
-    use std::ffi::CString;
     use std::os::fd::FromRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
 
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: `c_path` is NUL-terminated; symlinks are intentionally followed
-    // to match `$PATH` execution semantics, and `/proc/self/fd` recovers the
-    // canonical target without walking parent components.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
+    let fd = super::with_stack_cstr(path.as_os_str().as_bytes(), |c_path| {
+        // SAFETY: `c_path` is NUL-terminated; symlinks are intentionally followed
+        // to match `$PATH` execution semantics, and `/proc/self/fd` recovers the
+        // canonical target without walking parent components.
+        unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        }
+    })?;
     if fd < 0 {
         return None;
     }
@@ -305,6 +352,7 @@ type ResolvedGoBin = (
     PathBuf,
     StatFingerprint,
     Vec<(String, Option<StatFingerprint>)>,
+    HashSet<String>,
 );
 
 #[cfg(target_os = "linux")]
@@ -317,6 +365,7 @@ fn resolve_and_verify_go_binary_linux(
     let p = Path::new(program);
     let ps = program.to_string_lossy();
     let mut earlier_dirs = Vec::new();
+    let mut missing_dirs = HashSet::new();
     let (resolved_bin, mut file, fd, canon_stat) = if ps.contains('/') || ps.contains('\\') {
         if !p.is_absolute() {
             return Err("relative go binary path");
@@ -328,18 +377,26 @@ fn resolve_and_verify_go_binary_linux(
         if path_env.is_empty() {
             return Err("PATH empty");
         }
+        let mut seen_dirs = HashSet::new();
         let mut found = None;
         for dir in std::env::split_paths(path_env) {
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
                 return Err("empty or relative PATH entry");
+            }
+            let dir_str = dir.to_str().ok_or("non-utf8 PATH entry")?.to_owned();
+            if !seen_dirs.insert(dir_str.clone()) {
+                continue;
             }
             let cand = dir.join(p);
             if let Some((file, fd, stat)) = try_open_exec_file_linux(&cand) {
                 found = Some((cand, file, fd, stat));
                 break;
             }
-            let dir_str = dir.to_str().ok_or("non-utf8 PATH entry")?.to_owned();
-            earlier_dirs.push((dir_str, capture_path_dir_raw_stamp(&dir)));
+            let (raw_stamp, is_missing) = probe_path_dir_raw_stamp_and_missing(&dir);
+            if is_missing {
+                missing_dirs.insert(dir_str.clone());
+            }
+            earlier_dirs.push((dir_str, raw_stamp));
         }
         found.ok_or("go binary not found on PATH")?
     };
@@ -359,7 +416,13 @@ fn resolve_and_verify_go_binary_linux(
     file.read_exact(&mut hdr)
         .map_err(|_| "go binary shorter than header")?;
     verify_native_go_binary_header(&hdr, host_goos, host_goarch)?;
-    Ok((resolved_bin, canon_bin, canon_stat, earlier_dirs))
+    Ok((
+        resolved_bin,
+        canon_bin,
+        canon_stat,
+        earlier_dirs,
+        missing_dirs,
+    ))
 }
 
 fn read_regular_non_symlink_with_stat(
@@ -779,11 +842,11 @@ fn resolve_go_toolchain_bundle_live(
 
     // Resolve <go_bin> -> canonical <goroot>/bin/go and verify native arch.
     #[cfg(target_os = "linux")]
-    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs_raw) =
+    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs_raw, missing_path_dirs) =
         resolve_and_verify_go_binary_linux(go_bin, path_env, host_goos, host_goarch)?;
     #[cfg(not(target_os = "linux"))]
-    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs_raw) = {
-        let (resolved_bin, earlier_path_dirs_raw) =
+    let (resolved_bin, canon_bin, canon_bin_stat, earlier_path_dirs_raw, missing_path_dirs) = {
+        let (resolved_bin, earlier_path_dirs_raw, missing_path_dirs) =
             resolve_executable_in_path_with_raw_stamps(go_bin, path_env)?;
         if looks_like_go_shim(&resolved_bin) {
             return Err("go binary looks like a shim");
@@ -803,6 +866,7 @@ fn resolve_go_toolchain_bundle_live(
             canon_bin,
             stat_fingerprint_from_meta(&canon_meta),
             earlier_path_dirs_raw,
+            missing_path_dirs,
         )
     };
     if canon_bin.file_name() != Some(OsStr::new("go")) {
@@ -834,8 +898,10 @@ fn resolve_go_toolchain_bundle_live(
     // Guard against /usr/local/go being a symlink to goroot (cmd/go prefers
     // runtime.GOROOT() spelling when isSameDir holds).
     if goroot_utf8.as_str() != "/usr/local/go"
-        && let Ok(m) = std::fs::symlink_metadata("/usr/local/go")
-        && m.file_type().is_symlink()
+        && matches!(
+            wave_lstat_shared(Path::new("/usr/local/go")),
+            GoWaveLstat::Symlink
+        )
         && crate::cache_util::canonicalize_path_cached(Path::new("/usr/local/go"))
             .ok()
             .as_deref()
@@ -954,8 +1020,12 @@ fn resolve_go_toolchain_bundle_live(
                 let zcc_text =
                     std::str::from_utf8(&zcc_bytes).map_err(|_| "non-utf8 zdefaultcc.go")?;
                 let cc = parse_zdefaultcc_default_cc(zcc_text, host_goos)?;
-                let (found_cc, checked_path_dirs_raw) =
-                    find_cc_on_path_with_raw_stamps(cc, path_env)?;
+                let (found_cc, checked_path_dirs_raw) = find_cc_on_path_with_raw_stamps(
+                    cc,
+                    path_env,
+                    &earlier_path_dirs_raw,
+                    &missing_path_dirs,
+                )?;
                 let has_cc = found_cc.is_some();
                 zdefaultcc_raw = Some(CachedZDefaultCcRaw {
                     zdefaultcc_stat: zcc_stat,
@@ -1319,5 +1389,144 @@ func DefaultCC(goos, goarch string) string {
         );
         // Missing module directive -> bail out.
         assert!(check_gomod_for_direct_env("go 1.25.0\n", v26).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn path_probe_deduplicates_entries_folds_missing_dirs_and_honors_stat_elision() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let missing_dir = root.join("does-not-exist");
+        let empty_dir = root.join("empty-bin");
+        let real_cc_dir = root.join("real-cc-bin");
+        let sym_cc_dir = root.join("sym-cc-bin");
+        let go_dir = root.join("goroot/bin");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::create_dir_all(&real_cc_dir).unwrap();
+        std::fs::create_dir_all(&go_dir).unwrap();
+        symlink(&real_cc_dir, &sym_cc_dir).unwrap();
+
+        // Write a minimal 20-byte native Linux ELF header matching host arch.
+        let host_goarch = host_go_arch().unwrap();
+        let e_machine: u16 = match host_goarch {
+            "amd64" => 62,
+            "386" => 3,
+            "arm64" => 183,
+            "riscv64" => 243,
+            other => panic!("unexpected host_goarch {other}"),
+        };
+        let mut elf = [0u8; 20];
+        elf[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf[4] = if host_goarch == "386" { 1 } else { 2 };
+        elf[5] = 1;
+        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        let go_bin = go_dir.join("go");
+        std::fs::write(&go_bin, elf).unwrap();
+        std::fs::set_permissions(&go_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cc_bin = real_cc_dir.join("gcc");
+        std::fs::write(&cc_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&cc_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Duplicate `empty_dir` + missing dir + symlinked cc dir + go dir.
+        let path_env = std::env::join_paths([
+            missing_dir.as_path(),
+            empty_dir.as_path(),
+            empty_dir.as_path(),
+            sym_cc_dir.as_path(),
+            go_dir.as_path(),
+        ])
+        .unwrap();
+
+        let (resolved, canon, _stat, earlier, missing) = resolve_and_verify_go_binary_linux(
+            OsStr::new("go"),
+            Some(&path_env),
+            "linux",
+            host_goarch,
+        )
+        .unwrap();
+        assert_eq!(resolved, go_bin);
+        assert_eq!(canon, go_bin);
+        // Deduplicated: `empty_dir` appears once, not twice.
+        let earlier_names: Vec<&str> = earlier.iter().map(|(d, _)| d.as_str()).collect();
+        assert_eq!(
+            earlier_names,
+            vec![
+                missing_dir.to_str().unwrap(),
+                empty_dir.to_str().unwrap(),
+                sym_cc_dir.to_str().unwrap(),
+            ]
+        );
+        // `missing_dir` is recorded as missing (None stamp); `empty_dir` has Some(stamp);
+        // `sym_cc_dir` is a symlink (None stamp) and MUST NOT be classified as missing.
+        assert!(missing.contains(missing_dir.to_str().unwrap()));
+        assert!(!missing.contains(empty_dir.to_str().unwrap()));
+        assert!(!missing.contains(sym_cc_dir.to_str().unwrap()));
+        assert!(earlier[0].1.is_none());
+        assert!(earlier[1].1.is_some());
+        assert!(earlier[2].1.is_none());
+
+        // `find_cc_on_path_with_raw_stamps` folds `missing_dir`, deduplicates
+        // `empty_dir`, reuses `empty_dir`'s stamp, and resolves `gcc` via `sym_cc_dir`.
+        let (found_cc, checked) =
+            find_cc_on_path_with_raw_stamps("gcc", Some(&path_env), &earlier, &missing).unwrap();
+        assert_eq!(
+            found_cc.as_ref().map(|(p, _)| p.as_str()),
+            Some(sym_cc_dir.join("gcc").to_str().unwrap())
+        );
+        assert_eq!(checked.len(), 2);
+        assert_eq!(checked[0].0, missing_dir.to_str().unwrap());
+        assert!(checked[0].1.is_none());
+        assert_eq!(checked[1].0, empty_dir.to_str().unwrap());
+        assert_eq!(checked[1].1, earlier[1].1);
+
+        // Under stat elision, earlier/checked PATH dir stamps are all `None`
+        // while `go` and `gcc` resolution still succeeds identically.
+        {
+            let _elide = crate::golang::dirfd_scope::GoDirFdScope::enter_stat_elided();
+            let (res_elided, _, _, earlier_elided, missing_elided) =
+                resolve_and_verify_go_binary_linux(
+                    OsStr::new("go"),
+                    Some(&path_env),
+                    "linux",
+                    host_goarch,
+                )
+                .unwrap();
+            assert_eq!(res_elided, go_bin);
+            assert!(missing_elided.is_empty());
+            assert!(earlier_elided.iter().all(|(_, fp)| fp.is_none()));
+
+            let (found_elided, checked_elided) = find_cc_on_path_with_raw_stamps(
+                "gcc",
+                Some(&path_env),
+                &earlier_elided,
+                &missing_elided,
+            )
+            .unwrap();
+            assert_eq!(
+                found_elided.as_ref().map(|(p, _)| p.as_str()),
+                Some(sym_cc_dir.join("gcc").to_str().unwrap())
+            );
+            assert!(checked_elided.iter().all(|(_, fp)| fp.is_none()));
+        }
+
+        // Relative PATH entry before target still fails closed.
+        let bad_path = OsString::from(format!(
+            "{}:relative/bin:{}",
+            empty_dir.display(),
+            go_dir.display()
+        ));
+        assert_eq!(
+            resolve_and_verify_go_binary_linux(
+                OsStr::new("go"),
+                Some(&bad_path),
+                "linux",
+                host_goarch
+            )
+            .unwrap_err(),
+            "empty or relative PATH entry"
+        );
     }
 }
