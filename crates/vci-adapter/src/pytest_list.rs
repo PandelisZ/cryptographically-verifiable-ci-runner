@@ -37,11 +37,12 @@
 //! is the only file run. It is never attested (no test ran), so it runs on
 //! every plan.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
+use crate::cache_util::FxHashMap;
 use crate::pytest::{ConfigDirLookup, ConfigEntryPresence, PYTEST_CONFIG_NAMES as CONFIG_NAMES};
 
 /// Optional hook for sharing a pre-parsed `pyproject.toml` TOML table with the
@@ -58,9 +59,9 @@ pub(crate) struct ListTrace {
     pub(crate) cacheable: bool,
     pub(crate) scanned_dirs: BTreeSet<Utf8PathBuf>,
     #[cfg(unix)]
-    pub(crate) dir_stats: HashMap<Utf8PathBuf, crate::cache_util::StatFingerprint>,
+    pub(crate) dir_stats: FxHashMap<Utf8PathBuf, crate::cache_util::StatFingerprint>,
     #[cfg(not(unix))]
-    pub(crate) dir_stats: HashMap<Utf8PathBuf, std::fs::Metadata>,
+    pub(crate) dir_stats: FxHashMap<Utf8PathBuf, std::fs::Metadata>,
     pub(crate) read_files: BTreeSet<Utf8PathBuf>,
     pub(crate) absent_paths: BTreeSet<Utf8PathBuf>,
 }
@@ -112,16 +113,16 @@ fn lstat_info(path: &std::path::Path) -> std::io::Result<LstatInfo> {
 }
 
 #[cfg(unix)]
-type DirStatsMap = HashMap<Utf8PathBuf, crate::cache_util::StatFingerprint>;
+type DirStatsMap = FxHashMap<Utf8PathBuf, crate::cache_util::StatFingerprint>;
 #[cfg(not(unix))]
-type DirStatsMap = HashMap<Utf8PathBuf, std::fs::Metadata>;
+type DirStatsMap = FxHashMap<Utf8PathBuf, std::fs::Metadata>;
 
 impl ListTrace {
     fn new() -> Self {
         Self {
             cacheable: true,
             scanned_dirs: BTreeSet::new(),
-            dir_stats: HashMap::new(),
+            dir_stats: FxHashMap::default(),
             read_files: BTreeSet::new(),
             absent_paths: BTreeSet::new(),
         }
@@ -144,14 +145,45 @@ struct CachedDirEntry {
 /// Per-listing cache of sorted `read_dir` entries with `d_type` metadata so
 /// `py_glob` and `Walker::walk` never open and scan the same directory twice
 /// and avoid redundant `stat` calls on regular files and directories.
+#[inline]
+fn path_is_file_follow_list(path: &Utf8Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::pytest::stat_follow_kind_via_wave_linux(path.as_std_path())
+            .is_some_and(|(_, is_file)| is_file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        path.is_file()
+    }
+}
+
+#[inline]
+fn path_is_dir_follow_list(path: &Utf8Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::pytest::stat_follow_kind_via_wave_linux(path.as_std_path())
+            .is_some_and(|(is_dir, _)| is_dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        path.is_dir()
+    }
+}
+
+struct CachedDir {
+    entries: Arc<[CachedDirEntry]>,
+    readable: bool,
+}
+
 #[derive(Default)]
 struct ReadDirCache {
-    dirs: HashMap<Utf8PathBuf, Arc<[CachedDirEntry]>>,
+    dirs: FxHashMap<Utf8PathBuf, CachedDir>,
 }
 
 impl ReadDirCache {
     #[cfg(target_os = "linux")]
-    fn scan_entries_linux(dir: &Utf8Path) -> Vec<CachedDirEntry> {
+    fn scan_entries_linux(dir: &Utf8Path) -> Option<Vec<CachedDirEntry>> {
         use std::os::fd::AsRawFd as _;
 
         // Follow symlinks on `dir` itself (matching `Utf8Path::read_dir_utf8`)
@@ -161,7 +193,7 @@ impl ReadDirCache {
             dir.as_std_path(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         ) else {
-            return Vec::new();
+            return None;
         };
         let mut aligned_buf = std::mem::MaybeUninit::<[u64; 8192]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
@@ -178,16 +210,16 @@ impl ReadDirCache {
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                break;
+                return None;
             }
             if nread == 0 {
                 break;
             }
             let Ok(total) = usize::try_from(nread) else {
-                break;
+                return None;
             };
             if total > buf_len {
-                break;
+                return None;
             }
             // SAFETY: kernel wrote `total` initialized bytes into `aligned_buf`.
             let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
@@ -230,38 +262,56 @@ impl ReadDirCache {
                 });
             }
         }
-        entries
+        Some(entries)
+    }
+
+    fn try_entries(&mut self, dir: &Utf8Path) -> Option<Arc<[CachedDirEntry]>> {
+        if let Some(cached) = self.dirs.get(dir) {
+            return cached.readable.then(|| Arc::clone(&cached.entries));
+        }
+        #[cfg(target_os = "linux")]
+        let scanned = Self::scan_entries_linux(dir);
+        #[cfg(not(target_os = "linux"))]
+        let scanned: Option<Vec<CachedDirEntry>> = match dir.read_dir_utf8() {
+            Ok(rd) => Some(
+                rd.filter_map(Result::ok)
+                    .map(|e| {
+                        let kind = match e.file_type() {
+                            Ok(ft) if ft.is_symlink() => DirEntryKind::SymlinkOrUnknown,
+                            Ok(ft) if ft.is_dir() => DirEntryKind::Dir,
+                            Ok(ft) if ft.is_file() => DirEntryKind::File,
+                            _ => DirEntryKind::SymlinkOrUnknown,
+                        };
+                        CachedDirEntry {
+                            name: e.file_name().to_owned(),
+                            kind,
+                        }
+                    })
+                    .collect(),
+            ),
+            Err(_) => None,
+        };
+        let (readable, mut entries) = match scanned {
+            Some(e) => (true, e),
+            None => (false, Vec::new()),
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let arc: Arc<[CachedDirEntry]> = entries.into();
+        self.dirs.insert(
+            dir.to_owned(),
+            CachedDir {
+                entries: Arc::clone(&arc),
+                readable,
+            },
+        );
+        readable.then_some(arc)
     }
 
     fn entries(&mut self, dir: &Utf8Path) -> Arc<[CachedDirEntry]> {
         if let Some(cached) = self.dirs.get(dir) {
-            return Arc::clone(cached);
+            return Arc::clone(&cached.entries);
         }
-        #[cfg(target_os = "linux")]
-        let mut entries = Self::scan_entries_linux(dir);
-        #[cfg(not(target_os = "linux"))]
-        let mut entries: Vec<CachedDirEntry> = match dir.read_dir_utf8() {
-            Ok(rd) => rd
-                .filter_map(Result::ok)
-                .map(|e| {
-                    let kind = match e.file_type() {
-                        Ok(ft) if ft.is_symlink() => DirEntryKind::SymlinkOrUnknown,
-                        Ok(ft) if ft.is_dir() => DirEntryKind::Dir,
-                        Ok(ft) if ft.is_file() => DirEntryKind::File,
-                        _ => DirEntryKind::SymlinkOrUnknown,
-                    };
-                    CachedDirEntry {
-                        name: e.file_name().to_owned(),
-                        kind,
-                    }
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let arc: Arc<[CachedDirEntry]> = entries.into();
-        self.dirs.insert(dir.to_owned(), Arc::clone(&arc));
-        arc
+        self.try_entries(dir).unwrap_or_else(|| Arc::from([]))
     }
 }
 
@@ -750,9 +800,16 @@ pub(crate) fn list_with_loaders_traced(
         let target_kind: Option<(bool, bool)> = if a_is_canonical {
             canon_meta.map(|m| (m.is_dir, m.is_file))
         } else {
-            std::fs::metadata(a.as_std_path())
-                .ok()
-                .map(|m| (m.is_dir(), m.is_file()))
+            #[cfg(target_os = "linux")]
+            {
+                crate::pytest::stat_follow_kind_via_wave_linux(a.as_std_path())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                std::fs::metadata(a.as_std_path())
+                    .ok()
+                    .map(|m| (m.is_dir(), m.is_file()))
+            }
         };
         match target_kind {
             Some((true, _)) => w.walk(&a, a_is_canonical)?,
@@ -837,6 +894,14 @@ impl Walker<'_> {
                 DirEntryKind::File => (false, true, dir_is_canonical),
                 DirEntryKind::SymlinkOrUnknown => {
                     self.trace.cacheable = false;
+                    #[cfg(target_os = "linux")]
+                    {
+                        match crate::pytest::stat_follow_kind_via_wave_linux(path.as_std_path()) {
+                            Some((is_dir, is_file)) => (is_dir, is_file, false),
+                            None => (false, false, false),
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     match std::fs::metadata(path.as_std_path()) {
                         Ok(m) => (m.is_dir(), m.is_file(), false),
                         Err(_) => (false, false, false),
@@ -878,12 +943,35 @@ impl Walker<'_> {
         if is_dir && self.norecursedirs.iter().any(|p| fnmatch_ex(p, path)) {
             return true;
         }
-        if is_dir
-            && !self.collect_in_virtualenv
-            && (path.join("pyvenv.cfg").is_file() || path.join("conda-meta/history").is_file())
-        {
-            self.trace.cacheable = false;
-            return true;
+        if is_dir && !self.collect_in_virtualenv {
+            let is_venv = if let Some(entries) = self.dir_cache.try_entries(path) {
+                let has_pyvenv = entries
+                    .binary_search_by(|e| e.name.as_str().cmp("pyvenv.cfg"))
+                    .ok()
+                    .is_some_and(|idx| match entries[idx].kind {
+                        DirEntryKind::File => true,
+                        DirEntryKind::Dir => false,
+                        DirEntryKind::SymlinkOrUnknown => {
+                            path_is_file_follow_list(&path.join("pyvenv.cfg"))
+                        }
+                    });
+                let has_conda = !has_pyvenv
+                    && entries
+                        .binary_search_by(|e| e.name.as_str().cmp("conda-meta"))
+                        .ok()
+                        .is_some_and(|idx| {
+                            entries[idx].kind != DirEntryKind::File
+                                && path_is_file_follow_list(&path.join("conda-meta/history"))
+                        });
+                has_pyvenv || has_conda
+            } else {
+                path_is_file_follow_list(&path.join("pyvenv.cfg"))
+                    || path_is_file_follow_list(&path.join("conda-meta/history"))
+            };
+            if is_venv {
+                self.trace.cacheable = false;
+                return true;
+            }
         }
         false
     }
@@ -1143,13 +1231,13 @@ fn locate_config(
                     Some(ConfigEntryPresence::RegularFile) => true,
                     Some(ConfigEntryPresence::SymlinkOrOther) => {
                         trace.cacheable = false;
-                        p.is_file()
+                        path_is_file_follow_list(&p)
                     }
                 },
                 None => match lstat_info(p.as_std_path()) {
                     Ok(m) if m.is_symlink => {
                         trace.cacheable = false;
-                        p.is_file()
+                        path_is_file_follow_list(&p)
                     }
                     Ok(m) => m.is_file,
                     Err(_) => false,
@@ -1597,7 +1685,7 @@ fn entry_is_dir(path: &Utf8Path, kind: DirEntryKind) -> bool {
     match kind {
         DirEntryKind::Dir => true,
         DirEntryKind::File => false,
-        DirEntryKind::SymlinkOrUnknown => path.is_dir(),
+        DirEntryKind::SymlinkOrUnknown => path_is_dir_follow_list(path),
     }
 }
 
@@ -1616,8 +1704,11 @@ fn glob_rec(
     };
     if *c == "**" {
         // `base` itself, then every non-hidden descendant.
-        let mut all: Vec<(Utf8PathBuf, bool, bool)> =
-            vec![(base.to_owned(), base.is_dir(), base_is_canonical)];
+        let mut all: Vec<(Utf8PathBuf, bool, bool)> = vec![(
+            base.to_owned(),
+            path_is_dir_follow_list(base),
+            base_is_canonical,
+        )];
         let mut seen: Vec<Utf8PathBuf> = Vec::new();
         let mut stack: Vec<(Utf8PathBuf, bool)> = vec![(base.to_owned(), base_is_canonical)];
         while let Some((d, d_canon)) = stack.pop() {
@@ -1712,7 +1803,7 @@ fn glob_rec(
                             dir_cache,
                             trace,
                         );
-                    } else if lmeta.is_symlink && p.is_dir() {
+                    } else if lmeta.is_symlink && path_is_dir_follow_list(&p) {
                         trace.cacheable = false;
                         glob_rec(&p, false, rest, out, has_magic, dir_cache, trace);
                     }
@@ -2307,5 +2398,58 @@ mod tests {
             &std::fs::symlink_metadata(tests_dir.as_std_path()).unwrap(),
         );
         assert_eq!(trace.dir_stats.get(&tests_dir), Some(&expected_fp));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtualenv_detection_handles_dir_symlink_and_conda_edge_cases() {
+        let (_t, d) = project(&[
+            ("tests/test_ok.py", T),
+            // Real pyvenv.cfg file -> skipped.
+            ("real_venv/pyvenv.cfg", "home = /usr/bin\n"),
+            ("real_venv/test_skip_venv.py", T),
+            // Directory named pyvenv.cfg -> NOT a file, so NOT a venv -> collected.
+            ("dir_named_pyvenv/pyvenv.cfg/marker.txt", "x"),
+            ("dir_named_pyvenv/test_keep_dir.py", T),
+            // Real conda-meta/history file -> skipped.
+            ("real_conda/conda-meta/history", "==> 2026\n"),
+            ("real_conda/test_skip_conda.py", T),
+            // Regular file named conda-meta -> NOT a conda env -> collected.
+            ("file_named_conda/conda-meta", "not a dir"),
+            ("file_named_conda/test_keep_conda_file.py", T),
+            // Symlinked pyvenv.cfg pointing to a real file -> skipped.
+            ("link_venv/test_skip_link_venv.py", T),
+            // Dangling symlink pyvenv.cfg -> NOT a file -> collected.
+            ("dangling_venv/test_keep_dangling.py", T),
+        ]);
+        std::os::unix::fs::symlink(
+            d.join("real_venv/pyvenv.cfg"),
+            d.join("link_venv/pyvenv.cfg"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            d.join("no_such_pyvenv.cfg"),
+            d.join("dangling_venv/pyvenv.cfg"),
+        )
+        .unwrap();
+
+        let (found, trace) = list_with_loaders_traced(&d, None, None, None).unwrap();
+        let rel: Vec<String> = found
+            .into_iter()
+            .map(|p| p.strip_prefix(&d).unwrap().to_string())
+            .collect();
+        assert_eq!(
+            rel,
+            vec![
+                "dangling_venv/test_keep_dangling.py",
+                "dir_named_pyvenv/test_keep_dir.py",
+                "file_named_conda/test_keep_conda_file.py",
+                "tests/test_ok.py",
+            ]
+        );
+        assert!(
+            !trace.cacheable,
+            "skipping a virtualenv directory must mark list trace non-cacheable"
+        );
     }
 }
