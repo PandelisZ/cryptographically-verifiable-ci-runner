@@ -2448,24 +2448,29 @@ fn verify_single_shot_tree_root_linux(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn for_each_dirent_linux_buf<const WORDS: usize>(
-    fd: std::os::fd::RawFd,
-    visit: impl FnMut(&[u8], u64, u8) -> bool,
-) -> Option<()> {
-    for_each_dirent_linux_buf_opts::<WORDS>(fd, false, visit)
+const GETDENTS64_TLS_WORDS: usize = 8192;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+thread_local! {
+    static GETDENTS64_TLS_BUF: std::cell::RefCell<Vec<std::mem::MaybeUninit<u64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn for_each_dirent_linux_buf_opts<const WORDS: usize>(
+fn for_each_dirent_linux_in_buf(
     fd: std::os::fd::RawFd,
+    buf_ptr: *mut u8,
+    buf_len: usize,
     single_shot_headroom: bool,
     mut visit: impl FnMut(&[u8], u64, u8) -> bool,
 ) -> Option<()> {
     use std::ffi::c_long;
-    use std::mem::MaybeUninit;
 
     #[cfg(target_arch = "x86_64")]
     const SYS_GETDENTS64: c_long = 217;
@@ -2476,13 +2481,9 @@ fn for_each_dirent_linux_buf_opts<const WORDS: usize>(
         fn syscall(number: c_long, ...) -> c_long;
     }
 
-    let mut aligned_buf = MaybeUninit::<[u64; WORDS]>::uninit();
-    let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-    let buf_len = std::mem::size_of::<[u64; WORDS]>();
-
     loop {
         // SAFETY: `fd` is an open directory fd and
-        // `[buf_ptr, buf_ptr + buf_len)` is valid writable stack memory.
+        // `[buf_ptr, buf_ptr + buf_len)` is valid writable 8-byte-aligned memory.
         let nread = unsafe { syscall(SYS_GETDENTS64, fd, buf_ptr, buf_len) };
         if nread < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
@@ -2497,7 +2498,7 @@ fn for_each_dirent_linux_buf_opts<const WORDS: usize>(
         if total > buf_len {
             return None;
         }
-        // SAFETY: the kernel wrote `total` initialized bytes into `aligned_buf`.
+        // SAFETY: the kernel wrote `total` initialized bytes into `buf_ptr`.
         let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
         let mut pos = 0usize;
         while pos < total {
@@ -2532,8 +2533,69 @@ fn for_each_dirent_linux_buf_opts<const WORDS: usize>(
     Some(())
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn for_each_dirent_linux_buf_opts<const WORDS: usize>(
+    fd: std::os::fd::RawFd,
+    single_shot_headroom: bool,
+    visit: impl FnMut(&[u8], u64, u8) -> bool,
+) -> Option<()> {
+    use std::mem::MaybeUninit;
+
+    if WORDS == GETDENTS64_TLS_WORDS {
+        return for_each_dirent_linux_64k_opts(fd, single_shot_headroom, visit);
+    }
+    let mut aligned_buf = MaybeUninit::<[u64; WORDS]>::uninit();
+    let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+    let buf_len = std::mem::size_of::<[u64; WORDS]>();
+    for_each_dirent_linux_in_buf(fd, buf_ptr, buf_len, single_shot_headroom, visit)
+}
+
 /// Stream entries from an open directory descriptor via Linux `SYS_getdents64`
-/// into an 8 KiB aligned stack buffer.
+/// using a reusable 64 KiB (`8192 × u64`) uninitialized TLS buffer (falling
+/// back to a 16 KiB stack buffer on re-entrant borrows).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn for_each_dirent_linux_64k_opts(
+    fd: std::os::fd::RawFd,
+    single_shot_headroom: bool,
+    visit: impl FnMut(&[u8], u64, u8) -> bool,
+) -> Option<()> {
+    let tls_res = GETDENTS64_TLS_BUF.try_with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return Err(visit);
+        };
+        if guard.len() < GETDENTS64_TLS_WORDS {
+            let need = GETDENTS64_TLS_WORDS - guard.len();
+            guard.reserve_exact(need);
+            // SAFETY: `MaybeUninit<u64>` requires no initialization and capacity >= `GETDENTS64_TLS_WORDS`.
+            unsafe {
+                guard.set_len(GETDENTS64_TLS_WORDS);
+            }
+        }
+        let buf_ptr = guard.as_mut_ptr().cast::<u8>();
+        let buf_len = guard.len() * std::mem::size_of::<u64>();
+        Ok(for_each_dirent_linux_in_buf(
+            fd,
+            buf_ptr,
+            buf_len,
+            single_shot_headroom,
+            visit,
+        ))
+    });
+    match tls_res {
+        Ok(Ok(res)) => res,
+        Ok(Err(visit)) => for_each_dirent_linux_buf_opts::<2048>(fd, single_shot_headroom, visit),
+        Err(_) => None,
+    }
+}
+
+/// Stream entries from an open directory descriptor via Linux `SYS_getdents64`
+/// using a reusable 64 KiB aligned buffer.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -2542,11 +2604,11 @@ fn for_each_dirent_linux(
     fd: std::os::fd::RawFd,
     mut visit: impl FnMut(&[u8], u8) -> bool,
 ) -> Option<()> {
-    for_each_dirent_linux_buf::<1024>(fd, |name, _ino, d_type| visit(name, d_type))
+    for_each_dirent_linux_64k_opts(fd, false, |name, _ino, d_type| visit(name, d_type))
 }
 
 /// Stream entries from an open directory descriptor via Linux `SYS_getdents64`
-/// into a 16 KiB aligned stack buffer.
+/// using a reusable 64 KiB aligned buffer.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -2555,7 +2617,7 @@ fn for_each_dirent_linux_16k(
     fd: std::os::fd::RawFd,
     mut visit: impl FnMut(&[u8], u8) -> bool,
 ) -> Option<()> {
-    for_each_dirent_linux_buf::<2048>(fd, |name, _ino, d_type| visit(name, d_type))
+    for_each_dirent_linux_64k_opts(fd, false, |name, _ino, d_type| visit(name, d_type))
 }
 
 /// Stream entries (including `d_ino`) from an open directory descriptor via
@@ -2832,7 +2894,7 @@ fn scan_git_dir_entries_linux_with_fd(
             _ => Some(false),
         }
     };
-    for_each_dirent_linux_buf_opts::<2048>(fd, single_shot, |name, _ino, d_type| {
+    for_each_dirent_linux_buf_opts::<8192>(fd, single_shot, |name, _ino, d_type| {
         match name {
             b"commondir" => scan.has_commondir = flag_for(d_type),
             b"reftable" => scan.has_reftable = flag_for(d_type),
@@ -3042,12 +3104,16 @@ fn fstatat_nofollow_linux(
 }
 
 /// Stat a single entry `name_nul` relative to `dir_fd` via Linux
-/// `SYS_newfstatat(..., flags = 0)` (following symlinks) and convert to `FileStamp`.
+/// `SYS_newfstatat(..., flags = 0)` (following symlinks) and convert to `FileStamp`,
+/// distinguishing `NotFound`/`NotADirectory` (`Ok(None)`) from other I/O errors (`Err`).
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn fstatat_file_stamp_linux(dir_fd: std::os::fd::RawFd, name_nul: &[u8]) -> Option<FileStamp> {
+fn fstatat_file_stamp_result_linux(
+    dir_fd: std::os::fd::RawFd,
+    name_nul: &[u8],
+) -> std::io::Result<Option<FileStamp>> {
     use std::ffi::c_long;
     use std::mem::MaybeUninit;
 
@@ -3057,7 +3123,10 @@ fn fstatat_file_stamp_linux(dir_fd: std::os::fd::RawFd, name_nul: &[u8]) -> Opti
     const SYS_NEWFSTATAT: c_long = 79;
 
     if !name_nul.ends_with(&[0]) {
-        return None;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing NUL terminator",
+        ));
     }
 
     unsafe extern "C" {
@@ -3077,17 +3146,36 @@ fn fstatat_file_stamp_linux(dir_fd: std::os::fd::RawFd, name_nul: &[u8]) -> Opti
         )
     };
     if rc < 0 {
-        return None;
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ) {
+            return Ok(None);
+        }
+        return Err(err);
     }
     // SAFETY: `SYS_newfstatat` initialized `st` on success.
     let st = unsafe { st.assume_init() };
-    Some(FileStamp {
+    Ok(Some(FileStamp {
         dev: st.st_dev,
         ino: st.st_ino,
         len: u64::try_from(st.st_size).unwrap_or(0),
         mtime: system_time_from_timespec(st.st_mtime, st.st_mtime_nsec),
         ctime: (st.st_ctime, st.st_ctime_nsec),
-    })
+    }))
+}
+
+/// Stat a single entry `name_nul` relative to `dir_fd` via Linux
+/// `SYS_newfstatat(..., flags = 0)` (following symlinks) and convert to `FileStamp`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn fstatat_file_stamp_linux(dir_fd: std::os::fd::RawFd, name_nul: &[u8]) -> Option<FileStamp> {
+    fstatat_file_stamp_result_linux(dir_fd, name_nul)
+        .ok()
+        .flatten()
 }
 
 /// Read symlink target bytes of `name_nul` relative to `dir_fd` via Linux
@@ -3466,26 +3554,28 @@ fn clear_cached_git_dir_fd(dir: &Path) {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn stat_relative_to_dir_fd(
+fn stat_relative_to_dir_fd_result(
     base_dir: &Path,
     dir_fd: std::os::fd::RawFd,
     path: &Path,
-) -> Option<Option<FileStamp>> {
+) -> Option<std::io::Result<Option<FileStamp>>> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Component;
 
     if path == base_dir {
-        return fstat_dir_stamp_linux(dir_fd).ok().map(Some);
+        return Some(fstat_dir_stamp_linux(dir_fd).map(Some));
     }
     let rel = path.strip_prefix(base_dir).ok()?;
     if rel.as_os_str().is_empty() {
-        return fstat_dir_stamp_linux(dir_fd).ok().map(Some);
+        return Some(fstat_dir_stamp_linux(dir_fd).map(Some));
     }
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
     }
     let rel_bytes = rel.as_os_str().as_bytes();
-    with_stack_name_nul(rel_bytes, |nul| fstatat_file_stamp_linux(dir_fd, nul))
+    with_stack_name_nul(rel_bytes, |nul| {
+        fstatat_file_stamp_result_linux(dir_fd, nul)
+    })
 }
 
 #[cfg(all(
@@ -3515,14 +3605,14 @@ fn open_relative_to_dir_fd(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn scoped_stat_via_dir_fd(path: &Path) -> Option<Option<FileStamp>> {
+fn scoped_stat_via_dir_fd_result(path: &Path) -> Option<std::io::Result<Option<FileStamp>>> {
     use std::os::fd::AsRawFd as _;
 
     if let Some(res) = REPO_SCOPE.with(|cell| {
         let scopes = cell.borrow();
         for entry in scopes.iter().rev() {
             for (base_dir, file) in entry.git_dir_fds.iter().rev() {
-                if let Some(st) = stat_relative_to_dir_fd(base_dir, file.as_raw_fd(), path) {
+                if let Some(st) = stat_relative_to_dir_fd_result(base_dir, file.as_raw_fd(), path) {
                     return Some(st);
                 }
             }
@@ -3537,12 +3627,14 @@ fn scoped_stat_via_dir_fd(path: &Path) -> Option<Option<FileStamp>> {
         };
         for entry in cache.iter().rev() {
             if let Some(file) = entry.git_dir_fd.as_ref()
-                && let Some(st) = stat_relative_to_dir_fd(&entry.git_dir, file.as_raw_fd(), path)
+                && let Some(st) =
+                    stat_relative_to_dir_fd_result(&entry.git_dir, file.as_raw_fd(), path)
             {
                 return Some(st);
             }
             if let Some(file) = entry.common_dir_fd.as_ref()
-                && let Some(st) = stat_relative_to_dir_fd(&entry.common_dir, file.as_raw_fd(), path)
+                && let Some(st) =
+                    stat_relative_to_dir_fd_result(&entry.common_dir, file.as_raw_fd(), path)
             {
                 return Some(st);
             }
@@ -3556,7 +3648,7 @@ fn scoped_stat_via_dir_fd(path: &Path) -> Option<Option<FileStamp>> {
             return None;
         };
         for (base_dir, file) in slots.iter().rev() {
-            if let Some(st) = stat_relative_to_dir_fd(base_dir, file.as_raw_fd(), path) {
+            if let Some(st) = stat_relative_to_dir_fd_result(base_dir, file.as_raw_fd(), path) {
                 return Some(st);
             }
         }
@@ -3567,18 +3659,28 @@ fn scoped_stat_via_dir_fd(path: &Path) -> Option<Option<FileStamp>> {
     if let Ok(shared) = LIVE_SHARED_REPOS.lock() {
         for entry in shared.iter().rev() {
             if let Some(file) = entry.git_dir_fd.as_ref()
-                && let Some(st) = stat_relative_to_dir_fd(&entry.git_dir, file.as_raw_fd(), path)
+                && let Some(st) =
+                    stat_relative_to_dir_fd_result(&entry.git_dir, file.as_raw_fd(), path)
             {
                 return Some(st);
             }
             if let Some(file) = entry.common_dir_fd.as_ref()
-                && let Some(st) = stat_relative_to_dir_fd(&entry.common_dir, file.as_raw_fd(), path)
+                && let Some(st) =
+                    stat_relative_to_dir_fd_result(&entry.common_dir, file.as_raw_fd(), path)
             {
                 return Some(st);
             }
         }
     }
     None
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn scoped_stat_via_dir_fd(path: &Path) -> Option<Option<FileStamp>> {
+    scoped_stat_via_dir_fd_result(path).map(|r| r.ok().flatten())
 }
 
 /// Non-following real-directory (`S_IFDIR`) stamp check for `<dir>/<rel>`.
@@ -3721,21 +3823,54 @@ fn stat_real_dir_stamp_scoped(dir: &Path, rel: &str) -> Option<std::io::Result<F
 }
 
 /// Live (non-memoized) file stamp lookup that reuses any retained `.git` /
-/// common-dir fd via `newfstatat` on Linux before falling back to `file_stamp`.
-pub(crate) fn file_stamp_live_fast(path: &Path) -> Option<FileStamp> {
+/// common-dir fd via `newfstatat` on Linux before falling back to `std::fs::metadata`,
+/// distinguishing confirmed `NotFound`/`NotADirectory` (`Ok(None)`) from other I/O errors.
+pub(crate) fn file_stamp_live_fast_result(path: &Path) -> std::io::Result<Option<FileStamp>> {
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    if let Some(st) = scoped_stat_via_dir_fd(path) {
-        return st;
+    if let Some(res) = scoped_stat_via_dir_fd_result(path) {
+        return res;
     }
-    file_stamp(path)
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(Some(file_stamp_from_meta(&m))),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Live (non-memoized) file stamp lookup that reuses any retained `.git` /
+/// common-dir fd via `newfstatat` on Linux before falling back to `file_stamp`.
+pub(crate) fn file_stamp_live_fast(path: &Path) -> Option<FileStamp> {
+    file_stamp_live_fast_result(path).ok().flatten()
 }
 
 /// Crate-visible alias of [`file_stamp_scoped`] for `meta.rs` read-only checks.
 pub(crate) fn file_stamp_scoped_for_meta(path: &Path) -> Option<FileStamp> {
     file_stamp_scoped(path)
+}
+
+/// Like [`file_stamp_scoped_for_meta`], distinguishing confirmed `NotFound`
+/// (`Ok(None)`) from unexpected I/O errors (`Err`) so callers never issue a
+/// redundant fallback `statx` on missing files.
+pub(crate) fn file_stamp_scoped_for_meta_result(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    if !has_any_active_repo_scope() {
+        return file_stamp_live_fast_result(path);
+    }
+    if let Some(hit) = scoped_file_stamp_get(path) {
+        return Ok(hit);
+    }
+    let res = file_stamp_live_fast_result(path)?;
+    scoped_file_stamp_put(path, res);
+    Ok(res)
 }
 
 /// Evict any scoped memoized `FileStamp` / negative-missing entry for `path`
@@ -3745,11 +3880,21 @@ pub(crate) fn invalidate_scoped_file_stamp(path: &Path) {
     if !has_any_active_repo_scope() {
         return;
     }
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_os);
+    let mut shm_os = path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+    let shm_path = std::path::PathBuf::from(shm_os);
     REPO_SCOPE.with(|cell| {
         if let Ok(mut scopes) = cell.try_borrow_mut() {
             for entry in scopes.iter_mut() {
                 entry.file_stamps.remove(path);
                 entry.missing_files.remove(path);
+                entry.file_stamps.remove(&wal_path);
+                entry.missing_files.remove(&wal_path);
+                entry.file_stamps.remove(&shm_path);
+                entry.missing_files.remove(&shm_path);
             }
         }
     });
@@ -4852,7 +4997,7 @@ fn read_ref_dir_cached(
                     let mut map = HashMap::new();
                     let mut overflow = false;
                     let mut need_fallback = false;
-                    if for_each_dirent_linux_buf_opts::<2048>(
+                    if for_each_dirent_linux_buf_opts::<8192>(
                         fd,
                         single_shot,
                         |name_bytes, _ino, d_type| {
@@ -6841,7 +6986,7 @@ fn open_cached_packs_uncached(
                     let mut raw_idx_entries: Vec<(Vec<u8>, u64, u8)> = Vec::new();
                     let mut pack_inos = std::collections::HashMap::new();
                     let mut unknown_pack_names: Vec<(std::ffi::OsString, Vec<u8>)> = Vec::new();
-                    if for_each_dirent_linux_buf_opts::<2048>(
+                    if for_each_dirent_linux_buf_opts::<8192>(
                         dir_fd,
                         single_shot,
                         |name, d_ino, d_type| {
@@ -19931,7 +20076,7 @@ pub(crate) fn live_trees_direct(
         };
         let mut child_path = dir.to_path_buf();
         let mut subdirs: Vec<String> = Vec::new();
-        let ok = for_each_dirent_linux_buf_opts::<2048>(
+        let ok = for_each_dirent_linux_buf_opts::<8192>(
             file.as_raw_fd(),
             single_shot,
             |name, _ino, d_type| {
@@ -20422,7 +20567,7 @@ pub(crate) fn index_gitlinks_direct(git_dir: &Path) -> Option<Vec<String>> {
             return Some(paths);
         }
     }
-    let (index, _, _) = load_index_fast_from_git_dir(git_dir, false)?;
+    let (index, _, _, _) = load_index_fast_from_git_dir(git_dir, false)?;
     let mut paths = Vec::new();
     for entry in index.entries() {
         if entry.mode == gix::index::entry::Mode::COMMIT {
@@ -20489,9 +20634,14 @@ pub(crate) fn is_dirty_direct(
     git_dir: &Path,
     common_dir: &Path,
     cached_head_tree: Option<&str>,
+    repo_id_cache: Option<&std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>>,
 ) -> Option<bool> {
     let _s = vci_core::span!(debug, "vci.gix", op = "is_dirty");
-    is_dirty_depth(root, Some((git_dir, common_dir, cached_head_tree)), 0)
+    is_dirty_depth(
+        root,
+        Some((git_dir, common_dir, cached_head_tree, repo_id_cache)),
+        0,
+    )
 }
 
 fn bytes_have_non_comment_lines(bytes: &[u8]) -> bool {
@@ -21207,7 +21357,7 @@ const HASH_LEN_FSTAT_ON_OPEN: u64 = u64::MAX;
 ))]
 #[derive(Debug, PartialEq, Eq)]
 enum FstatBlobHash {
-    Oid(gix::ObjectId),
+    Oid(gix::ObjectId, Option<CleanBlobStat>),
     Dirty,
 }
 
@@ -21335,9 +21485,11 @@ fn sha1_blob_file_at_fstat_uninit_buf_linux(
     let len = u64::try_from(st.st_size)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "negative file size"))?;
     if len == 0 {
-        return Ok(FstatBlobHash::Oid(EMPTY_BLOB_ID));
+        return Ok(FstatBlobHash::Oid(EMPTY_BLOB_ID, None));
     }
-    sha1_blob_from_file_uninit_linux(&mut file, len, buf).map(FstatBlobHash::Oid)
+    let blob_stat = CleanBlobStat::from_linux_stat(&st);
+    sha1_blob_from_file_uninit_linux(&mut file, len, buf)
+        .map(|oid| FstatBlobHash::Oid(oid, blob_stat))
 }
 
 #[cfg_attr(
@@ -21516,13 +21668,714 @@ fn stat_matches_non_racy(
     false
 }
 
+/// Exact stat fingerprint of a verified clean regular worktree file stored in
+/// the read-only XDG clean-blob sidecar. Never written into `.git/index`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CleanBlobStat {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    mode: u32,
+}
+
+impl CleanBlobStat {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline]
+    fn from_linux_stat(st: &LinuxKernelStat) -> Option<Self> {
+        const S_IFMT: u32 = 0o170_000;
+        const S_IFREG: u32 = 0o100_000;
+        if (st.st_mode & S_IFMT) != S_IFREG || st.st_size <= 0 {
+            return None;
+        }
+        let mtime_nsec = u32::try_from(st.st_mtime_nsec).ok()?;
+        let ctime_nsec = u32::try_from(st.st_ctime_nsec).ok()?;
+        if mtime_nsec >= 1_000_000_000 || ctime_nsec >= 1_000_000_000 {
+            return None;
+        }
+        Some(Self {
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size as u64,
+            mtime_sec: st.st_mtime,
+            mtime_nsec,
+            ctime_sec: st.st_ctime,
+            ctime_nsec,
+            mode: st.st_mode,
+        })
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn from_unix_meta(meta: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        const S_IFMT: u32 = 0o170_000;
+        const S_IFREG: u32 = 0o100_000;
+        let mode = meta.mode();
+        if (mode & S_IFMT) != S_IFREG || meta.len() == 0 {
+            return None;
+        }
+        let mtime_nsec = u32::try_from(meta.mtime_nsec()).ok()?;
+        let ctime_nsec = u32::try_from(meta.ctime_nsec()).ok()?;
+        if mtime_nsec >= 1_000_000_000 || ctime_nsec >= 1_000_000_000 {
+            return None;
+        }
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec,
+            ctime_sec: meta.ctime(),
+            ctime_nsec,
+            mode,
+        })
+    }
+
+    #[inline]
+    fn is_racy_safe(&self, idx_mtime_sec: i64, idx_mtime_nsec: i64, scan_start_ns: i128) -> bool {
+        timespec_is_racy_safe(
+            self.mtime_sec,
+            self.mtime_nsec,
+            self.ctime_sec,
+            self.ctime_nsec,
+            idx_mtime_sec,
+            idx_mtime_nsec,
+            scan_start_ns,
+        )
+    }
+}
+
+/// Exact stat fingerprint of a verified pure-tracked directory (zero untracked
+/// or ignored entries, no `.git`, no direct submodules, local POSIX fs with no
+/// strict descendant submounts) stored in the read-only XDG sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CleanDirStat {
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    mode: u32,
+}
+
+impl CleanDirStat {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline]
+    fn from_linux_stat(st: &LinuxKernelStat) -> Option<Self> {
+        const S_IFMT: u32 = 0o170_000;
+        const S_IFDIR: u32 = 0o040_000;
+        if (st.st_mode & S_IFMT) != S_IFDIR {
+            return None;
+        }
+        let mtime_nsec = u32::try_from(st.st_mtime_nsec).ok()?;
+        let ctime_nsec = u32::try_from(st.st_ctime_nsec).ok()?;
+        if mtime_nsec >= 1_000_000_000 || ctime_nsec >= 1_000_000_000 {
+            return None;
+        }
+        Some(Self {
+            dev: st.st_dev,
+            ino: st.st_ino,
+            mtime_sec: st.st_mtime,
+            mtime_nsec,
+            ctime_sec: st.st_ctime,
+            ctime_nsec,
+            mode: st.st_mode,
+        })
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline]
+    fn matches_linux_stat(&self, st: &LinuxKernelStat) -> bool {
+        self.dev == st.st_dev
+            && self.ino == st.st_ino
+            && self.mtime_sec == st.st_mtime
+            && i64::from(self.mtime_nsec) == st.st_mtime_nsec
+            && self.ctime_sec == st.st_ctime
+            && i64::from(self.ctime_nsec) == st.st_ctime_nsec
+            && self.mode == st.st_mode
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline]
+    fn is_racy_safe(&self, idx_mtime_sec: i64, idx_mtime_nsec: i64, scan_start_ns: i128) -> bool {
+        timespec_is_racy_safe(
+            self.mtime_sec,
+            self.mtime_nsec,
+            self.ctime_sec,
+            self.ctime_nsec,
+            idx_mtime_sec,
+            idx_mtime_nsec,
+            scan_start_ns,
+        )
+    }
+}
+
+#[inline]
+fn current_unix_ns() -> Option<i128> {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos()))
+}
+
+/// Strict racy-git safety boundary applied on BOTH sidecar lookup AND
+/// recording:
+/// 1. `mtime` must be strictly outside the 1-second racy window of
+///    `scan_start_ns` (captured before Phase 2/3 begins), rejecting same-second
+///    edits and future mtimes.
+/// 2. `mtime` must be strictly earlier than `index_mtime` (`mtime_sec <
+///    idx_mtime_sec`, or both sub-second with >= 10 ms margin).
+/// 3. `ctime` must not be in the future relative to `scan_start_ns` (and on
+///    coarse-second filesystems where `ctime_nsec == 0`, strictly before
+///    `now_sec`).
+#[inline]
+fn timespec_is_racy_safe(
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    idx_mtime_sec: i64,
+    idx_mtime_nsec: i64,
+    scan_start_ns: i128,
+) -> bool {
+    if idx_mtime_sec <= 0
+        || idx_mtime_sec > i64::from(u32::MAX)
+        || !(0..1_000_000_000).contains(&idx_mtime_nsec)
+        || mtime_sec <= 0
+        || mtime_nsec >= 1_000_000_000
+        || ctime_sec <= 0
+        || ctime_nsec >= 1_000_000_000
+    {
+        return false;
+    }
+    let mtime_ns = i128::from(mtime_sec) * 1_000_000_000 + i128::from(mtime_nsec);
+    let ctime_ns = i128::from(ctime_sec) * 1_000_000_000 + i128::from(ctime_nsec);
+    let idx_ns = i128::from(idx_mtime_sec) * 1_000_000_000 + i128::from(idx_mtime_nsec);
+
+    const NOW_RACY_WINDOW_NS: i128 = 1_000_000_000;
+    if scan_start_ns - mtime_ns < NOW_RACY_WINDOW_NS {
+        return false;
+    }
+    let now_sec = scan_start_ns / 1_000_000_000;
+    if ctime_ns > scan_start_ns || (ctime_nsec == 0 && i128::from(ctime_sec) >= now_sec) {
+        return false;
+    }
+    if mtime_sec < idx_mtime_sec {
+        return true;
+    }
+    if idx_mtime_nsec != 0 && mtime_nsec != 0 {
+        const IDX_RACY_MARGIN_NS: i128 = 10_000_000;
+        return (idx_ns - mtime_ns) >= IDX_RACY_MARGIN_NS;
+    }
+    false
+}
+
+const CLEAN_BLOB_SIDECAR_MAGIC: &[u8; 8] = b"VCICB01\0";
+const CLEAN_BLOB_SIDECAR_MAX_BYTES: usize = 8 * 1024 * 1024;
+const CLEAN_BLOB_SIDECAR_MAX_BLOBS: usize = 65_536;
+const CLEAN_BLOB_SIDECAR_MAX_DIRS: usize = 32_768;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CleanBlobSidecarEntry {
+    path: Vec<u8>,
+    stat: CleanBlobStat,
+    oid: gix::ObjectId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CleanDirSidecarEntry {
+    path: Vec<u8>,
+    stat: CleanDirStat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CleanBlobSidecar {
+    repo_id: [u8; 20],
+    index_sha1: [u8; 20],
+    blobs: Vec<CleanBlobSidecarEntry>,
+    dirs: Vec<CleanDirSidecarEntry>,
+}
+
+impl CleanBlobSidecar {
+    #[inline]
+    fn find_blob(&self, rel_path: &[u8]) -> Option<&CleanBlobSidecarEntry> {
+        let idx = self
+            .blobs
+            .binary_search_by(|e| e.path.as_slice().cmp(rel_path))
+            .ok()?;
+        Some(&self.blobs[idx])
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn align_dirs_to_tree(&self, tree: &TrackedDirTree<'_>) -> Option<Vec<Option<CleanDirStat>>> {
+        if self.dirs.is_empty() || tree.nodes.len() <= 1 {
+            return None;
+        }
+        let mut aligned = vec![None; tree.nodes.len()];
+        let mut any = false;
+        for (node_idx, node) in tree.nodes.iter().enumerate().skip(1) {
+            if let Ok(pos) = self
+                .dirs
+                .binary_search_by(|e| e.path.as_slice().cmp(node.dir_rel))
+            {
+                aligned[node_idx] = Some(self.dirs[pos].stat);
+                any = true;
+            }
+        }
+        any.then_some(aligned)
+    }
+
+    fn encode(&self) -> Option<Vec<u8>> {
+        if self.blobs.len() > CLEAN_BLOB_SIDECAR_MAX_BLOBS
+            || self.dirs.len() > CLEAN_BLOB_SIDECAR_MAX_DIRS
+        {
+            return None;
+        }
+        let mut est: usize = 8 + 20 + 20 + 4 + 4 + 4 + 20;
+        for b in &self.blobs {
+            est = est.checked_add(2 + b.path.len() + 8 + 8 + 8 + 8 + 4 + 8 + 4 + 4 + 20)?;
+        }
+        for d in &self.dirs {
+            est = est.checked_add(2 + d.path.len() + 8 + 8 + 8 + 4 + 8 + 4 + 4)?;
+        }
+        if est > CLEAN_BLOB_SIDECAR_MAX_BYTES {
+            return None;
+        }
+        let mut out = Vec::with_capacity(est);
+        out.extend_from_slice(CLEAN_BLOB_SIDECAR_MAGIC);
+        out.extend_from_slice(&self.repo_id);
+        out.extend_from_slice(&self.index_sha1);
+        out.extend_from_slice(&(self.blobs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.dirs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for b in &self.blobs {
+            let plen = u16::try_from(b.path.len()).ok()?;
+            if plen == 0 || b.path.contains(&0) {
+                return None;
+            }
+            out.extend_from_slice(&plen.to_le_bytes());
+            out.extend_from_slice(&b.path);
+            out.extend_from_slice(&b.stat.dev.to_le_bytes());
+            out.extend_from_slice(&b.stat.ino.to_le_bytes());
+            out.extend_from_slice(&b.stat.size.to_le_bytes());
+            out.extend_from_slice(&b.stat.mtime_sec.to_le_bytes());
+            out.extend_from_slice(&b.stat.mtime_nsec.to_le_bytes());
+            out.extend_from_slice(&b.stat.ctime_sec.to_le_bytes());
+            out.extend_from_slice(&b.stat.ctime_nsec.to_le_bytes());
+            out.extend_from_slice(&b.stat.mode.to_le_bytes());
+            out.extend_from_slice(b.oid.as_bytes());
+        }
+        for d in &self.dirs {
+            let plen = u16::try_from(d.path.len()).ok()?;
+            if plen == 0 || d.path.contains(&0) {
+                return None;
+            }
+            out.extend_from_slice(&plen.to_le_bytes());
+            out.extend_from_slice(&d.path);
+            out.extend_from_slice(&d.stat.dev.to_le_bytes());
+            out.extend_from_slice(&d.stat.ino.to_le_bytes());
+            out.extend_from_slice(&d.stat.mtime_sec.to_le_bytes());
+            out.extend_from_slice(&d.stat.mtime_nsec.to_le_bytes());
+            out.extend_from_slice(&d.stat.ctime_sec.to_le_bytes());
+            out.extend_from_slice(&d.stat.ctime_nsec.to_le_bytes());
+            out.extend_from_slice(&d.stat.mode.to_le_bytes());
+        }
+        let digest = sha1_bytes(&out)?;
+        out.extend_from_slice(digest.as_bytes());
+        Some(out)
+    }
+
+    fn decode(
+        bytes: &[u8],
+        expected_repo_id: &[u8; 20],
+        expected_index_sha1: &[u8; 20],
+    ) -> Option<Self> {
+        const HEADER_LEN: usize = 8 + 20 + 20 + 4 + 4 + 4;
+        if bytes.len() < HEADER_LEN + 20 || bytes.len() > CLEAN_BLOB_SIDECAR_MAX_BYTES {
+            return None;
+        }
+        let payload_len = bytes.len() - 20;
+        let payload = &bytes[..payload_len];
+        let expected_digest = &bytes[payload_len..];
+        let actual_digest = sha1_bytes(payload)?;
+        if actual_digest.as_bytes() != expected_digest {
+            return None;
+        }
+        if &payload[..8] != CLEAN_BLOB_SIDECAR_MAGIC {
+            return None;
+        }
+        let repo_id: [u8; 20] = payload[8..28].try_into().ok()?;
+        let index_sha1: [u8; 20] = payload[28..48].try_into().ok()?;
+        if &repo_id != expected_repo_id || &index_sha1 != expected_index_sha1 {
+            return None;
+        }
+        let blob_count = u32::from_le_bytes(payload[48..52].try_into().ok()?) as usize;
+        let dir_count = u32::from_le_bytes(payload[52..56].try_into().ok()?) as usize;
+        let flags = u32::from_le_bytes(payload[56..60].try_into().ok()?);
+        if flags != 0
+            || blob_count > CLEAN_BLOB_SIDECAR_MAX_BLOBS
+            || dir_count > CLEAN_BLOB_SIDECAR_MAX_DIRS
+        {
+            return None;
+        }
+        let mut cur = HEADER_LEN;
+        let read_slice = |cur: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = cur.checked_add(n)?;
+            let s = payload.get(*cur..end)?;
+            *cur = end;
+            Some(s)
+        };
+        let mut blobs = Vec::with_capacity(blob_count);
+        let mut prev_blob_path: Option<&[u8]> = None;
+        for _ in 0..blob_count {
+            let plen = u16::from_le_bytes(read_slice(&mut cur, 2)?.try_into().ok()?) as usize;
+            if plen == 0 {
+                return None;
+            }
+            let p_slice = read_slice(&mut cur, plen)?;
+            if p_slice.contains(&0) {
+                return None;
+            }
+            if let Some(prev) = prev_blob_path
+                && prev >= p_slice
+            {
+                return None;
+            }
+            prev_blob_path = Some(p_slice);
+            let dev = u64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+            let ino = u64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+            let size = u64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+            let mtime_sec = i64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+            let mtime_nsec = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?);
+            let ctime_sec = i64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+            let ctime_nsec = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?);
+            let mode = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?);
+            let oid_bytes = read_slice(&mut cur, 20)?;
+            const S_IFMT: u32 = 0o170_000;
+            const S_IFREG: u32 = 0o100_000;
+            if size == 0
+                || (mode & S_IFMT) != S_IFREG
+                || mtime_nsec >= 1_000_000_000
+                || ctime_nsec >= 1_000_000_000
+            {
+                return None;
+            }
+            let oid = gix::ObjectId::try_from(oid_bytes).ok()?;
+            blobs.push(CleanBlobSidecarEntry {
+                path: p_slice.to_vec(),
+                stat: CleanBlobStat {
+                    dev,
+                    ino,
+                    size,
+                    mtime_sec,
+                    mtime_nsec,
+                    ctime_sec,
+                    ctime_nsec,
+                    mode,
+                },
+                oid,
+            });
+        }
+        let mut dirs = Vec::with_capacity(dir_count);
+        let mut prev_dir_path: Option<&[u8]> = None;
+        for _ in 0..dir_count {
+            let plen = u16::from_le_bytes(read_slice(&mut cur, 2)?.try_into().ok()?) as usize;
+            if plen == 0 {
+                return None;
+            }
+            let p_slice = read_slice(&mut cur, plen)?;
+            if p_slice.contains(&0) {
+                return None;
+            }
+            if let Some(prev) = prev_dir_path
+                && prev >= p_slice
+            {
+                return None;
+            }
+            prev_dir_path = Some(p_slice);
+            let dev = u64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+            let ino = u64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+            let mtime_sec = i64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+            let mtime_nsec = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?);
+            let ctime_sec = i64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+            let ctime_nsec = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?);
+            let mode = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?);
+            const S_IFMT: u32 = 0o170_000;
+            const S_IFDIR: u32 = 0o040_000;
+            if (mode & S_IFMT) != S_IFDIR
+                || mtime_nsec >= 1_000_000_000
+                || ctime_nsec >= 1_000_000_000
+            {
+                return None;
+            }
+            dirs.push(CleanDirSidecarEntry {
+                path: p_slice.to_vec(),
+                stat: CleanDirStat {
+                    dev,
+                    ino,
+                    mtime_sec,
+                    mtime_nsec,
+                    ctime_sec,
+                    ctime_nsec,
+                    mode,
+                },
+            });
+        }
+        if cur != payload.len() {
+            return None;
+        }
+        Some(Self {
+            repo_id,
+            index_sha1,
+            blobs,
+            dirs,
+        })
+    }
+}
+
+/// Resolve the per-worktree XDG clean-blob sidecar path outside the repository:
+/// `$XDG_CACHE_HOME/vci/clean-blob-v1/<sha1(repo_id || 0 || git_dir)>.bin`.
+/// Rejects relative paths and any path inside `workdir`, `git_dir`, or
+/// `common_dir`.
+fn xdg_clean_blob_sidecar_path(
+    workdir: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    repo_id: &[u8; 20],
+) -> Option<std::path::PathBuf> {
+    let xdg = std::env::var_os("XDG_CACHE_HOME");
+    #[cfg(windows)]
+    let home = std::env::var_os("LOCALAPPDATA");
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    xdg_clean_blob_sidecar_path_from(
+        xdg.as_deref(),
+        home.as_deref(),
+        workdir,
+        git_dir,
+        common_dir,
+        repo_id,
+    )
+}
+
+fn xdg_clean_blob_sidecar_path_from(
+    xdg_cache_home: Option<&std::ffi::OsStr>,
+    home_or_localappdata: Option<&std::ffi::OsStr>,
+    workdir: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    repo_id: &[u8; 20],
+) -> Option<std::path::PathBuf> {
+    let base = if let Some(xdg) = xdg_cache_home {
+        let p = std::path::PathBuf::from(xdg);
+        if p.as_os_str().is_empty() || !p.is_absolute() {
+            return None;
+        }
+        p
+    } else {
+        #[cfg(windows)]
+        let fallback = home_or_localappdata
+            .filter(|h| !h.is_empty())
+            .map(std::path::PathBuf::from);
+        #[cfg(not(windows))]
+        let fallback = home_or_localappdata
+            .filter(|h| !h.is_empty())
+            .map(|h| std::path::PathBuf::from(h).join(".cache"));
+        let p = fallback?;
+        if !p.is_absolute() {
+            return None;
+        }
+        p
+    };
+    let dir = base.join("vci").join("clean-blob-v1");
+    if dir.starts_with(workdir) || dir.starts_with(git_dir) || dir.starts_with(common_dir) {
+        return None;
+    }
+    if common_dir.file_name() == Some(std::ffi::OsStr::new(".git"))
+        && let Some(wt) = common_dir.parent()
+        && dir.starts_with(wt)
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    let git_dir_bytes = {
+        use std::os::unix::ffi::OsStrExt as _;
+        git_dir.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let git_dir_bytes = git_dir.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let git_dir_bytes = git_dir_bytes.as_bytes();
+    let mut key_buf = Vec::with_capacity(20 + 1 + git_dir_bytes.len());
+    key_buf.extend_from_slice(repo_id);
+    key_buf.push(0);
+    key_buf.extend_from_slice(git_dir_bytes);
+    let key_oid = sha1_bytes(&key_buf)?;
+    let mut name = String::with_capacity(44);
+    name.push_str(&key_oid.to_hex().to_string());
+    name.push_str(".bin");
+    Some(dir.join(name))
+}
+
+fn read_clean_blob_sidecar(
+    path: &Path,
+    expected_repo_id: &[u8; 20],
+    expected_index_sha1: &[u8; 20],
+) -> Option<CleanBlobSidecar> {
+    #[cfg_attr(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        allow(unused_mut)
+    )]
+    let mut file = open_file_nofollow(path).ok()?;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let bytes = {
+        use std::os::fd::AsRawFd as _;
+        const S_IFMT: u32 = 0o170_000;
+        const S_IFREG: u32 = 0o100_000;
+        let fd = file.as_raw_fd();
+        let st = fstat_raw_linux(fd).ok()?;
+        if (st.st_mode & S_IFMT) != S_IFREG || st.st_size < 80 {
+            return None;
+        }
+        let len = usize::try_from(st.st_size).ok()?;
+        if len > CLEAN_BLOB_SIDECAR_MAX_BYTES {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(len);
+        let spare = &mut buf.spare_capacity_mut()[..len];
+        let mut total = 0usize;
+        while total < len {
+            let n = pread64_uninit_linux(fd, &mut spare[total..], total as u64).ok()?;
+            if n == 0 {
+                return None;
+            }
+            total += n;
+        }
+        // SAFETY: `pread64_uninit_linux` initialized all `len` bytes.
+        unsafe { buf.set_len(len) };
+        buf
+    };
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let bytes = {
+        use std::io::Read as _;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() < 80 || meta.len() > CLEAN_BLOB_SIDECAR_MAX_BYTES as u64 {
+            return None;
+        }
+        let len = meta.len() as usize;
+        let mut buf = Vec::with_capacity(len);
+        let n = file
+            .by_ref()
+            .take((CLEAN_BLOB_SIDECAR_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if n > CLEAN_BLOB_SIDECAR_MAX_BYTES {
+            return None;
+        }
+        buf
+    };
+    let _ = file;
+    CleanBlobSidecar::decode(&bytes, expected_repo_id, expected_index_sha1)
+}
+
+fn write_clean_blob_sidecar_atomic(path: &Path, sidecar: &CleanBlobSidecar) -> bool {
+    use std::io::Write as _;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let Some(bytes) = sidecar.encode() else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("sidecar"));
+    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let Ok(mut f) = opts.open(&tmp_path) else {
+        return false;
+    };
+    if f.write_all(&bytes).is_err() {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    drop(f);
+    if std::fs::rename(&tmp_path, path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
+/// Resolve a 20-byte `repo_id` for keying the XDG clean-blob sidecar,
+/// reusing `repo_id_cache` with zero extra syscalls when already populated
+/// (the common `vci run` path). Returns `None` for unborn/shallow/grafted repos.
+fn resolve_sidecar_repo_id(
+    git_dir: &Path,
+    common_dir: &Path,
+    repo_id_cache: Option<&std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>>,
+) -> Option<[u8; 20]> {
+    let hex = if let Some(cache) = repo_id_cache {
+        repo_id_from_paths_cached(git_dir, common_dir, cache)?.ok()?
+    } else {
+        let local_cache = std::sync::Mutex::new(None);
+        repo_id_from_paths_cached(git_dir, common_dir, &local_cache)?.ok()?
+    };
+    let oid = gix::ObjectId::from_hex(hex.as_bytes()).ok()?;
+    oid.as_bytes().try_into().ok()
+}
+
 /// Load `<git_dir>/index` directly (without requiring an open `gix::Repository`)
 /// in one `open` + `fstat` + `read` + hardware-SHA-1 verify for typical index
-/// sizes (<= 16 MiB). Returns `(index_state, idx_mtime_sec, idx_mtime_nsec)`.
+/// sizes (<= 16 MiB). Returns `(index_state, idx_mtime_sec, idx_mtime_nsec, index_sha1)`.
 fn load_index_fast_from_git_dir(
     git_dir: &Path,
     skip_hash: bool,
-) -> Option<(gix::index::State, i64, i64)> {
+) -> Option<(gix::index::State, i64, i64, Option<[u8; 20]>)> {
     use std::io::Read as _;
     const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
     let index_path = git_dir.join("index");
@@ -21540,11 +22393,17 @@ fn load_index_fast_from_git_dir(
     let mut file = match open_res {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            scoped_missing_file_insert(&index_path);
             #[cfg(unix)]
             let ts = (i64::MAX, 0);
             #[cfg(not(unix))]
             let ts = (0, 0);
-            return Some((gix::index::State::new(gix::hash::Kind::Sha1), ts.0, ts.1));
+            return Some((
+                gix::index::State::new(gix::hash::Kind::Sha1),
+                ts.0,
+                ts.1,
+                None,
+            ));
         }
         Err(_) => return None,
     };
@@ -21590,16 +22449,17 @@ fn load_index_fast_from_git_dir(
     if bytes.len() < 32 {
         return None;
     }
-    if !skip_hash {
-        let payload_len = bytes.len() - 20;
-        let expected = &bytes[payload_len..];
-        if expected.iter().any(|&b| b != 0) {
-            let actual = sha1_bytes(&bytes[..payload_len])?;
-            if actual.as_slice() != expected {
-                return None;
-            }
+    let payload_len = bytes.len() - 20;
+    let expected = &bytes[payload_len..];
+    let index_sha1 = if !skip_hash && expected.iter().any(|&b| b != 0) {
+        let actual = sha1_bytes(&bytes[..payload_len])?;
+        if actual.as_slice() != expected {
+            return None;
         }
-    }
+        actual.as_bytes().try_into().ok()
+    } else {
+        sha1_bytes(&bytes[..payload_len]).and_then(|d| d.as_bytes().try_into().ok())
+    };
     let mtime = gix::index::State::new(gix::hash::Kind::Sha1).timestamp();
     let (state, _checksum) = gix::index::State::from_bytes(
         &bytes,
@@ -21612,18 +22472,19 @@ fn load_index_fast_from_git_dir(
         return None;
     }
     if let Some(st) = idx_stamp {
+        scoped_file_stamp_put(&index_path, Some(st));
         cache_index_gitlinks(&index_path, st, &state);
     }
-    Some((state, idx_mtime_sec, idx_mtime_nsec))
+    Some((state, idx_mtime_sec, idx_mtime_nsec, index_sha1))
 }
 
 /// Load `.git/index` in one `open` + `fstat` + `read` + hardware-SHA-1 verify,
 /// avoiding `mmap`/`munmap` and redundant `stat` syscalls for typical index
-/// sizes (<= 16 MiB). Returns `(index_state, idx_mtime_sec, idx_mtime_nsec)`.
+/// sizes (<= 16 MiB). Returns `(index_state, idx_mtime_sec, idx_mtime_nsec, index_sha1)`.
 fn load_index_fast(
     repo: &gix::Repository,
     skip_hash: bool,
-) -> Option<(gix::index::State, i64, i64)> {
+) -> Option<(gix::index::State, i64, i64, Option<[u8; 20]>)> {
     if let Some(loaded) = load_index_fast_from_git_dir(repo.git_dir(), skip_hash) {
         return Some(loaded);
     }
@@ -21644,7 +22505,7 @@ fn load_index_fast(
         return None;
     }
     let state = gix::index::State::clone(&index);
-    Some((state, idx_mtime_sec, idx_mtime_nsec))
+    Some((state, idx_mtime_sec, idx_mtime_nsec, None))
 }
 
 #[cfg(unix)]
@@ -21742,6 +22603,7 @@ const MAX_RETAINED_HASH_DIR_FDS: usize = 128;
 
 struct WorkerAccum {
     need_hash: Vec<(usize, u64)>,
+    need_hash_stats: Vec<Option<CleanBlobStat>>,
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -21752,6 +22614,11 @@ struct WorkerAccum {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     hash_dir_fds: Vec<std::fs::File>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    verified_dirs: Vec<(usize, CleanDirStat)>,
     submodules: Vec<usize>,
     untracked: Vec<(Vec<u8>, bool)>,
 }
@@ -21760,6 +22627,7 @@ impl WorkerAccum {
     fn new() -> Self {
         Self {
             need_hash: Vec::new(),
+            need_hash_stats: Vec::new(),
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -21770,13 +22638,19 @@ impl WorkerAccum {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             hash_dir_fds: Vec::new(),
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            verified_dirs: Vec::new(),
             submodules: Vec::new(),
             untracked: Vec::new(),
         }
     }
 
-    fn push_need_hash(&mut self, entry_idx: usize, expected_len: u64) {
+    fn push_need_hash(&mut self, entry_idx: usize, expected_len: u64, stat: Option<CleanBlobStat>) {
         self.need_hash.push((entry_idx, expected_len));
+        self.need_hash_stats.push(stat);
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -21818,8 +22692,10 @@ impl WorkerAccum {
                     .into_iter()
                     .map(|opt| opt.map(|(slot, off)| (slot + fd_base, off))),
             );
+            self.verified_dirs.extend(other.verified_dirs);
         }
         self.need_hash.extend(other.need_hash);
+        self.need_hash_stats.extend(other.need_hash_stats);
         self.submodules.extend(other.submodules);
         self.untracked.extend(other.untracked);
     }
@@ -21908,11 +22784,15 @@ fn check_tracked_entry_range(
                     }
                     // Defer dirty verdict until after Phase 3 finishes scanning
                     // for untracked `.gitattributes` filters.
-                    accum.push_need_hash(i, 0);
+                    accum.push_need_hash(i, 0, None);
                     continue;
                 }
                 if !stat_matches_non_racy(entry, &meta, idx_mtime_sec, idx_mtime_nsec) {
-                    accum.push_need_hash(i, len);
+                    #[cfg(unix)]
+                    let blob_stat = CleanBlobStat::from_unix_meta(&meta);
+                    #[cfg(not(unix))]
+                    let blob_stat = None;
+                    accum.push_need_hash(i, len, blob_stat);
                 }
             }
             _ => return CheckOutcome::Fallback,
@@ -22124,6 +23004,16 @@ struct TrackedWalkCtx<'a> {
         &'a gix::index::extension::UntrackedCache,
         Vec<Option<usize>>,
     )>,
+    /// Verified pure-tracked directory stats loaded from the read-only XDG
+    /// sidecar, aligned with `TrackedDirTree::nodes` (for linked worktrees and
+    /// copied repos where `.git/index` has no usable `UNTR`).
+    sidecar_dirs: Option<Vec<Option<CleanDirStat>>>,
+    /// Wall-clock timestamp (`ns` since UNIX_EPOCH) captured before Phase 2/3
+    /// for enforcing strict racy-git boundaries on sidecar dir hits/recording.
+    scan_start_ns: i128,
+    /// Whether to record newly scanned pure-tracked directories into
+    /// `WorkerAccum::verified_dirs` for persisting into the XDG sidecar.
+    record_pure_dirs: bool,
 }
 
 #[cfg(all(
@@ -22456,10 +23346,10 @@ fn check_tracked_dir_entries_via_untr_linux(
                 };
                 if len == 0 {
                     if entry.id != EMPTY_BLOB_ID {
-                        accum.push_need_hash(entry_idx, 0);
+                        accum.push_need_hash(entry_idx, 0, None);
                     }
                 } else if !stat_matches_non_racy_linux(entry, &st, idx_mtime_sec, idx_mtime_nsec) {
-                    accum.push_need_hash(entry_idx, len);
+                    accum.push_need_hash(entry_idx, len, CleanBlobStat::from_linux_stat(&st));
                 }
             }
             _ => return CheckOutcome::Fallback,
@@ -22482,6 +23372,7 @@ fn scan_one_tracked_dir_fd_linux(
     walk_ctx: &TrackedWalkCtx<'_>,
     accum: &mut WorkerAccum,
     early_stop: Option<&std::sync::atomic::AtomicBool>,
+    out_pure_tracked: Option<&mut bool>,
 ) -> CheckOutcome {
     use gix::index::entry::{Flags, Mode};
     use std::sync::atomic::Ordering as AtomicOrdering;
@@ -22511,21 +23402,26 @@ fn scan_one_tracked_dir_fd_linux(
     let (idx_mtime_sec, idx_mtime_nsec) = idx_mtime;
     let single_shot = walk_ctx.single_shot_root_dev.is_some();
 
+    let mut has_direct_submodule = false;
     if !tree.node_submodules.is_empty() {
         let target = node_idx as u32;
         for &(n_idx, entry_idx) in &tree.node_submodules {
             if n_idx == target {
+                has_direct_submodule = true;
                 accum.submodules.push(entry_idx);
             }
         }
     }
 
+    let untracked_before = accum.untracked.len();
+    let mut saw_dot_git = false;
     let mut matched_direct = 0usize;
     let mut outcome = CheckOutcome::Clean;
 
     let ok =
-        for_each_dirent_linux_buf_opts::<2048>(dir_fd, single_shot, |name_bytes, _ino, d_type| {
+        for_each_dirent_linux_buf_opts::<8192>(dir_fd, single_shot, |name_bytes, _ino, d_type| {
             if name_bytes == b".git" {
+                saw_dot_git = true;
                 return true;
             }
             let (is_dir, pre_stat) = match d_type {
@@ -22637,7 +23533,7 @@ fn scan_one_tracked_dir_fd_linux(
                         && matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
                         && !entry_can_trust_stat_linux(entry, idx_mtime_sec, idx_mtime_nsec)
                     {
-                        accum.push_need_hash(entry_idx, HASH_LEN_FSTAT_ON_OPEN);
+                        accum.push_need_hash(entry_idx, HASH_LEN_FSTAT_ON_OPEN, None);
                         return true;
                     }
                     let st = match pre_stat {
@@ -22701,7 +23597,7 @@ fn scan_one_tracked_dir_fd_linux(
                             };
                             if len == 0 {
                                 if entry.id != EMPTY_BLOB_ID {
-                                    accum.push_need_hash(entry_idx, 0);
+                                    accum.push_need_hash(entry_idx, 0, None);
                                 }
                             } else if !stat_matches_non_racy_linux(
                                 entry,
@@ -22709,7 +23605,11 @@ fn scan_one_tracked_dir_fd_linux(
                                 idx_mtime_sec,
                                 idx_mtime_nsec,
                             ) {
-                                accum.push_need_hash(entry_idx, len);
+                                accum.push_need_hash(
+                                    entry_idx,
+                                    len,
+                                    CleanBlobStat::from_linux_stat(&st),
+                                );
                             }
                         }
                         _ => {
@@ -22730,6 +23630,9 @@ fn scan_one_tracked_dir_fd_linux(
     }
     if matched_direct != node.expected_direct_non_commit {
         return CheckOutcome::Dirty;
+    }
+    if let Some(pure) = out_pure_tracked {
+        *pure = !saw_dot_git && !has_direct_submodule && accum.untracked.len() == untracked_before;
     }
     CheckOutcome::Clean
 }
@@ -22792,6 +23695,7 @@ fn walk_tracked_subtree_fd_linux(
     tree: &TrackedDirTree<'_>,
     node_idx: usize,
     parent_fd: std::os::fd::RawFd,
+    parent_prefix: Option<&[u8]>,
     depth: usize,
     max_depth: usize,
     idx_mtime: (i64, i64),
@@ -22818,17 +23722,48 @@ fn walk_tracked_subtree_fd_linux(
 
     let node = &tree.nodes[node_idx];
 
-    // Sound `.git/index` `UNTR` fast path: if `UNTR` proved this directory had
-    // zero untracked entries, no `.gitignore`, and only tracked subdirectories,
-    // verify its live directory `stat` is unchanged and non-racy against the
-    // index. For leaf tracked directories this eliminates `openat + getdents64
-    // + close` completely; for interior directories it eliminates `getdents64`.
-    let mut untr_verified_no_untracked = false;
-    if let Some((untr, ref map)) = walk_ctx.untr_cache
-        && let Some(u_idx) = map[node_idx]
-        && let Some(u_stat) = untr.directories()[u_idx].stat()
+    let mut rel_stack = [0u8; 256];
+    let mut rel_heap: Vec<u8> = Vec::new();
+    let rel_to_parent: &[u8] = match parent_prefix {
+        None => node.name,
+        Some(pfx) => {
+            let need = pfx.len() + 1 + node.name.len();
+            if need <= rel_stack.len() {
+                rel_stack[..pfx.len()].copy_from_slice(pfx);
+                rel_stack[pfx.len()] = b'/';
+                rel_stack[pfx.len() + 1..need].copy_from_slice(node.name);
+                &rel_stack[..need]
+            } else {
+                rel_heap.reserve(need);
+                rel_heap.extend_from_slice(pfx);
+                rel_heap.push(b'/');
+                rel_heap.extend_from_slice(node.name);
+                &rel_heap
+            }
+        }
+    };
+
+    // Sound pure-tracked directory pruning fast path: if EITHER `.git/index`
+    // `UNTR` OR the read-only XDG sidecar (for linked worktrees & copied repos)
+    // proved this directory had zero untracked/ignored entries, no `.git`, and
+    // no direct submodules, verify its live directory `stat` is unchanged and
+    // racy-safe. Prefix-forwarding eliminates `openat + getdents64 + close` on
+    // BOTH leaf AND interior verified directories while still `fstatat`-checking
+    // every tracked file inside them.
+    let untr_stat = walk_ctx
+        .untr_cache
+        .as_ref()
+        .and_then(|(untr, map)| map[node_idx].and_then(|u_idx| untr.directories()[u_idx].stat()));
+    let sidecar_stat = if walk_ctx.single_shot_root_dev.is_some() {
+        walk_ctx.sidecar_dirs.as_ref().and_then(|v| v[node_idx])
+    } else {
+        None
+    };
+
+    let mut direct_already_checked = false;
+    if (untr_stat.is_some() || sidecar_stat.is_some())
         && let Some(stat_res) =
-            with_stack_name_nul(node.name, |nul| fstatat_nofollow_linux(parent_fd, nul))
+            with_stack_name_nul(rel_to_parent, |nul| fstatat_nofollow_linux(parent_fd, nul))
     {
         const S_IFMT: u32 = 0o170_000;
         const S_IFDIR: u32 = 0o040_000;
@@ -22837,13 +23772,20 @@ fn walk_tracked_subtree_fd_linux(
                 if (st.st_mode & S_IFMT) == S_IFDIR
                     && walk_ctx
                         .single_shot_root_dev
-                        .is_none_or(|rd| st.st_dev == rd)
-                    && untr_stat_matches_non_racy_linux(u_stat, &st, idx_mtime.0, idx_mtime.1) =>
+                        .is_none_or(|rd| st.st_dev == rd) =>
             {
-                if node.first_child == TRACKED_NODE_NONE {
-                    return check_tracked_dir_entries_via_untr_linux(
+                let untr_hit = untr_stat.is_some_and(|u| {
+                    untr_stat_matches_non_racy_linux(u, &st, idx_mtime.0, idx_mtime.1)
+                });
+                let sidecar_hit = !untr_hit
+                    && sidecar_stat.is_some_and(|sc| {
+                        sc.matches_linux_stat(&st)
+                            && sc.is_racy_safe(idx_mtime.0, idx_mtime.1, walk_ctx.scan_start_ns)
+                    });
+                if untr_hit || sidecar_hit {
+                    match check_tracked_dir_entries_via_untr_linux(
                         parent_fd,
-                        Some(node.name),
+                        Some(rel_to_parent),
                         index,
                         tree,
                         node_idx,
@@ -22851,9 +23793,40 @@ fn walk_tracked_subtree_fd_linux(
                         walk_ctx.single_shot_root_dev,
                         accum,
                         early_stop,
-                    );
+                    ) {
+                        CheckOutcome::Clean => {}
+                        other => return other,
+                    }
+                    if node.first_child == TRACKED_NODE_NONE {
+                        return CheckOutcome::Clean;
+                    }
+                    if rel_to_parent.len() < 180 && depth + 1 < max_depth {
+                        let mut child = node.first_child;
+                        while child != TRACKED_NODE_NONE {
+                            match walk_tracked_subtree_fd_linux(
+                                workdir,
+                                index,
+                                tree,
+                                child as usize,
+                                parent_fd,
+                                Some(rel_to_parent),
+                                depth + 1,
+                                max_depth,
+                                idx_mtime,
+                                walk_ctx,
+                                accum,
+                                early_stop,
+                                retained_fd_budget,
+                            ) {
+                                CheckOutcome::Clean => {}
+                                other => return other,
+                            }
+                            child = tree.nodes[child as usize].next_sibling;
+                        }
+                        return CheckOutcome::Clean;
+                    }
+                    direct_already_checked = true;
                 }
-                untr_verified_no_untracked = true;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if index.entries()[node.range.clone()]
@@ -22868,48 +23841,56 @@ fn walk_tracked_subtree_fd_linux(
         }
     }
 
-    let dir_file =
-        match with_stack_name_nul(node.name, |nul| open_dir_at_nofollow_linux(parent_fd, nul)) {
-            Some(Ok(f)) => f,
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                if index.entries()[node.range.clone()]
-                    .iter()
-                    .all(|e| e.flags.contains(Flags::ASSUME_VALID))
-                {
-                    return CheckOutcome::Clean;
-                }
-                return CheckOutcome::Dirty;
+    let dir_file = match with_stack_name_nul(rel_to_parent, |nul| {
+        open_dir_at_nofollow_linux(parent_fd, nul)
+    }) {
+        Some(Ok(f)) => f,
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            if index.entries()[node.range.clone()]
+                .iter()
+                .all(|e| e.flags.contains(Flags::ASSUME_VALID))
+            {
+                return CheckOutcome::Clean;
             }
-            Some(Err(e)) if matches!(e.raw_os_error(), Some(23 /* ENFILE */ | 24 /* EMFILE */)) => {
-                return fallback_tracked_subtree_by_path(
-                    workdir, index, tree, node_idx, idx_mtime, accum, early_stop,
-                );
-            }
-            _ => return CheckOutcome::Fallback,
-        };
+            return CheckOutcome::Dirty;
+        }
+        Some(Err(e)) if matches!(e.raw_os_error(), Some(23 /* ENFILE */ | 24 /* EMFILE */)) => {
+            return fallback_tracked_subtree_by_path(
+                workdir, index, tree, node_idx, idx_mtime, accum, early_stop,
+            );
+        }
+        _ => return CheckOutcome::Fallback,
+    };
 
     let dir_fd = dir_file.as_raw_fd();
     let before_direct = accum.need_hash.len();
-    let scan_outcome = if untr_verified_no_untracked {
-        check_tracked_dir_entries_via_untr_linux(
+    if !direct_already_checked {
+        let mut pure_tracked = false;
+        let scan_outcome = scan_one_tracked_dir_fd_linux(
             dir_fd,
-            None,
             index,
             tree,
             node_idx,
             idx_mtime,
-            walk_ctx.single_shot_root_dev,
+            walk_ctx,
             accum,
             early_stop,
-        )
-    } else {
-        scan_one_tracked_dir_fd_linux(
-            dir_fd, index, tree, node_idx, idx_mtime, walk_ctx, accum, early_stop,
-        )
-    };
-    match scan_outcome {
-        CheckOutcome::Clean => {}
-        other => return other,
+            walk_ctx.record_pure_dirs.then_some(&mut pure_tracked),
+        );
+        match scan_outcome {
+            CheckOutcome::Clean => {}
+            other => return other,
+        }
+        if pure_tracked
+            && let Some(root_dev) = walk_ctx.single_shot_root_dev
+            && !node.dir_rel.is_empty()
+            && let Ok(st) = fstat_raw_linux(dir_fd)
+            && st.st_dev == root_dev
+            && let Some(dir_stat) = CleanDirStat::from_linux_stat(&st)
+            && dir_stat.is_racy_safe(idx_mtime.0, idx_mtime.1, walk_ctx.scan_start_ns)
+        {
+            accum.verified_dirs.push((node_idx, dir_stat));
+        }
     }
     let after_direct = accum.need_hash.len();
 
@@ -22921,6 +23902,7 @@ fn walk_tracked_subtree_fd_linux(
             tree,
             child as usize,
             dir_fd,
+            None,
             depth + 1,
             max_depth,
             idx_mtime,
@@ -22960,8 +23942,22 @@ fn walk_tracked_worktree_fd_linux_with_limit(
     max_depth: usize,
     accum: &mut WorkerAccum,
 ) -> CheckOutcome {
+    let mut sidecar_slot = None;
+    let mut no_sidecar = || None;
     walk_tracked_worktree_fd_linux_with_ctx(
-        workdir, root_fd, None, false, index, idx_mtime, threads, max_depth, accum,
+        workdir,
+        root_fd,
+        None,
+        false,
+        index,
+        idx_mtime,
+        0,
+        &mut no_sidecar,
+        &mut sidecar_slot,
+        None,
+        threads,
+        max_depth,
+        accum,
     )
 }
 
@@ -22977,6 +23973,10 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
     allow_untr: bool,
     index: &gix::index::State,
     idx_mtime: (i64, i64),
+    scan_start_ns: i128,
+    resolve_sidecar_meta: &mut impl FnMut() -> Option<(std::path::PathBuf, [u8; 20], [u8; 20])>,
+    sidecar_slot: &mut Option<CleanBlobSidecar>,
+    out_verified_dirs: Option<&mut Vec<(Vec<u8>, CleanDirStat)>>,
     threads: usize,
     max_depth: usize,
     accum: &mut WorkerAccum,
@@ -22996,13 +23996,40 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
     } else {
         None
     };
+    let non_root_dirs = tree.nodes.len().saturating_sub(1);
+    let untr_covered = untr_cache
+        .as_ref()
+        .map_or(0, |(_, m)| m.iter().skip(1).filter(|x| x.is_some()).count());
+    let mut need_sidecar_dirs = false;
+    if single_shot_root_dev.is_some()
+        && non_root_dirs > 0
+        && untr_covered < non_root_dirs
+        && scan_start_ns > 0
+        && let Some((sc_path, repo_id, idx_sha1)) = resolve_sidecar_meta()
+    {
+        need_sidecar_dirs = true;
+        if sidecar_slot.is_none() {
+            *sidecar_slot = read_clean_blob_sidecar(&sc_path, &repo_id, &idx_sha1);
+        }
+    }
+    let sidecar_dirs = if need_sidecar_dirs {
+        sidecar_slot
+            .as_ref()
+            .and_then(|sc| sc.align_dirs_to_tree(&tree))
+    } else {
+        None
+    };
     let walk_ctx = TrackedWalkCtx {
         single_shot_root_dev,
         untr_cache,
+        sidecar_dirs,
+        scan_start_ns,
+        record_pure_dirs: need_sidecar_dirs && out_verified_dirs.is_some(),
     };
 
-    match scan_one_tracked_dir_fd_linux(root_fd, index, &tree, 0, idx_mtime, &walk_ctx, accum, None)
-    {
+    match scan_one_tracked_dir_fd_linux(
+        root_fd, index, &tree, 0, idx_mtime, &walk_ctx, accum, None, None,
+    ) {
         CheckOutcome::Clean => {}
         other => return other,
     }
@@ -23034,11 +24061,30 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
                 Some(Ok(f)) => {
                     let fd = f.as_raw_fd();
                     let before_peeled = accum.need_hash.len();
+                    let mut pure_tracked = false;
                     match scan_one_tracked_dir_fd_linux(
-                        fd, index, &tree, sole, idx_mtime, &walk_ctx, accum, None,
+                        fd,
+                        index,
+                        &tree,
+                        sole,
+                        idx_mtime,
+                        &walk_ctx,
+                        accum,
+                        None,
+                        walk_ctx.record_pure_dirs.then_some(&mut pure_tracked),
                     ) {
                         CheckOutcome::Clean => {}
                         other => return other,
+                    }
+                    if pure_tracked
+                        && let Some(root_dev) = walk_ctx.single_shot_root_dev
+                        && !sole_node.dir_rel.is_empty()
+                        && let Ok(st) = fstat_raw_linux(fd)
+                        && st.st_dev == root_dev
+                        && let Some(dir_stat) = CleanDirStat::from_linux_stat(&st)
+                        && dir_stat.is_racy_safe(idx_mtime.0, idx_mtime.1, walk_ctx.scan_start_ns)
+                    {
+                        accum.verified_dirs.push((sole, dir_stat));
                     }
                     let after_peeled = accum.need_hash.len();
                     if after_peeled > before_peeled && !sole_node.dir_rel.is_empty() {
@@ -23088,6 +24134,7 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
                 &tree,
                 child_idx,
                 base_parent_fd,
+                None,
                 base_depth,
                 max_depth,
                 idx_mtime,
@@ -23104,6 +24151,12 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
             && retained_fd_budget.fetch_add(1, AtomicOrdering::Relaxed) < MAX_RETAINED_HASH_DIR_FDS
         {
             accum.attach_dir_fd_for_range(range, f, name_offset);
+        }
+        if let Some(out_dirs) = out_verified_dirs {
+            out_dirs.reserve(accum.verified_dirs.len());
+            for (node_idx, dir_stat) in accum.verified_dirs.drain(..) {
+                out_dirs.push((tree.nodes[node_idx].dir_rel.to_vec(), dir_stat));
+            }
         }
         return CheckOutcome::Clean;
     }
@@ -23136,6 +24189,7 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
                     tree_ref,
                     child_idx,
                     base_parent_fd,
+                    None,
                     base_depth,
                     max_depth,
                     idx_mtime,
@@ -23185,6 +24239,12 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
     }
     for local in worker_results {
         accum.merge(local);
+    }
+    if let Some(out_dirs) = out_verified_dirs {
+        out_dirs.reserve(accum.verified_dirs.len());
+        for (node_idx, dir_stat) in accum.verified_dirs.drain(..) {
+            out_dirs.push((tree.nodes[node_idx].dir_rel.to_vec(), dir_stat));
+        }
     }
     CheckOutcome::Clean
 }
@@ -23775,9 +24835,15 @@ fn try_plain_is_dirty_config(git_dir: &Path, common_dir: &Path) -> Option<(bool,
     Some((index_skip_hash, allow_untr))
 }
 
+#[allow(clippy::type_complexity)]
 fn is_dirty_depth(
     root: &Utf8Path,
-    direct: Option<(&Path, &Path, Option<&str>)>,
+    direct: Option<(
+        &Path,
+        &Path,
+        Option<&str>,
+        Option<&std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>>,
+    )>,
     depth: u8,
 ) -> Option<bool> {
     use gix::index::entry::{Flags, Stage};
@@ -23787,9 +24853,10 @@ fn is_dirty_depth(
         return None;
     }
 
+    let repo_id_cache = direct.and_then(|(_, _, _, cache)| cache);
     let mut lazy_repo: Option<gix::Repository> = None;
     let (workdir, git_dir, common_dir, index_skip_hash, allow_untr, cached_head_tree) =
-        if let Some((gd, cd, head_tree_hint)) = direct
+        if let Some((gd, cd, head_tree_hint, _)) = direct
             && let Some((skip_hash, untr_ok)) = try_plain_is_dirty_config(gd, cd)
         {
             (
@@ -23863,7 +24930,7 @@ fn is_dirty_depth(
                 cd,
                 skip_hash,
                 untr_ok,
-                direct.and_then(|(_, _, ht)| ht),
+                direct.and_then(|(_, _, ht, _)| ht),
             )
         };
 
@@ -23874,7 +24941,7 @@ fn is_dirty_depth(
         return None;
     }
 
-    let (index, idx_mtime_sec, idx_mtime_nsec) = match lazy_repo.as_ref() {
+    let (index, idx_mtime_sec, idx_mtime_nsec, index_sha1) = match lazy_repo.as_ref() {
         Some(repo) => load_index_fast(repo, index_skip_hash)?,
         None => match load_index_fast_from_git_dir(&git_dir, index_skip_hash) {
             Some(loaded) => loaded,
@@ -23998,6 +25065,27 @@ fn is_dirty_depth(
     // `EMFILE`/`ENFILE`.
     let workdir_ref: &Path = &workdir;
     let mut accum = WorkerAccum::new();
+    let scan_start_ns = current_unix_ns().unwrap_or(0);
+    let mut sidecar_meta_attempted = false;
+    let mut sidecar_meta_cached: Option<(std::path::PathBuf, [u8; 20], [u8; 20])> = None;
+    let mut sidecar_loaded: Option<CleanBlobSidecar> = None;
+    let mut newly_verified_dirs: Vec<(Vec<u8>, CleanDirStat)> = Vec::new();
+    let mut newly_verified_blobs: Vec<CleanBlobSidecarEntry> = Vec::new();
+
+    let mut resolve_sidecar_meta = || -> Option<(std::path::PathBuf, [u8; 20], [u8; 20])> {
+        if !sidecar_meta_attempted {
+            sidecar_meta_attempted = true;
+            if let Some(idx_sha1) = index_sha1
+                && scan_start_ns > 0
+                && let Some(repo_id) = resolve_sidecar_repo_id(&git_dir, &common_dir, repo_id_cache)
+                && let Some(sc_path) =
+                    xdg_clean_blob_sidecar_path(workdir_ref, &git_dir, &common_dir, &repo_id)
+            {
+                sidecar_meta_cached = Some((sc_path, repo_id, idx_sha1));
+            }
+        }
+        sidecar_meta_cached.clone()
+    };
 
     let threads = if entries.len() >= 64 {
         available_parallelism_cached().min(4)
@@ -24026,6 +25114,10 @@ fn is_dirty_depth(
             allow_untr,
             &index,
             (idx_mtime_sec, idx_mtime_nsec),
+            scan_start_ns,
+            &mut resolve_sidecar_meta,
+            &mut sidecar_loaded,
+            Some(&mut newly_verified_dirs),
             threads,
             TRACKED_DIR_FD_MAX_DEPTH,
             &mut accum,
@@ -24153,6 +25245,7 @@ fn is_dirty_depth(
     }
 
     let need_hash = accum.need_hash;
+    let need_hash_stats = accum.need_hash_stats;
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -24185,9 +25278,20 @@ fn is_dirty_depth(
     }
 
     // Hash racy or stat-mismatched regular files against their index OIDs
-    // (LPT largest-first scheduling across up to 4 threads with hardware SHA-1).
-    // Never touches ODB or promisor.
+    // (LPT largest-first scheduling across up to 4 threads with hardware SHA-1),
+    // consulting the read-only XDG clean-blob sidecar first for strictly
+    // non-racy regular files (`mtime < index_mtime` and `now - mtime >= 1s`).
+    // Never mutates `.git/index` and never touches ODB or promisor.
     if !need_hash.is_empty() {
+        let can_record_blobs = if let Some((sc_path, repo_id, idx_sha1)) = resolve_sidecar_meta() {
+            if sidecar_loaded.is_none() {
+                sidecar_loaded = read_clean_blob_sidecar(&sc_path, &repo_id, &idx_sha1);
+            }
+            true
+        } else {
+            false
+        };
+
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -24225,173 +25329,289 @@ fn is_dirty_depth(
             let _ = idx;
             sz
         };
-        let total_bytes: u64 = need_hash
-            .iter()
-            .map(|&(idx, sz)| hint_len(idx, sz))
-            .fold(0u64, u64::saturating_add);
-        let max_expected_len: u64 = need_hash
-            .iter()
-            .map(|&(idx, sz)| hint_len(idx, sz))
-            .max()
-            .unwrap_or(0);
-        let desired_buf_len = sha1_read_buf_size_for_max_len(max_expected_len);
-        let hash_threads =
-            if need_hash.len() > 1 && (need_hash.len() >= 8 || total_bytes >= 128 * 1024) {
-                available_parallelism_cached().min(4).min(need_hash.len())
-            } else {
-                1
-            };
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         {
             use std::os::fd::AsRawFd as _;
-            type NeedHashItem = (usize, u64, Option<(u32, u32)>);
-            let mut need_items: Vec<NeedHashItem> = need_hash
-                .into_iter()
-                .zip(need_hash_dirs)
-                .map(|((idx, sz), dir_hint)| (idx, sz, dir_hint))
-                .collect();
+            const S_IFMT: u32 = 0o170_000;
+            const S_IFREG: u32 = 0o100_000;
+            type NeedHashItem = (usize, u64, Option<CleanBlobStat>, Option<(u32, u32)>);
             let hash_dir_raw_fds: Vec<std::os::fd::RawFd> =
                 hash_dir_fds.iter().map(|f| f.as_raw_fd()).collect();
-            if hash_threads <= 1 {
-                let mut read_buf = PooledSha1ReadBuf::acquire(desired_buf_len);
-                let mut path_buf = WorkdirPathBuf::new(workdir_ref);
-                for &(i, expected_len, dir_hint) in &need_items {
-                    let entry = &entries[i];
-                    let rel_bytes: &[u8] = entry.path(&index).as_ref();
-                    let (open_fd, open_rel) = match dir_hint {
-                        Some((slot, name_offset)) => (
-                            Some(hash_dir_raw_fds[slot as usize]),
-                            &rel_bytes[name_offset as usize..],
-                        ),
-                        None => (worktree_root_fd, rel_bytes),
-                    };
-                    let full = if open_fd.is_some() {
-                        workdir_ref
-                    } else {
-                        path_buf.set_rel(rel_bytes)
-                    };
-                    if expected_len == HASH_LEN_FSTAT_ON_OPEN {
-                        match sha1_blob_file_at_fstat_uninit_buf_linux(
-                            open_fd,
-                            open_rel,
-                            full,
-                            entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE,
-                            read_buf.as_mut_slice(),
-                        )
-                        .ok()?
+            let mut need_items: Vec<NeedHashItem> = Vec::with_capacity(need_hash.len());
+            for (((idx, sz), bstat), dir_hint) in need_hash
+                .into_iter()
+                .zip(need_hash_stats)
+                .zip(need_hash_dirs)
+            {
+                let entry = &entries[idx];
+                let rel_bytes: &[u8] = entry.path(&index).as_ref();
+                if let Some(sc) = sidecar_loaded.as_ref()
+                    && let Some(sc_entry) = sc.find_blob(rel_bytes)
+                    && sc_entry.oid == entry.id
+                {
+                    if let Some(st) = bstat {
+                        if sc_entry.stat == st
+                            && st.is_racy_safe(idx_mtime_sec, idx_mtime_nsec, scan_start_ns)
                         {
-                            FstatBlobHash::Dirty => return Some(true),
-                            FstatBlobHash::Oid(oid) if oid != entry.id => return Some(true),
-                            FstatBlobHash::Oid(_) => {}
+                            continue;
                         }
-                    } else {
-                        let oid = sha1_blob_file_at_with_uninit_buf_linux(
-                            open_fd,
-                            open_rel,
-                            full,
-                            expected_len,
-                            read_buf.as_mut_slice(),
-                        )
-                        .ok()?;
-                        if oid != entry.id {
-                            return Some(true);
+                    } else if sz == HASH_LEN_FSTAT_ON_OPEN {
+                        let (open_fd, open_rel) = match dir_hint {
+                            Some((slot, name_offset)) => (
+                                Some(hash_dir_raw_fds[slot as usize]),
+                                &rel_bytes[name_offset as usize..],
+                            ),
+                            None => (worktree_root_fd, rel_bytes),
+                        };
+                        if let Some(fd) = open_fd
+                            && let Some(st_res) =
+                                with_stack_name_nul(open_rel, |nul| fstatat_nofollow_linux(fd, nul))
+                        {
+                            match st_res {
+                                Ok(st) => {
+                                    if (st.st_mode & S_IFMT) != S_IFREG {
+                                        return Some(true);
+                                    }
+                                    let is_exec = (st.st_mode & 0o100) != 0;
+                                    if is_exec
+                                        != (entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE)
+                                    {
+                                        return Some(true);
+                                    }
+                                    let Ok(len) = u64::try_from(st.st_size) else {
+                                        return None;
+                                    };
+                                    if len == 0 {
+                                        if entry.id == EMPTY_BLOB_ID {
+                                            continue;
+                                        }
+                                        return Some(true);
+                                    }
+                                    let live_bstat = CleanBlobStat::from_linux_stat(&st);
+                                    if live_bstat == Some(sc_entry.stat)
+                                        && sc_entry.stat.is_racy_safe(
+                                            idx_mtime_sec,
+                                            idx_mtime_nsec,
+                                            scan_start_ns,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    need_items.push((idx, len, live_bstat, dir_hint));
+                                    continue;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    return Some(true);
+                                }
+                                Err(_) => return None,
+                            }
                         }
                     }
                 }
-            } else {
-                if need_items.len() >= 4 {
-                    need_items.sort_unstable_by_key(|a| std::cmp::Reverse(hint_len(a.0, a.1)));
-                }
-                let dirty = AtomicBool::new(false);
-                let io_err = AtomicBool::new(false);
-                let next = AtomicUsize::new(0);
-                let index_state: &gix::index::State = &index;
-                let need_ref: &[NeedHashItem] = &need_items;
-                let dir_fds_ref: &[std::os::fd::RawFd] = &hash_dir_raw_fds;
-                std::thread::scope(|s| {
-                    let run_hasher = || {
-                        let mut read_buf = PooledSha1ReadBuf::acquire(desired_buf_len);
-                        let mut path_buf = WorkdirPathBuf::new(workdir_ref);
-                        loop {
-                            if dirty.load(AtomicOrdering::Relaxed)
-                                || io_err.load(AtomicOrdering::Relaxed)
+                need_items.push((idx, sz, bstat, dir_hint));
+            }
+
+            if !need_items.is_empty() {
+                let total_bytes: u64 = need_items
+                    .iter()
+                    .map(|&(idx, sz, _, _)| hint_len(idx, sz))
+                    .fold(0u64, u64::saturating_add);
+                let max_expected_len: u64 = need_items
+                    .iter()
+                    .map(|&(idx, sz, _, _)| hint_len(idx, sz))
+                    .max()
+                    .unwrap_or(0);
+                let desired_buf_len = sha1_read_buf_size_for_max_len(max_expected_len);
+                let hash_threads = if need_items.len() > 1
+                    && (need_items.len() >= 8 || total_bytes >= 128 * 1024)
+                {
+                    available_parallelism_cached().min(4).min(need_items.len())
+                } else {
+                    1
+                };
+                if hash_threads <= 1 {
+                    let mut read_buf = PooledSha1ReadBuf::acquire(desired_buf_len);
+                    let mut path_buf = WorkdirPathBuf::new(workdir_ref);
+                    for &(i, expected_len, opt_bstat, dir_hint) in &need_items {
+                        let entry = &entries[i];
+                        let rel_bytes: &[u8] = entry.path(&index).as_ref();
+                        let (open_fd, open_rel) = match dir_hint {
+                            Some((slot, name_offset)) => (
+                                Some(hash_dir_raw_fds[slot as usize]),
+                                &rel_bytes[name_offset as usize..],
+                            ),
+                            None => (worktree_root_fd, rel_bytes),
+                        };
+                        let full = if open_fd.is_some() {
+                            workdir_ref
+                        } else {
+                            path_buf.set_rel(rel_bytes)
+                        };
+                        let verified_stat = if expected_len == HASH_LEN_FSTAT_ON_OPEN {
+                            match sha1_blob_file_at_fstat_uninit_buf_linux(
+                                open_fd,
+                                open_rel,
+                                full,
+                                entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE,
+                                read_buf.as_mut_slice(),
+                            )
+                            .ok()?
                             {
-                                return;
+                                FstatBlobHash::Dirty => return Some(true),
+                                FstatBlobHash::Oid(oid, _) if oid != entry.id => return Some(true),
+                                FstatBlobHash::Oid(_, st) => st,
                             }
-                            let pos = next.fetch_add(1, AtomicOrdering::Relaxed);
-                            let Some(&(i, expected_len, dir_hint)) = need_ref.get(pos) else {
-                                return;
-                            };
-                            let entry = &index_state.entries()[i];
-                            let rel_bytes: &[u8] = entry.path(index_state).as_ref();
-                            let (open_fd, open_rel) = match dir_hint {
-                                Some((slot, name_offset)) => (
-                                    Some(dir_fds_ref[slot as usize]),
-                                    &rel_bytes[name_offset as usize..],
-                                ),
-                                None => (worktree_root_fd, rel_bytes),
-                            };
-                            let full = if open_fd.is_some() {
-                                workdir_ref
-                            } else {
-                                path_buf.set_rel(rel_bytes)
-                            };
-                            if expected_len == HASH_LEN_FSTAT_ON_OPEN {
-                                match sha1_blob_file_at_fstat_uninit_buf_linux(
-                                    open_fd,
-                                    open_rel,
-                                    full,
-                                    entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE,
-                                    read_buf.as_mut_slice(),
-                                ) {
-                                    Ok(FstatBlobHash::Dirty) => {
-                                        dirty.store(true, AtomicOrdering::Relaxed);
-                                        return;
-                                    }
-                                    Ok(FstatBlobHash::Oid(oid)) if oid != entry.id => {
-                                        dirty.store(true, AtomicOrdering::Relaxed);
-                                        return;
-                                    }
-                                    Ok(FstatBlobHash::Oid(_)) => {}
-                                    Err(_) => {
-                                        io_err.store(true, AtomicOrdering::Relaxed);
-                                        return;
-                                    }
-                                }
-                            } else {
-                                match sha1_blob_file_at_with_uninit_buf_linux(
-                                    open_fd,
-                                    open_rel,
-                                    full,
-                                    expected_len,
-                                    read_buf.as_mut_slice(),
-                                ) {
-                                    Ok(oid) if oid != entry.id => {
-                                        dirty.store(true, AtomicOrdering::Relaxed);
-                                        return;
-                                    }
-                                    Ok(_) => {}
-                                    Err(_) => {
-                                        io_err.store(true, AtomicOrdering::Relaxed);
-                                        return;
-                                    }
-                                }
+                        } else {
+                            let oid = sha1_blob_file_at_with_uninit_buf_linux(
+                                open_fd,
+                                open_rel,
+                                full,
+                                expected_len,
+                                read_buf.as_mut_slice(),
+                            )
+                            .ok()?;
+                            if oid != entry.id {
+                                return Some(true);
                             }
+                            opt_bstat
+                        };
+                        if can_record_blobs
+                            && let Some(st) = verified_stat
+                            && st.is_racy_safe(idx_mtime_sec, idx_mtime_nsec, scan_start_ns)
+                        {
+                            newly_verified_blobs.push(CleanBlobSidecarEntry {
+                                path: rel_bytes.to_vec(),
+                                stat: st,
+                                oid: entry.id,
+                            });
                         }
-                    };
-                    for _ in 1..hash_threads {
-                        s.spawn(run_hasher);
                     }
-                    run_hasher();
-                });
-                if io_err.load(AtomicOrdering::Relaxed) {
-                    return None;
-                }
-                if dirty.load(AtomicOrdering::Relaxed) {
-                    return Some(true);
+                } else {
+                    if need_items.len() >= 4 {
+                        need_items.sort_unstable_by_key(|a| std::cmp::Reverse(hint_len(a.0, a.1)));
+                    }
+                    let dirty = AtomicBool::new(false);
+                    let io_err = AtomicBool::new(false);
+                    let next = AtomicUsize::new(0);
+                    let index_state: &gix::index::State = &index;
+                    let need_ref: &[NeedHashItem] = &need_items;
+                    let dir_fds_ref: &[std::os::fd::RawFd] = &hash_dir_raw_fds;
+                    let worker_verified: Vec<Vec<(usize, CleanBlobStat)>> =
+                        std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(hash_threads - 1);
+                            let run_hasher = || {
+                                let mut read_buf = PooledSha1ReadBuf::acquire(desired_buf_len);
+                                let mut path_buf = WorkdirPathBuf::new(workdir_ref);
+                                let mut local_verified: Vec<(usize, CleanBlobStat)> = Vec::new();
+                                loop {
+                                    if dirty.load(AtomicOrdering::Relaxed)
+                                        || io_err.load(AtomicOrdering::Relaxed)
+                                    {
+                                        return local_verified;
+                                    }
+                                    let pos = next.fetch_add(1, AtomicOrdering::Relaxed);
+                                    let Some(&(i, expected_len, opt_bstat, dir_hint)) =
+                                        need_ref.get(pos)
+                                    else {
+                                        return local_verified;
+                                    };
+                                    let entry = &index_state.entries()[i];
+                                    let rel_bytes: &[u8] = entry.path(index_state).as_ref();
+                                    let (open_fd, open_rel) = match dir_hint {
+                                        Some((slot, name_offset)) => (
+                                            Some(dir_fds_ref[slot as usize]),
+                                            &rel_bytes[name_offset as usize..],
+                                        ),
+                                        None => (worktree_root_fd, rel_bytes),
+                                    };
+                                    let full = if open_fd.is_some() {
+                                        workdir_ref
+                                    } else {
+                                        path_buf.set_rel(rel_bytes)
+                                    };
+                                    let verified_stat = if expected_len == HASH_LEN_FSTAT_ON_OPEN {
+                                        match sha1_blob_file_at_fstat_uninit_buf_linux(
+                                            open_fd,
+                                            open_rel,
+                                            full,
+                                            entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE,
+                                            read_buf.as_mut_slice(),
+                                        ) {
+                                            Ok(FstatBlobHash::Dirty) => {
+                                                dirty.store(true, AtomicOrdering::Relaxed);
+                                                return local_verified;
+                                            }
+                                            Ok(FstatBlobHash::Oid(oid, _)) if oid != entry.id => {
+                                                dirty.store(true, AtomicOrdering::Relaxed);
+                                                return local_verified;
+                                            }
+                                            Ok(FstatBlobHash::Oid(_, st)) => st,
+                                            Err(_) => {
+                                                io_err.store(true, AtomicOrdering::Relaxed);
+                                                return local_verified;
+                                            }
+                                        }
+                                    } else {
+                                        match sha1_blob_file_at_with_uninit_buf_linux(
+                                            open_fd,
+                                            open_rel,
+                                            full,
+                                            expected_len,
+                                            read_buf.as_mut_slice(),
+                                        ) {
+                                            Ok(oid) if oid != entry.id => {
+                                                dirty.store(true, AtomicOrdering::Relaxed);
+                                                return local_verified;
+                                            }
+                                            Ok(_) => opt_bstat,
+                                            Err(_) => {
+                                                io_err.store(true, AtomicOrdering::Relaxed);
+                                                return local_verified;
+                                            }
+                                        }
+                                    };
+                                    if can_record_blobs
+                                        && let Some(st) = verified_stat
+                                        && st.is_racy_safe(
+                                            idx_mtime_sec,
+                                            idx_mtime_nsec,
+                                            scan_start_ns,
+                                        )
+                                    {
+                                        local_verified.push((i, st));
+                                    }
+                                }
+                            };
+                            for _ in 1..hash_threads {
+                                handles.push(s.spawn(run_hasher));
+                            }
+                            let main_v = run_hasher();
+                            let mut all = Vec::with_capacity(hash_threads);
+                            all.push(main_v);
+                            for h in handles {
+                                all.push(h.join().expect("is_dirty hasher worker"));
+                            }
+                            all
+                        });
+                    if io_err.load(AtomicOrdering::Relaxed) {
+                        return None;
+                    }
+                    if dirty.load(AtomicOrdering::Relaxed) {
+                        return Some(true);
+                    }
+                    for batch in worker_verified {
+                        for (i, st) in batch {
+                            let entry = &entries[i];
+                            newly_verified_blobs.push(CleanBlobSidecarEntry {
+                                path: AsRef::<[u8]>::as_ref(entry.path(&index)).to_vec(),
+                                stat: st,
+                                oid: entry.id,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -24400,89 +25620,164 @@ fn is_dirty_depth(
             any(target_arch = "x86_64", target_arch = "aarch64")
         )))]
         {
-            let mut need_hash = need_hash;
-            if hash_threads <= 1 {
-                let mut read_buf = PooledSha1ReadBuf::acquire(desired_buf_len);
-                let mut path_buf = WorkdirPathBuf::new(workdir_ref);
-                for &(i, expected_len) in &need_hash {
-                    let entry = &entries[i];
-                    let rel_bytes: &[u8] = entry.path(&index).as_ref();
-                    let full = if worktree_root_fd.is_some() {
-                        workdir_ref
-                    } else {
-                        path_buf.set_rel(rel_bytes)
-                    };
-                    let oid = sha1_blob_file_at_with_buf(
-                        worktree_root_fd,
-                        rel_bytes,
-                        full,
-                        expected_len,
-                        read_buf.as_mut_slice(),
-                    )
-                    .ok()?;
-                    if oid != entry.id {
+            type NeedHashItem = (usize, u64, Option<CleanBlobStat>);
+            let mut need_items: Vec<NeedHashItem> = Vec::with_capacity(need_hash.len());
+            for ((idx, sz), bstat) in need_hash.into_iter().zip(need_hash_stats) {
+                let entry = &entries[idx];
+                let rel_bytes: &[u8] = entry.path(&index).as_ref();
+                if let Some(sc) = sidecar_loaded.as_ref()
+                    && let Some(st) = bstat
+                    && let Some(sc_entry) = sc.find_blob(rel_bytes)
+                    && sc_entry.oid == entry.id
+                    && sc_entry.stat == st
+                    && st.is_racy_safe(idx_mtime_sec, idx_mtime_nsec, scan_start_ns)
+                {
+                    continue;
+                }
+                need_items.push((idx, sz, bstat));
+            }
+            if !need_items.is_empty() {
+                let total_bytes: u64 = need_items
+                    .iter()
+                    .map(|&(idx, sz, _)| hint_len(idx, sz))
+                    .fold(0u64, u64::saturating_add);
+                let max_expected_len: u64 = need_items
+                    .iter()
+                    .map(|&(idx, sz, _)| hint_len(idx, sz))
+                    .max()
+                    .unwrap_or(0);
+                let desired_buf_len = sha1_read_buf_size_for_max_len(max_expected_len);
+                let hash_threads = if need_items.len() > 1
+                    && (need_items.len() >= 8 || total_bytes >= 128 * 1024)
+                {
+                    available_parallelism_cached().min(4).min(need_items.len())
+                } else {
+                    1
+                };
+                if hash_threads <= 1 {
+                    let mut read_buf = PooledSha1ReadBuf::acquire(desired_buf_len);
+                    let mut path_buf = WorkdirPathBuf::new(workdir_ref);
+                    for &(i, expected_len, opt_bstat) in &need_items {
+                        let entry = &entries[i];
+                        let rel_bytes: &[u8] = entry.path(&index).as_ref();
+                        let full = if worktree_root_fd.is_some() {
+                            workdir_ref
+                        } else {
+                            path_buf.set_rel(rel_bytes)
+                        };
+                        let oid = sha1_blob_file_at_with_buf(
+                            worktree_root_fd,
+                            rel_bytes,
+                            full,
+                            expected_len,
+                            read_buf.as_mut_slice(),
+                        )
+                        .ok()?;
+                        if oid != entry.id {
+                            return Some(true);
+                        }
+                        if can_record_blobs
+                            && let Some(st) = opt_bstat
+                            && st.is_racy_safe(idx_mtime_sec, idx_mtime_nsec, scan_start_ns)
+                        {
+                            newly_verified_blobs.push(CleanBlobSidecarEntry {
+                                path: rel_bytes.to_vec(),
+                                stat: st,
+                                oid: entry.id,
+                            });
+                        }
+                    }
+                } else {
+                    if need_items.len() >= 4 {
+                        need_items.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+                    }
+                    let dirty = AtomicBool::new(false);
+                    let io_err = AtomicBool::new(false);
+                    let next = AtomicUsize::new(0);
+                    let index_state: &gix::index::State = &index;
+                    let need_ref: &[NeedHashItem] = &need_items;
+                    let worker_verified: Vec<Vec<(usize, CleanBlobStat)>> =
+                        std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(hash_threads - 1);
+                            let run_hasher = || {
+                                let mut read_buf = PooledSha1ReadBuf::acquire(desired_buf_len);
+                                let mut path_buf = WorkdirPathBuf::new(workdir_ref);
+                                let mut local_verified: Vec<(usize, CleanBlobStat)> = Vec::new();
+                                loop {
+                                    if dirty.load(AtomicOrdering::Relaxed)
+                                        || io_err.load(AtomicOrdering::Relaxed)
+                                    {
+                                        return local_verified;
+                                    }
+                                    let pos = next.fetch_add(1, AtomicOrdering::Relaxed);
+                                    let Some(&(i, expected_len, opt_bstat)) = need_ref.get(pos)
+                                    else {
+                                        return local_verified;
+                                    };
+                                    let entry = &index_state.entries()[i];
+                                    let rel_bytes: &[u8] = entry.path(index_state).as_ref();
+                                    let full = if worktree_root_fd.is_some() {
+                                        workdir_ref
+                                    } else {
+                                        path_buf.set_rel(rel_bytes)
+                                    };
+                                    match sha1_blob_file_at_with_buf(
+                                        worktree_root_fd,
+                                        rel_bytes,
+                                        full,
+                                        expected_len,
+                                        read_buf.as_mut_slice(),
+                                    ) {
+                                        Ok(oid) if oid != entry.id => {
+                                            dirty.store(true, AtomicOrdering::Relaxed);
+                                            return local_verified;
+                                        }
+                                        Ok(_) => {
+                                            if can_record_blobs
+                                                && let Some(st) = opt_bstat
+                                                && st.is_racy_safe(
+                                                    idx_mtime_sec,
+                                                    idx_mtime_nsec,
+                                                    scan_start_ns,
+                                                )
+                                            {
+                                                local_verified.push((i, st));
+                                            }
+                                        }
+                                        Err(_) => {
+                                            io_err.store(true, AtomicOrdering::Relaxed);
+                                            return local_verified;
+                                        }
+                                    }
+                                }
+                            };
+                            for _ in 1..hash_threads {
+                                handles.push(s.spawn(run_hasher));
+                            }
+                            let main_v = run_hasher();
+                            let mut all = Vec::with_capacity(hash_threads);
+                            all.push(main_v);
+                            for h in handles {
+                                all.push(h.join().expect("is_dirty hasher worker"));
+                            }
+                            all
+                        });
+                    if io_err.load(AtomicOrdering::Relaxed) {
+                        return None;
+                    }
+                    if dirty.load(AtomicOrdering::Relaxed) {
                         return Some(true);
                     }
-                }
-            } else {
-                if need_hash.len() >= 4 {
-                    need_hash.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-                }
-                let dirty = AtomicBool::new(false);
-                let io_err = AtomicBool::new(false);
-                let next = AtomicUsize::new(0);
-                let index_state: &gix::index::State = &index;
-                let need_ref: &[(usize, u64)] = &need_hash;
-                std::thread::scope(|s| {
-                    let run_hasher = || {
-                        let mut read_buf = PooledSha1ReadBuf::acquire(desired_buf_len);
-                        let mut path_buf = WorkdirPathBuf::new(workdir_ref);
-                        loop {
-                            if dirty.load(AtomicOrdering::Relaxed)
-                                || io_err.load(AtomicOrdering::Relaxed)
-                            {
-                                return;
-                            }
-                            let pos = next.fetch_add(1, AtomicOrdering::Relaxed);
-                            let Some(&(i, expected_len)) = need_ref.get(pos) else {
-                                return;
-                            };
-                            let entry = &index_state.entries()[i];
-                            let rel_bytes: &[u8] = entry.path(index_state).as_ref();
-                            let full = if worktree_root_fd.is_some() {
-                                workdir_ref
-                            } else {
-                                path_buf.set_rel(rel_bytes)
-                            };
-                            match sha1_blob_file_at_with_buf(
-                                worktree_root_fd,
-                                rel_bytes,
-                                full,
-                                expected_len,
-                                read_buf.as_mut_slice(),
-                            ) {
-                                Ok(oid) if oid != entry.id => {
-                                    dirty.store(true, AtomicOrdering::Relaxed);
-                                    return;
-                                }
-                                Ok(_) => {}
-                                Err(_) => {
-                                    io_err.store(true, AtomicOrdering::Relaxed);
-                                    return;
-                                }
-                            }
+                    for batch in worker_verified {
+                        for (i, st) in batch {
+                            let entry = &entries[i];
+                            newly_verified_blobs.push(CleanBlobSidecarEntry {
+                                path: AsRef::<[u8]>::as_ref(entry.path(&index)).to_vec(),
+                                stat: st,
+                                oid: entry.id,
+                            });
                         }
-                    };
-                    for _ in 1..hash_threads {
-                        s.spawn(run_hasher);
                     }
-                    run_hasher();
-                });
-                if io_err.load(AtomicOrdering::Relaxed) {
-                    return None;
-                }
-                if dirty.load(AtomicOrdering::Relaxed) {
-                    return Some(true);
                 }
             }
         }
@@ -24525,6 +25820,89 @@ fn is_dirty_depth(
             }
             Err(_) => return None,
         }
+    }
+
+    // Persist newly verified clean blobs & pure-tracked directories into the
+    // read-only XDG sidecar (atomic rename, best-effort, never mutates
+    // `.git/index`). Only reached when the entire worktree is verified clean.
+    if (!newly_verified_blobs.is_empty() || !newly_verified_dirs.is_empty())
+        && let Some((sc_path, repo_id, idx_sha1)) = sidecar_meta_cached.as_ref()
+    {
+        let mut blobs = sidecar_loaded
+            .as_ref()
+            .map(|sc| sc.blobs.clone())
+            .unwrap_or_default();
+        if !newly_verified_blobs.is_empty() {
+            newly_verified_blobs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            newly_verified_blobs.dedup_by(|a, b| a.path == b.path);
+            if blobs.is_empty() {
+                blobs = newly_verified_blobs;
+            } else {
+                let mut merged = Vec::with_capacity(blobs.len() + newly_verified_blobs.len());
+                let mut old_it = blobs.into_iter().peekable();
+                let mut new_it = newly_verified_blobs.into_iter().peekable();
+                while let (Some(o), Some(n)) = (old_it.peek(), new_it.peek()) {
+                    match o.path.cmp(&n.path) {
+                        Ordering::Less => merged.push(old_it.next().unwrap()),
+                        Ordering::Greater => merged.push(new_it.next().unwrap()),
+                        Ordering::Equal => {
+                            let _ = old_it.next();
+                            merged.push(new_it.next().unwrap());
+                        }
+                    }
+                }
+                merged.extend(old_it);
+                merged.extend(new_it);
+                blobs = merged;
+            }
+            if blobs.len() > CLEAN_BLOB_SIDECAR_MAX_BLOBS {
+                blobs.truncate(CLEAN_BLOB_SIDECAR_MAX_BLOBS);
+            }
+        }
+
+        let mut dirs = sidecar_loaded
+            .as_ref()
+            .map(|sc| sc.dirs.clone())
+            .unwrap_or_default();
+        if !newly_verified_dirs.is_empty() {
+            let mut new_dirs: Vec<CleanDirSidecarEntry> = newly_verified_dirs
+                .into_iter()
+                .map(|(path, stat)| CleanDirSidecarEntry { path, stat })
+                .collect();
+            new_dirs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            new_dirs.dedup_by(|a, b| a.path == b.path);
+            if dirs.is_empty() {
+                dirs = new_dirs;
+            } else {
+                let mut merged = Vec::with_capacity(dirs.len() + new_dirs.len());
+                let mut old_it = dirs.into_iter().peekable();
+                let mut new_it = new_dirs.into_iter().peekable();
+                while let (Some(o), Some(n)) = (old_it.peek(), new_it.peek()) {
+                    match o.path.cmp(&n.path) {
+                        Ordering::Less => merged.push(old_it.next().unwrap()),
+                        Ordering::Greater => merged.push(new_it.next().unwrap()),
+                        Ordering::Equal => {
+                            let _ = old_it.next();
+                            merged.push(new_it.next().unwrap());
+                        }
+                    }
+                }
+                merged.extend(old_it);
+                merged.extend(new_it);
+                dirs = merged;
+            }
+            if dirs.len() > CLEAN_BLOB_SIDECAR_MAX_DIRS {
+                dirs.truncate(CLEAN_BLOB_SIDECAR_MAX_DIRS);
+            }
+        }
+
+        let updated = CleanBlobSidecar {
+            repo_id: *repo_id,
+            index_sha1: *idx_sha1,
+            blobs,
+            dirs,
+        };
+        let _ = write_clean_blob_sidecar_atomic(sc_path, &updated);
     }
 
     Some(false)
@@ -41327,10 +42705,10 @@ mod tests {
                 &mut buf
             )
             .unwrap(),
-            FstatBlobHash::Oid(EMPTY_BLOB_ID)
+            FstatBlobHash::Oid(EMPTY_BLOB_ID, None)
         );
         // Small regular file
-        assert_eq!(
+        assert!(matches!(
             sha1_blob_file_at_fstat_uninit_buf_linux(
                 dfd,
                 b"small.txt",
@@ -41339,8 +42717,8 @@ mod tests {
                 &mut buf
             )
             .unwrap(),
-            FstatBlobHash::Oid(sha1_blob_bytes(b"hello\n").unwrap())
-        );
+            FstatBlobHash::Oid(oid, Some(_)) if oid == sha1_blob_bytes(b"hello\n").unwrap()
+        ));
         // Exec bit mismatch -> Dirty
         assert_eq!(
             sha1_blob_file_at_fstat_uninit_buf_linux(
@@ -41354,7 +42732,7 @@ mod tests {
             FstatBlobHash::Dirty
         );
         // Matching exec file -> Oid
-        assert_eq!(
+        assert!(matches!(
             sha1_blob_file_at_fstat_uninit_buf_linux(
                 dfd,
                 b"exec.sh",
@@ -41363,10 +42741,10 @@ mod tests {
                 &mut buf
             )
             .unwrap(),
-            FstatBlobHash::Oid(sha1_blob_bytes(b"#!/bin/sh\n").unwrap())
-        );
+            FstatBlobHash::Oid(oid, Some(_)) if oid == sha1_blob_bytes(b"#!/bin/sh\n").unwrap()
+        ));
         // Large (> 64 KiB) regular file -> Oid
-        assert_eq!(
+        assert!(matches!(
             sha1_blob_file_at_fstat_uninit_buf_linux(
                 dfd,
                 b"large.bin",
@@ -41375,8 +42753,8 @@ mod tests {
                 &mut buf
             )
             .unwrap(),
-            FstatBlobHash::Oid(sha1_blob_bytes(&large).unwrap())
-        );
+            FstatBlobHash::Oid(oid, Some(_)) if oid == sha1_blob_bytes(&large).unwrap()
+        ));
         // Symlink, directory, and missing file -> Dirty
         assert_eq!(
             sha1_blob_file_at_fstat_uninit_buf_linux(
@@ -41562,6 +42940,351 @@ mod tests {
                 _ => None,
             })
             .is_none()
+        );
+    }
+
+    #[test]
+    fn clean_blob_sidecar_roundtrip_strict_validation_and_corrupt_rejection() {
+        let td = tempfile::tempdir().unwrap();
+        let repo_id = [0x11u8; 20];
+        let idx_sha1 = [0x22u8; 20];
+        let oid_a = sha1_blob_bytes(b"alpha\n").unwrap();
+        let oid_b = sha1_blob_bytes(b"beta\n").unwrap();
+
+        let sidecar = CleanBlobSidecar {
+            repo_id,
+            index_sha1: idx_sha1,
+            blobs: vec![
+                CleanBlobSidecarEntry {
+                    path: b"a/one.txt".to_vec(),
+                    stat: CleanBlobStat {
+                        dev: 7,
+                        ino: 101,
+                        size: 6,
+                        mtime_sec: 1_700_000_000,
+                        mtime_nsec: 123_456_789,
+                        ctime_sec: 1_700_000_010,
+                        ctime_nsec: 555_000_000,
+                        mode: 0o100_644,
+                    },
+                    oid: oid_a,
+                },
+                CleanBlobSidecarEntry {
+                    path: b"b/two.sh".to_vec(),
+                    stat: CleanBlobStat {
+                        dev: 7,
+                        ino: 102,
+                        size: 5,
+                        mtime_sec: 1_700_000_001,
+                        mtime_nsec: 0,
+                        ctime_sec: 1_700_000_011,
+                        ctime_nsec: 1,
+                        mode: 0o100_755,
+                    },
+                    oid: oid_b,
+                },
+            ],
+            dirs: vec![CleanDirSidecarEntry {
+                path: b"a".to_vec(),
+                stat: CleanDirStat {
+                    dev: 7,
+                    ino: 99,
+                    mtime_sec: 1_700_000_000,
+                    mtime_nsec: 500,
+                    ctime_sec: 1_700_000_005,
+                    ctime_nsec: 600,
+                    mode: 0o040_755,
+                },
+            }],
+        };
+
+        let raw = sidecar.encode().expect("encode");
+        let decoded = CleanBlobSidecar::decode(&raw, &repo_id, &idx_sha1).expect("decode");
+        assert_eq!(decoded, sidecar);
+        assert_eq!(decoded.find_blob(b"a/one.txt").unwrap().oid, oid_a);
+        assert_eq!(decoded.find_blob(b"b/two.sh").unwrap().oid, oid_b);
+        assert!(decoded.find_blob(b"missing.txt").is_none());
+
+        // Mismatched repo_id or index_sha1 rejected.
+        assert!(CleanBlobSidecar::decode(&raw, &[0x99u8; 20], &idx_sha1).is_none());
+        assert!(CleanBlobSidecar::decode(&raw, &repo_id, &[0x88u8; 20]).is_none());
+
+        // Single bit flip in payload or trailer rejected by trailing SHA-1.
+        for pos in [0, 12, 48, raw.len() / 2, raw.len() - 1] {
+            let mut bad = raw.clone();
+            bad[pos] ^= 0x01;
+            assert!(
+                CleanBlobSidecar::decode(&bad, &repo_id, &idx_sha1).is_none(),
+                "bit flip at {pos} must be rejected"
+            );
+        }
+
+        // Truncated or trailing garbage rejected.
+        assert!(CleanBlobSidecar::decode(&raw[..raw.len() - 1], &repo_id, &idx_sha1).is_none());
+        let mut extra = raw.clone();
+        extra.push(0);
+        assert!(CleanBlobSidecar::decode(&extra, &repo_id, &idx_sha1).is_none());
+
+        // Unsorted paths rejected even with valid SHA-1 trailer.
+        let mut unsorted = sidecar.clone();
+        unsorted.blobs.reverse();
+        let unsorted_raw = unsorted.encode().expect("encode unsorted");
+        assert!(CleanBlobSidecar::decode(&unsorted_raw, &repo_id, &idx_sha1).is_none());
+
+        // Non-regular blob mode or zero size rejected even with valid SHA-1 trailer.
+        let mut bad_mode = sidecar.clone();
+        bad_mode.blobs[0].stat.mode = 0o120_777; // S_IFLNK
+        let bad_mode_raw = bad_mode.encode().expect("encode bad_mode");
+        assert!(CleanBlobSidecar::decode(&bad_mode_raw, &repo_id, &idx_sha1).is_none());
+
+        let mut bad_size = sidecar.clone();
+        bad_size.blobs[0].stat.size = 0;
+        let bad_size_raw = bad_size.encode().expect("encode bad_size");
+        assert!(CleanBlobSidecar::decode(&bad_size_raw, &repo_id, &idx_sha1).is_none());
+
+        // Atomic write & read-back succeeds, symlinked target fails closed (`O_NOFOLLOW`).
+        let sc_path = td.path().join("cache").join("sidecar.bin");
+        assert!(write_clean_blob_sidecar_atomic(&sc_path, &sidecar));
+        assert_eq!(
+            read_clean_blob_sidecar(&sc_path, &repo_id, &idx_sha1),
+            Some(sidecar.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            let link_path = td.path().join("link-sidecar.bin");
+            std::os::unix::fs::symlink(&sc_path, &link_path).unwrap();
+            assert!(read_clean_blob_sidecar(&link_path, &repo_id, &idx_sha1).is_none());
+        }
+
+        // XDG path validation rejects relative and in-tree/git-dir paths.
+        let workdir = td.path().join("repo");
+        let git_dir = workdir.join(".git");
+        let safe_xdg = td.path().join("safe-xdg");
+        assert!(
+            xdg_clean_blob_sidecar_path_from(
+                Some(std::ffi::OsStr::new("relative/cache")),
+                None,
+                &workdir,
+                &git_dir,
+                &git_dir,
+                &repo_id,
+            )
+            .is_none()
+        );
+        assert!(
+            xdg_clean_blob_sidecar_path_from(
+                Some(workdir.as_os_str()),
+                None,
+                &workdir,
+                &git_dir,
+                &git_dir,
+                &repo_id,
+            )
+            .is_none()
+        );
+        assert!(
+            xdg_clean_blob_sidecar_path_from(
+                Some(git_dir.as_os_str()),
+                None,
+                &workdir,
+                &git_dir,
+                &git_dir,
+                &repo_id,
+            )
+            .is_none()
+        );
+        let resolved = xdg_clean_blob_sidecar_path_from(
+            Some(safe_xdg.as_os_str()),
+            None,
+            &workdir,
+            &git_dir,
+            &git_dir,
+            &repo_id,
+        )
+        .expect("safe xdg path");
+        assert!(resolved.starts_with(safe_xdg.join("vci").join("clean-blob-v1")));
+    }
+
+    #[test]
+    fn clean_blob_sidecar_racy_git_boundaries() {
+        let now_sec: i64 = 1_750_000_100;
+        let now_ns: i128 = i128::from(now_sec) * 1_000_000_000 + 500_000_000;
+        let idx_sec: i64 = now_sec - 10;
+        let idx_nsec: i64 = 500_000_000;
+
+        // Strictly older than both index_mtime and (now - 1s) -> accepted.
+        assert!(timespec_is_racy_safe(
+            idx_sec - 5,
+            100_000_000,
+            now_sec,
+            400_000_000,
+            idx_sec,
+            idx_nsec,
+            now_ns,
+        ));
+        // Same second as index_mtime with >= 10ms margin (sub-second) -> accepted.
+        assert!(timespec_is_racy_safe(
+            idx_sec,
+            480_000_000,
+            now_sec,
+            400_000_000,
+            idx_sec,
+            idx_nsec,
+            now_ns,
+        ));
+        // Same second as index_mtime within < 10ms margin -> rejected.
+        assert!(!timespec_is_racy_safe(
+            idx_sec,
+            495_000_000,
+            now_sec,
+            400_000_000,
+            idx_sec,
+            idx_nsec,
+            now_ns,
+        ));
+        // mtime == index_mtime -> rejected.
+        assert!(!timespec_is_racy_safe(
+            idx_sec,
+            idx_nsec as u32,
+            now_sec,
+            400_000_000,
+            idx_sec,
+            idx_nsec,
+            now_ns,
+        ));
+        // mtime > index_mtime -> rejected.
+        assert!(!timespec_is_racy_safe(
+            idx_sec + 1,
+            100_000_000,
+            now_sec,
+            400_000_000,
+            idx_sec,
+            idx_nsec,
+            now_ns,
+        ));
+        // mtime within 1s of now (even if idx_mtime were somehow newer) -> rejected.
+        assert!(!timespec_is_racy_safe(
+            now_sec,
+            100_000_000,
+            now_sec,
+            400_000_000,
+            now_sec + 5,
+            0,
+            now_ns,
+        ));
+        // Future mtime -> rejected.
+        assert!(!timespec_is_racy_safe(
+            now_sec + 2,
+            0,
+            now_sec,
+            400_000_000,
+            now_sec + 10,
+            0,
+            now_ns,
+        ));
+        // Future ctime (concurrent edit started after scan_start_ns) -> rejected.
+        assert!(!timespec_is_racy_safe(
+            idx_sec - 5,
+            100_000_000,
+            now_sec,
+            600_000_000,
+            idx_sec,
+            idx_nsec,
+            now_ns,
+        ));
+        // Coarse-second ctime >= now_sec -> rejected.
+        assert!(!timespec_is_racy_safe(
+            idx_sec - 5,
+            100_000_000,
+            now_sec,
+            0,
+            idx_sec,
+            idx_nsec,
+            now_ns,
+        ));
+        // Sentinel missing-index mtime (`i64::MAX`) -> rejected.
+        assert!(!timespec_is_racy_safe(
+            idx_sec - 5,
+            100_000_000,
+            now_sec - 1,
+            100_000_000,
+            i64::MAX,
+            0,
+            now_ns,
+        ));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn getdents64_tls_64k_buffer_handles_large_directory_and_reentrant_fallback() {
+        use std::os::fd::AsRawFd as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let nested = td.path().join("nested_sub");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("inner.txt"), b"x").unwrap();
+        for i in 0..500 {
+            std::fs::write(td.path().join(format!("entry_{i:04}.txt")), b"v").unwrap();
+        }
+        let dir = open_dir_linux(td.path()).unwrap();
+        let mut count = 0usize;
+        let mut inner_seen = false;
+        let ok = for_each_dirent_linux_buf_opts::<8192>(dir.as_raw_fd(), false, |name, _, _| {
+            if name == b"nested_sub" {
+                // Re-entrant call while TLS 64 KiB buffer is borrowed must fall
+                // back to stack buffer cleanly without panicking.
+                let sub = open_dir_linux(&nested).unwrap();
+                let sub_ok =
+                    for_each_dirent_linux_buf_opts::<8192>(sub.as_raw_fd(), false, |n, _, _| {
+                        if n == b"inner.txt" {
+                            inner_seen = true;
+                        }
+                        true
+                    });
+                assert!(sub_ok.is_some());
+            } else {
+                count += 1;
+            }
+            true
+        });
+        assert!(ok.is_some());
+        assert_eq!(count, 500);
+        assert!(inner_seen);
+    }
+
+    #[test]
+    fn file_stamp_scoped_for_meta_result_distinguishes_not_found_and_dedups() {
+        let td = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(td.path().to_path_buf()).unwrap();
+        let db = td.path().join("store.sqlite");
+        let wal = td.path().join("store.sqlite-wal");
+
+        let _scope = repo_scope(&root);
+        // Confirmed missing file returns Ok(None) and caches negative entry.
+        assert_eq!(file_stamp_scoped_for_meta_result(&db).unwrap(), None);
+        assert_eq!(file_stamp_scoped_for_meta_result(&wal).unwrap(), None);
+
+        std::fs::write(&db, b"sqlite-placeholder").unwrap();
+        std::fs::write(&wal, b"wal-bytes").unwrap();
+        // Before invalidation, scoped negative cache still reports None.
+        assert_eq!(file_stamp_scoped_for_meta_result(&db).unwrap(), None);
+
+        // Invalidating `db` evicts BOTH `db` and `-wal`/`-shm` siblings.
+        invalidate_scoped_file_stamp(&db);
+        assert_eq!(
+            file_stamp_scoped_for_meta_result(&db).unwrap().unwrap().len,
+            18
+        );
+        assert_eq!(
+            file_stamp_scoped_for_meta_result(&wal)
+                .unwrap()
+                .unwrap()
+                .len,
+            9
         );
     }
 }
