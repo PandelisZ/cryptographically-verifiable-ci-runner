@@ -59,7 +59,7 @@ mod workspace;
 
 use std::borrow::Borrow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::hash::Hash;
 use std::io::{Read as _, Write as _};
@@ -76,7 +76,7 @@ use sha2::{Digest as _, Sha256};
 #[cfg(target_os = "linux")]
 use crate::cache_util::stat_and_canonicalize_path_linux;
 use crate::cache_util::{
-    CanonWaveGuard, GitRepo, PROBE_CACHE_ENVELOPE_VERSION, canonicalize_path_cached,
+    CanonWaveGuard, FxHashMap, GitRepo, PROBE_CACHE_ENVELOPE_VERSION, canonicalize_path_cached,
     canonicalize_utf8_cached, find_git_repo, find_git_repo_from_canonical, find_git_root_fast,
     looks_like_shim_path, stat_fingerprint_from_meta, write_checked_cache_returning_path,
 };
@@ -3088,9 +3088,16 @@ impl CargoAdapter {
         if self.lock_bytes.get().is_some() {
             return self.lock_bytes.get().is_some_and(Result::is_ok);
         }
-        if let Ok((bytes, stat)) =
+        let pre_stat = need_stat
+            .then(|| {
+                lookup_wave_stamp_regular_file(self.project_dir.join("Cargo.lock").as_std_path())
+            })
+            .flatten();
+        if let Ok((bytes, stat)) = if pre_stat.is_some() {
+            read_file_at_no_symlink_with_prestat(root_fd, c"Cargo.lock", need_stat, pre_stat)
+        } else {
             read_file_at_no_symlink_with_stat(root_fd, c"Cargo.lock", need_stat, known_regular)
-        {
+        } {
             let _ = self.lock_bytes.set(Ok((Arc::new(bytes), stat)));
             return true;
         }
@@ -4215,7 +4222,7 @@ type SourceScan = Result<Option<scan::Findings>, String>;
 
 /// A run-wide memo: each key's value is computed once, by the first thread
 /// that asks for it (others asking meanwhile wait for that value).
-struct Memo<K, V>(Mutex<HashMap<K, Arc<OnceLock<V>>>>);
+struct Memo<K, V>(Mutex<FxHashMap<K, Arc<OnceLock<V>>>>);
 
 impl<K, V> std::fmt::Debug for Memo<K, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4225,7 +4232,7 @@ impl<K, V> std::fmt::Debug for Memo<K, V> {
 
 impl<K, V> Default for Memo<K, V> {
     fn default() -> Self {
-        Self(Mutex::new(HashMap::new()))
+        Self(Mutex::new(FxHashMap::default()))
     }
 }
 
@@ -5373,6 +5380,72 @@ impl CargoBinCache {
                         }
                     }
 
+                    #[cfg(target_os = "linux")]
+                    {
+                        match WaveStampLstat::probe_live_kind_reuse_open_fd(&cand) {
+                            WaveLstatKind::NotFound => {
+                                if seed_owned_lstat {
+                                    cargo_probe_wave()
+                                        .insert_stamp_lstat(&cand, &WaveStampLstat::NotFound);
+                                }
+                                continue;
+                            }
+                            WaveLstatKind::Dir(fp) => {
+                                if seed_owned_lstat {
+                                    cargo_probe_wave()
+                                        .insert_stamp_lstat(&cand, &WaveStampLstat::Dir(fp));
+                                }
+                                continue;
+                            }
+                            WaveLstatKind::RegularFile(fp) => {
+                                if seed_owned_lstat {
+                                    cargo_probe_wave().insert_stamp_lstat(
+                                        &cand,
+                                        &WaveStampLstat::RegularFile(fp.clone()),
+                                    );
+                                }
+                                let is_exec = is_executable_mode(fp.mode);
+                                if require_executable {
+                                    if is_exec {
+                                        found = Some((cand, fp, true, None, None, None));
+                                        break;
+                                    }
+                                    first_file_was_executable = false;
+                                    continue;
+                                }
+                                first_file_was_executable &= is_exec;
+                                found = Some((cand, fp, is_exec, None, None, None));
+                                break;
+                            }
+                            WaveLstatKind::Symlink(link_fp) => {
+                                let Some((meta, lt, canon)) = resolve_symlink_target(&cand) else {
+                                    continue;
+                                };
+                                if meta.is_file() {
+                                    let is_exec = is_executable_meta(&meta);
+                                    if require_executable && !is_exec {
+                                        first_file_was_executable = false;
+                                        continue;
+                                    }
+                                    if !require_executable {
+                                        first_file_was_executable &= is_exec;
+                                    }
+                                    found = Some((
+                                        cand,
+                                        stat_fingerprint_from_meta(&meta),
+                                        is_exec,
+                                        Some(link_fp),
+                                        lt,
+                                        canon.map(Some),
+                                    ));
+                                    break;
+                                }
+                                continue;
+                            }
+                            WaveLstatKind::Other => {}
+                        }
+                    }
+
                     let lmeta = match std::fs::symlink_metadata(&cand) {
                         Ok(m) => m,
                         Err(e) => {
@@ -5992,9 +6065,9 @@ struct RustupSettingsCacheEntry {
 
 const MAX_RUSTUP_SETTINGS_CACHE_ENTRIES: usize = 64;
 
-fn rustup_settings_cache() -> &'static RwLock<HashMap<PathBuf, RustupSettingsCacheEntry>> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, RustupSettingsCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn rustup_settings_cache() -> &'static RwLock<FxHashMap<PathBuf, RustupSettingsCacheEntry>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<PathBuf, RustupSettingsCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 fn parse_rustup_settings_raw(bytes: &[u8]) -> ParsedRustupSettingsRaw {
@@ -6246,9 +6319,10 @@ struct CargoHomeAbsenceCacheEntry {
 }
 
 #[cfg(test)]
-fn cargo_home_absence_cache() -> &'static RwLock<HashMap<PathBuf, CargoHomeAbsenceCacheEntry>> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CargoHomeAbsenceCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn cargo_home_absence_cache() -> &'static RwLock<FxHashMap<PathBuf, CargoHomeAbsenceCacheEntry>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<PathBuf, CargoHomeAbsenceCacheEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 #[cfg(test)]
@@ -6274,9 +6348,9 @@ fn dot_cargo_single_flight() -> &'static DotCargoSingleFlight {
 }
 
 #[cfg(test)]
-fn dot_cargo_dir_cache() -> &'static RwLock<HashMap<Utf8PathBuf, DotCargoDirCacheEntry>> {
-    static CACHE: OnceLock<RwLock<HashMap<Utf8PathBuf, DotCargoDirCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn dot_cargo_dir_cache() -> &'static RwLock<FxHashMap<Utf8PathBuf, DotCargoDirCacheEntry>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<Utf8PathBuf, DotCargoDirCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 #[cfg(test)]
@@ -6655,9 +6729,9 @@ fn dot_cargo_probe_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, Do
 }
 
 #[cfg(test)]
-fn dot_cargo_direct_probes_map() -> &'static Mutex<HashMap<Utf8PathBuf, usize>> {
-    static MAP: OnceLock<Mutex<HashMap<Utf8PathBuf, usize>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+fn dot_cargo_direct_probes_map() -> &'static Mutex<FxHashMap<Utf8PathBuf, usize>> {
+    static MAP: OnceLock<Mutex<FxHashMap<Utf8PathBuf, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 #[cfg(test)]
@@ -6696,6 +6770,20 @@ fn probe_dot_cargo_dir_direct(dir: &Utf8Path) -> DotCargoDirProbe {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *counts.entry(dir.to_owned()).or_insert(0) += 1;
+    }
+    #[cfg(target_os = "linux")]
+    match WaveStampLstat::probe_live_kind_reuse_open_fd(dot_cargo.as_std_path()) {
+        WaveLstatKind::NotFound => return DotCargoDirProbe::Absent,
+        WaveLstatKind::Dir(_) => return DotCargoDirProbe::Dir,
+        WaveLstatKind::RegularFile(_) => return DotCargoDirProbe::NotDir,
+        WaveLstatKind::Symlink(_) => {
+            return match std::fs::metadata(dot_cargo.as_std_path()) {
+                Ok(target_meta) if target_meta.is_dir() => DotCargoDirProbe::SymlinkDir,
+                Ok(_) => DotCargoDirProbe::NotDir,
+                Err(_) => DotCargoDirProbe::Error,
+            };
+        }
+        WaveLstatKind::Other => {}
     }
     match std::fs::symlink_metadata(dot_cargo.as_std_path()) {
         Ok(meta) => {
@@ -6840,9 +6928,9 @@ struct CachedCargoConfigFile {
 
 const MAX_CARGO_CONFIG_FILE_CACHE_ENTRIES: usize = 64;
 
-fn cargo_config_file_cache() -> &'static RwLock<HashMap<PathBuf, CachedCargoConfigFile>> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedCargoConfigFile>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn cargo_config_file_cache() -> &'static RwLock<FxHashMap<PathBuf, CachedCargoConfigFile>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<PathBuf, CachedCargoConfigFile>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 type CargoConfigReadResult = (
@@ -6963,7 +7051,29 @@ fn probe_cargo_home_configs_lean(
             .into_iter()
             .map(|n| {
                 let p = ch_dir.join(n);
-                let probe = match std::fs::symlink_metadata(&p) {
+                #[cfg(target_os = "linux")]
+                let fast_probe = match WaveStampLstat::probe_live_kind_reuse_open_fd(&p) {
+                    WaveLstatKind::NotFound => Some(CargoHomeConfigProbe::NotFound),
+                    WaveLstatKind::RegularFile(fp) => Some(CargoHomeConfigProbe::Present {
+                        is_symlink: false,
+                        is_file: true,
+                        stat: Some(fp),
+                    }),
+                    WaveLstatKind::Dir(_) => Some(CargoHomeConfigProbe::Present {
+                        is_symlink: false,
+                        is_file: false,
+                        stat: None,
+                    }),
+                    WaveLstatKind::Symlink(_) => Some(CargoHomeConfigProbe::Present {
+                        is_symlink: true,
+                        is_file: false,
+                        stat: None,
+                    }),
+                    WaveLstatKind::Other => None,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let fast_probe: Option<CargoHomeConfigProbe> = None;
+                let probe = fast_probe.unwrap_or_else(|| match std::fs::symlink_metadata(&p) {
                     Ok(meta) => {
                         let is_symlink = meta.file_type().is_symlink();
                         let is_file = meta.is_file();
@@ -6979,7 +7089,7 @@ fn probe_cargo_home_configs_lean(
                         CargoHomeConfigProbe::NotFound
                     }
                     Err(_) => CargoHomeConfigProbe::Error,
-                };
+                });
                 (n, p, probe)
             })
             .collect();
@@ -7062,9 +7172,9 @@ struct CachedToolchainFile {
 
 const MAX_TOOLCHAIN_FILE_CACHE_ENTRIES: usize = 64;
 
-fn toolchain_file_cache() -> &'static RwLock<HashMap<PathBuf, CachedToolchainFile>> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedToolchainFile>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn toolchain_file_cache() -> &'static RwLock<FxHashMap<PathBuf, CachedToolchainFile>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<PathBuf, CachedToolchainFile>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 #[derive(Debug, Clone)]
@@ -7505,6 +7615,15 @@ fn open_dir_opath_nofollow(dir: &Path) -> Option<std::fs::File> {
     open_cstr(&c)
 }
 
+#[cfg(target_os = "linux")]
+enum WaveLstatKind {
+    NotFound,
+    RegularFile(StatFingerprint),
+    Dir(StatFingerprint),
+    Symlink(StatFingerprint),
+    Other,
+}
+
 impl WaveStampLstat {
     #[cfg(target_os = "linux")]
     fn from_libc_stat(st: &libc::stat) -> Self {
@@ -7514,6 +7633,102 @@ impl WaveStampLstat {
             libc::S_IFDIR => Self::Dir(fp),
             _ => Self::Other,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_live_kind_at_cstr(
+        dir_fd: std::os::unix::io::RawFd,
+        rel: &std::ffi::CStr,
+    ) -> WaveLstatKind {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir_fd` is a valid open directory fd (or `AT_FDCWD`),
+        // `rel` is NUL-terminated, and `st` is writable.
+        if unsafe {
+            libc::fstatat(
+                dir_fd,
+                rel.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            return if err.kind() == std::io::ErrorKind::NotFound {
+                WaveLstatKind::NotFound
+            } else {
+                WaveLstatKind::Other
+            };
+        }
+        // SAFETY: `fstatat` succeeded so `st` is initialized.
+        let st = unsafe { st.assume_init() };
+        let (fp, ftype) = stat_fingerprint_from_libc_stat(&st);
+        match ftype {
+            libc::S_IFREG => WaveLstatKind::RegularFile(fp),
+            libc::S_IFDIR => WaveLstatKind::Dir(fp),
+            libc::S_IFLNK => WaveLstatKind::Symlink(fp),
+            _ => WaveLstatKind::Other,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_live_kind_at_bytes(
+        dir_fd: std::os::unix::io::RawFd,
+        rel_bytes: &[u8],
+    ) -> WaveLstatKind {
+        if rel_bytes.is_empty() || rel_bytes.contains(&0) {
+            return WaveLstatKind::Other;
+        }
+        if rel_bytes.len() < 512 {
+            let mut buf = std::mem::MaybeUninit::<[u8; 512]>::uninit();
+            let base = buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `rel_bytes.len() < 512`, `rel_bytes` contains no NUL,
+            // and we initialize `rel_bytes.len() + 1` bytes ending in NUL.
+            let c = unsafe {
+                std::ptr::copy_nonoverlapping(rel_bytes.as_ptr(), base, rel_bytes.len());
+                *base.add(rel_bytes.len()) = 0;
+                std::ffi::CStr::from_bytes_with_nul_unchecked(std::slice::from_raw_parts(
+                    base,
+                    rel_bytes.len() + 1,
+                ))
+            };
+            return Self::probe_live_kind_at_cstr(dir_fd, c);
+        }
+        let Ok(c) = std::ffi::CString::new(rel_bytes) else {
+            return WaveLstatKind::Other;
+        };
+        Self::probe_live_kind_at_cstr(dir_fd, &c)
+    }
+
+    /// Issue one `fstatat(..., AT_SYMLINK_NOFOLLOW)` reusing an already-open
+    /// wave `parent_dir_fd` when one exists (never opening a new `O_PATH` fd on
+    /// cold paths) and distinguishing `S_IFLNK` so symlink callers never fall
+    /// back to a second `statx` syscall.
+    #[cfg(target_os = "linux")]
+    fn probe_live_kind_reuse_open_fd(path: &Path) -> WaveLstatKind {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::io::AsRawFd as _;
+
+        if let Some((dir_file, rel_bytes)) =
+            cargo_probe_wave().resolve_already_open_stamp_parent_fd(path)
+        {
+            return Self::probe_live_kind_at_bytes(dir_file.as_raw_fd(), rel_bytes);
+        }
+        Self::probe_live_kind_at_bytes(libc::AT_FDCWD, path.as_os_str().as_bytes())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn probe_live_reuse_open_fd(path: &Path) -> Self {
+        match Self::probe_live_kind_reuse_open_fd(path) {
+            WaveLstatKind::NotFound => Self::NotFound,
+            WaveLstatKind::RegularFile(fp) => Self::RegularFile(fp),
+            WaveLstatKind::Dir(fp) => Self::Dir(fp),
+            WaveLstatKind::Symlink(_) | WaveLstatKind::Other => Self::Other,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn probe_live_reuse_open_fd(path: &Path) -> Self {
+        Self::probe_live(path)
     }
 
     #[cfg(target_os = "linux")]
@@ -7626,6 +7841,24 @@ impl WaveChildStampKind {
     }
 }
 
+#[inline]
+fn path_starts_with_fast(path: &Path, prefix: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let pb = path.as_os_str().as_bytes();
+        let pre = prefix.as_os_str().as_bytes();
+        if pre.is_empty() || pb.len() < pre.len() || !pb.starts_with(pre) {
+            return false;
+        }
+        pb.len() == pre.len() || pb[pre.len()] == b'/' || pre == b"/"
+    }
+    #[cfg(not(unix))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
 #[derive(Debug, Default)]
 struct WaveStampScope {
     id: u64,
@@ -7645,16 +7878,16 @@ impl WaveStampScope {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        if anchor.starts_with(parent) {
+        if path_starts_with_fast(anchor, parent) {
             return matches!(
                 name,
-                "Cargo.toml" | "rust-toolchain.toml" | "rust-toolchain" | ".cargo"
+                "Cargo.toml" | "rust-toolchain.toml" | "rust-toolchain" | ".cargo" | ".git"
             );
         }
         if matches!(name, "config.toml" | "config")
             && parent.file_name().and_then(|n| n.to_str()) == Some(".cargo")
             && let Some(grand) = parent.parent()
-            && anchor.starts_with(grand)
+            && path_starts_with_fast(anchor, grand)
         {
             return true;
         }
@@ -7662,47 +7895,57 @@ impl WaveStampScope {
     }
 
     fn owns_stamp_path(&self, path: &Path) -> bool {
-        if path.starts_with(&self.project_dir) || self.project_dir.starts_with(path) {
+        if path_starts_with_fast(path, &self.project_dir)
+            || path_starts_with_fast(&self.project_dir, path)
+        {
             return true;
         }
         if Self::owns_ancestor_probe_path(&self.project_dir, path) {
             return true;
         }
         if self.workspace_roots.iter().any(|w| {
-            path.starts_with(w) || w.starts_with(path) || Self::owns_ancestor_probe_path(w, path)
+            path_starts_with_fast(path, w)
+                || path_starts_with_fast(w, path)
+                || Self::owns_ancestor_probe_path(w, path)
         }) {
             return true;
         }
         if self
             .rustup_home
             .as_deref()
-            .is_some_and(|rh| path.starts_with(rh))
+            .is_some_and(|rh| path_starts_with_fast(path, rh))
         {
             return true;
         }
         if self
             .cargo_home
             .as_deref()
-            .is_some_and(|ch| path.starts_with(ch))
+            .is_some_and(|ch| path_starts_with_fast(path, ch))
         {
             return true;
         }
-        if self.sysroots.iter().any(|sr| path.starts_with(sr)) {
+        if self
+            .sysroots
+            .iter()
+            .any(|sr| path_starts_with_fast(path, sr))
+        {
             return true;
         }
-        self.bin_dirs.iter().any(|bd| path.starts_with(bd))
+        self.bin_dirs
+            .iter()
+            .any(|bd| path_starts_with_fast(path, bd))
     }
 }
 
 #[derive(Debug, Default)]
 struct WaveStampState {
     scopes: Vec<WaveStampScope>,
-    stamp_lstats: BTreeMap<PathBuf, WaveStampLstat>,
+    stamp_lstats: FxHashMap<PathBuf, WaveStampLstat>,
     /// Verified non-racy parent directory `DirFingerprint`s recorded within the
     /// active wave so direct child `Absent`/`RegularFile`/`DirNonSymlink`
     /// probes fold without extra `statx` syscalls (strictly bypassed under
     /// `VCI_PLAN_RECHECK=1`).
-    verified_dir_fps: BTreeMap<PathBuf, StatFingerprint>,
+    verified_dir_fps: FxHashMap<PathBuf, StatFingerprint>,
     /// Wave-shared open parent directory descriptors (`O_PATH | O_DIRECTORY |
     /// O_NOFOLLOW | O_CLOEXEC`) keyed by strict parent directory of active
     /// wave scopes so sibling workspaces share one ancestor fd and issue short
@@ -7928,6 +8171,8 @@ struct CargoProbeWave {
     stamp_state: RwLock<WaveStampState>,
     has_active_scope: AtomicBool,
     has_overlapping_roots: AtomicBool,
+    #[cfg(target_os = "linux")]
+    has_open_parent_fds: AtomicBool,
 }
 
 impl CargoProbeWave {
@@ -7937,6 +8182,8 @@ impl CargoProbeWave {
             stamp_state: RwLock::new(WaveStampState::default()),
             has_active_scope: AtomicBool::new(false),
             has_overlapping_roots: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            has_open_parent_fds: AtomicBool::new(false),
         }
     }
 
@@ -8079,6 +8326,11 @@ impl CargoProbeWave {
             sst.scopes.swap_remove(pos);
         }
         sst.evict_unowned();
+        #[cfg(target_os = "linux")]
+        self.has_open_parent_fds.store(
+            sst.parent_dir_fds.iter().any(|(_, fd)| fd.is_some()),
+            Ordering::Release,
+        );
     }
 
     fn register_cache_root(&self, project_dir: &Utf8Path, root: &Utf8Path) {
@@ -8240,9 +8492,8 @@ impl CargoProbeWave {
         }
         let st = self.stamp_read();
         st.stamp_lstats
-            .range(root.to_path_buf()..)
-            .find(|(k, _)| k.as_path() != root)
-            .is_some_and(|(k, _)| k.starts_with(root))
+            .keys()
+            .any(|k| k.as_path() != root && path_starts_with_fast(k, root))
     }
 
     fn record_stamps_batch(
@@ -8287,6 +8538,39 @@ impl CargoProbeWave {
                     .insert(dir.clone(), WaveStampLstat::Dir(fp.clone()));
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_already_open_stamp_parent_fd<'a>(
+        &self,
+        path: &'a Path,
+    ) -> Option<(Arc<std::fs::File>, &'a [u8])> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        if !self.has_open_parent_fds.load(Ordering::Acquire) || !self.has_active_scope_fast() {
+            return None;
+        }
+        let st = self.stamp_read();
+        if st.parent_dir_fds.is_empty() {
+            return None;
+        }
+        let mut best: Option<(&Path, &Arc<std::fs::File>)> = None;
+        for (dir, fd_opt) in &st.parent_dir_fds {
+            let Some(fd) = fd_opt.as_ref() else {
+                continue;
+            };
+            if path_starts_with_fast(path, dir)
+                && path != dir
+                && best.is_none_or(|(cur, _)| {
+                    dir.as_os_str().as_bytes().len() > cur.as_os_str().as_bytes().len()
+                })
+            {
+                best = Some((dir.as_path(), fd));
+            }
+        }
+        let (dir, fd) = best?;
+        let rel = path.strip_prefix(dir).ok()?.as_os_str().as_bytes();
+        (!rel.is_empty()).then(|| (Arc::clone(fd), rel))
     }
 
     #[cfg(target_os = "linux")]
@@ -8358,6 +8642,9 @@ impl CargoProbeWave {
         let opened = open_dir_opath_nofollow(&parent).map(Arc::new);
         if st.parent_dir_fds.len() < 256 {
             st.parent_dir_fds.push((parent.clone(), opened.clone()));
+            if opened.is_some() {
+                self.has_open_parent_fds.store(true, Ordering::Release);
+            }
         }
         let fd = opened?;
         let rel = path.strip_prefix(&parent).ok()?.as_os_str().as_bytes();
@@ -9978,10 +10265,11 @@ fn probe_dot_git_entry_shared(dir: &Utf8Path) -> DotGitEntryProbe {
             return hit;
         }
         let dot_git = dir.join(".git");
-        let res = match std::fs::symlink_metadata(dot_git.as_std_path()) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DotGitEntryProbe::Absent,
-            Ok(meta) if meta.file_type().is_dir() => DotGitEntryProbe::PlainDir,
-            _ => DotGitEntryProbe::Complex,
+        let lstat = WaveStampLstat::probe_live_reuse_open_fd(dot_git.as_std_path());
+        let res = match lstat {
+            WaveStampLstat::NotFound => DotGitEntryProbe::Absent,
+            WaveStampLstat::Dir(_) => DotGitEntryProbe::PlainDir,
+            WaveStampLstat::RegularFile(_) | WaveStampLstat::Other => DotGitEntryProbe::Complex,
         };
         cargo_probe_wave().insert_dot_git(dir, res);
         res
@@ -10074,6 +10362,9 @@ fn resolve_vci_cache_dir_canon_shared(vci_dir: &Utf8Path) -> WaveCanonVciDir {
             },
         };
         cargo_probe_wave().insert_vci_cache_dir_canon(vci_dir, &res);
+        if res.exists == Some(false) {
+            cargo_probe_wave().insert_cache_root_exists(vci_dir, false);
+        }
         res
     })
 }
@@ -10089,29 +10380,57 @@ fn probe_cache_bucket_shared(root: &Utf8Path, bucket: &'static str) -> WaveBucke
     if let Some(hit) = cargo_probe_wave().get_cache_bucket(root, bucket) {
         return hit;
     }
+    if cargo_probe_wave().get_cache_root_exists(root) == Some(false) {
+        return WaveBucketProbe::Absent;
+    }
     cache_bucket_single_flight().run_or_wait((root.to_owned(), bucket), || {
         if let Some(hit) = cargo_probe_wave().get_cache_bucket(root, bucket) {
             return hit;
         }
+        if cargo_probe_wave().get_cache_root_exists(root) == Some(false) {
+            return WaveBucketProbe::Absent;
+        }
         let dir = root.join(bucket);
-        let res = match std::fs::symlink_metadata(dir.as_std_path()) {
-            Ok(lmeta) => {
-                if lmeta.file_type().is_symlink() {
-                    if let Ok(canon) = canonicalize_path_cached(dir.as_std_path())
-                        && std::fs::metadata(&canon).is_ok_and(|m| m.is_dir())
-                    {
-                        WaveBucketProbe::SymlinkDir(canon)
+        #[cfg(target_os = "linux")]
+        let res_fast = match WaveStampLstat::probe_live_kind_reuse_open_fd(dir.as_std_path()) {
+            WaveLstatKind::NotFound => Some(WaveBucketProbe::Absent),
+            WaveLstatKind::Dir(_) => Some(WaveBucketProbe::Dir),
+            WaveLstatKind::RegularFile(_) => Some(WaveBucketProbe::NotDirOrError),
+            WaveLstatKind::Symlink(_) => Some(
+                if let Ok(canon) = canonicalize_path_cached(dir.as_std_path())
+                    && std::fs::metadata(&canon).is_ok_and(|m| m.is_dir())
+                {
+                    WaveBucketProbe::SymlinkDir(canon)
+                } else {
+                    WaveBucketProbe::NotDirOrError
+                },
+            ),
+            WaveLstatKind::Other => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let res_fast: Option<WaveBucketProbe> = None;
+        let res = if let Some(fast) = res_fast {
+            fast
+        } else {
+            match std::fs::symlink_metadata(dir.as_std_path()) {
+                Ok(lmeta) => {
+                    if lmeta.file_type().is_symlink() {
+                        if let Ok(canon) = canonicalize_path_cached(dir.as_std_path())
+                            && std::fs::metadata(&canon).is_ok_and(|m| m.is_dir())
+                        {
+                            WaveBucketProbe::SymlinkDir(canon)
+                        } else {
+                            WaveBucketProbe::NotDirOrError
+                        }
+                    } else if lmeta.is_dir() {
+                        WaveBucketProbe::Dir
                     } else {
                         WaveBucketProbe::NotDirOrError
                     }
-                } else if lmeta.is_dir() {
-                    WaveBucketProbe::Dir
-                } else {
-                    WaveBucketProbe::NotDirOrError
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => WaveBucketProbe::Absent,
+                Err(_) => WaveBucketProbe::NotDirOrError,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => WaveBucketProbe::Absent,
-            Err(_) => WaveBucketProbe::NotDirOrError,
         };
         cargo_probe_wave().insert_cache_bucket(root, bucket, &res);
         res
@@ -10131,10 +10450,22 @@ fn probe_cache_root_exists_shared(root: &Utf8Path) -> bool {
         if let Some(hit) = cargo_probe_wave().get_cache_root_exists(root) {
             return hit;
         }
-        let res = !matches!(
-            std::fs::symlink_metadata(root.as_std_path()),
-            Err(re) if re.kind() == std::io::ErrorKind::NotFound
-        );
+        #[cfg(target_os = "linux")]
+        let res_fast = match WaveStampLstat::probe_live_kind_reuse_open_fd(root.as_std_path()) {
+            WaveLstatKind::NotFound => Some(false),
+            WaveLstatKind::Dir(_) | WaveLstatKind::RegularFile(_) | WaveLstatKind::Symlink(_) => {
+                Some(true)
+            }
+            WaveLstatKind::Other => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let res_fast: Option<bool> = None;
+        let res = res_fast.unwrap_or_else(|| {
+            !matches!(
+                std::fs::symlink_metadata(root.as_std_path()),
+                Err(re) if re.kind() == std::io::ErrorKind::NotFound
+            )
+        });
         cargo_probe_wave().insert_cache_root_exists(root, res);
         res
     })
@@ -10518,6 +10849,9 @@ impl AncestorProbeCache {
                 return false;
             }
             let lca_depth = lca.ancestors().count();
+            // Keep strictly `< lca_depth` so linked worktrees (`<wt>/.git` file ->
+            // `DotGitEntryProbe::Complex`) do not eagerly trigger `repo_root()` /
+            // `commondir` expansion when `inner_dirs.len() == lca_depth`.
             if !inner_dirs.is_empty() && inner_dirs.len() < lca_depth {
                 let mut hit_complex = false;
                 // Probe outermost-first (closest to `lca`, typically the shared
@@ -10683,10 +11017,11 @@ struct ResolvedDirectToolchainCore {
 const MAX_DIRECT_TOOLCHAIN_CACHE_ENTRIES: usize = 32;
 
 fn direct_toolchain_cache()
--> &'static RwLock<HashMap<DirectToolchainCacheKey, ResolvedDirectToolchainCore>> {
-    static CACHE: OnceLock<RwLock<HashMap<DirectToolchainCacheKey, ResolvedDirectToolchainCore>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+-> &'static RwLock<FxHashMap<DirectToolchainCacheKey, ResolvedDirectToolchainCore>> {
+    static CACHE: OnceLock<
+        RwLock<FxHashMap<DirectToolchainCacheKey, ResolvedDirectToolchainCore>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 fn direct_toolchain_single_flight()
@@ -10991,36 +11326,49 @@ impl SharedEnvCtx {
     }
 
     pub(super) fn observed_root_dot_cargo_absent(&self) -> bool {
-        self.ancestors
-            .dot_cargo
-            .get()
-            .is_some_and(|scan| scan.root_dot_cargo_absent)
+        self.ancestors.root_dot_cargo_absent.load(Ordering::Acquire)
+            || self
+                .ancestors
+                .dot_cargo
+                .get()
+                .is_some_and(|scan| scan.root_dot_cargo_absent)
     }
 
     /// Returns `Some(true)` if `<project_dir>/.git` was observed absent,
     /// `Some(false)` if it was observed as a plain `.git` directory, or `None`
     /// if not probed or complex (symlink / worktree `.git` file / error).
     pub(super) fn observed_root_dot_git(&self) -> Option<bool> {
-        match self.ancestors.git_root_entry.get()? {
-            None => Some(true),
-            Some(GitRootEntry::PlainDir(dir)) if dir == &self.project_dir => Some(false),
-            Some(GitRootEntry::PlainDir(_)) => Some(true),
-            Some(GitRootEntry::Complex(_)) => None,
+        if let Some(entry) = self.ancestors.git_root_entry.get() {
+            return match entry {
+                None => Some(true),
+                Some(GitRootEntry::PlainDir(dir)) if dir == &self.project_dir => Some(false),
+                Some(GitRootEntry::PlainDir(_)) => Some(true),
+                Some(GitRootEntry::Complex(_)) => None,
+            };
+        }
+        match self.ancestors.root_dot_git_hint.load(Ordering::Acquire) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
         }
     }
 
     pub(super) fn observed_default_target_absent(&self) -> bool {
-        self.resolved_target_dir
-            .get()
-            .and_then(|opt| opt.as_ref())
-            .is_some_and(|(p, exists)| !*exists && p == &self.project_dir.join("target"))
+        if let Some(resolved) = self.resolved_target_dir.get() {
+            return resolved
+                .as_ref()
+                .is_some_and(|(p, exists)| !*exists && p == &self.project_dir.join("target"));
+        }
+        self.root_target_hint.load(Ordering::Acquire) == 1
     }
 
     pub(super) fn observed_default_target_present_non_symlink(&self) -> bool {
-        self.resolved_target_dir
-            .get()
-            .and_then(|opt| opt.as_ref())
-            .is_some_and(|(p, exists)| *exists && p == &self.project_dir.join("target"))
+        if let Some(resolved) = self.resolved_target_dir.get() {
+            return resolved
+                .as_ref()
+                .is_some_and(|(p, exists)| *exists && p == &self.project_dir.join("target"));
+        }
+        self.root_target_hint.load(Ordering::Acquire) == 2
     }
 
     pub(super) fn root_toolchain_files_for_snapshot(&self) -> Option<SharedToolchainDirFiles> {
@@ -11433,6 +11781,10 @@ impl SharedEnvCtx {
         if !root_was_missing
             && !bucket_was_missing
             && !cargo_probe_wave().is_cache_bucket_created(&dir)
+            && matches!(
+                WaveStampLstat::probe_live_reuse_open_fd(dir.as_std_path()),
+                WaveStampLstat::Other
+            )
             && let Ok(lmeta) = std::fs::symlink_metadata(dir.as_std_path())
             && lmeta.file_type().is_symlink()
         {
@@ -11470,6 +11822,10 @@ impl SharedEnvCtx {
             .find(|(r, _)| r == root)
             .map(|(_, state)| *state);
         if cur_root_state == Some(CacheRootState::Absent) {
+            return None;
+        }
+        if cargo_probe_wave().get_cache_root_exists(root) == Some(false) {
+            self.record_cache_root_state(root, CacheRootState::Absent);
             return None;
         }
         let dir = root.join(bucket);
@@ -12367,6 +12723,18 @@ pub(super) fn read_opened_regular_fd_fast_with_prestat(
     // SAFETY: kernel initialized `n <= FAST_SMALL_FILE_READ_BUF` bytes.
     let prefix = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
     if n > 0 && n < FAST_SMALL_FILE_READ_BUF {
+        if need_stat && stat_opt.as_ref().is_some_and(|s| s.size != n as u64) {
+            let Some((stat, is_file, _)) = fstat_file_with_kind(file) else {
+                return Err(std::io::Error::other("fstat failed"));
+            };
+            if !is_file {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            stat_opt = Some(stat);
+        }
         return Ok((prefix.to_vec(), need_stat.then_some(stat_opt).flatten()));
     }
 
@@ -12606,6 +12974,14 @@ fn read_file_fast_opt_stat(
                         Err(e) => return Err(e),
                     }
                 }
+                if let Some(pre_stat) = lookup_wave_stamp_regular_file(path) {
+                    let (bytes, stat) =
+                        read_opened_regular_fd_fast_with_prestat(&mut file, true, Some(pre_stat))?;
+                    if let Some(ref fp) = stat {
+                        seed_wave_stamp_lstat(path, WaveStampLstat::RegularFile(fp.clone()));
+                    }
+                    return Ok((bytes, stat));
+                }
                 if let Some((stat, is_file, _)) = fstat_file_with_kind(&file)
                     && is_file
                 {
@@ -12762,8 +13138,12 @@ fn read_optional_for_cache_inner(
             .open(path)
         {
             Ok(mut file) => {
+                let pre_stat = need_stat
+                    .then(|| lookup_wave_stamp_regular_file(path))
+                    .flatten();
                 let (bytes, stat) =
-                    read_opened_regular_fd_fast(&mut file, need_stat, false).ok()?;
+                    read_opened_regular_fd_fast_with_prestat(&mut file, need_stat, pre_stat)
+                        .ok()?;
                 if let Some(ref fp) = stat {
                     seed_wave_stamp_lstat(path, WaveStampLstat::RegularFile(fp.clone()));
                 }
@@ -13103,8 +13483,13 @@ fn read_rustup_settings_cached(
                         let need_stat = !cargo_probe_wave().has_active_scope_fast()
                             && now.is_some()
                             && !cargo_wave_recheck_active();
-                        let (bytes, stat) =
-                            read_opened_regular_fd_fast(&mut file, need_stat, false).ok()?;
+                        let pre_stat = need_stat
+                            .then(|| lookup_wave_stamp_regular_file(settings_path))
+                            .flatten();
+                        let (bytes, stat) = read_opened_regular_fd_fast_with_prestat(
+                            &mut file, need_stat, pre_stat,
+                        )
+                        .ok()?;
                         (Some(bytes), stat)
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
@@ -21474,5 +21859,202 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             read_file_at_no_symlink_with_prestat(dir_fd.as_raw_fd(), c"subdir", false, None)
                 .unwrap_err();
         assert_eq!(err_dir.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wave_stamp_scope_shares_dot_git_cache_roots_path_bin_dirs_and_invalidates_on_write() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let repo = root.join("repo");
+        let ws1 = repo.join("ws1");
+        let ws2 = repo.join("ws2");
+        let xdg = root.join("xdg");
+        let vci_cache = xdg.join("vci");
+        let ch = root.join("cargo-home");
+        let bin_dir = root.join("bin");
+
+        for d in [
+            repo.join(".git"),
+            ws1.clone(),
+            ws2.clone(),
+            xdg.clone(),
+            ch.clone(),
+            bin_dir.clone(),
+        ] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        let fake_cargo = bin_dir.join("cargo-wave-test");
+        std::fs::write(&fake_cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = Some(vec![
+            (
+                OsString::from("XDG_CACHE_HOME"),
+                OsString::from(xdg.as_str()),
+            ),
+            (OsString::from("CARGO_HOME"), OsString::from(ch.as_str())),
+            (OsString::from("PATH"), OsString::from(bin_dir.as_str())),
+        ]);
+
+        let g1 = CargoWaveGuard::enter(&ws1, fake_cargo.as_os_str(), &env);
+        let g2 = CargoWaveGuard::enter(&ws2, fake_cargo.as_os_str(), &env);
+
+        // 1) `.git` probe shares across sibling scopes via `CargoProbeWave::dot_git`
+        //    and also reuses pre-seeded `WaveStampState` entries.
+        assert_eq!(
+            probe_dot_git_entry_shared(&repo),
+            DotGitEntryProbe::PlainDir
+        );
+        assert_eq!(probe_dot_git_entry_shared(&ws1), DotGitEntryProbe::Absent);
+        assert_eq!(
+            cargo_probe_wave().get_dot_git(&repo),
+            Some(DotGitEntryProbe::PlainDir)
+        );
+        assert_eq!(
+            cargo_probe_wave().get_dot_git(&ws1),
+            Some(DotGitEntryProbe::Absent)
+        );
+
+        // 2) `$CARGO_HOME/config{.toml}` probe shares across sibling scopes via wave cache.
+        let ch_probes = probe_cargo_home_configs_lean(ch.as_std_path(), None);
+        assert_eq!(ch_probes.len(), 2);
+        assert!(matches!(ch_probes[0].2, CargoHomeConfigProbe::NotFound));
+        assert!(
+            cargo_probe_wave()
+                .get_cargo_home_configs(ch.as_std_path())
+                .is_some()
+        );
+
+        // 3) Owned bin_dir lookup seeds `WaveStampState` via `probe_live_kind_reuse_open_fd`.
+        let resolved = CargoBinCache::probe_uncached(
+            OsStr::new("cargo-wave-test"),
+            Some(bin_dir.as_str()),
+            true,
+        )
+        .expect("executable in PATH must resolve");
+        assert_eq!(resolved.resolved, fake_cargo.as_std_path());
+        assert!(matches!(
+            cargo_probe_wave().lookup_stamp_lstat(fake_cargo.as_std_path()),
+            WaveStampLookup::Hit(WaveStampLstat::RegularFile(_))
+        ));
+
+        // 4) Absent cache root resolution seeds `cache_root_exists=false`,
+        //    so `probe_cache_bucket_shared` folds to `Absent` with 0 probes; then
+        //    `invalidate_cache_bucket` clears it so creating the dir is seen immediately.
+        let canon_res = resolve_vci_cache_dir_canon_shared(&vci_cache);
+        assert_eq!(canon_res.exists, Some(false));
+        assert_eq!(
+            cargo_probe_wave().get_cache_root_exists(&vci_cache),
+            Some(false)
+        );
+        assert!(matches!(
+            probe_cache_bucket_shared(&vci_cache, CARGO_DIRECT_WORKSPACE_CACHE_BUCKET),
+            WaveBucketProbe::Absent
+        ));
+        std::fs::create_dir_all(vci_cache.join(CARGO_DIRECT_WORKSPACE_CACHE_BUCKET)).unwrap();
+        cargo_probe_wave().invalidate_cache_bucket(&vci_cache, CARGO_DIRECT_WORKSPACE_CACHE_BUCKET);
+        assert!(matches!(
+            probe_cache_bucket_shared(&vci_cache, CARGO_DIRECT_WORKSPACE_CACHE_BUCKET),
+            WaveBucketProbe::Dir
+        ));
+
+        // 5) Recheck guard strictly bypasses wave caches.
+        {
+            let recheck_env = Some(vec![(
+                OsString::from("VCI_PLAN_RECHECK"),
+                OsString::from("1"),
+            )]);
+            let _recheck = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &recheck_env);
+            assert_eq!(cargo_probe_wave().get_dot_git(&repo), None);
+            assert!(matches!(
+                cargo_probe_wave().lookup_stamp_lstat(fake_cargo.as_std_path()),
+                WaveStampLookup::Unowned
+            ));
+        }
+
+        drop(g2);
+        drop(g1);
+        assert_eq!(cargo_probe_wave().get_dot_git(&repo), None);
+        assert!(matches!(
+            cargo_probe_wave().lookup_stamp_lstat(fake_cargo.as_std_path()),
+            WaveStampLookup::Unowned
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_live_kind_reuse_open_fd_and_prestat_size_mismatch_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        let sub = ws.join("sub");
+        let reg = ws.join("file.toml");
+        let sym = ws.join("link.toml");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&reg, b"initial").unwrap();
+        std::os::unix::fs::symlink(&reg, &sym).unwrap();
+
+        let env = ChildEnv::default();
+        let _g = CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+
+        assert!(matches!(
+            WaveStampLstat::probe_live_kind_reuse_open_fd(reg.as_std_path()),
+            WaveLstatKind::RegularFile(_)
+        ));
+        assert!(matches!(
+            WaveStampLstat::probe_live_kind_reuse_open_fd(sub.as_std_path()),
+            WaveLstatKind::Dir(_)
+        ));
+        assert!(matches!(
+            WaveStampLstat::probe_live_kind_reuse_open_fd(sym.as_std_path()),
+            WaveLstatKind::Symlink(_)
+        ));
+        assert!(matches!(
+            WaveStampLstat::probe_live_kind_reuse_open_fd(ws.join("missing").as_std_path()),
+            WaveLstatKind::NotFound
+        ));
+
+        // Stale `pre_stat` whose size differs from live bytes must fall back to `fstat`.
+        let mut stale_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&reg).unwrap());
+        std::fs::write(&reg, b"longer-updated-content").unwrap();
+        stale_fp.size = 7;
+        let mut f = std::fs::File::open(&reg).unwrap();
+        let (bytes, got_stat) =
+            read_opened_regular_fd_fast_with_prestat(&mut f, true, Some(stale_fp)).unwrap();
+        assert_eq!(bytes, b"longer-updated-content");
+        assert_eq!(
+            got_stat.unwrap().size,
+            b"longer-updated-content".len() as u64
+        );
+    }
+
+    #[test]
+    fn shared_env_ctx_observed_root_hints_reflect_cold_scan_before_lazy_probes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let env = ChildEnv::default();
+        let ctx = SharedEnvCtx::compute(&root, &root, OsStr::new("cargo"), &env);
+
+        assert!(!ctx.observed_root_dot_cargo_absent());
+        assert_eq!(ctx.observed_root_dot_git(), None);
+        assert!(!ctx.observed_default_target_absent());
+        assert!(!ctx.observed_default_target_present_non_symlink());
+
+        ctx.seed_root_dot_cargo_absent_with_wave(false);
+        ctx.seed_root_dot_git_absent_with_wave(false);
+        ctx.seed_root_target_absent();
+        assert!(ctx.observed_root_dot_cargo_absent());
+        assert_eq!(ctx.observed_root_dot_git(), Some(true));
+        assert!(ctx.observed_default_target_absent());
+        assert!(!ctx.observed_default_target_present_non_symlink());
+
+        ctx.seed_root_dot_git_plain_dir_with_wave(false);
+        ctx.seed_root_target_present_non_symlink();
+        assert_eq!(ctx.observed_root_dot_git(), Some(false));
+        assert!(!ctx.observed_default_target_absent());
+        assert!(ctx.observed_default_target_present_non_symlink());
     }
 }
