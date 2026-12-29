@@ -62,7 +62,7 @@ use crate::rails_probe::{
     DirectProbeData, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
     RAILS_BASE_RUBY_CACHE_BUCKET, RailsExternalCacheRoots, RailsWarmStatWave, RelocatablePath,
     RelocatableRoots, RelocatableTrackedFile, RubyExecWarmWitness, SqliteTrackedWitness,
-    WarmLstatResult, active_rails_warm_stat_wave, any_base_ruby_flight_in_flight,
+    WarmLstatKind, WarmLstatResult, active_rails_warm_stat_wave, any_base_ruby_flight_in_flight,
     cached_available_parallelism, collect_relocatable_tracked_file_at,
     collect_relocatable_tracked_files_blake3_with_roots_and_nonsymlink,
     collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses,
@@ -83,7 +83,7 @@ use crate::rails_probe::{
     verify_paths_exist_batched_with_non_symlink, verify_relocatable_tracked_files_parallel,
     verify_relocatable_tracked_files_parallel_with_non_symlink,
     verify_ruby_exec_warm_witness_with_lstats_folded, verify_ruby_exec_warm_witness_with_wave,
-    warm_lstat_shared, write_rails_checked_cache,
+    warm_lstat_kind_shared, warm_lstat_shared, write_rails_checked_cache,
 };
 #[cfg(unix)]
 use crate::rails_probe::{
@@ -711,10 +711,10 @@ type PreloadedProbeFile = ProbeScriptMeta;
 
 struct PreloadedProjectLightFiles {
     gemfile_bytes: Vec<u8>,
-    gemfile_stat: (StatFingerprint, bool),
+    gemfile_stat: Option<(StatFingerprint, bool)>,
     lockfile: Utf8PathBuf,
     lockfile_bytes: Arc<Vec<u8>>,
-    lockfile_stat: (StatFingerprint, bool),
+    lockfile_stat: Option<(StatFingerprint, bool)>,
     db_yml_bytes: Option<Vec<u8>>,
     db_yml_stat: Option<(StatFingerprint, bool)>,
 }
@@ -929,10 +929,10 @@ impl std::fmt::Debug for StartedProbe {
 
 fn collector_ok(dir: &Utf8Path) -> bool {
     let cand = dir.join(COLLECTOR_FILE);
-    match warm_lstat_shared(cand.as_std_path()) {
-        WarmLstatResult::RegularFile(_) => true,
-        WarmLstatResult::Absent | WarmLstatResult::Dir(_) => false,
-        WarmLstatResult::Other => cand.is_file(),
+    match warm_lstat_kind_shared(cand.as_std_path()) {
+        WarmLstatKind::RegularFile => true,
+        WarmLstatKind::Absent | WarmLstatKind::Dir => false,
+        WarmLstatKind::Other => cand.is_file(),
     }
 }
 
@@ -1002,8 +1002,8 @@ fn canonicalize_utf8_with_known_canonical_ancestors(
                                 break;
                             };
                             cur.push(seg);
-                            match warm_lstat_shared(&cur) {
-                                WarmLstatResult::Dir(_) | WarmLstatResult::RegularFile(_) => {}
+                            match warm_lstat_kind_shared(&cur) {
+                                WarmLstatKind::Dir | WarmLstatKind::RegularFile => {}
                                 _ => {
                                     clean = false;
                                     break;
@@ -1847,7 +1847,7 @@ impl RailsAdapter {
         &self,
         path: &Path,
     ) -> std::io::Result<Option<(Option<(StatFingerprint, bool)>, Arc<Vec<u8>>)>> {
-        self.read_optional_file_cached_with_stat_at(None, None, path)
+        self.read_optional_file_cached_with_stat_at(None, None, path, true)
     }
 
     #[allow(clippy::type_complexity)]
@@ -1856,6 +1856,7 @@ impl RailsAdapter {
         dir_fd: Option<&std::fs::File>,
         rel_name: Option<&OsStr>,
         path: &Path,
+        need_stat: bool,
     ) -> std::io::Result<Option<(Option<(StatFingerprint, bool)>, Arc<Vec<u8>>)>> {
         let now = current_unix_secs();
         let cached = self
@@ -1880,6 +1881,26 @@ impl RailsAdapter {
                     return Ok(Some((Some((cached_st, is_non_symlink)), bytes)));
                 }
             }
+        }
+        if !need_stat {
+            #[cfg(unix)]
+            let bytes_res = match (dir_fd, rel_name) {
+                (Some(fd), Some(rel)) => {
+                    use std::os::fd::AsRawFd;
+                    read_regular_file_at_fd_bytes_follow_or_missing_no_stat(fd.as_raw_fd(), rel)
+                }
+                _ => read_regular_file_bytes_follow_or_missing_no_stat(path),
+            };
+            #[cfg(not(unix))]
+            let bytes_res = {
+                let _ = (dir_fd, rel_name);
+                read_regular_file_bytes_follow_or_missing_no_stat(path)
+            };
+            return match bytes_res {
+                Some(Some(bytes)) => Ok(Some((None, Arc::new(bytes)))),
+                Some(None) => Ok(None),
+                None => Err(std::io::Error::other("read optional file failed")),
+            };
         }
         #[cfg(unix)]
         let read_res = match (dir_fd, rel_name) {
@@ -2036,16 +2057,16 @@ impl RailsAdapter {
             return false;
         }
         let has_marker = (may_have_spec
-            && match warm_lstat_shared(self.project_dir.join("spec").as_std_path()) {
-                WarmLstatResult::Dir(_) => true,
-                WarmLstatResult::Absent | WarmLstatResult::RegularFile(_) => false,
-                WarmLstatResult::Other => self.project_dir.join("spec").is_dir(),
+            && match warm_lstat_kind_shared(self.project_dir.join("spec").as_std_path()) {
+                WarmLstatKind::Dir => true,
+                WarmLstatKind::Absent | WarmLstatKind::RegularFile => false,
+                WarmLstatKind::Other => self.project_dir.join("spec").is_dir(),
             })
             || (may_have_dot_rspec
-                && match warm_lstat_shared(self.project_dir.join(".rspec").as_std_path()) {
-                    WarmLstatResult::RegularFile(_) => true,
-                    WarmLstatResult::Absent | WarmLstatResult::Dir(_) => false,
-                    WarmLstatResult::Other => self.project_dir.join(".rspec").is_file(),
+                && match warm_lstat_kind_shared(self.project_dir.join(".rspec").as_std_path()) {
+                    WarmLstatKind::RegularFile => true,
+                    WarmLstatKind::Absent | WarmLstatKind::Dir => false,
+                    WarmLstatKind::Other => self.project_dir.join(".rspec").is_file(),
                 });
         if !has_marker {
             return false;
@@ -2065,15 +2086,19 @@ impl RailsAdapter {
         &self,
         path: &Utf8Path,
     ) -> Option<(StatFingerprint, bool, Arc<Vec<u8>>)> {
-        self.read_lockfile_cached_with_stat_at(None, None, path)
+        let (st_opt, bytes) = self.read_lockfile_cached_with_stat_at(None, None, path, true)?;
+        let (st, is_non_symlink) = st_opt?;
+        Some((st, is_non_symlink, bytes))
     }
 
+    #[allow(clippy::type_complexity)]
     fn read_lockfile_cached_with_stat_at(
         &self,
         dir_fd: Option<&std::fs::File>,
         rel_name: Option<&OsStr>,
         path: &Utf8Path,
-    ) -> Option<(StatFingerprint, bool, Arc<Vec<u8>>)> {
+        need_stat: bool,
+    ) -> Option<(Option<(StatFingerprint, bool)>, Arc<Vec<u8>>)> {
         let now = current_unix_secs();
         let mut guard = self
             .lockfile_cache
@@ -2083,7 +2108,10 @@ impl RailsAdapter {
             && cached_p == path
         {
             if rails_readonly_plan_snapshot_mode() {
-                return Some((cached_st.clone(), *is_non_symlink, Arc::clone(bytes)));
+                return Some((
+                    Some((cached_st.clone(), *is_non_symlink)),
+                    Arc::clone(bytes),
+                ));
             }
             if !is_stat_racy(cached_st, now)
                 && let Ok(lmeta) = std::fs::symlink_metadata(path.as_std_path())
@@ -2095,9 +2123,29 @@ impl RailsAdapter {
                     Some(stat_fingerprint_from_meta(&lmeta))
                 };
                 if cur_st.as_ref() == Some(cached_st) {
-                    return Some((cached_st.clone(), *is_non_symlink, Arc::clone(bytes)));
+                    return Some((
+                        Some((cached_st.clone(), *is_non_symlink)),
+                        Arc::clone(bytes),
+                    ));
                 }
             }
+        }
+        if !need_stat {
+            drop(guard);
+            #[cfg(unix)]
+            let bytes = match (dir_fd, rel_name) {
+                (Some(fd), Some(rel)) => {
+                    use std::os::fd::AsRawFd;
+                    read_regular_file_at_fd_bytes_follow_or_missing_no_stat(fd.as_raw_fd(), rel)??
+                }
+                _ => read_regular_file_bytes_follow_no_stat(path.as_std_path())?,
+            };
+            #[cfg(not(unix))]
+            let bytes = {
+                let _ = (dir_fd, rel_name);
+                read_regular_file_bytes_follow_no_stat(path.as_std_path())?
+            };
+            return Some((None, Arc::new(bytes)));
         }
         #[cfg(unix)]
         let (st, bytes, is_non_symlink) = match (dir_fd, rel_name) {
@@ -2127,7 +2175,7 @@ impl RailsAdapter {
         } else if guard.as_ref().is_some_and(|(p, _, _, _)| p == path) {
             *guard = None;
         }
-        Some((st, is_non_symlink, arc))
+        Some((Some((st, is_non_symlink)), arc))
     }
 
     fn rspec_in_project_lockfile_with_entries(&self, entries: Option<&BTreeSet<OsString>>) -> bool {
@@ -2497,7 +2545,7 @@ impl RailsAdapter {
 
     #[cfg(test)]
     fn read_project_light_files(&self, gemfile: &Utf8Path) -> Option<PreloadedProjectLightFiles> {
-        self.read_project_light_files_with_dir_fd(gemfile, None, None)
+        self.read_project_light_files_with_dir_fd(gemfile, None, None, true)
     }
 
     fn read_project_light_files_with_dir_fd(
@@ -2505,6 +2553,7 @@ impl RailsAdapter {
         gemfile: &Utf8Path,
         project_entries: Option<&BTreeSet<OsString>>,
         project_dir_fd: Option<&std::fs::File>,
+        need_stat: bool,
     ) -> Option<PreloadedProjectLightFiles> {
         // When `gemfile` is a direct child of `self.project_dir`, short-circuit
         // if `project_entries` already proved it absent, and open via `openat`
@@ -2520,21 +2569,36 @@ impl RailsAdapter {
         {
             return None;
         }
-        #[cfg(unix)]
-        let (gemfile_st, gemfile_bytes, gemfile_non_symlink) = match (project_dir_fd, gemfile_rel) {
-            (Some(fd), Some(rel)) => {
-                use std::os::fd::AsRawFd;
-                read_regular_file_at_fd_with_stat_nonsymlink(
-                    fd.as_raw_fd(),
-                    rel,
-                    gemfile.as_std_path(),
-                )?
-            }
-            _ => read_regular_file_with_stat_nonsymlink_pub(gemfile.as_std_path())?,
+        let (gemfile_bytes, gemfile_stat) = if !need_stat {
+            #[cfg(unix)]
+            let bytes = match (project_dir_fd, gemfile_rel) {
+                (Some(fd), Some(rel)) => {
+                    use std::os::fd::AsRawFd;
+                    read_regular_file_at_fd_bytes_follow_or_missing_no_stat(fd.as_raw_fd(), rel)??
+                }
+                _ => read_regular_file_bytes_follow_no_stat(gemfile.as_std_path())?,
+            };
+            #[cfg(not(unix))]
+            let bytes = read_regular_file_bytes_follow_no_stat(gemfile.as_std_path())?;
+            (bytes, None)
+        } else {
+            #[cfg(unix)]
+            let (st, bytes, is_non_symlink) = match (project_dir_fd, gemfile_rel) {
+                (Some(fd), Some(rel)) => {
+                    use std::os::fd::AsRawFd;
+                    read_regular_file_at_fd_with_stat_nonsymlink(
+                        fd.as_raw_fd(),
+                        rel,
+                        gemfile.as_std_path(),
+                    )?
+                }
+                _ => read_regular_file_with_stat_nonsymlink_pub(gemfile.as_std_path())?,
+            };
+            #[cfg(not(unix))]
+            let (st, bytes, is_non_symlink) =
+                read_regular_file_with_stat_nonsymlink_pub(gemfile.as_std_path())?;
+            (bytes, Some((st, is_non_symlink)))
         };
-        #[cfg(not(unix))]
-        let (gemfile_st, gemfile_bytes, gemfile_non_symlink) =
-            read_regular_file_with_stat_nonsymlink_pub(gemfile.as_std_path())?;
 
         let lockfile_name = if gemfile.file_name() == Some("gems.rb") {
             "gems.locked"
@@ -2547,52 +2611,82 @@ impl RailsAdapter {
             return None;
         }
         let lockfile = self.project_dir.join(lockfile_name);
-        let (lockfile_st, lockfile_non_symlink, lockfile_bytes) = self
-            .read_lockfile_cached_with_stat_at(
-                project_dir_fd,
-                Some(OsStr::new(lockfile_name)),
-                &lockfile,
-            )?;
+        let (lockfile_stat, lockfile_bytes) = self.read_lockfile_cached_with_stat_at(
+            project_dir_fd,
+            Some(OsStr::new(lockfile_name)),
+            &lockfile,
+            need_stat,
+        )?;
         let gemfile_str = std::str::from_utf8(&gemfile_bytes).ok()?;
         if gemfile_is_dynamic(gemfile_str) {
             return None;
         }
-        let (db_yml_bytes, db_yml_stat) = if project_entries
-            .is_some_and(|e| !e.contains(OsStr::new("config")))
-        {
-            (None, None)
-        } else {
-            let db_yml = self.project_dir.join("config").join("database.yml");
-            #[cfg(unix)]
-            let db_res = match project_dir_fd {
-                Some(fd) => {
-                    use std::os::fd::AsRawFd;
-                    read_regular_file_at_fd_with_stat_or_missing_nonsymlink(
-                        fd.as_raw_fd(),
-                        OsStr::new("config/database.yml"),
-                        db_yml.as_std_path(),
-                    )?
-                }
-                None => read_regular_file_with_stat_or_missing_nonsymlink(db_yml.as_std_path())?,
-            };
-            #[cfg(not(unix))]
-            let db_res = read_regular_file_with_stat_or_missing_nonsymlink(db_yml.as_std_path())?;
-            match db_res {
-                Some((st, bytes, is_non_symlink)) => {
-                    if bytes.windows(2).any(|w| w == b"<%") {
-                        return None;
+        let (db_yml_bytes, db_yml_stat) =
+            if project_entries.is_some_and(|e| !e.contains(OsStr::new("config"))) {
+                (None, None)
+            } else {
+                let db_yml = self.project_dir.join("config").join("database.yml");
+                if !need_stat {
+                    #[cfg(unix)]
+                    let db_res = match project_dir_fd {
+                        Some(fd) => {
+                            use std::os::fd::AsRawFd;
+                            read_regular_file_at_fd_bytes_follow_or_missing_no_stat(
+                                fd.as_raw_fd(),
+                                OsStr::new("config/database.yml"),
+                            )?
+                        }
+                        None => {
+                            read_regular_file_bytes_follow_or_missing_no_stat(db_yml.as_std_path())?
+                        }
+                    };
+                    #[cfg(not(unix))]
+                    let db_res =
+                        read_regular_file_bytes_follow_or_missing_no_stat(db_yml.as_std_path())?;
+                    match db_res {
+                        Some(bytes) => {
+                            if bytes.windows(2).any(|w| w == b"<%") {
+                                return None;
+                            }
+                            (Some(bytes), None)
+                        }
+                        None => (None, None),
                     }
-                    (Some(bytes), Some((st, is_non_symlink)))
+                } else {
+                    #[cfg(unix)]
+                    let db_res = match project_dir_fd {
+                        Some(fd) => {
+                            use std::os::fd::AsRawFd;
+                            read_regular_file_at_fd_with_stat_or_missing_nonsymlink(
+                                fd.as_raw_fd(),
+                                OsStr::new("config/database.yml"),
+                                db_yml.as_std_path(),
+                            )?
+                        }
+                        None => {
+                            read_regular_file_with_stat_or_missing_nonsymlink(db_yml.as_std_path())?
+                        }
+                    };
+                    #[cfg(not(unix))]
+                    let db_res =
+                        read_regular_file_with_stat_or_missing_nonsymlink(db_yml.as_std_path())?;
+                    match db_res {
+                        Some((st, bytes, is_non_symlink)) => {
+                            if bytes.windows(2).any(|w| w == b"<%") {
+                                return None;
+                            }
+                            (Some(bytes), Some((st, is_non_symlink)))
+                        }
+                        None => (None, None),
+                    }
                 }
-                None => (None, None),
-            }
-        };
+            };
         Some(PreloadedProjectLightFiles {
             gemfile_bytes,
-            gemfile_stat: (gemfile_st, gemfile_non_symlink),
+            gemfile_stat,
             lockfile,
             lockfile_bytes,
-            lockfile_stat: (lockfile_st, lockfile_non_symlink),
+            lockfile_stat,
             db_yml_bytes,
             db_yml_stat,
         })
@@ -2706,6 +2800,7 @@ impl RailsAdapter {
                 &gemfile,
                 project_entries.as_deref(),
                 project_dir_fd.as_deref(),
+                true,
             )
         })
         .flatten();
@@ -3119,6 +3214,7 @@ impl RailsAdapter {
         if loaded.file_name() != Some(RUBY_PROBE_FILE) {
             return None;
         }
+        let need_stat = warm_out.is_some();
         let (
             ruby_bin,
             PreloadedProjectLightFiles {
@@ -3141,6 +3237,7 @@ impl RailsAdapter {
                 gemfile,
                 preloaded_project_entries,
                 project_dir_fd,
+                need_stat,
             )?;
             (ruby_bin, files)
         } else if ruby_native_executable_is_in_flight(&self.ruby, env)
@@ -3152,6 +3249,7 @@ impl RailsAdapter {
                 gemfile,
                 preloaded_project_entries,
                 project_dir_fd,
+                need_stat,
             )?;
             (resolve_ruby_native_executable(&self.ruby, env)?, files)
         } else {
@@ -3160,20 +3258,23 @@ impl RailsAdapter {
                 gemfile,
                 preloaded_project_entries,
                 project_dir_fd,
+                need_stat,
             )?;
             (ruby_bin, files)
         };
 
         if let Some(warm) = warm_out.as_deref_mut() {
-            if gemfile_stat.1 && gemfile_stat.0.ino != 0 {
-                warm.local_files
-                    .push((gemfile.to_owned(), gemfile_stat.0.clone()));
+            if let Some((ref st, true)) = gemfile_stat
+                && st.ino != 0
+            {
+                warm.local_files.push((gemfile.to_owned(), st.clone()));
             } else {
                 warm.warm_ok = false;
             }
-            if lockfile_stat.1 && lockfile_stat.0.ino != 0 {
-                warm.local_files
-                    .push((lockfile.clone(), lockfile_stat.0.clone()));
+            if let Some((ref st, true)) = lockfile_stat
+                && st.ino != 0
+            {
+                warm.local_files.push((lockfile.clone(), st.clone()));
             } else {
                 warm.warm_ok = false;
             }
@@ -3328,6 +3429,7 @@ impl RailsAdapter {
                     project_dir_fd,
                     Some(OsStr::new(rel)),
                     path.as_std_path(),
+                    warm_out.is_some(),
                 )? {
                     Some((stat_opt, bytes)) => {
                         h.update(b"F");
@@ -3410,7 +3512,7 @@ impl RailsAdapter {
             if let Some(warm) = warm_out.as_deref_mut()
                 && warm.warm_ok
             {
-                let present = !matches!(warm_lstat_shared(&p), WarmLstatResult::Absent);
+                let present = !matches!(warm_lstat_kind_shared(&p), WarmLstatKind::Absent);
                 record_optional_file_warm_watch(&p, present, true, None, warm);
             }
         }
@@ -3423,7 +3525,7 @@ impl RailsAdapter {
             if let Some(warm) = warm_out.as_deref_mut()
                 && warm.warm_ok
             {
-                let present = !matches!(warm_lstat_shared(p), WarmLstatResult::Absent);
+                let present = !matches!(warm_lstat_kind_shared(p), WarmLstatKind::Absent);
                 record_optional_file_warm_watch(p, present, false, None, warm);
             }
         } else if let Some(user_home) = env_var_pub(env, "BUNDLE_USER_HOME")
@@ -3434,7 +3536,7 @@ impl RailsAdapter {
             if let Some(warm) = warm_out.as_deref_mut()
                 && warm.warm_ok
             {
-                let present = !matches!(warm_lstat_shared(&p), WarmLstatResult::Absent);
+                let present = !matches!(warm_lstat_kind_shared(&p), WarmLstatKind::Absent);
                 record_optional_file_warm_watch(&p, present, true, None, warm);
             }
         } else if let Some(home) = env_var_pub(env, "HOME")
@@ -3767,11 +3869,12 @@ impl RailsAdapter {
         // `detect_mode()` lock initialization.
         let has_config = entries.is_none_or(|e| e.contains(OsStr::new("config")));
         let has_env_rb = has_config
-            && match warm_lstat_shared(self.project_dir.join("config/environment.rb").as_std_path())
-            {
-                WarmLstatResult::RegularFile(_) => true,
-                WarmLstatResult::Absent | WarmLstatResult::Dir(_) => false,
-                WarmLstatResult::Other => self.project_dir.join("config/environment.rb").is_file(),
+            && match warm_lstat_kind_shared(
+                self.project_dir.join("config/environment.rb").as_std_path(),
+            ) {
+                WarmLstatKind::RegularFile => true,
+                WarmLstatKind::Absent | WarmLstatKind::Dir => false,
+                WarmLstatKind::Other => self.project_dir.join("config/environment.rb").is_file(),
             };
         !has_env_rb && matches!(self.mode_with_entries(&None, entries), Ok(Mode::Rspec))
     }
@@ -6939,15 +7042,15 @@ fn build_rails_light_warm_envelope_at(
                 {
                     is_proven_non_symlink_dir_in_wave(bundle_dir.as_std_path())
                         || matches!(
-                            warm_lstat_shared(bundle_dir.as_std_path()),
-                            WarmLstatResult::Dir(_)
+                            warm_lstat_kind_shared(bundle_dir.as_std_path()),
+                            WarmLstatKind::Dir
                         )
                 }
                 #[cfg(not(unix))]
                 {
                     matches!(
-                        warm_lstat_shared(bundle_dir.as_std_path()),
-                        WarmLstatResult::Dir(_)
+                        warm_lstat_kind_shared(bundle_dir.as_std_path()),
+                        WarmLstatKind::Dir
                     )
                 }
             };
@@ -6984,8 +7087,8 @@ fn build_rails_light_warm_envelope_at(
         }
         let env_rb = cfg_dir.join("environment.rb");
         if !matches!(
-            warm_lstat_shared(env_rb.as_std_path()),
-            WarmLstatResult::RegularFile(_) | WarmLstatResult::Absent
+            warm_lstat_kind_shared(env_rb.as_std_path()),
+            WarmLstatKind::RegularFile | WarmLstatKind::Absent
         ) {
             return None;
         }
@@ -7021,8 +7124,8 @@ fn build_rails_light_warm_envelope_at(
             }
             let git_cand = d.join(".git");
             if !matches!(
-                warm_lstat_shared(git_cand.as_std_path()),
-                WarmLstatResult::Absent
+                warm_lstat_kind_shared(git_cand.as_std_path()),
+                WarmLstatKind::Absent
             ) {
                 return None;
             }
@@ -7036,8 +7139,8 @@ fn build_rails_light_warm_envelope_at(
             cur = d.parent();
         }
         let repo_git = ctx.repo_root.join(".git");
-        match warm_lstat_shared(repo_git.as_std_path()) {
-            WarmLstatResult::Dir(_) | WarmLstatResult::RegularFile(_) => {
+        match warm_lstat_kind_shared(repo_git.as_std_path()) {
+            WarmLstatKind::Dir | WarmLstatKind::RegularFile => {
                 if !push_unique_warm_check(
                     &mut shared_checks,
                     &mut shared_seen,
@@ -7046,7 +7149,7 @@ fn build_rails_light_warm_envelope_at(
                     return None;
                 }
             }
-            WarmLstatResult::Absent => {
+            WarmLstatKind::Absent => {
                 if !push_unique_warm_check(
                     &mut shared_checks,
                     &mut shared_seen,
@@ -7055,7 +7158,7 @@ fn build_rails_light_warm_envelope_at(
                     return None;
                 }
             }
-            WarmLstatResult::Other => return None,
+            WarmLstatKind::Other => return None,
         }
     }
 
@@ -7238,9 +7341,8 @@ fn build_rails_light_warm_envelope_at(
             } else {
                 let proven_non_symlink = non_symlink_hint.is_some_and(|h| h.contains(p_str));
                 if !proven_non_symlink {
-                    match (is_dir, warm_lstat_shared(&p)) {
-                        (true, WarmLstatResult::Dir(_))
-                        | (false, WarmLstatResult::RegularFile(_)) => {}
+                    match (is_dir, warm_lstat_kind_shared(&p)) {
+                        (true, WarmLstatKind::Dir) | (false, WarmLstatKind::RegularFile) => {}
                         _ => return None,
                     }
                 }
@@ -7619,7 +7721,7 @@ fn verify_rails_light_cache_entry(
             let p = Path::new(&zf.path);
             match zf.state.as_ref() {
                 None => {
-                    if !matches!(warm_lstat_shared(p), WarmLstatResult::Absent) {
+                    if !matches!(warm_lstat_kind_shared(p), WarmLstatKind::Absent) {
                         return None;
                     }
                 }
@@ -10149,10 +10251,10 @@ impl RailsAdapter {
     ) -> Result<(), AdapterError> {
         let has_bin = entries.is_none_or(|e| e.contains(OsStr::new("bin")));
         let has_bin_rails = has_bin
-            && match warm_lstat_shared(self.project_dir.join("bin/rails").as_std_path()) {
-                WarmLstatResult::RegularFile(_) => true,
-                WarmLstatResult::Absent | WarmLstatResult::Dir(_) => false,
-                WarmLstatResult::Other => self.project_dir.join("bin/rails").is_file(),
+            && match warm_lstat_kind_shared(self.project_dir.join("bin/rails").as_std_path()) {
+                WarmLstatKind::RegularFile => true,
+                WarmLstatKind::Absent | WarmLstatKind::Dir => false,
+                WarmLstatKind::Other => self.project_dir.join("bin/rails").is_file(),
             };
         if !has_bin_rails {
             return Err(AdapterError::NotFound(format!(
@@ -15575,7 +15677,7 @@ end
         // reading `Gemfile` + `Gemfile.lock` via `openat(project_dir_fd, ...)`.
         let (entries, fd) = adapter.project_dir_entries_with_fd();
         let preloaded = adapter
-            .read_project_light_files_with_dir_fd(&gemfile, entries.as_deref(), fd.as_deref())
+            .read_project_light_files_with_dir_fd(&gemfile, entries.as_deref(), fd.as_deref(), true)
             .expect("preloaded light files");
         assert_eq!(
             preloaded.gemfile_bytes,
@@ -15603,7 +15705,12 @@ end
         .unwrap();
         let (entries2, fd2) = adapter.project_dir_entries_with_fd();
         let updated = adapter
-            .read_project_light_files_with_dir_fd(&gemfile, entries2.as_deref(), fd2.as_deref())
+            .read_project_light_files_with_dir_fd(
+                &gemfile,
+                entries2.as_deref(),
+                fd2.as_deref(),
+                true,
+            )
             .expect("updated light files");
         assert_eq!(
             updated.gemfile_bytes,
@@ -15765,5 +15872,85 @@ end
         )
         .expect("recheck rspec walk");
         assert_eq!(files_normal, files_recheck);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_light_files_need_stat_false_matches_need_stat_true_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().join("rails-app")).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join(".bundle")).unwrap();
+        std::fs::write(root.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+        std::fs::write(root.join("Gemfile.lock"), "GEM\n  specs:\n").unwrap();
+        std::fs::write(
+            root.join("config/database.yml"),
+            "default:\n  adapter: sqlite3\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".ruby-version"), "3.4.9\n").unwrap();
+        std::fs::write(
+            root.join(".bundle/config"),
+            "---\nBUNDLE_PATH: vendor/bundle\n",
+        )
+        .unwrap();
+
+        let adapter = RailsAdapter::new(&root);
+        let (entries, fd) = adapter.project_dir_entries_with_fd();
+        let gemfile = root.join("Gemfile");
+
+        let with_stat = adapter
+            .read_project_light_files_with_dir_fd(&gemfile, entries.as_deref(), fd.as_deref(), true)
+            .expect("need_stat=true");
+        let stat_free = adapter
+            .read_project_light_files_with_dir_fd(
+                &gemfile,
+                entries.as_deref(),
+                fd.as_deref(),
+                false,
+            )
+            .expect("need_stat=false");
+
+        assert_eq!(stat_free.gemfile_bytes, with_stat.gemfile_bytes);
+        assert_eq!(stat_free.lockfile, with_stat.lockfile);
+        assert_eq!(stat_free.lockfile_bytes, with_stat.lockfile_bytes);
+        assert_eq!(stat_free.db_yml_bytes, with_stat.db_yml_bytes);
+        assert!(with_stat.gemfile_stat.is_some());
+        assert!(with_stat.lockfile_stat.is_some());
+        assert!(with_stat.db_yml_stat.is_some());
+        assert!(stat_free.gemfile_stat.is_none());
+        assert!(stat_free.lockfile_stat.is_none());
+        assert!(stat_free.db_yml_stat.is_none());
+
+        // Replacing `config/database.yml` with a symlink must read identically
+        // across `need_stat = true` and `need_stat = false` and mark `is_non_symlink = false`.
+        let external = tmp.path().join("ext_db.yml");
+        std::fs::write(&external, "default:\n  adapter: sqlite3\n").unwrap();
+        std::fs::remove_file(root.join("config/database.yml")).unwrap();
+        std::os::unix::fs::symlink(&external, root.join("config/database.yml")).unwrap();
+
+        let (entries2, fd2) = adapter.project_dir_entries_with_fd();
+        let sym_with_stat = adapter
+            .read_project_light_files_with_dir_fd(
+                &gemfile,
+                entries2.as_deref(),
+                fd2.as_deref(),
+                true,
+            )
+            .expect("symlink need_stat=true");
+        let sym_stat_free = adapter
+            .read_project_light_files_with_dir_fd(
+                &gemfile,
+                entries2.as_deref(),
+                fd2.as_deref(),
+                false,
+            )
+            .expect("symlink need_stat=false");
+        assert_eq!(sym_stat_free.db_yml_bytes, sym_with_stat.db_yml_bytes);
+        assert_eq!(
+            sym_with_stat.db_yml_stat.as_ref().map(|(_, ns)| *ns),
+            Some(false)
+        );
+        assert!(sym_stat_free.db_yml_stat.is_none());
     }
 }
