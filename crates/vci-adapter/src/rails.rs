@@ -56,6 +56,8 @@ use crate::pytest::{
     hash_optional_file, hash_required_file, per_file_jobs, probe_cache_disabled,
     read_checked_cache, stat_fingerprint,
 };
+#[cfg(all(test, target_os = "linux"))]
+use crate::rails_probe::rails_warm_wave_thread_parent_fd_lstat_hits;
 #[cfg(test)]
 use crate::rails_probe::warm_lstat_live;
 use crate::rails_probe::{
@@ -89,15 +91,23 @@ use crate::rails_probe::{
 };
 #[cfg(unix)]
 use crate::rails_probe::{
-    DirentKind, OpenDirStatMode, OpenedDir, is_proven_non_symlink_dir_in_wave,
-    open_dir_and_read_at_shared, read_regular_file_at_fd_bytes_follow_or_missing_no_stat,
+    DirentKind, OpenDirStatMode, OpenedDirShared, is_proven_non_symlink_dir_in_wave,
+    open_dir_and_read_at_shared_arc, read_regular_file_at_fd_bytes_follow_or_missing_no_stat,
     read_regular_file_at_fd_with_stat_nonsymlink,
     read_regular_file_at_fd_with_stat_or_missing_nonsymlink,
 };
 #[cfg(all(unix, test))]
-use crate::rails_probe::{RailsOpenDirWave, open_dir_and_read};
+use crate::rails_probe::{OpenedDir, RailsOpenDirWave, open_dir_and_read};
 #[cfg(unix)]
 use crate::rails_probe::{lookup_readonly_external_dir_owner, seed_readonly_external_dir_owner};
+#[cfg(test)]
+use crate::rails_probe::{
+    rails_warm_wave_thread_lstat_live_calls, rails_warm_wave_thread_stat_live_calls,
+};
+#[cfg(target_os = "linux")]
+use crate::rails_probe::{
+    seed_proven_non_symlink_ancestors_if_plan_wave, stat_opt_uid_and_canonicalize_opath_linux,
+};
 use crate::vitest::{apply_env, describe};
 use crate::{
     Adapter, AdapterError, ChildEnv, InstalledExternals, ListedFile, Observed, RunOutput,
@@ -994,13 +1004,15 @@ fn canonicalize_utf8_with_known_canonical_ancestor(
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
 fn canonicalize_dir_via_proc_self_fd(path: &Utf8Path) -> Option<Utf8PathBuf> {
-    let (fp, uid, canon) =
-        crate::rails_probe::stat_uid_and_canonicalize_opath_linux(path.as_std_path())?;
+    let (fp, uid, canon) = stat_opt_uid_and_canonicalize_opath_linux(path.as_std_path())?;
     if (fp.mode & (libc::S_IFMT as u32)) != (libc::S_IFDIR as u32) {
         return None;
     }
-    seed_readonly_external_dir_owner(&canon, &fp, uid);
+    if let Some(uid) = uid {
+        seed_readonly_external_dir_owner(&canon, &fp, uid);
+    }
     seed_warm_lstat_if_plan_wave(&canon, WarmLstatResult::Dir(fp));
+    seed_proven_non_symlink_ancestors_if_plan_wave(&canon);
     Utf8PathBuf::from_path_buf(canon).ok()
 }
 
@@ -1248,14 +1260,32 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
 fn current_exe_utf8_cached() -> Option<&'static Utf8Path> {
     static EXE: OnceLock<Option<Utf8PathBuf>> = OnceLock::new();
     EXE.get_or_init(|| {
-        let exe = std::env::current_exe().ok()?;
         // On Linux `/proc/self/exe` is already canonicalized by the kernel
-        // (`d_path`), avoiding 4-6 redundant `readlink`s across ancestor
-        // components before probing candidate collector paths.
+        // (`d_path`); read into a stack buffer first to avoid `std::env::current_exe`'s
+        // intermediate `Vec` / `OsString` resize churn on fresh worker threads.
         #[cfg(target_os = "linux")]
-        let exe_path = Some(exe);
+        let exe_path = {
+            let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); 512];
+            let n = unsafe {
+                libc::readlink(
+                    c"/proc/self/exe".as_ptr(),
+                    stack.as_mut_ptr().cast::<libc::c_char>(),
+                    stack.len(),
+                )
+            };
+            if n > 0 && (n as usize) < stack.len() {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n as usize) };
+                if let Ok(s) = std::str::from_utf8(bytes)
+                    && !s.ends_with(" (deleted)")
+                {
+                    return Some(Utf8PathBuf::from(s));
+                }
+            }
+            std::env::current_exe().ok()
+        };
         #[cfg(not(target_os = "linux"))]
-        let exe_path = exe.canonicalize().ok();
+        let exe_path = std::env::current_exe().ok()?.canonicalize().ok();
         exe_path.and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
     })
     .as_deref()
@@ -1578,14 +1608,14 @@ impl RailsAdapter {
             // Directory mutated or is racy: re-read fail-closed.
             #[cfg(unix)]
             let (fresh_stat, fresh_names, dir_fd) = {
-                let (opened, fd) = match open_dir_and_read_at_shared(
+                let (opened, fd) = match open_dir_and_read_at_shared_arc(
                     None,
                     self.project_dir.as_std_path(),
                     true,
                     OpenDirStatMode::NeedStat,
                     true,
                 ) {
-                    (OpenedDir::Symlink, _) => open_dir_and_read_at_shared(
+                    (OpenedDirShared::Symlink, _) => open_dir_and_read_at_shared_arc(
                         None,
                         self.project_dir.as_std_path(),
                         false,
@@ -1595,8 +1625,9 @@ impl RailsAdapter {
                     other => other,
                 };
                 match opened {
-                    OpenedDir::Ok { stat, entries } => {
-                        let set: BTreeSet<OsString> = entries.into_iter().map(|(n, _)| n).collect();
+                    OpenedDirShared::Ok { stat, entries } => {
+                        let set: BTreeSet<OsString> =
+                            entries.iter().map(|(n, _)| n.clone()).collect();
                         (stat, set, fd.map(Arc::new))
                     }
                     _ => return (None, None),
@@ -1645,14 +1676,14 @@ impl RailsAdapter {
         };
         #[cfg(unix)]
         let (dir_stat, names, dir_fd) = {
-            let (opened, fd) = match open_dir_and_read_at_shared(
+            let (opened, fd) = match open_dir_and_read_at_shared_arc(
                 None,
                 self.project_dir.as_std_path(),
                 true,
                 OpenDirStatMode::NeedStat,
                 true,
             ) {
-                (OpenedDir::Symlink, _) => open_dir_and_read_at_shared(
+                (OpenedDirShared::Symlink, _) => open_dir_and_read_at_shared_arc(
                     None,
                     self.project_dir.as_std_path(),
                     false,
@@ -1662,8 +1693,8 @@ impl RailsAdapter {
                 other => other,
             };
             match opened {
-                OpenedDir::Ok { stat, entries } => {
-                    let set: BTreeSet<OsString> = entries.into_iter().map(|(n, _)| n).collect();
+                OpenedDirShared::Ok { stat, entries } => {
+                    let set: BTreeSet<OsString> = entries.iter().map(|(n, _)| n.clone()).collect();
                     (stat, set, fd.map(Arc::new))
                 }
                 _ => return (None, None),
@@ -9521,14 +9552,14 @@ fn list_minitest_with_snapshot_skip(
             } else {
                 OpenDirStatMode::KindsOnly
             };
-            let (entries, dir_fd) = match open_dir_and_read_at_shared(
+            let (entries, dir_fd) = match open_dir_and_read_at_shared_arc(
                 parent_arg,
                 d.as_std_path(),
                 true,
                 stat_mode,
                 true,
             ) {
-                (OpenedDir::Ok { stat, entries }, fd) => {
+                (OpenedDirShared::Ok { stat, entries }, fd) => {
                     if cacheable {
                         if stat.ino == 0 || is_stat_racy(&stat, now) {
                             cacheable = false;
@@ -9538,23 +9569,25 @@ fn list_minitest_with_snapshot_skip(
                     }
                     (entries, fd)
                 }
-                (OpenedDir::NotFound | OpenedDir::NotADirectory, _) if d == test => {
+                (OpenedDirShared::NotFound | OpenedDirShared::NotADirectory, _) if d == test => {
                     return Ok(out);
                 }
-                (OpenedDir::Symlink, _) => {
+                (OpenedDirShared::Symlink, _) => {
                     cacheable = false;
-                    match open_dir_and_read_at_shared(
+                    match open_dir_and_read_at_shared_arc(
                         parent_arg,
                         d.as_std_path(),
                         false,
                         OpenDirStatMode::KindsOnly,
                         true,
                     ) {
-                        (OpenedDir::Ok { entries, .. }, fd) => (entries, fd),
-                        (OpenedDir::NotFound | OpenedDir::NotADirectory, _) if d == test => {
+                        (OpenedDirShared::Ok { entries, .. }, fd) => (entries, fd),
+                        (OpenedDirShared::NotFound | OpenedDirShared::NotADirectory, _)
+                            if d == test =>
+                        {
                             return Ok(out);
                         }
-                        (OpenedDir::Err(e), _) => return Err(e.into()),
+                        (OpenedDirShared::Err(e), _) => return Err(e.into()),
                         _ => {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::NotFound,
@@ -9564,19 +9597,19 @@ fn list_minitest_with_snapshot_skip(
                         }
                     }
                 }
-                (OpenedDir::Err(e), _) => return Err(e.into()),
-                (OpenedDir::NotFound, _) => {
+                (OpenedDirShared::Err(e), _) => return Err(e.into()),
+                (OpenedDirShared::NotFound, _) => {
                     return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
                 }
-                (OpenedDir::NotADirectory, _) => {
+                (OpenedDirShared::NotADirectory, _) => {
                     return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory).into());
                 }
             };
             drop(parent);
             let mut dir_fd = dir_fd;
             let mut dir_arc: Option<Arc<std::fs::File>> = None;
-            for (raw_name, raw_kind) in entries {
-                let Ok(name) = raw_name.into_string() else {
+            for (raw_name, raw_kind) in entries.iter() {
+                let Some(name) = raw_name.to_str() else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "non-UTF-8 entry in test directory",
@@ -9586,8 +9619,8 @@ fn list_minitest_with_snapshot_skip(
                 if name.starts_with('.') {
                     continue;
                 }
-                let child = d.join(&name);
-                let kind = if raw_kind == DirentKind::Unknown {
+                let child = d.join(name);
+                let kind = if *raw_kind == DirentKind::Unknown {
                     let ft = std::fs::symlink_metadata(child.as_std_path())?.file_type();
                     if ft.is_symlink() {
                         DirentKind::Symlink
@@ -9599,13 +9632,13 @@ fn list_minitest_with_snapshot_skip(
                         DirentKind::Other
                     }
                 } else {
-                    raw_kind
+                    *raw_kind
                 };
                 if kind == DirentKind::Symlink {
                     cacheable = false;
                 }
                 if kind == DirentKind::Dir {
-                    if d == test && matches!(name.as_str(), "system" | "dummy" | "fixtures") {
+                    if d == test && matches!(name, "system" | "dummy" | "fixtures") {
                         continue;
                     }
                     if dir_arc.is_none()
@@ -9617,7 +9650,7 @@ fn list_minitest_with_snapshot_skip(
                         child,
                         dir_arc
                             .as_ref()
-                            .map(|a| (Arc::clone(a), OsString::from(&name))),
+                            .map(|a| (Arc::clone(a), OsString::from(name))),
                     ));
                 } else if name.ends_with("_test.rb")
                     && (kind == DirentKind::File || child.is_file())
@@ -10114,14 +10147,14 @@ fn default_rspec_files_with_snapshot_skip(
             } else {
                 OpenDirStatMode::KindsOnly
             };
-            let (entries, dir_fd) = match open_dir_and_read_at_shared(
+            let (entries, dir_fd) = match open_dir_and_read_at_shared_arc(
                 parent_arg,
                 dir.as_std_path(),
                 true,
                 stat_mode,
                 true,
             ) {
-                (OpenedDir::Ok { stat, entries }, fd) => {
+                (OpenedDirShared::Ok { stat, entries }, fd) => {
                     if cacheable {
                         if stat.ino == 0 || is_stat_racy(&stat, now) {
                             cacheable = false;
@@ -10131,7 +10164,7 @@ fn default_rspec_files_with_snapshot_skip(
                     }
                     (entries, fd)
                 }
-                (OpenedDir::Symlink, _) => {
+                (OpenedDirShared::Symlink, _) => {
                     // For `spec` itself being a symlink, preserve exact fallback
                     // semantics (`spec` symlink sets `cacheable = false` if
                     // readable; any child symlink returns `None`).
@@ -10139,14 +10172,14 @@ fn default_rspec_files_with_snapshot_skip(
                         return None;
                     }
                     cacheable = false;
-                    match open_dir_and_read_at_shared(
+                    match open_dir_and_read_at_shared_arc(
                         parent_arg,
                         dir.as_std_path(),
                         false,
                         OpenDirStatMode::KindsOnly,
                         true,
                     ) {
-                        (OpenedDir::Ok { entries, .. }, fd) => (entries, fd),
+                        (OpenedDirShared::Ok { entries, .. }, fd) => (entries, fd),
                         _ => return None,
                     }
                 }
@@ -10195,13 +10228,13 @@ fn default_rspec_files_with_snapshot_skip(
             }
             let mut dir_fd = dir_fd;
             let mut dir_arc: Option<Arc<std::fs::File>> = None;
-            for (raw_name, raw_kind) in entries {
-                let name = raw_name.into_string().ok()?;
+            for (raw_name, raw_kind) in entries.iter() {
+                let name = raw_name.to_str()?;
                 if name.starts_with('.') {
                     return None;
                 }
-                let child = dir.join(&name);
-                let kind = if raw_kind == DirentKind::Unknown {
+                let child = dir.join(name);
+                let kind = if *raw_kind == DirentKind::Unknown {
                     let ft = std::fs::symlink_metadata(child.as_std_path())
                         .ok()?
                         .file_type();
@@ -10215,7 +10248,7 @@ fn default_rspec_files_with_snapshot_skip(
                         DirentKind::Other
                     }
                 } else {
-                    raw_kind
+                    *raw_kind
                 };
                 if kind == DirentKind::Symlink {
                     return None;
@@ -16378,8 +16411,9 @@ end
         };
 
         let _wave_guard = enter_rails_warm_stat_wave(&None);
-        let wave = active_rails_warm_stat_wave().expect("wave active");
+        let _wave = active_rails_warm_stat_wave().expect("wave active");
 
+        let before_parent_hits = rails_warm_wave_thread_parent_fd_lstat_hits();
         let (rem1, dirs1) = fold_external_stats_into_dirs_with_toolchain_root(
             make_stats(),
             None,
@@ -16394,12 +16428,12 @@ end
         assert_eq!(dirs1.len(), 1);
         assert_eq!(dirs1[0].d, root.to_string_lossy());
         assert!(
-            wave.parent_fd_lstat_hits() > 0,
+            rails_warm_wave_thread_parent_fd_lstat_hits() > before_parent_hits,
             "toolchain root must register in canonical dir-fd table and serve ancestor lstats via parent fd"
         );
 
         // Second sibling project (`rspec`) sharing the same wave must incur 0 extra live lstats.
-        let before_lstat = wave.lstat_live_calls();
+        let before_lstat = rails_warm_wave_thread_lstat_live_calls();
         let (rem2, dirs2) = fold_external_stats_into_dirs_with_toolchain_root(
             make_stats(),
             None,
@@ -16413,7 +16447,7 @@ end
         assert!(rem2.is_empty());
         assert_eq!(dirs2.len(), 1);
         assert_eq!(
-            wave.lstat_live_calls(),
+            rails_warm_wave_thread_lstat_live_calls(),
             before_lstat,
             "sibling project sharing wave must reuse all prewarmed toolchain ancestor lstats with 0 live syscalls"
         );
@@ -16432,11 +16466,11 @@ end
         let watched_st = stat_fingerprint(&watched_dir).unwrap();
 
         let _wave_guard = enter_rails_warm_stat_wave(&None);
-        let wave = active_rails_warm_stat_wave().expect("wave active");
+        let _wave = active_rails_warm_stat_wave().expect("wave active");
 
         // 1. A singleton `Absent` check whose parent is neither watched nor shared
         //    must NOT issue a wasted live `lstat` on `solo_dir`.
-        let before_solo = wave.lstat_live_calls();
+        let before_solo = rails_warm_wave_thread_lstat_live_calls();
         let (rem_solo, folded_solo) = fold_shared_checks_into_dirs(
             vec![WarmStatCheck::Absent(
                 solo_dir.join(".gemrc").to_string_lossy().into_owned(),
@@ -16444,7 +16478,7 @@ end
             &|_| true,
         );
         assert_eq!(
-            wave.lstat_live_calls(),
+            rails_warm_wave_thread_lstat_live_calls(),
             before_solo,
             "singleton Absent check must not waste a live lstat on its parent dir"
         );
@@ -16578,21 +16612,23 @@ end
         }]);
         {
             let _wg = enter_rails_warm_stat_wave(&None);
-            let wave = active_rails_warm_stat_wave().expect("wave active");
+            let _wave = active_rails_warm_stat_wave().expect("wave active");
+            let stat_before = rails_warm_wave_thread_stat_live_calls();
+            let parent_hits_before = rails_warm_wave_thread_parent_fd_lstat_hits();
             assert!(verify_rails_light_warm_envelope(&reg_env, &proj, future_now).is_some());
             assert_eq!(
-                wave.stat_live_calls(),
+                rails_warm_wave_thread_stat_live_calls() - stat_before,
                 0,
                 "non-symlink tracked_external_stats must verify via merged lstat_batch with 0 warm_stat_live_at"
             );
             assert!(
-                wave.parent_fd_lstat_hits() > 0,
+                rails_warm_wave_thread_parent_fd_lstat_hits() > parent_hits_before,
                 "Ruby toolchain root must be registered for relative O_PATH dir-fd lstats"
             );
             // Sibling wave hit reuses cached lstats with 0 additional live lstats.
-            let before = wave.lstat_live_calls();
+            let before = rails_warm_wave_thread_lstat_live_calls();
             assert!(verify_rails_light_warm_envelope(&reg_env, &proj, future_now).is_some());
-            assert_eq!(wave.lstat_live_calls(), before);
+            assert_eq!(rails_warm_wave_thread_lstat_live_calls(), before);
         }
 
         // 2. Symlink external file falls back cleanly to `stat_batch` and fails
@@ -16609,10 +16645,11 @@ end
         ]);
         {
             let _wg = enter_rails_warm_stat_wave(&None);
-            let wave = active_rails_warm_stat_wave().expect("wave active");
+            let _wave = active_rails_warm_stat_wave().expect("wave active");
+            let stat_before = rails_warm_wave_thread_stat_live_calls();
             assert!(verify_rails_light_warm_envelope(&sym_env, &proj, future_now).is_some());
             assert_eq!(
-                wave.stat_live_calls(),
+                rails_warm_wave_thread_stat_live_calls() - stat_before,
                 1,
                 "only the symlink external entry should fall back to stat_batch"
             );
