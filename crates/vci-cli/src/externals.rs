@@ -114,6 +114,14 @@ pub fn uv_lock_packages(
                 }
                 break res.map(|arc| Some((*arc).clone()));
             }
+        } else {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if wave_token {
+                file_cache::store_uv_lock_wave_absent(d.as_std_path());
+            }
         }
         if d == repo_root || !d.starts_with(repo_root) {
             break Ok(None);
@@ -3614,6 +3622,28 @@ pub(crate) mod file_cache {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
+    pub(super) fn store_uv_lock_wave_absent(dir: &Path) {
+        use std::sync::atomic::Ordering;
+
+        if !UV_LOCK_WAVE_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let norm = normalized_path_cow(dir);
+        if let Ok(mut g) = uv_lock_wave_state().write()
+            && let Some(st) = g.as_mut()
+            && st.remaining > 0
+            && st.dirs.len() < 64
+        {
+            st.dirs
+                .entry(norm.into_owned())
+                .or_insert(UvLockWaveDir::Absent);
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn store_uv_lock_wave_parsed(dir: &Path, pkgs: &Arc<LockedPackages>) {
         use std::sync::atomic::Ordering;
 
@@ -4149,6 +4179,21 @@ pub(crate) mod file_cache {
             let norm = normalized_path_cow(file);
             if let Some((_, text)) = lookup_shared_utf8_snapshot_entry(norm.as_ref()) {
                 return Ok(text.as_bytes().to_vec());
+            }
+        } else if stamp_wave_active() {
+            let norm = normalized_path_cow(file);
+            if let Some(hit) = lookup_stamp_wave_result(file, now_unix_secs()) {
+                match hit {
+                    Ok(st) if st.is_file && !st.is_symlink => {
+                        if let Some(fp) = st.file_fp
+                            && let Some(text) = lookup_shared_utf8_with_fp(norm.as_ref(), fp)
+                        {
+                            return Ok(text.as_bytes().to_vec());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
             }
         }
 
@@ -4778,6 +4823,30 @@ pub(crate) mod file_cache {
             .read()
             .ok()
             .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()));
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let mut wave_pre_fp: Option<FileFingerprint> = None;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if !has_live_entry
+            && stamp_wave_active()
+            && let Some(hit) = lookup_stamp_wave_result(path, now_sec)
+        {
+            match hit {
+                Ok(st) if st.is_file && !st.is_symlink => {
+                    wave_pre_fp = st.file_fp;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return Err(e);
+                }
+                _ => {}
+            }
+        }
         if !has_live_entry {
             // Cold path: open directly with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
             // + `fstat(fd)` + `pread64` under Singleflight coalescing instead of
@@ -4801,7 +4870,17 @@ pub(crate) mod file_cache {
                 },
                 || {
                     ran_leader = true;
-                    match read_regular_file_direct_fp(path) {
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    let open_res = read_regular_file_direct_with_pre_stat(path, wave_pre_fp);
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )))]
+                    let open_res = read_regular_file_direct_fp(path);
+                    match open_res {
                         Ok((open_fp, text)) => {
                             let text: Arc<str> = Arc::from(text);
                             if !open_fp.is_racy(now_sec) {
@@ -4829,6 +4908,13 @@ pub(crate) mod file_cache {
                             if e.kind() == std::io::ErrorKind::NotFound
                                 || e.kind() == std::io::ErrorKind::InvalidData =>
                         {
+                            #[cfg(all(
+                                target_os = "linux",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            ))]
+                            if e.kind() == std::io::ErrorKind::NotFound && stamp_wave_active() {
+                                store_stamp_wave_not_found(path);
+                            }
                             evict_if_present(shared_utf8_cache(), norm.as_ref());
                             terminal_err = Some(e);
                             None
@@ -4853,14 +4939,15 @@ pub(crate) mod file_cache {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let fp = if let Some(st) = lookup_stamp_wave(path, now_sec)
-            && st.is_file
-            && !st.is_symlink
-            && let Some(fp) = st.file_fp
-        {
-            fp
-        } else {
-            match stat_follow_path(path) {
+        let fp = match lookup_stamp_wave_result(path, now_sec) {
+            Some(Ok(st)) if st.is_file && !st.is_symlink && st.file_fp.is_some() => {
+                st.file_fp.expect("checked is_some")
+            }
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                evict_if_present(shared_utf8_cache(), norm.as_ref());
+                return Err(e);
+            }
+            _ => match stat_follow_path(path) {
                 Ok(st) if st.is_file => match st.file_fp {
                     Some(fp) => fp,
                     None => {
@@ -4876,7 +4963,7 @@ pub(crate) mod file_cache {
                     evict_if_present(shared_utf8_cache(), norm.as_ref());
                     return Err(e);
                 }
-            }
+            },
         };
         #[cfg(not(all(
             target_os = "linux",
@@ -5456,26 +5543,31 @@ pub(crate) mod file_cache {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if use_cached_dir_fd && let Some(res) = crate::global::lstat_under_cached_dir_fd(std_path) {
-            match res {
-                Ok(st) if st.is_file => return Some((false, st.file_fp?)),
+        {
+            let lstat_res = if use_cached_dir_fd {
+                crate::global::lstat_under_cached_dir_fd(std_path)
+                    .unwrap_or_else(|| lstat_nofollow_path(std_path))
+            } else {
+                lstat_nofollow_path(std_path)
+            };
+            match lstat_res {
+                Ok(st) if st.is_file => Some((false, st.file_fp?)),
                 Ok(st) if st.is_symlink => {
                     let target = stat_follow_path(std_path).ok()?;
-                    return target
+                    target
                         .is_file
                         .then_some(target.file_fp?)
-                        .map(|fp| (true, fp));
+                        .map(|fp| (true, fp))
                 }
-                Ok(_) | Err(_) => return None,
+                Ok(_) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = std_path.parent() {
+                        store_uv_lock_wave_absent(parent);
+                    }
+                    None
+                }
+                Err(_) => None,
             }
-        }
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        {
-            let _ = use_cached_dir_fd;
-            stat_regular_file_fp(std_path)
         }
         #[cfg(not(all(
             target_os = "linux",
@@ -6008,6 +6100,35 @@ pub(crate) mod file_cache {
                 .read()
                 .ok()
                 .is_some_and(|g| g.contains_key(norm.as_ref()));
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let mut wave_pre_fp: Option<FileFingerprint> = None;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if stamp_wave_active()
+            && let Some(hit) = lookup_stamp_wave_result(std_path, now_sec)
+        {
+            match hit {
+                Ok(st) if st.is_file && !st.is_symlink => {
+                    wave_pre_fp = st.file_fp;
+                }
+                Ok(st) if !st.is_symlink => {
+                    evict_if_present(uv_lock_cache(), norm.as_ref());
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return None;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_if_present(uv_lock_cache(), norm.as_ref());
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let mut opened_disk_cache: Option<std::fs::File> = None;
         if !has_mem_entry
             && (disk_cache_info.is_none()
@@ -6020,7 +6141,17 @@ pub(crate) mod file_cache {
                 .as_ref()
                 .and_then(|(_, cache_file)| open_no_follow_regular(cache_file));
             if opened_disk_cache.is_none() {
-                match read_regular_file_direct_fp(std_path) {
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                let open_res = read_regular_file_direct_with_pre_stat(std_path, wave_pre_fp);
+                #[cfg(not(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )))]
+                let open_res = read_regular_file_direct_fp(std_path);
+                match open_res {
                     Ok((open_fp, text)) => {
                         if !open_fp.is_racy(now_sec) {
                             let mut fp_err: Option<String> = None;
@@ -6057,6 +6188,13 @@ pub(crate) mod file_cache {
                                 },
                             );
                             store_shared_utf8(norm.as_ref(), open_fp, Arc::from(text), now_sec);
+                            #[cfg(all(
+                                target_os = "linux",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            ))]
+                            if stamp_wave_active() {
+                                store_stamp_wave_file_fp(std_path, open_fp, now_sec);
+                            }
                             if let Some((dir, ref cache_file)) = disk_cache_info {
                                 save_uv_lock_disk_cache(
                                     dir,
@@ -6082,8 +6220,13 @@ pub(crate) mod file_cache {
                             target_os = "linux",
                             any(target_arch = "x86_64", target_arch = "aarch64")
                         ))]
-                        if stamp_wave_active() {
-                            store_stamp_wave_not_found(std_path);
+                        {
+                            if stamp_wave_active() {
+                                store_stamp_wave_not_found(std_path);
+                            }
+                            if let Some(parent) = std_path.parent() {
+                                store_uv_lock_wave_absent(parent);
+                            }
                         }
                         evict_if_present(uv_lock_cache(), norm.as_ref());
                         evict_if_present(shared_utf8_cache(), norm.as_ref());
@@ -6442,6 +6585,36 @@ pub(crate) mod file_cache {
                 .read()
                 .ok()
                 .is_some_and(|g| g.contains_key(norm.as_ref()));
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let mut wave_pre_fp: Option<FileFingerprint> = None;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if !has_mem_entry
+            && stamp_wave_active()
+            && let Some(hit) = lookup_stamp_wave_result(std_path, now_sec)
+        {
+            match hit {
+                Ok(st) if st.is_file && !st.is_symlink => {
+                    wave_pre_fp = st.file_fp;
+                }
+                Ok(st) if !st.is_symlink => {
+                    evict_if_present(pkg_json_cache(), norm.as_ref());
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return None;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_if_present(pkg_json_cache(), norm.as_ref());
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return None;
+                }
+                _ => {}
+            }
+        }
         if !has_mem_entry {
             let mut ran_leader = false;
             let mut local_racy: Option<Option<Arc<str>>> = None;
@@ -6461,7 +6634,17 @@ pub(crate) mod file_cache {
                 },
                 || {
                     ran_leader = true;
-                    match read_regular_file_direct_fp(std_path) {
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    let open_res = read_regular_file_direct_with_pre_stat(std_path, wave_pre_fp);
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )))]
+                    let open_res = read_regular_file_direct_fp(std_path);
+                    match open_res {
                         Ok((open_fp, text)) => {
                             let racy = open_fp.is_racy(now_sec);
                             match parse_package_json_version(&text) {
@@ -6480,6 +6663,13 @@ pub(crate) mod file_cache {
                                             Arc::from(text),
                                             now_sec,
                                         );
+                                        #[cfg(all(
+                                            target_os = "linux",
+                                            any(target_arch = "x86_64", target_arch = "aarch64")
+                                        ))]
+                                        if stamp_wave_active() {
+                                            store_stamp_wave_file_fp(std_path, open_fp, now_sec);
+                                        }
                                         return Some(ver);
                                     }
                                     evict_if_present(pkg_json_cache(), norm.as_ref());
@@ -6496,6 +6686,13 @@ pub(crate) mod file_cache {
                                             Arc::from(text),
                                             now_sec,
                                         );
+                                        #[cfg(all(
+                                            target_os = "linux",
+                                            any(target_arch = "x86_64", target_arch = "aarch64")
+                                        ))]
+                                        if stamp_wave_active() {
+                                            store_stamp_wave_file_fp(std_path, open_fp, now_sec);
+                                        }
                                     } else {
                                         evict_if_present(shared_utf8_cache(), norm.as_ref());
                                     }
@@ -6752,6 +6949,36 @@ pub(crate) mod file_cache {
                 .read()
                 .ok()
                 .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()));
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let mut wave_pre_fp: Option<FileFingerprint> = None;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if !has_live_entry
+            && stamp_wave_active()
+            && let Some(hit) = lookup_stamp_wave_result(std_path, now_sec)
+        {
+            match hit {
+                Ok(st) if st.is_file && !st.is_symlink => {
+                    wave_pre_fp = st.file_fp;
+                }
+                Ok(st) if !st.is_symlink => {
+                    evict_if_present(hidden_lock_cache(), norm.as_ref());
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return None;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_if_present(hidden_lock_cache(), norm.as_ref());
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return None;
+                }
+                _ => {}
+            }
+        }
         if !has_live_entry {
             let mut ran_leader = false;
             let mut local_racy: Option<Option<Arc<HiddenLockIndex>>> = None;
@@ -6771,7 +6998,17 @@ pub(crate) mod file_cache {
                 },
                 || {
                     ran_leader = true;
-                    match read_regular_file_direct_fp(std_path) {
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    let open_res = read_regular_file_direct_with_pre_stat(std_path, wave_pre_fp);
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )))]
+                    let open_res = read_regular_file_direct_fp(std_path);
+                    match open_res {
                         Ok((open_fp, text)) => {
                             let cache_ok = !open_fp.is_racy(now_sec);
                             let parsed = parse_hidden_lock_packages(&text).map(Arc::new);
@@ -6807,7 +7044,17 @@ pub(crate) mod file_cache {
                                 None
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound
+                                || e.raw_os_error() == Some(20) =>
+                        {
+                            #[cfg(all(
+                                target_os = "linux",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            ))]
+                            if stamp_wave_active() {
+                                store_stamp_wave_not_found(std_path);
+                            }
                             evict_if_present(hidden_lock_cache(), norm.as_ref());
                             evict_if_present(shared_utf8_cache(), norm.as_ref());
                             terminal_none = true;
@@ -7079,6 +7326,26 @@ pub(crate) mod file_cache {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
+        if !has_live_pnpm
+            && stamp_wave_active()
+            && let Some(hit) = lookup_stamp_wave_result(std_path, now_sec)
+        {
+            match hit {
+                Ok(st) if !st.is_dir && !st.is_symlink => {
+                    evict_if_present(pnpm_store_cache(), norm.as_ref());
+                    return None;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_if_present(pnpm_store_cache(), norm.as_ref());
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         if !has_live_pnpm {
             use std::os::fd::AsRawFd as _;
 
@@ -7140,6 +7407,9 @@ pub(crate) mod file_cache {
                             None
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if stamp_wave_active() {
+                                store_stamp_wave_not_found(std_path);
+                            }
                             evict_if_present(pnpm_store_cache(), norm.as_ref());
                             terminal_none = true;
                             None
@@ -9933,5 +10203,197 @@ source = { virtual = "." }
             file_cache::read_regular_file_direct_with_pre_stat(&exact_32k, Some(exact_fp)).unwrap();
         assert_eq!(got_32k_fp, exact_fp);
         assert_eq!(got_32k_text, exact_body);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn cross_project_wave_reuse_and_fail_closed_mutation_and_symlink_invalidation() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().canonicalize().unwrap()).unwrap();
+        let future = file_cache::now_unix_secs().saturating_add(3600);
+
+        // Shared workspace files + missing files + symlinked file.
+        let pkg = root.join("node_modules/lodash/package.json");
+        let hidden = root.join("node_modules/.package-lock.json");
+        let pnpm = root.join("node_modules/.pnpm");
+        let uv_lock = root.join("uv.lock");
+        let shared_txt = root.join("shared.txt");
+        let sym_target = root.join("real_pkg.json");
+        let sym_pkg = root.join("node_modules/sympkg/package.json");
+
+        std::fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&pnpm).unwrap();
+        std::fs::create_dir_all(pnpm.join("lodash@4.17.21")).unwrap();
+        std::fs::create_dir_all(sym_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&pkg, r#"{"name":"lodash","version":"4.17.21"}"#).unwrap();
+        std::fs::write(
+            &hidden,
+            r#"{"packages":{"node_modules/lodash":{"version":"4.17.21"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &uv_lock,
+            "version = 1\n\n[[package]]\nname = \"pytest\"\nversion = \"8.3.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(&shared_txt, "wave-v1\n").unwrap();
+        std::fs::write(&sym_target, r#"{"name":"sympkg","version":"1.0.0"}"#).unwrap();
+        symlink(&sym_target, &sym_pkg).unwrap();
+
+        let missing_pkg = root.join("node_modules/absent/package.json");
+        let missing_hidden = root.join("apps/a/node_modules/.package-lock.json");
+        let missing_pnpm = root.join("apps/a/node_modules/.pnpm");
+        let missing_uv = root.join("apps/a/uv.lock");
+        let missing_txt = root.join("apps/a/missing.txt");
+
+        {
+            let _wave = file_cache::enter_stamp_wave_scoped_for_test(root.as_std_path());
+
+            // Cold reads populate both primary caches and `StampWave`.
+            assert_eq!(
+                file_cache::read_pkg_version_if_file_at(&pkg, future)
+                    .flatten()
+                    .as_deref(),
+                Some("4.17.21")
+            );
+            assert!(
+                file_cache::lookup_stamp_wave_result(pkg.as_std_path(), future)
+                    .is_some_and(|r| r.is_ok_and(|st| st.is_file && !st.is_symlink))
+            );
+            // Sibling project read hits `StampWave` + `pkg_json_cache`.
+            assert_eq!(
+                file_cache::read_pkg_version_if_file_at(&pkg, future)
+                    .flatten()
+                    .as_deref(),
+                Some("4.17.21")
+            );
+
+            assert!(file_cache::read_hidden_lock_mode(&hidden, future, false).is_some());
+            assert!(
+                file_cache::lookup_stamp_wave_result(hidden.as_std_path(), future)
+                    .is_some_and(|r| r.is_ok_and(|st| st.is_file && !st.is_symlink))
+            );
+
+            assert!(file_cache::read_pnpm_store_mode(&pnpm, future, false).is_some());
+            assert!(
+                file_cache::lookup_stamp_wave_result(pnpm.as_std_path(), future)
+                    .is_some_and(|r| r.is_ok_and(|st| st.is_dir && !st.is_symlink))
+            );
+
+            let parsed_uv = file_cache::read_uv_lock_if_file_at(&uv_lock, future)
+                .unwrap()
+                .unwrap();
+            assert!(parsed_uv.versions.contains_key("pytest"));
+            assert!(
+                file_cache::lookup_stamp_wave_result(uv_lock.as_std_path(), future)
+                    .is_some_and(|r| r.is_ok_and(|st| st.is_file && !st.is_symlink))
+            );
+
+            assert_eq!(
+                &*file_cache::read_utf8_cached_mode(shared_txt.as_std_path(), future, false)
+                    .unwrap(),
+                "wave-v1\n"
+            );
+            assert!(
+                file_cache::lookup_stamp_wave_result(shared_txt.as_std_path(), future)
+                    .is_some_and(|r| r.is_ok_and(|st| st.is_file && !st.is_symlink))
+            );
+
+            // Missing paths record `NotFound` in `StampWave` for sibling reuse.
+            assert!(file_cache::read_pkg_version_if_file_at(&missing_pkg, future).is_none());
+            assert!(file_cache::read_hidden_lock_mode(&missing_hidden, future, false).is_none());
+            assert!(file_cache::read_pnpm_store_mode(&missing_pnpm, future, false).is_none());
+            assert!(file_cache::read_uv_lock_if_file_at(&missing_uv, future).is_none());
+            assert!(
+                file_cache::read_utf8_cached_mode(missing_txt.as_std_path(), future, false)
+                    .is_err()
+            );
+            for absent in [
+                &missing_pkg,
+                &missing_hidden,
+                &missing_pnpm,
+                &missing_uv,
+                &missing_txt,
+            ] {
+                assert!(
+                    matches!(
+                        file_cache::lookup_stamp_wave_result(absent.as_std_path(), future),
+                        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound
+                    ),
+                    "expected cached NotFound in StampWave for {absent}"
+                );
+            }
+
+            // Symlinks MUST fail closed and never populate `StampWave`.
+            assert_eq!(
+                file_cache::read_pkg_version_if_file_at(&sym_pkg, future)
+                    .flatten()
+                    .as_deref(),
+                Some("1.0.0")
+            );
+            assert!(
+                file_cache::lookup_stamp_wave_result(sym_pkg.as_std_path(), future).is_none(),
+                "symlinked file must not be cached in StampWave"
+            );
+            // Mutate symlink target inside the wave: must be observed live!
+            std::fs::write(
+                &sym_target,
+                r#"{"name":"sympkg","version":"2.0.0-mutated"}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                file_cache::read_pkg_version_if_file_at(&sym_pkg, future)
+                    .flatten()
+                    .as_deref(),
+                Some("2.0.0-mutated")
+            );
+        }
+
+        // After `StampWaveGuard` drops, all wave entries are cleared and
+        // mutations / newly created files / symlink swaps are observed fail-closed.
+        assert!(file_cache::lookup_stamp_wave_result(pkg.as_std_path(), future).is_none());
+        assert!(file_cache::lookup_stamp_wave_result(missing_pkg.as_std_path(), future).is_none());
+
+        std::fs::write(&pkg, r#"{"name":"lodash","version":"4.17.22-post-wave"}"#).unwrap();
+        assert_eq!(
+            file_cache::read_pkg_version_if_file_at(&pkg, future)
+                .flatten()
+                .as_deref(),
+            Some("4.17.22-post-wave")
+        );
+
+        std::fs::create_dir_all(missing_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&missing_pkg, r#"{"name":"absent","version":"0.1.0"}"#).unwrap();
+        assert_eq!(
+            file_cache::read_pkg_version_if_file_at(&missing_pkg, future)
+                .flatten()
+                .as_deref(),
+            Some("0.1.0")
+        );
+
+        // Pre-execution `UvLockWave` also shares negative directory absences
+        // across sibling projects and clears automatically once exhausted.
+        let p1 = root.join("apps/p1");
+        let p2 = root.join("apps/p2");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        {
+            let _uv_wave = file_cache::enter_uv_lock_wave_for_test(root.as_std_path(), 2, vec![]);
+            let got1 = uv_lock_packages(&p1, &root).unwrap().unwrap();
+            assert!(got1.versions.contains_key("pytest"));
+            // `apps` had no `uv.lock` and must now be recorded as `Absent` for `p2`.
+            assert!(matches!(
+                file_cache::lookup_uv_lock_wave_dir(root.join("apps").as_std_path()),
+                Some(file_cache::UvLockWaveDir::Absent)
+            ));
+            let got2 = uv_lock_packages(&p2, &root).unwrap().unwrap();
+            assert_eq!(got1, got2);
+        }
+        assert!(file_cache::lookup_uv_lock_wave_dir(root.join("apps").as_std_path()).is_none());
     }
 }

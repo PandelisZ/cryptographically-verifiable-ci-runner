@@ -397,40 +397,84 @@ fn lookup_cached_git_common_dir(cwd: &Path, env: &GitEnv) -> Option<Utf8PathBuf>
         })
     };
     let (anc, common) = ancestor_hit?;
-    #[cfg(unix)]
-    let expected_dev = if !env.discovery_across_filesystem {
-        Some(device_id(&anc)?)
-    } else {
-        None
-    };
-    let mut cur = cwd;
-    while cur != anc {
-        let meta = std::fs::symlink_metadata(cur).ok()?;
-        if !meta.file_type().is_dir() {
-            return None;
-        }
-        #[cfg(unix)]
-        if let Some(ed) = expected_dev {
-            use std::os::unix::fs::MetadataExt as _;
-            if meta.dev() != ed {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let expected_dev = if !env.discovery_across_filesystem {
+            let st = crate::externals::file_cache::stat_follow_path(&anc).ok()?;
+            Some(st.dir_fp?.dev)
+        } else {
+            None
+        };
+        let mut cur = cwd;
+        while cur != anc {
+            let st = crate::externals::file_cache::lstat_nofollow_path(cur).ok()?;
+            if !st.is_dir || st.is_symlink {
                 return None;
             }
+            if let Some(ed) = expected_dev
+                && st.dir_fp?.dev != ed
+            {
+                return None;
+            }
+            if !matches!(
+                crate::externals::file_cache::lstat_nofollow_path(&cur.join(".git")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                return None;
+            }
+            if !matches!(
+                crate::externals::file_cache::lstat_nofollow_path(&cur.join("HEAD")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                return None;
+            }
+            cur = cur.parent()?;
         }
-        if !matches!(
-            std::fs::symlink_metadata(cur.join(".git")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        ) {
-            return None;
-        }
-        if !matches!(
-            std::fs::symlink_metadata(cur.join("HEAD")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        ) {
-            return None;
-        }
-        cur = cur.parent()?;
+        Some(common)
     }
-    Some(common)
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        #[cfg(unix)]
+        let expected_dev = if !env.discovery_across_filesystem {
+            Some(device_id(&anc)?)
+        } else {
+            None
+        };
+        let mut cur = cwd;
+        while cur != anc {
+            let meta = std::fs::symlink_metadata(cur).ok()?;
+            if !meta.file_type().is_dir() {
+                return None;
+            }
+            #[cfg(unix)]
+            if let Some(ed) = expected_dev {
+                use std::os::unix::fs::MetadataExt as _;
+                if meta.dev() != ed {
+                    return None;
+                }
+            }
+            if !matches!(
+                std::fs::symlink_metadata(cur.join(".git")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                return None;
+            }
+            if !matches!(
+                std::fs::symlink_metadata(cur.join("HEAD")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                return None;
+            }
+            cur = cur.parent()?;
+        }
+        Some(common)
+    }
 }
 
 fn resolve_git_common_dir_cached(cwd: &Path, env: &GitEnv) -> Option<Utf8PathBuf> {
@@ -593,7 +637,51 @@ fn read_all_no_statx(f: &mut std::fs::File, hint_len: u64) -> std::io::Result<Ve
     }
 }
 
-fn append_with_limit(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+#[cfg(any(unix, test))]
+const FAST_EXIT_BLOCKING_ENVS: &[&str] = &[
+    "LLVM_PROFILE_FILE",
+    "CARGO_LLVM_COV",
+    "ASAN_OPTIONS",
+    "TSAN_OPTIONS",
+    "MSAN_OPTIONS",
+    "LSAN_OPTIONS",
+    "UBSAN_OPTIONS",
+];
+
+#[cfg(any(unix, test))]
+fn env_disables_fast_exit(val: &OsStr) -> bool {
+    let Some(s) = val.to_str() else {
+        return !val.is_empty();
+    };
+    let s = s.trim();
+    !(s.is_empty()
+        || s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no"))
+}
+
+#[cfg(any(unix, test))]
+fn should_leak_fd_for_fast_exit_with<F>(get_env: F) -> bool
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if let Some(val) = get_env("VCI_DISABLE_FAST_EXIT")
+        && env_disables_fast_exit(&val)
+    {
+        return false;
+    }
+    !FAST_EXIT_BLOCKING_ENVS
+        .iter()
+        .any(|name| get_env(name).is_some_and(|v| !v.is_empty()))
+}
+
+fn append_with_limit_opts(
+    path: &Path,
+    line: &str,
+    max_bytes: u64,
+    leak_fd_for_fast_exit: bool,
+) -> std::io::Result<()> {
     let (mut f, can_read) = match std::fs::OpenOptions::new()
         .read(true)
         .create(true)
@@ -629,16 +717,39 @@ fn append_with_limit(path: &Path, line: &str, max_bytes: u64) -> std::io::Result
         let rotated = format!("{keep}\n{line}\n");
         if can_read {
             f.set_len(0)?;
-            return f.write_all(rotated.as_bytes());
+            f.write_all(rotated.as_bytes())?;
+            if leak_fd_for_fast_exit {
+                // `write_all` already committed all bytes to the kernel via
+                // unbuffered `SYS_write`; `main::exit_process` immediately
+                // calls `_exit`, which atomically closes all open FDs.
+                std::mem::forget(f);
+            }
+            return Ok(());
         }
         drop(f);
         return std::fs::write(path, rotated);
     }
-    write_jsonl_line(&mut f, line)
+    write_jsonl_line(&mut f, line)?;
+    if leak_fd_for_fast_exit {
+        // `write_jsonl_line` already committed the full line to the kernel via
+        // unbuffered `SYS_write`; skip the redundant `close(fd)` right before
+        // `main::exit_process` invokes `_exit`.
+        std::mem::forget(f);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn append_with_limit(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+    append_with_limit_opts(path, line, max_bytes, false)
 }
 
 fn append(path: &Utf8PathBuf, line: &str) -> std::io::Result<()> {
-    append_with_limit(path.as_std_path(), line, MAX_BYTES)
+    #[cfg(all(unix, not(test)))]
+    let leak_fd = should_leak_fd_for_fast_exit_with(|k| std::env::var_os(k));
+    #[cfg(not(all(unix, not(test))))]
+    let leak_fd = false;
+    append_with_limit_opts(path.as_std_path(), line, MAX_BYTES, leak_fd)
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -1499,5 +1610,58 @@ mod tests {
             let got = log_path_from_env(enabled, || Some(canon.clone()), GitEnv::default);
             assert_eq!(got, Some(expected.clone()), "VCI_METRICS={enabled:?}");
         }
+    }
+
+    #[test]
+    fn fast_exit_fd_policy_matches_main_and_subdir_cache_fails_closed() {
+        assert!(should_leak_fd_for_fast_exit_with(|_| None));
+        for disable in ["1", "true", "yes", "on"] {
+            assert!(
+                !should_leak_fd_for_fast_exit_with(|k| {
+                    (k == "VCI_DISABLE_FAST_EXIT").then(|| OsString::from(disable))
+                }),
+                "VCI_DISABLE_FAST_EXIT={disable} must disable fd elision"
+            );
+        }
+        for keep in ["", "0", "false", "off", "no"] {
+            assert!(
+                should_leak_fd_for_fast_exit_with(|k| {
+                    (k == "VCI_DISABLE_FAST_EXIT").then(|| OsString::from(keep))
+                }),
+                "VCI_DISABLE_FAST_EXIT={keep:?} must keep fd elision enabled"
+            );
+        }
+        for blocker in FAST_EXIT_BLOCKING_ENVS {
+            assert!(
+                !should_leak_fd_for_fast_exit_with(|k| {
+                    (k == *blocker).then(|| OsString::from("1"))
+                }),
+                "{blocker} must disable fd elision"
+            );
+        }
+
+        // Verify zero-statx Linux subdir lookup succeeds under cached repo root
+        // and fails closed on nested `.git` marker.
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let sub = repo.join("a/b/c");
+        let nested = repo.join("a/nested/d");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("a/nested/.git"), "gitdir: /nowhere\n").unwrap();
+        let canon_repo = repo.canonicalize().unwrap();
+        let canon_common = canon_repo.join(".git");
+        cache_git_common_dir(&canon_repo, &canon_common);
+
+        assert_eq!(
+            lookup_cached_git_common_dir_for_test(&canon_repo.join("a/b/c"))
+                .map(Utf8PathBuf::into_std_path_buf),
+            Some(canon_common.clone())
+        );
+        assert_eq!(
+            lookup_cached_git_common_dir_for_test(&canon_repo.join("a/nested/d")),
+            None
+        );
     }
 }

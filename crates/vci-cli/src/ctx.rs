@@ -294,10 +294,21 @@ enum ProjectDirFast {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))]
 fn compute_preload_parents(
     root: &Utf8Path,
     specs: &[crate::config::ProjectSpec],
     snapshot_mode: bool,
+) -> BTreeSet<Utf8PathBuf> {
+    compute_preload_parents_mode(root, specs, snapshot_mode, false)
+}
+
+#[cfg(target_os = "linux")]
+fn compute_preload_parents_mode(
+    root: &Utf8Path,
+    specs: &[crate::config::ProjectSpec],
+    snapshot_mode: bool,
+    is_recheck: bool,
 ) -> BTreeSet<Utf8PathBuf> {
     if !snapshot_mode && specs.len() < 2 {
         return BTreeSet::new();
@@ -348,6 +359,17 @@ fn compute_preload_parents(
             out.insert(root.to_owned());
         }
         out
+    } else if is_recheck {
+        // In multi-project recheck mode (`StampWave` active), every sibling
+        // project's `global::observations` walks every ancestor directory from
+        // `project_dir` up to `repo_root`. Preloading all non-vitest ancestor
+        // parents once seeds `dir_stat_cache` + `StampWave` for every sibling
+        // project at zero extra `getdents64` cost while eliding per-segment
+        // intermediate `lstat` calls in nested monorepos.
+        children_by_parent
+            .into_keys()
+            .filter(|parent| !vitest_dirs.contains(parent))
+            .collect()
     } else {
         children_by_parent
             .into_iter()
@@ -537,8 +559,8 @@ fn working_tree_config_mode(root: &Utf8Path, snapshot_mode: bool) -> Result<Conf
             }
         }
     } else {
-        match crate::externals::file_cache::read_regular_file_direct_no_stat(p.as_std_path()) {
-            Ok(text) => Ok(text),
+        match crate::externals::file_cache::read_regular_file_direct_fp(p.as_std_path()) {
+            Ok((_, text)) => Ok(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
             Err(_) => std::fs::read_to_string(&p),
         }
@@ -868,7 +890,7 @@ impl Ctx {
         let mut verified_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
         #[cfg(target_os = "linux")]
         let preload_parents: BTreeSet<Utf8PathBuf> = if root_is_canonical {
-            compute_preload_parents(&root, &specs, snapshot_mode)
+            compute_preload_parents_mode(&root, &specs, snapshot_mode, is_recheck)
         } else {
             BTreeSet::new()
         };
@@ -1738,5 +1760,46 @@ adapter = "pytest"
         assert_eq!(snap_cfg2.project_specs()[0].adapter, "pytest");
         let live_cfg = working_tree_config_mode(&root, false).unwrap();
         assert_eq!(live_cfg.project_specs()[0].adapter, "go");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compute_preload_parents_mode_recheck_includes_nested_ancestors() {
+        let root = Utf8PathBuf::from("/repo");
+        let cfg_nested = Config::parse(
+            r#"
+[[projects]]
+name = "a"
+path = "packages/backend/services/a"
+adapter = "pytest"
+
+[[projects]]
+name = "b"
+path = "packages/backend/services/b"
+adapter = "pytest"
+"#,
+        )
+        .unwrap();
+        let specs = cfg_nested.project_specs();
+
+        // Live run mode only preloads shared fanout parents (`services`).
+        let live_pre = compute_preload_parents_mode(&root, &specs, false, false);
+        assert!(live_pre.contains(&root.join("packages/backend/services")));
+        assert!(!live_pre.contains(&root.join("packages/backend")));
+
+        // Multi-project recheck mode (`StampWave`) preloads all intermediate
+        // ancestor directories once for cross-project reuse.
+        let recheck_pre = compute_preload_parents_mode(&root, &specs, false, true);
+        assert!(recheck_pre.contains(&root));
+        assert!(recheck_pre.contains(&root.join("packages")));
+        assert!(recheck_pre.contains(&root.join("packages/backend")));
+        assert!(recheck_pre.contains(&root.join("packages/backend/services")));
+
+        // Single-project recheck still returns empty.
+        let cfg_single = Config::parse("adapter = \"pytest\"\n").unwrap();
+        assert!(
+            compute_preload_parents_mode(&root, &cfg_single.project_specs(), false, true)
+                .is_empty()
+        );
     }
 }
