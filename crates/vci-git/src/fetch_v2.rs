@@ -496,7 +496,7 @@ pub(crate) fn try_fetch_blobs(
     }
 
     if let Some(local_path) = resolve_local_remote(root, remote_url) {
-        return local_fetch_blobs(&local_path, &missing, ensure_promisor, index_pack);
+        return local_fetch_blobs(root, &local_path, &missing, ensure_promisor, index_pack);
     }
 
     if remote_url.starts_with("https://") {
@@ -1726,6 +1726,12 @@ fn read_until_flush(reader: &mut impl Read) -> Option<Vec<Vec<u8>>> {
 
 fn read_fetch_pack_stream(reader: &mut impl Read) -> Option<Vec<u8>> {
     let mut pack = Vec::new();
+    read_fetch_pack_stream_into(reader, &mut pack)?;
+    Some(pack)
+}
+
+fn read_fetch_pack_stream_into(reader: &mut impl Read, pack: &mut Vec<u8>) -> Option<()> {
+    pack.clear();
     let mut saw_pack = false;
     loop {
         match read_pkt_line(reader)? {
@@ -1752,7 +1758,7 @@ fn read_fetch_pack_stream(reader: &mut impl Read) -> Option<Vec<u8>> {
             }
         }
     }
-    (saw_pack && pack_object_count(&pack).is_some()).then_some(pack)
+    (saw_pack && pack_object_count(pack).is_some()).then_some(())
 }
 
 enum NegotiateResponse {
@@ -2313,11 +2319,20 @@ fn local_cold_fetch(
 }
 
 fn local_fetch_blobs(
+    root: &Utf8Path,
     remote_path: &Path,
     oids: &[&str],
     ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
     index_pack: PackIndexer<'_>,
 ) -> Option<()> {
+    if std::env::var_os("VCI_DIRECT_LOCAL_FETCH").as_deref() != Some(std::ffi::OsStr::new("0"))
+        && !gix_read::has_overriding_git_config_env()
+        && let Some(()) =
+            gix_read::direct_local_fetch_blobs(root, remote_path, oids, ensure_promisor, index_pack)
+    {
+        return Some(());
+    }
+
     let _span = vci_core::span!(info, "vci.git.spawn", subcommand = "upload-pack");
     let mut cmd = Command::new("git");
     for k in SCRUBBED_GIT_ENV {
@@ -2348,12 +2363,13 @@ fn local_fetch_blobs(
         }
 
         let mut promisor_ready = false;
+        let mut pack = Vec::new();
         for chunk in oids.chunks(BLOB_FETCH_CHUNK) {
             stdin
                 .write_all(&fetch_request(&caps, chunk, None, Some("blob:none")))
                 .ok()?;
             stdin.flush().ok()?;
-            let pack = read_fetch_pack_stream(&mut reader)?;
+            read_fetch_pack_stream_into(&mut reader, &mut pack)?;
             if !promisor_ready {
                 ensure_promisor().ok()?;
                 promisor_ready = true;
