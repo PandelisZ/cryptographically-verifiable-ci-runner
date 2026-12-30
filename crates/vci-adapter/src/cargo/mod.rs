@@ -3089,9 +3089,7 @@ impl CargoAdapter {
             return self.lock_bytes.get().is_some_and(Result::is_ok);
         }
         let lock_path = self.project_dir.join("Cargo.lock");
-        let pre_stat = need_stat
-            .then(|| lookup_wave_stamp_regular_file(lock_path.as_std_path()))
-            .flatten();
+        let pre_stat = lookup_wave_stamp_regular_file(lock_path.as_std_path());
         let had_pre_stat = pre_stat.is_some();
         if let Ok((bytes, stat)) = if had_pre_stat {
             read_file_at_no_symlink_with_prestat(root_fd, c"Cargo.lock", need_stat, pre_stat)
@@ -5274,9 +5272,14 @@ impl CargoBinCache {
         if !stat_is_stable_for_cache(&entry.target_stat, now_ts) {
             return false;
         }
-        if let Some(expected_link) = &entry.link_stat
-            && (!stat_is_stable_for_cache(expected_link, now_ts)
-                || lstat_fingerprint(&entry.resolved).as_ref() != Some(expected_link))
+        if let Some(expected_link) = &entry.link_stat {
+            if !stat_is_stable_for_cache(expected_link, now_ts)
+                || lstat_fingerprint(&entry.resolved).as_ref() != Some(expected_link)
+            {
+                return false;
+            }
+        } else if let Some(expected_lt) = &entry.link_target
+            && std::fs::read_link(&entry.resolved).ok().as_ref() != Some(expected_lt)
         {
             return false;
         }
@@ -5376,8 +5379,9 @@ impl CargoBinCache {
             Option<PathBuf>,
         );
         #[cfg(target_os = "linux")]
-        let resolve_symlink_target = |cand: &Path| -> Option<ResolvedSymlinkTarget> {
-            let lt = std::fs::read_link(cand).ok();
+        let resolve_symlink_with_lt = |cand: &Path,
+                                       lt: Option<PathBuf>|
+         -> Option<ResolvedSymlinkTarget> {
             if !has_shims_component(cand)
                 && let Some(lt_ref) = lt.as_deref()
                 && let Some(parent) = cand.parent()
@@ -5399,6 +5403,11 @@ impl CargoBinCache {
             let is_exec = is_executable_mode(fp.mode);
             Some((fp, is_file, is_exec, lt, None))
         };
+        #[cfg(target_os = "linux")]
+        let resolve_symlink_target = |cand: &Path| -> Option<ResolvedSymlinkTarget> {
+            let lt = std::fs::read_link(cand).ok();
+            resolve_symlink_with_lt(cand, lt)
+        };
 
         let (resolved, target_stat, is_executable, link_stat, link_target, precomputed_canonical) =
             if has_sep {
@@ -5418,77 +5427,122 @@ impl CargoBinCache {
                             WaveStampKindLookup::Unowned => {}
                         }
                     }
-                    let probed_kind = pre_lstat
-                        .unwrap_or_else(|| WaveStampLstat::probe_live_kind_reuse_open_fd(p));
-                    let (target_fp, is_file, is_exec, link_fp, lt, canon) = match probed_kind {
-                        WaveLstatKind::RegularFile(fp) => {
-                            if seed_owned_lstat {
-                                cargo_probe_wave().insert_stamp_lstat_kind(
-                                    p,
-                                    &WaveLstatKind::RegularFile(fp.clone()),
-                                    true,
-                                );
+                    // When uncached, probe `readlink` first so symlinked binaries
+                    // (e.g. rustup's `cargo -> rustup`) resolve in a single syscall
+                    // without a preceding `newfstatat`. `ENOENT` also finishes in
+                    // one syscall; non-symlinks (`EINVAL`) fall through to `fstatat`.
+                    let mut fast_symlink = None;
+                    if pre_lstat.is_none() {
+                        match std::fs::read_link(p) {
+                            Ok(lt) => {
+                                let (fp, is_file, is_exec, lt, canon) =
+                                    resolve_symlink_with_lt(p, Some(lt))?;
+                                if seed_owned_lstat
+                                    && is_file
+                                    && let Some(ref c) = canon
+                                {
+                                    cargo_probe_wave().insert_stamp_lstat_kind(
+                                        c,
+                                        &WaveLstatKind::RegularFile(fp.clone()),
+                                        true,
+                                    );
+                                }
+                                fast_symlink =
+                                    Some((fp, is_file, is_exec, None, lt, canon.map(Some)));
                             }
-                            let exec = is_executable_mode(fp.mode);
-                            (fp, true, exec, None, None, None)
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                if seed_owned_lstat {
+                                    cargo_probe_wave().insert_stamp_lstat_kind(
+                                        p,
+                                        &WaveLstatKind::NotFound,
+                                        true,
+                                    );
+                                }
+                                return None;
+                            }
+                            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+                                return None;
+                            }
+                            Err(_) => {}
                         }
-                        WaveLstatKind::Symlink(lfp) => {
-                            if seed_owned_lstat {
-                                cargo_probe_wave().insert_stamp_lstat_kind(
-                                    p,
-                                    &WaveLstatKind::Symlink(lfp.clone()),
-                                    false,
-                                );
+                    }
+                    let (target_fp, is_file, is_exec, link_fp, lt, canon) = if let Some(sym) =
+                        fast_symlink
+                    {
+                        sym
+                    } else {
+                        let probed_kind = pre_lstat
+                            .unwrap_or_else(|| WaveStampLstat::probe_live_kind_reuse_open_fd(p));
+                        match probed_kind {
+                            WaveLstatKind::RegularFile(fp) => {
+                                if seed_owned_lstat {
+                                    cargo_probe_wave().insert_stamp_lstat_kind(
+                                        p,
+                                        &WaveLstatKind::RegularFile(fp.clone()),
+                                        true,
+                                    );
+                                }
+                                let exec = is_executable_mode(fp.mode);
+                                (fp, true, exec, None, None, None)
                             }
-                            let (fp, is_file, is_exec, lt, canon) = resolve_symlink_target(p)?;
-                            if seed_owned_lstat
-                                && is_file
-                                && let Some(ref c) = canon
-                            {
-                                cargo_probe_wave().insert_stamp_lstat_kind(
-                                    c,
-                                    &WaveLstatKind::RegularFile(fp.clone()),
-                                    true,
-                                );
+                            WaveLstatKind::Symlink(lfp) => {
+                                if seed_owned_lstat {
+                                    cargo_probe_wave().insert_stamp_lstat_kind(
+                                        p,
+                                        &WaveLstatKind::Symlink(lfp.clone()),
+                                        false,
+                                    );
+                                }
+                                let (fp, is_file, is_exec, lt, canon) = resolve_symlink_target(p)?;
+                                if seed_owned_lstat
+                                    && is_file
+                                    && let Some(ref c) = canon
+                                {
+                                    cargo_probe_wave().insert_stamp_lstat_kind(
+                                        c,
+                                        &WaveLstatKind::RegularFile(fp.clone()),
+                                        true,
+                                    );
+                                }
+                                (fp, is_file, is_exec, Some(lfp), lt, canon.map(Some))
                             }
-                            (fp, is_file, is_exec, Some(lfp), lt, canon.map(Some))
-                        }
-                        WaveLstatKind::NotFound => {
-                            if seed_owned_lstat {
-                                cargo_probe_wave().insert_stamp_lstat_kind(
-                                    p,
-                                    &WaveLstatKind::NotFound,
-                                    true,
-                                );
+                            WaveLstatKind::NotFound => {
+                                if seed_owned_lstat {
+                                    cargo_probe_wave().insert_stamp_lstat_kind(
+                                        p,
+                                        &WaveLstatKind::NotFound,
+                                        true,
+                                    );
+                                }
+                                return None;
                             }
-                            return None;
-                        }
-                        WaveLstatKind::Dir(fp) => {
-                            if seed_owned_lstat {
-                                cargo_probe_wave().insert_stamp_lstat_kind(
-                                    p,
-                                    &WaveLstatKind::Dir(fp),
-                                    true,
-                                );
+                            WaveLstatKind::Dir(fp) => {
+                                if seed_owned_lstat {
+                                    cargo_probe_wave().insert_stamp_lstat_kind(
+                                        p,
+                                        &WaveLstatKind::Dir(fp),
+                                        true,
+                                    );
+                                }
+                                return None;
                             }
-                            return None;
-                        }
-                        WaveLstatKind::Other => {
-                            let lmeta = std::fs::symlink_metadata(p).ok()?;
-                            let meta = if lmeta.file_type().is_symlink() {
-                                std::fs::metadata(p).ok()?
-                            } else {
-                                lmeta.clone()
-                            };
-                            let is_sym = lmeta.file_type().is_symlink();
-                            (
-                                stat_fingerprint_from_meta(&meta),
-                                meta.is_file(),
-                                is_executable_meta(&meta),
-                                is_sym.then(|| stat_fingerprint_from_meta(&lmeta)),
-                                is_sym.then(|| std::fs::read_link(p).ok()).flatten(),
-                                None,
-                            )
+                            WaveLstatKind::Other => {
+                                let lmeta = std::fs::symlink_metadata(p).ok()?;
+                                let meta = if lmeta.file_type().is_symlink() {
+                                    std::fs::metadata(p).ok()?
+                                } else {
+                                    lmeta.clone()
+                                };
+                                let is_sym = lmeta.file_type().is_symlink();
+                                (
+                                    stat_fingerprint_from_meta(&meta),
+                                    meta.is_file(),
+                                    is_executable_meta(&meta),
+                                    is_sym.then(|| stat_fingerprint_from_meta(&lmeta)),
+                                    is_sym.then(|| std::fs::read_link(p).ok()).flatten(),
+                                    None,
+                                )
+                            }
                         }
                     };
                     if !is_file || (require_executable && !is_exec) {
@@ -5629,6 +5683,54 @@ impl CargoBinCache {
 
                     #[cfg(target_os = "linux")]
                     {
+                        // Probe `readlink` first on Linux so rustup proxy symlinks
+                        // (`cargo -> rustup`) resolve in one syscall without an extra
+                        // `newfstatat`, and absent PATH candidates finish in one
+                        // `ENOENT` syscall. Non-symlinks (`EINVAL`) fall through to
+                        // `WaveStampLstat::probe_live_kind_reuse_open_fd`.
+                        match std::fs::read_link(&cand) {
+                            Ok(lt) => {
+                                let Some((target_fp, is_file, is_exec, lt, canon)) =
+                                    resolve_symlink_with_lt(&cand, Some(lt))
+                                else {
+                                    continue;
+                                };
+                                if is_file {
+                                    if seed_owned_lstat && let Some(ref c) = canon {
+                                        cargo_probe_wave().insert_stamp_lstat_kind(
+                                            c,
+                                            &WaveLstatKind::RegularFile(target_fp.clone()),
+                                            true,
+                                        );
+                                    }
+                                    if require_executable && !is_exec {
+                                        first_file_was_executable = false;
+                                        continue;
+                                    }
+                                    if !require_executable {
+                                        first_file_was_executable &= is_exec;
+                                    }
+                                    found =
+                                        Some((cand, target_fp, is_exec, None, lt, canon.map(Some)));
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                if seed_owned_lstat {
+                                    cargo_probe_wave().insert_stamp_lstat_kind(
+                                        &cand,
+                                        &WaveLstatKind::NotFound,
+                                        true,
+                                    );
+                                }
+                                continue;
+                            }
+                            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+                                continue;
+                            }
+                            Err(_) => {}
+                        }
                         match WaveStampLstat::probe_live_kind_reuse_open_fd(&cand) {
                             WaveLstatKind::NotFound => {
                                 if seed_owned_lstat {
@@ -24039,6 +24141,108 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             st4,
             Some(real_fp),
             "VCI_PLAN_RECHECK=1 must ignore pre_stat and issue live fstat"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cargo_bin_cache_readlink_first_and_lock_bytes_wave_prestat() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let repo = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        let ws = repo.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("Cargo.lock"), b"version = 4\n").unwrap();
+
+        // 1) `CargoBinCache` resolves symlinked `cargo -> rustup` via `readlink`-first
+        //    (skipping absent PATH dirs) and invalidates fail-closed on retarget or
+        //    replacement with a regular file.
+        let missing_dir = repo.join("no-such-bin");
+        let bin_dir = repo.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let rustup_a = bin_dir.join("rustup");
+        let rustup_b = bin_dir.join("rustup2");
+        for p in [&rustup_a, &rustup_b] {
+            std::fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cargo_sym = bin_dir.join("cargo");
+        std::os::unix::fs::symlink("rustup", &cargo_sym).unwrap();
+
+        let cache = CargoBinCache::default();
+        let path_env = format!("{missing_dir}:{bin_dir}");
+        let future_now = Some((i64::MAX / 4, 0u32));
+        let r1 = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(&path_env), true, future_now)
+            .expect("symlinked cargo on PATH must resolve");
+        assert_eq!(r1.resolved, cargo_sym.as_std_path());
+        assert_eq!(r1.canonical.as_deref(), Some(rustup_a.as_std_path()));
+        assert_eq!(r1.link_target.as_deref(), Some(Path::new("rustup")));
+        assert_eq!(
+            r1.link_stat, None,
+            "readlink-first path must elide redundant lstat"
+        );
+        assert_eq!(cache.miss_count.load(Ordering::Relaxed), 1);
+
+        // Second lookup with unchanged symlink target hits cache via `entry_is_fresh`.
+        let r2 = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(&path_env), true, future_now)
+            .unwrap();
+        assert_eq!(r2.canonical.as_deref(), Some(rustup_a.as_std_path()));
+        assert_eq!(cache.miss_count.load(Ordering::Relaxed), 1);
+
+        // Retargeting `cargo -> rustup2` must invalidate `entry_is_fresh` fail-closed.
+        std::fs::remove_file(&cargo_sym).unwrap();
+        std::os::unix::fs::symlink("rustup2", &cargo_sym).unwrap();
+        let r3 = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(&path_env), true, future_now)
+            .unwrap();
+        assert_eq!(r3.canonical.as_deref(), Some(rustup_b.as_std_path()));
+        assert_eq!(r3.link_target.as_deref(), Some(Path::new("rustup2")));
+        assert_eq!(cache.miss_count.load(Ordering::Relaxed), 2);
+
+        // Replacing symlink with a regular executable must also invalidate & resolve via fallback.
+        std::fs::remove_file(&cargo_sym).unwrap();
+        std::fs::write(&cargo_sym, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cargo_sym, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r4 = cache
+            .resolve_with_now(OsStr::new("cargo"), Some(&path_env), true, future_now)
+            .unwrap();
+        assert_eq!(r4.canonical.as_deref(), Some(cargo_sym.as_std_path()));
+        assert_eq!(r4.link_target, None);
+        assert_eq!(cache.miss_count.load(Ordering::Relaxed), 3);
+
+        // 2) `load_lock_bytes_from_root_fd` forwards wave `pre_stat` even when
+        //    `need_stat == false` and fails closed when `Cargo.lock` is a symlink.
+        let env: ChildEnv = None;
+        let lock_path = ws.join("Cargo.lock");
+        let lock_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(lock_path.as_std_path()).unwrap(),
+        );
+        let _wg2 = CargoWaveGuard::enter(&ws, OsStr::new("cargo"), &env);
+        seed_wave_stamp_lstat(
+            lock_path.as_std_path(),
+            WaveStampLstat::RegularFile(lock_fp),
+        );
+        let dir_f = std::fs::File::open(ws.as_std_path()).unwrap();
+        let adapter = CargoAdapter::new(&ws);
+        assert!(adapter.load_lock_bytes_from_root_fd(dir_f.as_raw_fd(), false, false));
+        assert_eq!(
+            adapter.lock_bytes_opt_stat(false).unwrap().0.as_slice(),
+            b"version = 4\n"
+        );
+
+        // Symlinked `Cargo.lock` must still fail closed.
+        let ws_sym = repo.join("ws_sym");
+        std::fs::create_dir_all(&ws_sym).unwrap();
+        std::os::unix::fs::symlink(lock_path.as_std_path(), ws_sym.join("Cargo.lock")).unwrap();
+        let sym_dir_f = std::fs::File::open(ws_sym.as_std_path()).unwrap();
+        let sym_adapter = CargoAdapter::new(&ws_sym);
+        assert!(
+            !sym_adapter.load_lock_bytes_from_root_fd(sym_dir_f.as_raw_fd(), false, false),
+            "symlinked Cargo.lock must fail closed"
         );
     }
 }
