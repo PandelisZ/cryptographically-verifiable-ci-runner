@@ -711,6 +711,23 @@ mod linux_x86_64 {
         Some(buf)
     }
 
+    fn pages_overlap_or_abut(off1: u64, len1: usize, off2: u64, len2: usize) -> bool {
+        if len1 == 0 || len2 == 0 {
+            return false;
+        }
+        let Some(end1) = off1.checked_add(len1 as u64) else {
+            return false;
+        };
+        let Some(end2) = off2.checked_add(len2 as u64) else {
+            return false;
+        };
+        let p1_start = off1 / ELF_PAGE_SIZE;
+        let p1_end = (end1 - 1) / ELF_PAGE_SIZE;
+        let p2_start = off2 / ELF_PAGE_SIZE;
+        let p2_end = (end2 - 1) / ELF_PAGE_SIZE;
+        p1_end.saturating_add(1) >= p2_start && p2_end.saturating_add(1) >= p1_start
+    }
+
     /// Read two ELF slices, coalescing them into a single `pread64` whenever
     /// their 4 KiB page ranges overlap or strictly abut (and span at most
     /// [`MAX_SHDR_COALESCE_BYTES`]), faulting strictly zero extra pages on
@@ -728,24 +745,16 @@ mod linux_x86_64 {
         if end1 > file_len || end2 > file_len {
             return None;
         }
-        if len1 > 0 && len2 > 0 {
-            let p1_start = off1 / ELF_PAGE_SIZE;
-            let p1_end = (end1 - 1) / ELF_PAGE_SIZE;
-            let p2_start = off2 / ELF_PAGE_SIZE;
-            let p2_end = (end2 - 1) / ELF_PAGE_SIZE;
-            let contiguous_or_overlapping =
-                p1_end.saturating_add(1) >= p2_start && p2_end.saturating_add(1) >= p1_start;
-            if contiguous_or_overlapping {
-                let win_start = off1.min(off2);
-                let win_end = end1.max(end2);
-                if let Ok(win_len) = usize::try_from(win_end - win_start)
-                    && win_len <= MAX_SHDR_COALESCE_BYTES
-                {
-                    let win = pread_vec(file, file_len, win_start, win_len)?;
-                    let s1 = slice_in_window(win_start, &win, off1, len1)?.to_vec();
-                    let s2 = slice_in_window(win_start, &win, off2, len2)?.to_vec();
-                    return Some((s1, s2));
-                }
+        if pages_overlap_or_abut(off1, len1, off2, len2) {
+            let win_start = off1.min(off2);
+            let win_end = end1.max(end2);
+            if let Ok(win_len) = usize::try_from(win_end - win_start)
+                && win_len <= MAX_SHDR_COALESCE_BYTES
+            {
+                let win = pread_vec(file, file_len, win_start, win_len)?;
+                let s1 = slice_in_window(win_start, &win, off1, len1)?.to_vec();
+                let s2 = slice_in_window(win_start, &win, off2, len2)?.to_vec();
+                return Some((s1, s2));
             }
         }
         let b1 = pread_vec(file, file_len, off1, len1)?;
@@ -1388,16 +1397,16 @@ mod linux_x86_64 {
             std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
         }
 
-        /// Phase 1 of reading `.dynamic`: parse `DT_NEEDED`/`DT_RUNPATH`/`DT_RPATH`
-        /// offsets and compute the single coalesced `.dynstr` read span so callers
-        /// can issue `POSIX_FADV_WILLNEED` before draining `.dynstr`.
-        fn prepare_dynamic(&self) -> Option<DynamicPlan> {
+        fn dynamic_sections(&self) -> Option<(Shdr, Shdr)> {
             let dyn_sh = self.find_section_by_type(SHT_DYNAMIC)?;
             let str_sh = *self.shdrs.get(usize::try_from(dyn_sh.link).ok()?)?;
             if str_sh.offset.checked_add(str_sh.size)? > self.file_len {
                 return None;
             }
-            let dyn_bytes = self.read_section(dyn_sh, MAX_DYNAMIC_BYTES)?;
+            Some((dyn_sh, str_sh))
+        }
+
+        fn prepare_dynamic_from_bytes(str_sh: Shdr, dyn_bytes: &[u8]) -> Option<DynamicPlan> {
             let mut entries: Vec<(i64, u64)> = Vec::new();
             for chunk in dyn_bytes.as_chunks::<16>().0 {
                 let tag = i64_le(chunk, 0)?;
@@ -1450,6 +1459,15 @@ mod linux_x86_64 {
                 entries,
                 prefetch,
             })
+        }
+
+        /// Phase 1 of reading `.dynamic`: parse `DT_NEEDED`/`DT_RUNPATH`/`DT_RPATH`
+        /// offsets and compute the single coalesced `.dynstr` read span so callers
+        /// can issue `POSIX_FADV_WILLNEED` before draining `.dynstr`.
+        fn prepare_dynamic(&self) -> Option<DynamicPlan> {
+            let (dyn_sh, str_sh) = self.dynamic_sections()?;
+            let dyn_bytes = self.read_section(dyn_sh, MAX_DYNAMIC_BYTES)?;
+            Self::prepare_dynamic_from_bytes(str_sh, &dyn_bytes)
         }
 
         fn finish_dynamic_with_pre_read(
@@ -3384,14 +3402,28 @@ mod linux_x86_64 {
         if band_len < 40 {
             return None;
         }
-        let (cargo_comment, band_buf) = pread_two_coalesced_if_same_pages(
-            &elf.file,
-            elf.file_len,
-            comment_off,
-            comment_len,
-            band_off,
-            band_len,
-        )?;
+        let (cargo_comment, band_buf) = match (
+            slice_in_window(0, &elf.head, comment_off, comment_len),
+            slice_in_window(0, &elf.head, band_off, band_len),
+        ) {
+            (Some(c), Some(b)) => (c.to_vec(), b.to_vec()),
+            (Some(c), None) => (
+                c.to_vec(),
+                pread_vec(&elf.file, elf.file_len, band_off, band_len)?,
+            ),
+            (None, Some(b)) => (
+                pread_vec(&elf.file, elf.file_len, comment_off, comment_len)?,
+                b.to_vec(),
+            ),
+            (None, None) => pread_two_coalesced_if_same_pages(
+                &elf.file,
+                elf.file_len,
+                comment_off,
+                comment_len,
+                band_off,
+                band_len,
+            )?,
+        };
         if !bytes_contain(&cargo_comment, rustc_stamp.as_bytes()) {
             return None;
         }
@@ -3578,23 +3610,49 @@ mod linux_x86_64 {
         if step1_len < 48 {
             return None;
         }
-        let dyn_plan = driver_elf.prepare_dynamic()?;
         let comment_len = usize::try_from(comment_sh.size).ok()?;
         if comment_len > MAX_COMMENT_BYTES {
             return None;
         }
-        let dyn_req = dyn_plan.prefetch.map(|(off, len, _)| (off, len));
-        let dyn_rel_base = dyn_plan.prefetch.map(|(_, _, base)| base);
-        let (dyn_batch_buf, driver_comment, step1_buf) = pread_three_coalesced_if_same_pages(
-            &driver_elf.file,
-            driver_elf.file_len,
-            dyn_req,
-            (comment_sh.offset, comment_len),
-            (rodata_sh.offset, step1_len),
-        )?;
-        let pre_batch = dyn_rel_base.zip(dyn_batch_buf);
-        let (driver_needed, driver_runpath) =
-            driver_elf.finish_dynamic_with_pre_read(dyn_plan, pre_batch)?;
+        let (dyn_sh, str_sh) = driver_elf.dynamic_sections()?;
+        let dyn_len = usize::try_from(dyn_sh.size).ok()?;
+        if dyn_len > MAX_DYNAMIC_BYTES {
+            return None;
+        }
+        let dyn_abuts_comment_or_rodata =
+            pages_overlap_or_abut(dyn_sh.offset, dyn_len, comment_sh.offset, comment_len)
+                || pages_overlap_or_abut(dyn_sh.offset, dyn_len, rodata_sh.offset, step1_len);
+        let (driver_needed, driver_runpath, driver_comment, step1_buf) =
+            if dyn_abuts_comment_or_rodata {
+                let (dyn_bytes_opt, driver_comment, step1_buf) =
+                    pread_three_coalesced_if_same_pages(
+                        &driver_elf.file,
+                        driver_elf.file_len,
+                        Some((dyn_sh.offset, dyn_len)),
+                        (comment_sh.offset, comment_len),
+                        (rodata_sh.offset, step1_len),
+                    )?;
+                let dyn_bytes = dyn_bytes_opt?;
+                let dyn_plan = Elf64::prepare_dynamic_from_bytes(str_sh, &dyn_bytes)?;
+                let (needed, runpath) = driver_elf.finish_dynamic_with_pre_read(dyn_plan, None)?;
+                (needed, runpath, driver_comment, step1_buf)
+            } else {
+                let dyn_plan = driver_elf.prepare_dynamic()?;
+                let dyn_req = dyn_plan.prefetch.map(|(off, len, _)| (off, len));
+                let dyn_rel_base = dyn_plan.prefetch.map(|(_, _, base)| base);
+                let (dyn_batch_buf, driver_comment, step1_buf) =
+                    pread_three_coalesced_if_same_pages(
+                        &driver_elf.file,
+                        driver_elf.file_len,
+                        dyn_req,
+                        (comment_sh.offset, comment_len),
+                        (rodata_sh.offset, step1_len),
+                    )?;
+                let pre_batch = dyn_rel_base.zip(dyn_batch_buf);
+                let (needed, runpath) =
+                    driver_elf.finish_dynamic_with_pre_read(dyn_plan, pre_batch)?;
+                (needed, runpath, driver_comment, step1_buf)
+            };
         if driver_runpath.as_deref() != Some("$ORIGIN/../lib") {
             return None;
         }
@@ -3640,7 +3698,11 @@ mod linux_x86_64 {
         )?;
         let pre_page = llvm_elf
             .llvm_data_producer_page_range()
-            .and_then(|(off, len)| pread_vec(&llvm_elf.file, llvm_elf.file_len, off, len));
+            .and_then(|(off, len)| {
+                slice_in_window(0, &llvm_elf.head, off, len)
+                    .map(|s| s.to_vec())
+                    .or_else(|| pread_vec(&llvm_elf.file, llvm_elf.file_len, off, len))
+            });
         let (llvm_maj, llvm_min, llvm_pat) = llvm_elf.read_llvm_version_fast_or_gnu_hash(
             expected_llvm_maj,
             expected_llvm_min,
@@ -6760,6 +6822,77 @@ mod linux_x86_64 {
                 st_recheck.is_none(),
                 "VCI_PLAN_RECHECK=1 must elide fstat on bounded direct-versions cache read"
             );
+        }
+
+        #[test]
+        fn elf_pages_overlap_or_abut_and_dynamic_from_bytes_coalescing_parity() {
+            // 1) `pages_overlap_or_abut` strictly requires same or abutting 4 KiB pages
+            //    (zero extra resident pages faulted on evicted ELFs).
+            assert!(pages_overlap_or_abut(100, 64, 2000, 64)); // same page 0
+            assert!(pages_overlap_or_abut(3900, 100, 4096, 128)); // abutting pages 0 & 1
+            assert!(!pages_overlap_or_abut(100, 64, 8192, 64)); // gap page 1 -> disjoint
+            assert!(!pages_overlap_or_abut(100, 0, 100, 64)); // empty slice
+
+            // 2) `prepare_dynamic_from_bytes` + `pread_three_coalesced_if_same_pages`
+            //    coalesces abutting `.dynamic`, `.comment`, and `.rodata` into 1 `pread64`
+            //    with exact byte parity against uncoalesced reads.
+            let td = tempfile::tempdir().unwrap();
+            let p = td.path().join("dyn-coalesce.bin");
+            let mut img = vec![0u8; 32_768];
+            let dyn_off = 4096u64;
+            let dyn_entries: [(i64, u64); 3] = [(DT_RUNPATH, 1), (DT_NEEDED, 16), (DT_NULL, 0)];
+            for (i, (tag, val)) in dyn_entries.iter().enumerate() {
+                let o = dyn_off as usize + i * 16;
+                img[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+                img[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+            }
+            let comment_off = 8192u64;
+            let comment_bytes = b"rustc version 1.95.0 (59807616e 2026-04-14)\0";
+            img[comment_off as usize..comment_off as usize + comment_bytes.len()]
+                .copy_from_slice(comment_bytes);
+            let rodata_off = 8320u64;
+            let rodata_bytes = b"59807616e0000000000000000000000000000000\0";
+            img[rodata_off as usize..rodata_off as usize + rodata_bytes.len()]
+                .copy_from_slice(rodata_bytes);
+            let dynstr_off = 20_480u64;
+            let dynstr_bytes = b"\0$ORIGIN/../lib\0libLLVM.so.22.1-rust-1.95.0-stable\0";
+            img[dynstr_off as usize..dynstr_off as usize + dynstr_bytes.len()]
+                .copy_from_slice(dynstr_bytes);
+            std::fs::write(&p, &img).unwrap();
+
+            let file = File::open(&p).unwrap();
+            let flen = img.len() as u64;
+            reset_elf_pread_stats();
+            let (dyn_opt, c_got, r_got) = pread_three_coalesced_if_same_pages(
+                &file,
+                flen,
+                Some((dyn_off, 48)),
+                (comment_off, comment_bytes.len()),
+                (rodata_off, rodata_bytes.len()),
+            )
+            .expect("coalesced read must succeed");
+            let stats = take_elf_pread_stats();
+            assert_eq!(
+                stats.pread_calls, 1,
+                "abutting .dynamic (page 1) + .comment/.rodata (page 2) must coalesce into 1 pread64"
+            );
+            assert_eq!(c_got.as_slice(), comment_bytes);
+            assert_eq!(r_got.as_slice(), rodata_bytes);
+
+            let str_sh = Shdr {
+                name_off: 0,
+                sh_type: 3,
+                sh_flags: 0,
+                sh_addr: 0,
+                offset: dynstr_off,
+                size: dynstr_bytes.len() as u64,
+                link: 0,
+                entsize: 0,
+            };
+            let plan = Elf64::prepare_dynamic_from_bytes(str_sh, &dyn_opt.unwrap())
+                .expect("prepare_dynamic_from_bytes must parse DT_RUNPATH and DT_NEEDED");
+            assert_eq!(plan.entries, vec![(DT_RUNPATH, 1), (DT_NEEDED, 16)]);
+            assert_eq!(plan.prefetch, Some((dynstr_off, dynstr_bytes.len(), 0)));
         }
 
         use camino::Utf8PathBuf;
