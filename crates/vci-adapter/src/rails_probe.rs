@@ -1244,7 +1244,7 @@ pub(crate) fn write_rails_checked_cache<T: Serialize>(dirs: &[Utf8PathBuf], key:
             let compute_dir_flags = |job_dirs: &[Utf8PathBuf]| -> ([bool; 2], [bool; 2]) {
                 let mut need_mkdir = [false; 2];
                 let mut parent_known = [false; 2];
-                let mut g = created.lock().unwrap_or_else(|e| e.into_inner());
+                let g = created.lock().unwrap_or_else(|e| e.into_inner());
                 for (i, dir) in job_dirs.iter().enumerate() {
                     if let Some(p) = dir.parent()
                         && g.contains(p)
@@ -1253,6 +1253,18 @@ pub(crate) fn write_rails_checked_cache<T: Serialize>(dirs: &[Utf8PathBuf], key:
                     }
                     if !g.contains(dir) {
                         need_mkdir[i] = true;
+                    }
+                }
+                (need_mkdir, parent_known)
+            };
+
+            let mark_dirs_created = |job_dirs: &[Utf8PathBuf], need_mkdir: &[bool; 2]| {
+                if !need_mkdir.iter().any(|&f| f) {
+                    return;
+                }
+                let mut g = created.lock().unwrap_or_else(|e| e.into_inner());
+                for (i, dir) in job_dirs.iter().enumerate() {
+                    if need_mkdir[i] {
                         if g.len() >= 128 {
                             g.clear();
                         }
@@ -1262,7 +1274,6 @@ pub(crate) fn write_rails_checked_cache<T: Serialize>(dirs: &[Utf8PathBuf], key:
                         }
                     }
                 }
-                (need_mkdir, parent_known)
             };
 
             let enqueue_or_sync = |job_dirs: &[Utf8PathBuf], job_key: &str, data: Box<[u8]>| {
@@ -1294,6 +1305,13 @@ pub(crate) fn write_rails_checked_cache<T: Serialize>(dirs: &[Utf8PathBuf], key:
                 };
                 if let Some(fallback_buf) = fallback {
                     write_rails_checked_cache_sync_bytes(created, job_dirs, job_key, &fallback_buf);
+                } else {
+                    // Only record `dir` as created AFTER this job is already
+                    // ordered in the flusher FIFO ring, so a concurrent
+                    // sibling thread cannot enqueue a `need_mkdir = false`
+                    // job ahead of our `need_mkdir = true` job and trip an
+                    // `openat(ENOENT)` retry on cold runs.
+                    mark_dirs_created(job_dirs, &need_mkdir);
                 }
             };
 
@@ -1347,7 +1365,11 @@ fn write_rails_checked_cache_sync_bytes(
         match write_res {
             Ok(()) => return,
             Err(e) if already_known && e.kind() == std::io::ErrorKind::NotFound => {
-                if std::fs::create_dir_all(dir).is_err() {
+                #[cfg(unix)]
+                let mk_retry = mkdir_single_fast_unix(dir);
+                #[cfg(not(unix))]
+                let mk_retry = std::fs::create_dir_all(dir);
+                if mk_retry.is_err() {
                     continue;
                 }
                 #[cfg(unix)]
@@ -6897,22 +6919,33 @@ impl RailsOpenDirWave {
         } else {
             None
         };
-        if let Some((entries, kinds)) = upgrade_cached
-            && let WarmLstatResult::Dir(st) = warm_lstat_shared(path)
-            && st.ino != 0
-        {
-            let upgraded = CachedOpenedDir::Ok {
-                stat: Some(st.clone()),
-                entries,
-                kinds,
-            };
-            if self.retain && !is_stat_racy(&st, current_unix_secs()) {
-                let upgraded_slot = WaveSlot::new();
-                upgraded_slot.complete(upgraded.clone());
-                let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-                g.insert(key, upgraded_slot);
+        if let Some((entries, kinds)) = upgrade_cached {
+            #[allow(clippy::unnecessary_cast)]
+            let resolved_st = pre_stat
+                .filter(|st| {
+                    st.ino != 0
+                        && (st.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
+                        && !is_stat_racy(st, current_unix_secs())
+                })
+                .cloned()
+                .or_else(|| match warm_lstat_shared(path) {
+                    WarmLstatResult::Dir(st) if st.ino != 0 => Some(st),
+                    _ => None,
+                });
+            if let Some(st) = resolved_st {
+                let upgraded = CachedOpenedDir::Ok {
+                    stat: Some(st.clone()),
+                    entries,
+                    kinds,
+                };
+                if self.retain && !is_stat_racy(&st, current_unix_secs()) {
+                    let upgraded_slot = WaveSlot::new();
+                    upgraded_slot.complete(upgraded.clone());
+                    let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    g.insert(key, upgraded_slot);
+                }
+                return (None, Some(upgraded), None);
             }
-            return (None, Some(upgraded), None);
         }
         let (slot, is_owner) = {
             let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -7033,7 +7066,39 @@ impl RailsOpenDirWave {
                         self.run_live_at(parent, path, nofollow, stat_mode, keep_fd, pre_stat);
                     (Some(live), None, fd)
                 }
-                CachedOpenedDir::Ok { stat: None, .. } if need_stat => {
+                CachedOpenedDir::Ok {
+                    stat: None,
+                    entries,
+                    kinds,
+                } if need_stat => {
+                    if !keep_fd {
+                        #[allow(clippy::unnecessary_cast)]
+                        let resolved_st = pre_stat
+                            .filter(|st| {
+                                st.ino != 0
+                                    && (st.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
+                                    && !is_stat_racy(st, current_unix_secs())
+                            })
+                            .cloned()
+                            .or_else(|| match warm_lstat_shared(path) {
+                                WarmLstatResult::Dir(st) if st.ino != 0 => Some(st),
+                                _ => None,
+                            });
+                        if let Some(st) = resolved_st {
+                            let upgraded = CachedOpenedDir::Ok {
+                                stat: Some(st.clone()),
+                                entries,
+                                kinds,
+                            };
+                            if self.retain && !is_stat_racy(&st, current_unix_secs()) {
+                                let upgraded_slot = WaveSlot::new();
+                                upgraded_slot.complete(upgraded.clone());
+                                let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                                g.insert((path.to_path_buf(), nofollow), upgraded_slot);
+                            }
+                            return (None, Some(upgraded), None);
+                        }
+                    }
                     let (live, fd) =
                         self.run_live_at(parent, path, nofollow, stat_mode, keep_fd, pre_stat);
                     (Some(live), None, fd)
@@ -7474,11 +7539,6 @@ fn open_dir_stat_mode_for_active_wave() -> OpenDirStatMode {
 #[cfg(unix)]
 fn read_dir_kinds_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
     read_dir_kinds_inflight_mode(dir, false, open_dir_stat_mode_for_active_wave())
-}
-
-#[cfg(unix)]
-fn read_dir_kinds_nofollow_inflight(dir: &Path) -> Option<Arc<DirKindsMap>> {
-    read_dir_kinds_inflight_mode(dir, true, open_dir_stat_mode_for_active_wave())
 }
 
 #[cfg(unix)]
@@ -8960,10 +9020,11 @@ pub(crate) fn verify_sqlite_tracked_witness(
             let next_start = decoded[j].0;
             let next_end = next_start.saturating_add(decoded[j].1.len() as u64);
             let merged_end = batch_end.max(next_end);
-            let page_gap = ((merged_end - 1) >> 12).saturating_sub(batch_start >> 12);
+            let cur_end_page = (batch_end.saturating_sub(1)) >> 12;
+            let next_start_page = next_start >> 12;
             let page_tight = next_start >= batch_start
                 && merged_end > batch_start
-                && page_gap <= 1
+                && next_start_page.saturating_sub(cur_end_page) <= 1
                 && (merged_end - batch_start) <= verify_buf.len() as u64;
             if page_tight {
                 batch_end = merged_end;
@@ -10015,6 +10076,92 @@ pub(crate) fn stat_opt_uid_and_canonicalize_opath_linux(
     }
     crate::cache_util::seed_active_canon_from_fd(path, &canon, &fp);
     Some((fp, uid, canon))
+}
+
+/// Canonicalize an existing directory on Linux via `O_PATH | O_DIRECTORY` +
+/// `readlink("/proc/self/fd/<fd>")` without issuing a redundant `fstat(2)`
+/// when the caller only needs the canonical directory path (e.g. collector
+/// discovery). Preserves owner seeding for `is_readonly_external_sys_prefix`
+/// paths so root-owned `/usr/share/...` collector installs continue to fold.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn canonicalize_dir_opath_linux(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if !warm_wave_recheck_bypassed_on_thread()
+        && let Some(wave) = active_rails_warm_stat_wave()
+        && !wave.is_bypass()
+    {
+        if let Some(canon) = wave.lookup_fd_canon(path)
+            && wave.is_proven_non_symlink_dir(&canon)
+        {
+            return Some(canon);
+        }
+        if is_normalized_absolute_path(path) && wave.is_proven_non_symlink_dir(path) {
+            return Some(path.to_path_buf());
+        }
+    }
+
+    let snapshot_active =
+        crate::cache_util::plan_snapshot_wave_active() && !warm_wave_recheck_bypassed_on_thread();
+    if snapshot_active
+        && matches!(
+            crate::cache_util::lookup_plan_snapshot_lstat(path),
+            crate::cache_util::PlanSnapshotLstat::Enoent
+        )
+    {
+        return None;
+    }
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let raw_fd = match openat_rel_cstr(libc::AT_FDCWD, bytes, flags) {
+        Ok(fd) => fd,
+        Err(err) => {
+            if snapshot_active && err.raw_os_error() == Some(libc::ENOENT) {
+                crate::cache_util::record_plan_snapshot_enoent(path);
+            }
+            if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) {
+                let canon = std::fs::canonicalize(path).ok()?;
+                return canon.is_dir().then_some(canon);
+            }
+            return None;
+        }
+    };
+
+    struct RawFdGuard(libc::c_int);
+    impl Drop for RawFdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+    let fd_guard = RawFdGuard(raw_fd);
+    let canon =
+        readlink_proc_self_fd_linux(fd_guard.0).or_else(|| std::fs::canonicalize(path).ok())?;
+    if !warm_wave_recheck_bypassed_on_thread()
+        && is_readonly_external_sys_prefix(&canon)
+        && let Ok((fp, uid)) = fstat_fingerprint_and_uid_raw(fd_guard.0)
+        && (fp.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
+    {
+        seed_readonly_external_dir_owner(&canon, &fp, uid);
+        seed_warm_lstat_if_plan_wave(&canon, WarmLstatResult::Dir(fp));
+    }
+    drop(fd_guard);
+    if !warm_wave_recheck_bypassed_on_thread()
+        && let Some(wave) = active_rails_warm_stat_wave()
+        && !wave.is_bypass()
+    {
+        wave.record_fd_canon(path, &canon);
+        wave.seed_proven_non_symlink_ancestors(&canon);
+    }
+    Some(canon)
 }
 
 #[cfg(test)]
@@ -14633,12 +14780,18 @@ impl RailsExternalCacheRoots {
             } else {
                 OpenDirStatMode::NeedStat
             };
-            match open_dir_and_read_at_shared_arc(
+            let pre_stat = if stat_mode == OpenDirStatMode::NeedStat {
+                verified_dir_fp_in_wave(vci_dir.as_std_path())
+            } else {
+                None
+            };
+            match open_dir_and_read_at_shared_arc_with_pre_stat(
                 None,
                 vci_dir.as_std_path(),
                 true,
                 stat_mode,
                 false,
+                pre_stat.as_ref(),
             )
             .0
             {
@@ -14808,57 +14961,115 @@ impl RailsExternalCacheRoots {
                 } else {
                     None
                 };
-                let (exists, is_symlink, st, entries) =
-                    match open_dir_and_read_at_shared_arc_with_pre_stat(
-                        None,
-                        vci_dir.as_std_path(),
-                        true,
-                        stat_mode,
-                        false,
-                        pre_stat.as_ref(),
-                    )
-                    .0
-                    {
-                        OpenedDirShared::Ok { stat, entries } => {
-                            let entries_map = dirent_entries_to_cache_kinds(&entries);
-                            mark_rails_cache_dirs_known_existing_batch(&vci_dir, &entries_map);
-                            let (checked_st, cached_entries) = if stat.ino != 0 {
-                                let cached = (!is_stat_racy(&stat, now_sec)).then_some(entries_map);
-                                (Some(stat), cached)
-                            } else {
-                                (None, Some(entries_map))
+                // On Linux, when `root` has >= 2 unverified path components
+                // above any known-canonical ancestor (e.g. `/tmp/vci-.../xdg`
+                // or `/home/runner/.cache`), retaining the already-open
+                // `O_DIRECTORY | O_NOFOLLOW` fd lets a single
+                // `readlink("/proc/self/fd/<fd>")` prove canonical containment
+                // instead of `2..N` component-by-component `newfstatat`s.
+                #[cfg(target_os = "linux")]
+                let keep_fd_for_canon = !working_tree_roots.is_empty()
+                    && !is_proven_non_symlink_dir_in_wave(root.as_std_path())
+                    && {
+                        let std_root = root.as_std_path();
+                        let best_anc = std_root.ancestors().find(|anc| {
+                            anc.parent().is_some()
+                                && !anc.as_os_str().is_empty()
+                                && known_canonical_roots
+                                    .iter()
+                                    .any(|kc| kc.as_std_path().starts_with(anc))
+                        });
+                        let unverified_depth =
+                            match best_anc.and_then(|anc| std_root.strip_prefix(anc).ok()) {
+                                Some(rel) => rel
+                                    .components()
+                                    .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                                    .count(),
+                                None => std_root
+                                    .components()
+                                    .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                                    .count(),
                             };
-                            (true, false, checked_st, cached_entries)
+                        unverified_depth >= 2
+                    };
+                #[cfg(not(target_os = "linux"))]
+                let keep_fd_for_canon = false;
+                let (opened_res, kept_fd) = open_dir_and_read_at_shared_arc_with_pre_stat(
+                    None,
+                    vci_dir.as_std_path(),
+                    true,
+                    stat_mode,
+                    keep_fd_for_canon,
+                    pre_stat.as_ref(),
+                );
+                let mut containment_verified = false;
+                let (exists, is_symlink, st, entries) = match opened_res {
+                    OpenedDirShared::Ok { stat, entries } => {
+                        #[cfg(target_os = "linux")]
+                        if let Some(fd) = kept_fd {
+                            use std::os::unix::io::AsRawFd as _;
+                            let canon_vci = readlink_proc_self_fd_linux(fd.as_raw_fd());
+                            drop(fd);
+                            if let Some(canon_vci) = canon_vci
+                                && let Some(canon_root) = canon_vci.parent()
+                                && let Ok(canon_root_utf8) =
+                                    Utf8PathBuf::from_path_buf(canon_root.to_path_buf())
+                            {
+                                if canon_vci == vci_dir.as_std_path() {
+                                    seed_proven_non_symlink_ancestors_if_plan_wave(&canon_vci);
+                                }
+                                if working_tree_roots
+                                    .iter()
+                                    .any(|r| canon_root_utf8.starts_with(r))
+                                {
+                                    return None;
+                                }
+                                containment_verified = true;
+                            }
                         }
-                        OpenedDirShared::NotFound => (false, false, None, None),
-                        OpenedDirShared::Symlink => (true, true, None, None),
-                        OpenedDirShared::NotADirectory | OpenedDirShared::Err(_) => {
-                            match warm_lstat_shared(vci_dir.as_std_path()) {
-                                WarmLstatResult::RegularFile(fp) => (false, false, Some(fp), None),
-                                WarmLstatResult::Absent => (false, false, None, None),
-                                WarmLstatResult::Dir(fp) => (true, false, Some(fp), None),
-                                WarmLstatResult::Other => {
-                                    match std::fs::symlink_metadata(vci_dir.as_std_path()) {
-                                        Ok(m) if !m.file_type().is_symlink() => (
-                                            m.file_type().is_dir(),
-                                            false,
-                                            Some(stat_fingerprint_from_meta(&m)),
-                                            None,
-                                        ),
-                                        Ok(_) => (true, true, None, None),
-                                        Err(_) => (false, false, None, None),
-                                    }
+                        #[cfg(not(target_os = "linux"))]
+                        drop(kept_fd);
+                        let entries_map = dirent_entries_to_cache_kinds(&entries);
+                        mark_rails_cache_dirs_known_existing_batch(&vci_dir, &entries_map);
+                        let (checked_st, cached_entries) = if stat.ino != 0 {
+                            let cached = (!is_stat_racy(&stat, now_sec)).then_some(entries_map);
+                            (Some(stat), cached)
+                        } else {
+                            (None, Some(entries_map))
+                        };
+                        (true, false, checked_st, cached_entries)
+                    }
+                    OpenedDirShared::NotFound => (false, false, None, None),
+                    OpenedDirShared::Symlink => (true, true, None, None),
+                    OpenedDirShared::NotADirectory | OpenedDirShared::Err(_) => {
+                        match warm_lstat_shared(vci_dir.as_std_path()) {
+                            WarmLstatResult::RegularFile(fp) => (false, false, Some(fp), None),
+                            WarmLstatResult::Absent => (false, false, None, None),
+                            WarmLstatResult::Dir(fp) => (true, false, Some(fp), None),
+                            WarmLstatResult::Other => {
+                                match std::fs::symlink_metadata(vci_dir.as_std_path()) {
+                                    Ok(m) if !m.file_type().is_symlink() => (
+                                        m.file_type().is_dir(),
+                                        false,
+                                        Some(stat_fingerprint_from_meta(&m)),
+                                        None,
+                                    ),
+                                    Ok(_) => (true, true, None, None),
+                                    Err(_) => (false, false, None, None),
                                 }
                             }
                         }
-                    };
-                let check_containment_on = if is_symlink { &vci_dir } else { &root };
-                if rails_is_inside_any_with_canonical(
-                    check_containment_on,
-                    &working_tree_roots,
-                    &known_canonical_roots,
-                ) {
-                    return None;
+                    }
+                };
+                if !containment_verified {
+                    let check_containment_on = if is_symlink { &vci_dir } else { &root };
+                    if rails_is_inside_any_with_canonical(
+                        check_containment_on,
+                        &working_tree_roots,
+                        &known_canonical_roots,
+                    ) {
+                        return None;
+                    }
                 }
                 Some(CheckedVciDir {
                     dir: vci_dir.clone(),
@@ -23068,15 +23279,20 @@ mod native_ruby_elf {
                 {
                     self.rpath_dir_names.insert(dir.to_path_buf(), shared_entry);
                 } else {
+                    let rpath_stat_mode = if is_readonly_external_sys_prefix(dir) {
+                        open_dir_stat_mode_for_active_wave()
+                    } else {
+                        OpenDirStatMode::KindsOnly
+                    };
                     let computed = if parent_is_canonical {
-                        if let Some(m) = read_dir_kinds_nofollow_inflight(dir) {
+                        if let Some(m) = read_dir_kinds_inflight_mode(dir, true, rpath_stat_mode) {
                             seeded_canon = true;
                             Some(m)
                         } else {
-                            read_dir_kinds_inflight(dir)
+                            read_dir_kinds_inflight_mode(dir, false, rpath_stat_mode)
                         }
                     } else {
-                        read_dir_kinds_inflight(dir)
+                        read_dir_kinds_inflight_mode(dir, false, rpath_stat_mode)
                     };
                     if let Some(ref pool) = self.shared {
                         pool.insert_rpath_dir(dir.to_path_buf(), computed.clone());
@@ -45442,6 +45658,299 @@ end
         for h in handles {
             h.join()
                 .expect("worker thread must complete without deadlock or panic");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonicalize_dir_opath_linux_zero_fstat_and_fail_closed_on_non_dir() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().canonicalize().unwrap();
+        let real_dir = root.join("collector");
+        let sym_dir = root.join("collector-link");
+        let reg_file = root.join("not-a-dir.rb");
+        let missing = root.join("does-not-exist");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(&reg_file, b"# file\n").unwrap();
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+
+        let before_fstat = open_dir_fstat_calls() + fstat_fd_calls();
+        assert_eq!(
+            canonicalize_dir_opath_linux(&real_dir).as_deref(),
+            Some(real_dir.as_path())
+        );
+        assert_eq!(
+            canonicalize_dir_opath_linux(&sym_dir).as_deref(),
+            Some(real_dir.as_path())
+        );
+        assert_eq!(
+            canonicalize_dir_opath_linux(&reg_file),
+            None,
+            "regular file must fail closed via O_DIRECTORY"
+        );
+        assert_eq!(canonicalize_dir_opath_linux(&missing), None);
+        assert_eq!(
+            open_dir_fstat_calls() + fstat_fd_calls() - before_fstat,
+            0,
+            "canonicalize_dir_opath_linux must issue 0 fstat calls on non-system dirs"
+        );
+
+        let _wave = enter_rails_warm_stat_wave(&None);
+        assert_eq!(
+            canonicalize_dir_opath_linux(&sym_dir).as_deref(),
+            Some(real_dir.as_path())
+        );
+        let before_cached_rl = readlink_proc_fd_calls();
+        assert_eq!(
+            canonicalize_dir_opath_linux(&sym_dir).as_deref(),
+            Some(real_dir.as_path())
+        );
+        assert_eq!(
+            canonicalize_dir_opath_linux(&real_dir).as_deref(),
+            Some(real_dir.as_path())
+        );
+        assert_eq!(
+            readlink_proc_fd_calls() - before_cached_rl,
+            0,
+            "active wave must reuse canonical directory proof with 0 readlink calls"
+        );
+
+        let recheck_env: ChildEnv = Some(vec![(
+            OsString::from("VCI_PLAN_RECHECK"),
+            OsString::from("1"),
+        )]);
+        let _recheck = enter_rails_warm_stat_wave(&recheck_env);
+        let before_rc_rl = readlink_proc_fd_calls();
+        let before_rc_fs = open_dir_fstat_calls() + fstat_fd_calls();
+        assert_eq!(
+            canonicalize_dir_opath_linux(&sym_dir).as_deref(),
+            Some(real_dir.as_path())
+        );
+        assert_eq!(
+            readlink_proc_fd_calls() - before_rc_rl,
+            1,
+            "VCI_PLAN_RECHECK=1 must re-verify canonical path live"
+        );
+        assert_eq!(
+            open_dir_fstat_calls() + fstat_fd_calls() - before_rc_fs,
+            0,
+            "VCI_PLAN_RECHECK=1 canonicalize_dir_opath_linux must issue 0 fstat calls"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn check_vci_dir_fd_containment_uses_single_readlink_and_rejects_repo_symlink() {
+        let td = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let project = repo.join("rails-app");
+        let xdg_deep = root.join("level1/level2/xdg");
+        let xdg_vci = xdg_deep.join("vci");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&xdg_vci).unwrap();
+
+        let env: ChildEnv = Some(vec![(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from(xdg_deep.as_str()),
+        )]);
+        let git_repo = find_git_repo(&repo);
+        assert!(git_repo.is_some(), "fixture repo must have .git");
+        let _wave = enter_rails_warm_stat_wave(&env);
+        let before_lstat = rails_warm_wave_thread_lstat_live_calls();
+        let before_rl = readlink_proc_fd_calls();
+        let resolved = RailsExternalCacheRoots::resolve(
+            &project,
+            &project,
+            Some(&repo),
+            git_repo.as_ref(),
+            true,
+            &env,
+        );
+        assert_eq!(
+            resolved.primary_user.as_deref(),
+            Some(xdg_vci.as_path()),
+            "external XDG vci cache root must be accepted"
+        );
+        assert!(
+            readlink_proc_fd_calls() > before_rl,
+            "deep unverified XDG root must resolve containment via open vci dir fd readlink"
+        );
+        assert_eq!(
+            rails_warm_wave_thread_lstat_live_calls() - before_lstat,
+            0,
+            "open-fd readlink containment must avoid walking XDG components with lstat"
+        );
+
+        // Symlinked XDG_CACHE_HOME pointing inside `repo` must be rejected fail-closed.
+        let inside_repo = repo.join("secret-cache");
+        std::fs::create_dir_all(inside_repo.join("vci")).unwrap();
+        let evil_xdg = root.join("alt1/alt2/evil-xdg");
+        std::fs::create_dir_all(evil_xdg.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(inside_repo.as_std_path(), evil_xdg.as_std_path()).unwrap();
+        let evil_env: ChildEnv = Some(vec![(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from(evil_xdg.as_str()),
+        )]);
+        let resolved_evil = RailsExternalCacheRoots::resolve(
+            &project,
+            &project,
+            Some(&repo),
+            None,
+            true,
+            &evil_env,
+        );
+        assert!(
+            resolved_evil.primary_user.as_deref() != Some(evil_xdg.join("vci").as_path())
+                && !resolved_evil
+                    .primary_user
+                    .as_ref()
+                    .is_some_and(|r| r.starts_with(&repo)),
+            "symlinked XDG_CACHE_HOME escaping into repo must be rejected fail-closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_sqlite_tracked_witness_coalesces_multipage_adjacent_slices() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("fake_sqlite3_native.so");
+        let mut data = vec![0xA5u8; 32 * 1024];
+        data[0..4].copy_from_slice(b"\x7fELF");
+        data[16 * 1024 + 16..16 * 1024 + 24].copy_from_slice(b"SLICE_P4");
+        data[20 * 1024 + 32..20 * 1024 + 40].copy_from_slice(b"SLICE_P5");
+        data[24 * 1024 + 48..24 * 1024 + 56].copy_from_slice(b"SLICE_P6");
+        std::fs::write(&path, &data).unwrap();
+        let st = stat_fingerprint(&path).unwrap();
+        let head_len = 8_192usize;
+        let head_blake3 = vci_core::blake3_hex(&data[..head_len]);
+        let witness = SqliteTrackedWitness {
+            file_len: data.len() as u64,
+            head_len,
+            head_blake3,
+            extra_slices: vec![
+                (16 * 1024 + 16, hex::encode(b"SLICE_P4")),
+                (20 * 1024 + 32, hex::encode(b"SLICE_P5")),
+                (24 * 1024 + 48, hex::encode(b"SLICE_P6")),
+            ],
+        };
+        assert!(
+            verify_sqlite_tracked_witness(&path, &st, &witness),
+            "3-page adjacent witness slices must coalesce and verify cleanly"
+        );
+        let mut bad = witness.clone();
+        bad.extra_slices[2].1 = hex::encode(b"SLICE_XX");
+        assert!(
+            !verify_sqlite_tracked_witness(&path, &st, &bad),
+            "single-byte mismatch in coalesced witness slice must fail closed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_cold_async_flusher_cache_writes_have_zero_missing_entries() {
+        let td = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        let bucket = root.join("xdg/vci/rails-walk-v1");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let pending = Arc::new(Mutex::new(PendingRailsCacheWrites::default()));
+        let mut handles = Vec::with_capacity(8);
+        for tid in 0..8usize {
+            let b = Arc::clone(&barrier);
+            let dir = bucket.clone();
+            let p = Arc::clone(&pending);
+            handles.push(std::thread::spawn(move || {
+                let _flush_scope = enter_rails_async_flush_scope(&p);
+                b.wait();
+                let key = format!("concurrent_cold_key_{tid}");
+                let payload = format!("{{\"tid\":{tid},\"data\":\"{}\"}}", "x".repeat(6000));
+                write_rails_checked_cache(&[dir], &key, &payload);
+            }));
+        }
+        for h in handles {
+            h.join().expect("cache writer thread must not panic");
+        }
+        pending.lock().unwrap().flush();
+        for tid in 0..8usize {
+            let key = format!("concurrent_cold_key_{tid}");
+            let read_back: Option<String> =
+                read_rails_checked_cache_no_stat(std::slice::from_ref(&bucket), &key);
+            assert!(
+                read_back.is_some(),
+                "cold concurrent cache write for {key} must be durably visible after flush scope"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_dir_wave_inflight_kinds_only_upgrades_need_stat_waiter_without_rescan() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().canonicalize().unwrap().join("shared_specs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.gemspec"), b"spec").unwrap();
+        let WarmLstatResult::Dir(mut dir_st) = warm_lstat_live(&dir) else {
+            panic!("expected dir");
+        };
+        dir_st.mtime_sec = dir_st.mtime_sec.saturating_sub(10);
+        dir_st.ctime_sec = dir_st.ctime_sec.saturating_sub(10);
+
+        // Pre-insert an in-flight slot to deterministically exercise the
+        // concurrent waiter path (`KindsOnly` owner -> `NeedStat` waiter with
+        // `keep_fd = false`), verifying it upgrades via `pre_stat` without
+        // issuing a second live directory scan.
+        let wave = Arc::new(RailsOpenDirWave::new(false, true));
+        let slot = WaveSlot::new();
+        {
+            let mut g = wave.slots.lock().unwrap();
+            g.insert((dir.clone(), true), Arc::clone(&slot));
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let wave_w = Arc::clone(&wave);
+        let dir_w = dir.clone();
+        let dir_st_w = dir_st.clone();
+        let barrier_w = Arc::clone(&barrier);
+        let waiter = std::thread::spawn(move || {
+            barrier_w.wait();
+            let before_fs = open_dir_fstat_calls();
+            let before_ls = rails_warm_wave_thread_lstat_live_calls();
+            let (opened, fd) = wave_w.open_shared_at_with_pre_stat(
+                None,
+                &dir_w,
+                true,
+                OpenDirStatMode::NeedStat,
+                false,
+                Some(&dir_st_w),
+            );
+            assert!(fd.is_none());
+            assert_eq!(
+                open_dir_fstat_calls() - before_fs,
+                0,
+                "upgraded waiter must not re-open/fstat directory"
+            );
+            assert_eq!(
+                rails_warm_wave_thread_lstat_live_calls() - before_ls,
+                0,
+                "valid non-racy pre_stat must upgrade KindsOnly slot with 0 lstat calls"
+            );
+            opened
+        });
+
+        barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let entries = vec![(OsString::from("a.gemspec"), DirentKind::File)];
+        slot.complete(CachedOpenedDir::ok(None, entries));
+
+        let opened = waiter.join().expect("waiter thread");
+        match opened {
+            OpenedDirShared::Ok { stat, entries } => {
+                assert_eq!(stat, dir_st);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].0, OsString::from("a.gemspec"));
+            }
+            _ => panic!("expected upgraded OpenedDirShared::Ok"),
         }
     }
 }
