@@ -479,12 +479,12 @@ pub fn log_path() -> Option<Utf8PathBuf> {
 /// Append this command's line (best effort: the log never fails a command).
 /// `store`: the kind of the attestation store it used, if it used one.
 pub fn write(args: &[String], exit: i32, secs: f64, store: Option<&str>) {
-    let lines = vci_core::metrics::take();
-    let cmd = args.get(1).cloned().unwrap_or_default();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("");
     if cmd == "metrics" {
         return;
     }
     let Some(path) = log_path() else { return };
+    let lines = vci_core::metrics::take();
     let flags: Vec<&str> = args
         .iter()
         .skip(2)
@@ -567,35 +567,72 @@ fn write_jsonl_line(f: &mut std::fs::File, line: &str) -> std::io::Result<()> {
     f.write_all(&owned)
 }
 
+fn read_all_no_statx(f: &mut std::fs::File, hint_len: u64) -> std::io::Result<Vec<u8>> {
+    // Read with raw `Read::read` chunks directly into a pre-sized buffer so
+    // Linux rotation never calls `File::read_to_end` / `buffer_capacity_required`
+    // / `statx` and avoids an extra intermediate copy.
+    const CHUNK_BYTES: usize = 256 * 1024;
+    let initial_cap = usize::try_from(hint_len).unwrap_or(0).saturating_add(1);
+    let mut buf = Vec::new();
+    let _ = buf.try_reserve_exact(initial_cap);
+    let mut filled = 0usize;
+    loop {
+        if buf.len() == filled {
+            let next_len = filled.saturating_add(CHUNK_BYTES);
+            buf.resize(next_len, 0);
+        }
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => {
+                buf.truncate(filled);
+                return Ok(buf);
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn append_with_limit(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
+    let (mut f, can_read) = match std::fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
-        .open(path)?;
+        .open(path)
+    {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?,
+            false,
+        ),
+        Err(e) => return Err(e),
+    };
     let len = f.seek(SeekFrom::End(0)).unwrap_or(0);
     if len > max_bytes {
-        drop(f);
-        // Keep the newer half. Read with raw `Read::read` chunks into a buffer
-        // pre-sized from the `lseek` length so Linux rotation never calls
-        // `File::read_to_end` / `buffer_capacity_required` / `statx`.
-        let mut rf = std::fs::File::open(path)?;
-        let cap = usize::try_from(len).unwrap_or(0).saturating_add(1);
-        let mut buf = Vec::new();
-        let _ = buf.try_reserve_exact(cap);
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match rf.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        // Keep the newer half. Reuse the already-opened read+append FD to read,
+        // truncate, and rewrite in place (eliminating 2 extra openat/close pairs
+        // while keeping `statx == 0`), validating UTF-8 before truncating.
+        let buf = if can_read {
+            f.seek(SeekFrom::Start(0))?;
+            read_all_no_statx(&mut f, len)?
+        } else {
+            let mut rf = std::fs::File::open(path)?;
+            read_all_no_statx(&mut rf, len)?
+        };
         let text = String::from_utf8(buf)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let all: Vec<&str> = text.lines().collect();
         let keep = all[all.len() / 2..].join("\n");
-        return std::fs::write(path, format!("{keep}\n{line}\n"));
+        let rotated = format!("{keep}\n{line}\n");
+        if can_read {
+            f.set_len(0)?;
+            return f.write_all(rotated.as_bytes());
+        }
+        drop(f);
+        return std::fs::write(path, rotated);
     }
     write_jsonl_line(&mut f, line)
 }
@@ -1371,6 +1408,42 @@ mod tests {
             std::fs::read_to_string(&long_path).unwrap(),
             format!("{long_line}\n")
         );
+    }
+
+    #[test]
+    fn append_with_limit_single_fd_rotation_preserves_exact_tail_and_invalid_utf8_fails_closed() {
+        let t = tempfile::tempdir().unwrap();
+
+        // Multi-chunk rotation (> 256 KiB read chunk size) matches reference
+        // retained-tail byte-for-byte.
+        let p = t.path().join("rotate-multi-chunk.jsonl");
+        let mut initial = String::new();
+        for i in 0..4000usize {
+            initial.push_str(&format!(
+                r#"{{"v":1,"idx":{i},"pad":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
+            ));
+            initial.push('\n');
+        }
+        assert!(initial.len() > 300 * 1024);
+        std::fs::write(&p, &initial).unwrap();
+        let all_before: Vec<&str> = initial.lines().collect();
+        let new_line = r#"{"v":1,"idx":4000,"cmd":"plan"}"#;
+        let expected = format!(
+            "{}\n{new_line}\n",
+            all_before[all_before.len() / 2..].join("\n")
+        );
+
+        append_with_limit(&p, new_line, 200 * 1024).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), expected);
+
+        // Invalid UTF-8 file must fail closed BEFORE truncating, leaving original
+        // bytes intact on disk.
+        let bad = t.path().join("invalid-utf8.jsonl");
+        let raw_bad: Vec<u8> = [0xffu8, 0xfeu8, b'\n'].repeat(100);
+        std::fs::write(&bad, &raw_bad).unwrap();
+        let err = append_with_limit(&bad, new_line, 10).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&bad).unwrap(), raw_bad);
     }
 
     #[test]
