@@ -1014,7 +1014,7 @@ fn cached_snapshot_blob(root: &Utf8Path, target: &Target, key: &str) -> Option<S
 fn local_meta_commit_fast(store: &AttestStore<'_>) -> Option<String> {
     let ns = store.namespace().ok()?;
     let local_ref = format!("refs/{ns}/local/main");
-    if let Ok(store_dir) = store.store_dir()
+    if let Ok(store_dir) = store.store_dir_ref()
         && let Ok(text) =
             crate::gix_read::read_small_text_file_fast(store_dir.join(&local_ref).as_std_path())
     {
@@ -1342,7 +1342,7 @@ struct PreloadedLazyRo {
 
 struct BatchConns {
     root: Utf8PathBuf,
-    email: String,
+    email: Option<String>,
     /// Opened lazily only when `current_is` encounters a `is_git_ref`/
     /// `is_promised` row or when a caller invokes `write_session()`.
     session: Option<std::rc::Rc<Session>>,
@@ -2627,6 +2627,48 @@ fn take_global_ro_slot(
     hit.and_then(checkout_slot)
 }
 
+fn conn_has_promised_noalloc(conn: &rusqlite::Connection) -> Option<bool> {
+    // SAFETY: `conn.handle()` is a live `sqlite3*` owned by `conn`, and the
+    // static C-string SQL is NUL-terminated and immutable for the call.
+    unsafe {
+        let raw_db = conn.handle();
+        let mut stmt: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
+        let sql = c"SELECT EXISTS (SELECT 1 FROM metadata WHERE is_promised = 1)";
+        if rusqlite::ffi::sqlite3_prepare_v2(
+            raw_db,
+            sql.as_ptr(),
+            -1,
+            &mut stmt,
+            std::ptr::null_mut(),
+        ) != rusqlite::ffi::SQLITE_OK
+        {
+            return None;
+        }
+        let rc = rusqlite::ffi::sqlite3_step(stmt);
+        let val = if rc == rusqlite::ffi::SQLITE_ROW {
+            Some(rusqlite::ffi::sqlite3_column_int(stmt, 0) != 0)
+        } else {
+            None
+        };
+        rusqlite::ffi::sqlite3_finalize(stmt);
+        val
+    }
+}
+
+fn take_global_ro_slot_matching_file_id_noalloc(
+    path: &Utf8Path,
+    file_id: Option<(u64, u64)>,
+) -> Option<(std::sync::Arc<SharedRoSlot>, CachedRoConn)> {
+    let hit = {
+        let pool = GLOBAL_RO_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter()
+            .rev()
+            .find(|s| s.path == path && s.file_id == file_id)
+            .cloned()
+    };
+    hit.and_then(checkout_slot)
+}
+
 fn take_global_ro_slot_any_file_id(
     path: &Utf8Path,
 ) -> Option<(std::sync::Arc<SharedRoSlot>, CachedRoConn)> {
@@ -3505,7 +3547,12 @@ impl BatchGuard {
         let dedup = AttestStore::dedup_batch_stamps(&stamps);
         let stamp_ts = now_ms();
         if !pending_rm_logs.is_empty()
-            && let Err(e) = insert_rm_metadata_logs_bulk(&db, &pending_rm_logs, &email, stamp_ts)
+            && let Err(e) = insert_rm_metadata_logs_bulk(
+                &db,
+                &pending_rm_logs,
+                email.as_deref().unwrap_or("unknown"),
+                stamp_ts,
+            )
         {
             let _ = db.execute_batch("ROLLBACK");
             return Err(e);
@@ -3815,7 +3862,12 @@ impl BatchGuard {
         let dedup = AttestStore::dedup_batch_stamps(&stamps);
         let stamp_ts = now_ms();
         if !pending_rm_logs.is_empty()
-            && let Err(e) = insert_rm_metadata_logs_bulk(&db, &pending_rm_logs, &email, stamp_ts)
+            && let Err(e) = insert_rm_metadata_logs_bulk(
+                &db,
+                &pending_rm_logs,
+                email.as_deref().unwrap_or("unknown"),
+                stamp_ts,
+            )
         {
             let _ = db.execute_batch("ROLLBACK");
             return Err(e);
@@ -6646,6 +6698,9 @@ impl Reader {
         let Some((path, db)) = self.borrow_db()? else {
             return Ok(false);
         };
+        if let Some(val) = conn_has_promised_noalloc(&db) {
+            return Ok(val);
+        }
         db.query_row(
             "SELECT EXISTS (SELECT 1 FROM metadata WHERE is_promised = 1)",
             [],
@@ -9336,7 +9391,7 @@ fn parse_memo_cache(data: &[u8]) -> Option<MemoEntries> {
     Some(out)
 }
 
-fn ro_scope_for_path(path: Utf8PathBuf) -> RoScopeGuard {
+fn ro_scope_for_path_ref(path: &Utf8Path) -> RoScopeGuard {
     let shared = RO_SCOPE.with(|s| {
         let mut s = s.borrow_mut();
         match ro_scope_live(&mut s) {
@@ -9349,13 +9404,14 @@ fn ro_scope_for_path(path: Utf8PathBuf) -> RoScopeGuard {
             }
             Some(_) => None,
             None => {
+                let owned = path.to_owned();
                 let sh = std::sync::Arc::new(RoScopeShared {
-                    path: path.clone(),
+                    path: owned.clone(),
                     depth: std::sync::atomic::AtomicUsize::new(1),
                     global_registered: std::sync::atomic::AtomicBool::new(false),
                 });
                 *s = Some(RoScopeState {
-                    path,
+                    path: owned,
                     file_id: None,
                     has_all_four: false,
                     from_rw: false,
@@ -9459,19 +9515,19 @@ impl<'a> AttestStore<'a> {
             }
             None => {}
         }
+        let _ = Self::take_pending_gc_clean(root_ref);
         let root = root_ref.to_owned();
-        let _ = Self::take_pending_gc_clean(&root);
-        let email = self.config_email();
-        // Defer taking/opening the RW SQLite connection until the first write
-        // inside `in_batch`. Read-only queries run between `batch()` and the
+        // Defer taking/opening the RW SQLite connection (and reading
+        // `user.email` from `.git/config`) until the first write inside
+        // `in_batch`. Read-only queries run between `batch()` and the
         // first write (e.g. `collect_objects`'s `gc_keys` scan inside
         // `drop_superseded`'s `gc_batch`) can then reuse `SHARED_RW` directly
         // without opening a second SQLite handle, and zero-write batches cost
-        // zero SQLite work.
+        // zero SQLite or config work.
         BATCH.with(|b| {
             *b.borrow_mut() = Some(BatchConns {
                 root,
-                email,
+                email: None,
                 session: None,
                 db: None,
                 lazy_init: true,
@@ -9693,9 +9749,10 @@ impl<'a> AttestStore<'a> {
                 }
                 return Some(Err(e));
             }
+            let email_str = email.get_or_insert_with(|| self.config_email()).as_str();
             let mut ctx = BatchSession {
                 store: self,
-                email: email.as_str(),
+                email: email_str,
                 session,
                 cover_trigger_dropped,
                 pending_rm_logs,
@@ -9869,17 +9926,97 @@ impl<'a> AttestStore<'a> {
     /// no process has it open, else it is left alone, unused, and a note
     /// says so once.
     pub fn store_path(&self) -> Result<Utf8PathBuf, GitError> {
-        Ok(self.store_dir()?.join(STORE_FILE))
+        Ok(self.store_dir_ref()?.join(STORE_FILE))
     }
 
-    /// The directory of the store and of vci's files beside it (its lock
-    /// files and materialization markers): the common git directory.
-    fn store_dir(&self) -> Result<Utf8PathBuf, GitError> {
+    /// Borrowed common git directory holding the store and vci's lock/marker
+    /// files, avoiding a `Utf8PathBuf` heap allocation on read-only fast paths.
+    fn store_dir_ref(&self) -> Result<&Utf8Path, GitError> {
         let Some(common) = self.repo.linked_common_ref() else {
-            return self.repo.git_dir();
+            return self.repo.git_dir_ref();
         };
         self.leave_worktree_store(common);
-        Ok(common.to_owned())
+        Ok(common)
+    }
+
+    fn with_store_file_in_dir_stack<R>(dir: &Utf8Path, f: impl FnOnce(&Utf8Path) -> R) -> R {
+        let dir_bytes = dir.as_str().as_bytes();
+        let file_bytes = STORE_FILE.as_bytes();
+        let need_sep = !dir_bytes.is_empty() && !dir_bytes.ends_with(b"/");
+        let total = dir_bytes.len() + usize::from(need_sep) + file_bytes.len();
+        let mut stack = [0u8; 1024];
+        if total <= stack.len() {
+            let mut pos = 0usize;
+            stack[..dir_bytes.len()].copy_from_slice(dir_bytes);
+            pos += dir_bytes.len();
+            if need_sep {
+                stack[pos] = b'/';
+                pos += 1;
+            }
+            stack[pos..pos + file_bytes.len()].copy_from_slice(file_bytes);
+            // SAFETY: `dir` and `STORE_FILE` are valid UTF-8 and `'/'` is ASCII.
+            let s = unsafe { std::str::from_utf8_unchecked(&stack[..total]) };
+            f(Utf8Path::new(s))
+        } else {
+            let owned = dir.join(STORE_FILE);
+            f(&owned)
+        }
+    }
+
+    /// Format `<store_dir>/git-meta.sqlite` into a stack buffer when it fits,
+    /// avoiding a first-thread heap allocation on read-only probe paths.
+    fn with_db_path_stack<R>(&self, f: impl FnOnce(&Utf8Path) -> R) -> Result<R, GitError> {
+        let dir = self.store_dir_ref()?;
+        Ok(Self::with_store_file_in_dir_stack(dir, f))
+    }
+
+    /// Zero-allocation fast check of `metadata.is_promised = 1` over an
+    /// already-open read-only connection (or when the store file is known
+    /// absent). Returns `Ok(None)` when no cached connection is open and the
+    /// caller should fall back to `self.reader()?.has_promised()`.
+    fn has_promised_fast_noalloc(&self) -> Result<Option<bool>, GitError> {
+        let store_dir = self.store_dir_ref()?;
+        if crate::gix_read::git_dir_known_missing_git_meta_sqlite(store_dir.as_std_path()) {
+            return Ok(Some(false));
+        }
+        self.with_db_path_stack(|db_path| {
+            let thread_hit = RO_SCOPE.with(|s| {
+                let mut s = s.borrow_mut();
+                let state = ro_scope_live(&mut s)?;
+                if state.path != db_path {
+                    return None;
+                }
+                if state.missing {
+                    return Some(false);
+                }
+                if state.has_all_four
+                    && let Some(conn) = state.conn.as_ref()
+                {
+                    return conn_has_promised_noalloc(conn);
+                }
+                None
+            });
+            if let Some(v) = thread_hit {
+                return Some(v);
+            }
+            let checked_out = if global_ro_scope_active(db_path) {
+                take_global_ro_slot_any_file_id(db_path)
+            } else {
+                let Some(st) = crate::gix_read::file_stamp_live_fast(db_path.as_std_path()) else {
+                    return Some(false);
+                };
+                let fid = sqlite_file_id_from_stamp(&st);
+                take_global_ro_slot_matching_file_id_noalloc(db_path, fid)
+            };
+            let (slot, cached) = checked_out?;
+            let res = if cached.has_all_four {
+                conn_has_promised_noalloc(&cached.conn)
+            } else {
+                None
+            };
+            return_global_ro_slot(slot, cached);
+            res
+        })
     }
 
     /// In a linked worktree, what to do with its own store left by a vci
@@ -9897,17 +10034,19 @@ impl<'a> AttestStore<'a> {
     }
 
     fn leave_worktree_store_with(&self, own: &Utf8Path, common: &Utf8Path) {
-        let own = own.to_owned();
         if crate::gix_read::git_dir_known_missing_git_meta_sqlite(own.as_std_path()) {
             return;
         }
-        let old = own.join(STORE_FILE);
         // The usual case: no store of its own (any more).
-        if !crate::gix_read::file_stamp_scoped_for_meta(old.as_std_path())
-            .is_some_and(|st| st.len > 0)
-        {
+        let has_own = Self::with_store_file_in_dir_stack(own, |old| {
+            crate::gix_read::file_stamp_scoped_for_meta(old.as_std_path())
+                .is_some_and(|st| st.len > 0)
+        });
+        if !has_own {
             return;
         }
+        let old = own.join(STORE_FILE);
+        let own = own.to_owned();
         let new = common.join(STORE_FILE);
         // One attempt per process and worktree to take it over: a
         // process holding the exchange lock never waits on it again.
@@ -10154,7 +10293,7 @@ impl<'a> AttestStore<'a> {
     fn session_at(&self, at: &Utf8Path) -> Result<Session, GitError> {
         Self::clear_ro_scope();
         Self::clear_rw_cache();
-        let dir = self.store_dir()?;
+        let dir = self.store_dir_ref()?;
         let _lock = self.lock_file(dir.join(SESSION_LOCK))?;
         let store_file = dir.join(STORE_FILE);
         evict_global_ro_pool(Some(&store_file), false);
@@ -10194,7 +10333,7 @@ impl<'a> AttestStore<'a> {
     fn exchange_lock(&self) -> Result<FileLock, GitError> {
         // The store directory is the common one; asked first, so that a
         // worktree's old store is taken over before this lock is held.
-        self.lock_file(self.store_dir()?.join(EXCHANGE_LOCK))
+        self.lock_file(self.store_dir_ref()?.join(EXCHANGE_LOCK))
     }
 
     /// A reader over the local store. When the repository has no git-meta
@@ -11388,8 +11527,6 @@ impl<'a> AttestStore<'a> {
         started: &(dyn Fn() + Sync),
     ) -> Result<Hydration, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "prefetch_ahead");
-        let _ro = self.ro_scope();
-        let _gix = crate::gix_read::repo_scope(self.repo.root());
         // Early returns still have to release a plan that is waiting to
         // start listing and the probes.
         struct NotifyOnDrop<'a> {
@@ -11416,6 +11553,11 @@ impl<'a> AttestStore<'a> {
             }
         }
         let _advert = DropAdvert { store: self };
+        if self.has_promised_fast_noalloc()? == Some(false) {
+            return Ok(Hydration::default());
+        }
+        let _ro = self.ro_scope();
+        let _gix = crate::gix_read::repo_scope(self.repo.root());
         let reader = self.reader()?;
         if !reader.has_promised()? {
             return Ok(Hydration::default());
@@ -11426,7 +11568,7 @@ impl<'a> AttestStore<'a> {
         // has gained new entries since (enforced by SQLite triggers on
         // `metadata`), skip locking, snapshotting, and ODB re-scanning.
         if let Some((stamped_commit, stamped_sig)) = reader.prefetch_stamp_ro()
-            && let Ok(store_dir) = self.store_dir()
+            && let Ok(store_dir) = self.store_dir_ref()
             && crate::gix_read::pack_dir_signature_for_common_dir(store_dir.as_std_path())
                 .as_deref()
                 == Some(stamped_sig.as_str())
@@ -11457,7 +11599,7 @@ impl<'a> AttestStore<'a> {
         if hinted.is_empty() || hinted.len() > PREFETCH_MANIFESTS_AND_OBJECTS_MAX {
             if hinted.is_empty()
                 && let Ok(Some(local)) = self.read_ref(&ctx.local_ref)
-                && let Ok(store_dir) = self.store_dir()
+                && let Ok(store_dir) = self.store_dir_ref()
                 && let Some(sig) =
                     crate::gix_read::pack_dir_signature_for_common_dir(store_dir.as_std_path())
             {
@@ -11544,7 +11686,7 @@ impl<'a> AttestStore<'a> {
         let mut post_sig: Option<String> = None;
         let mut post_stamps: HashMap<std::path::PathBuf, crate::gix_read::FileStamp> = fx_map();
         if !list.is_empty() {
-            if let Ok(store_dir) = self.store_dir()
+            if let Ok(store_dir) = self.store_dir_ref()
                 && let Some((sig, pack_count, stamps)) =
                     crate::gix_read::pack_dir_signature_and_stamps_for_common_dir(
                         store_dir.as_std_path(),
@@ -11565,7 +11707,7 @@ impl<'a> AttestStore<'a> {
         // pack_sig)` so subsequent warm plans skip this scan cleanly.
         if error.is_none()
             && all_landed_in_new_pack
-            && let Ok(store_dir) = self.store_dir()
+            && let Ok(store_dir) = self.store_dir_ref()
             && let Some(sig) = post_sig.clone().or_else(|| {
                 crate::gix_read::pack_dir_signature_for_common_dir(store_dir.as_std_path())
             })
@@ -11583,7 +11725,7 @@ impl<'a> AttestStore<'a> {
             && (all_landed_in_new_pack
                 || crate::gix_read::all_objects_in_packs(self.repo.root(), &all) == Some(true))
             && let Some(sig) = post_sig.or_else(|| {
-                self.store_dir().ok().and_then(|d| {
+                self.store_dir_ref().ok().and_then(|d| {
                     crate::gix_read::pack_dir_signature_for_common_dir(d.as_std_path())
                 })
             })
@@ -13239,7 +13381,7 @@ impl<'a> AttestStore<'a> {
             .collect();
         if local_oids.len() > PREFETCH_MANIFESTS_AND_OBJECTS_MAX {
             local_oids = self
-                .store_dir()
+                .store_dir_ref()
                 .ok()
                 .map(|dir| verified_in_prefetch_pack(dir.as_std_path(), &local_oids))
                 .unwrap_or_default();
@@ -13401,10 +13543,10 @@ impl<'a> AttestStore<'a> {
     /// any read-write connection opens so WAL checkpoints and `VACUUM` are
     /// never blocked by a cached reader.
     fn ro_scope(&self) -> RoScopeGuard {
-        let Ok(path) = self.db_path() else {
+        let Ok(guard) = self.with_db_path_stack(ro_scope_for_path_ref) else {
             return RoScopeGuard { shared: None };
         };
-        ro_scope_for_path(path)
+        guard
     }
 
     fn clear_ro_scope() {
@@ -13844,10 +13986,10 @@ impl<'a> AttestStore<'a> {
             return None;
         }
         let email = BATCH.with(|b| {
-            let b = b.borrow();
-            let c = b.as_ref().filter(|c| c.root == self.repo.root())?;
+            let mut b = b.borrow_mut();
+            let c = b.as_mut().filter(|c| c.root == self.repo.root())?;
             if c.db.is_none() && c.lazy_init && c.session.is_none() && c.broken.is_none() {
-                Some(c.email.clone())
+                Some(c.email.get_or_insert_with(|| self.config_email()).clone())
             } else {
                 None
             }
@@ -15004,7 +15146,7 @@ impl<'a> AttestStore<'a> {
 
     /// Non-blocking acquire of `SESSION_LOCK` for staged warm-batch eligibility.
     fn try_session_lock(&self) -> Option<FileLock> {
-        let dir = self.store_dir().ok()?;
+        let dir = self.store_dir_ref().ok()?;
         let p = dir.join(SESSION_LOCK);
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -15311,7 +15453,7 @@ impl<'a> AttestStore<'a> {
             Self::clear_rw_cache();
         }
 
-        let lock = self.lock_file(self.store_dir()?.join(SESSION_LOCK))?;
+        let lock = self.lock_file(self.store_dir_ref()?.join(SESSION_LOCK))?;
         if allow_staged_tmp
             && !live_file_exists(&path)
             && let Some(parent) = path.parent()
@@ -15789,7 +15931,7 @@ impl<'a> AttestStore<'a> {
     }
 
     fn memo_cache_path(&self) -> Option<Utf8PathBuf> {
-        let dir = self.store_dir().ok()?;
+        let dir = self.store_dir_ref().ok()?;
         Some(dir.join("vci-memo.v1"))
     }
 
@@ -16202,7 +16344,7 @@ impl<'a> AttestStore<'a> {
         {
             return None;
         }
-        let dir = self.store_dir().ok()?;
+        let dir = self.store_dir_ref().ok()?;
         Some(dir.join(format!("vci-blob-ref-{kind}.v1")))
     }
 
@@ -18990,7 +19132,7 @@ impl<'a> AttestStore<'a> {
         oids: &BTreeSet<String>,
         consolidate: bool,
     ) -> Result<(BTreeSet<String>, usize, Option<String>), GitError> {
-        if let Ok(store_dir) = self.store_dir()
+        if let Ok(store_dir) = self.store_dir_ref()
             && all_verified_in_prefetch_pack(store_dir.as_std_path(), oids)
         {
             return Ok((oids.clone(), 0, None));
@@ -19040,7 +19182,7 @@ impl<'a> AttestStore<'a> {
             return Ok((have, fetched, error, 0, None));
         }
         let main_and_beside: BTreeSet<String> = oids.union(beside).cloned().collect();
-        if let Ok(store_dir) = self.store_dir()
+        if let Ok(store_dir) = self.store_dir_ref()
             && let Some(verified_local) = verified_in_prefetch_pack_with_local(
                 store_dir.as_std_path(),
                 &main_and_beside,
@@ -19476,7 +19618,7 @@ impl<'a> AttestStore<'a> {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
         Ok(self
-            .store_dir()?
+            .store_dir_ref()?
             .join(format!("{MATERIALIZED_PREFIX}{name}")))
     }
 
@@ -21526,14 +21668,14 @@ impl<'a> AttestStore<'a> {
         session: &Session,
         refs: &BTreeMap<String, String>,
     ) -> Result<ScratchGitDir, GitError> {
-        let store_dir = self.store_dir()?;
+        let store_dir = self.store_dir_ref()?;
         let object_format = self
             .config_get("extensions.objectformat")
             .ok()
             .flatten()
             .filter(|s| !s.is_empty());
         ScratchGitDir::create(
-            &store_dir,
+            store_dir,
             &self.db_path()?,
             session,
             object_format.as_deref(),
@@ -21545,10 +21687,10 @@ impl<'a> AttestStore<'a> {
     /// process died (only one serialization runs at a time: they hold the
     /// exchange lock).
     fn remove_stale_scratch_dirs(&self) {
-        let Ok(dir) = self.store_dir() else {
+        let Ok(dir) = self.store_dir_ref() else {
             return;
         };
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for e in entries.flatten() {
@@ -29101,7 +29243,7 @@ impl<'a> AttestStore<'a> {
         let mut unread: BTreeSet<K> = BTreeSet::new();
         let mut blob_of: BTreeMap<K, String> = BTreeMap::new();
         if let Some((path, db)) = self.db_ro()? {
-            let cached = self.blob_ref_map("manifest");
+            let cached = self.blob_ref_map_fx("manifest");
             let mut stmt = db
                 .prepare_cached(
                     "SELECT target_type, target_value, key, value, is_git_ref, is_promised \
@@ -32943,5 +33085,63 @@ mod tests {
                 "oversized removed Vec must be released on Drop"
             );
         }
+    }
+
+    #[test]
+    fn has_promised_fast_noalloc_matches_reader_across_missing_clean_and_promised_stores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "T"]);
+        run_git(&["config", "user.email", "t@e.test"]);
+        std::fs::write(root.join("a.txt"), b"hello\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let repo = Repo::discover(Utf8Path::from_path(root).unwrap()).unwrap();
+        let store = AttestStore::new(&repo);
+
+        // 1. Missing store file -> fast noalloc check returns `Some(false)`.
+        assert_eq!(store.has_promised_fast_noalloc().unwrap(), Some(false));
+        assert!(!store.reader().unwrap().has_promised().unwrap());
+
+        // 2. Populated non-promised store with open RO scope -> `Some(false)`.
+        let key_hex = "a".repeat(64);
+        store
+            .put("pkg/a#test", "0123456789abcdef", &key_hex, b"{\"ok\":1}")
+            .unwrap();
+        {
+            let _ro = store.ro_scope();
+            assert!(!store.reader().unwrap().has_promised().unwrap());
+            assert_eq!(store.has_promised_fast_noalloc().unwrap(), Some(false));
+        }
+        // Outside thread-local RO scope, global RO pool still serves `Some(false)`.
+        assert_eq!(store.has_promised_fast_noalloc().unwrap(), Some(false));
+
+        // 3. Mark a row as `is_promised = 1` directly in SQLite -> returns `Some(true)`.
+        let db_path = store.store_dir_ref().unwrap().join(STORE_FILE);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE metadata SET is_promised = 1", [])
+            .unwrap();
+        drop(conn);
+        {
+            let _ro = store.ro_scope();
+            assert!(store.reader().unwrap().has_promised().unwrap());
+            assert_eq!(store.has_promised_fast_noalloc().unwrap(), Some(true));
+        }
+        assert_eq!(store.has_promised_fast_noalloc().unwrap(), Some(true));
     }
 }
