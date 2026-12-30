@@ -1,7 +1,7 @@
 //! Vitest adapter: drives `vitest` through a generated wrapper config that
 //! adds the `@vci/vitest` collectors, and parses their JSONL output.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,11 +14,15 @@ use sha2::{Digest as _, Sha256};
 
 #[cfg(any(test, not(target_os = "linux")))]
 use crate::cache_util::read_checked_cache;
+#[cfg(target_os = "linux")]
+use crate::cache_util::stat_fingerprint_from_libc_stat;
+#[cfg(not(target_os = "linux"))]
+use crate::cache_util::stat_fingerprint_from_meta;
 use crate::cache_util::{
-    ExternalCacheRoots, GitRepo, NativeBinaryIdentity, PROBE_CACHE_ENVELOPE_VERSION,
+    ExternalCacheRoots, FxHashMap, GitRepo, NativeBinaryIdentity, PROBE_CACHE_ENVELOPE_VERSION,
     StatFingerprint, canonicalize_path_cached, canonicalize_utf8_cached, env_var_pub,
     find_git_repo, find_git_root_fast, hash_env_matching, looks_like_shim_path,
-    probe_cache_disabled, stat_fingerprint, stat_fingerprint_from_meta, write_checked_cache,
+    probe_cache_disabled, stat_fingerprint, write_checked_cache,
 };
 pub(crate) use crate::cache_util::{apply_env, describe};
 use crate::{
@@ -333,18 +337,18 @@ mod shared_fs_bridge {
 
     const MAX_ENTRIES: usize = 128;
 
-    type Utf8Map = HashMap<PathBuf, (StatFingerprint, Arc<str>)>;
+    type Utf8Map = FxHashMap<PathBuf, (StatFingerprint, Arc<str>)>;
     type DirEntries = Arc<[(String, u8)]>;
-    type DirMap = HashMap<PathBuf, (StatFingerprint, DirEntries)>;
+    type DirMap = FxHashMap<PathBuf, (StatFingerprint, DirEntries)>;
 
     fn utf8_cache() -> &'static RwLock<Utf8Map> {
         static CACHE: OnceLock<RwLock<Utf8Map>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
     }
 
     fn dir_cache() -> &'static RwLock<DirMap> {
         static CACHE: OnceLock<RwLock<DirMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
     }
 
     pub(super) fn store_utf8(path: &Path, stat: &StatFingerprint, text: &str) {
@@ -559,6 +563,355 @@ fn parse_and_verify_checked_envelope<T: for<'de> Deserialize<'de>>(bytes: &[u8])
     serde_json::from_str::<T>(&env.payload).ok()
 }
 
+/// Thin cross-platform metadata wrapper backed by `libc::stat` on Linux so
+/// `lstat`/`stat`/`fstat` emit `newfstatat`/`fstat` (zero `statx` syscalls).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct FastMeta(libc::stat);
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct FastMeta(std::fs::Metadata);
+
+impl FastMeta {
+    #[inline]
+    fn is_symlink(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            (self.0.st_mode & libc::S_IFMT) == libc::S_IFLNK
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.0.file_type().is_symlink()
+        }
+    }
+
+    #[inline]
+    fn is_file(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            (self.0.st_mode & libc::S_IFMT) == libc::S_IFREG
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.0.is_file()
+        }
+    }
+
+    #[inline]
+    fn is_dir(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            (self.0.st_mode & libc::S_IFMT) == libc::S_IFDIR
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.0.is_dir()
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            u64::try_from(self.0.st_size).unwrap_or(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.0.len()
+        }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
+    #[inline]
+    fn mode(&self) -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            self.0.st_mode as u32
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            self.0.permissions().mode()
+        }
+    }
+
+    #[inline]
+    fn fingerprint(&self) -> StatFingerprint {
+        #[cfg(target_os = "linux")]
+        {
+            stat_fingerprint_from_libc_stat(&self.0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            stat_fingerprint_from_meta(&self.0)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn with_c_path_linux<R>(
+    path: &Path,
+    f: impl FnOnce(*const libc::c_char) -> R,
+) -> std::io::Result<R> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    if bytes.len() < 512 {
+        let mut stack = MaybeUninit::<[u8; 512]>::uninit();
+        let ptr = stack.as_mut_ptr().cast::<u8>();
+        // SAFETY: `bytes.len() < 512`, so copying `bytes` + trailing NUL stays in bounds.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            *ptr.add(bytes.len()) = 0;
+        }
+        Ok(f(ptr.cast::<libc::c_char>().cast_const()))
+    } else {
+        let cstr =
+            CString::new(bytes).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        Ok(f(cstr.as_ptr()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fstatat_linux(path: &Path, flags: libc::c_int) -> std::io::Result<FastMeta> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let rc = with_c_path_linux(path, |c_path| {
+        // SAFETY: `c_path` is a valid NUL-terminated path and `st` is writable.
+        unsafe { libc::fstatat(libc::AT_FDCWD, c_path, st.as_mut_ptr(), flags) }
+    })?;
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstatat` returned 0 and initialized `st`.
+    Ok(FastMeta(unsafe { st.assume_init() }))
+}
+
+fn lstat_fast(path: &Path) -> std::io::Result<FastMeta> {
+    #[cfg(target_os = "linux")]
+    {
+        fstatat_linux(path, libc::AT_SYMLINK_NOFOLLOW)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::symlink_metadata(path).map(FastMeta)
+    }
+}
+
+fn stat_fast(path: &Path) -> std::io::Result<FastMeta> {
+    #[cfg(target_os = "linux")]
+    {
+        fstatat_linux(path, 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::metadata(path).map(FastMeta)
+    }
+}
+
+fn fstat_fast(file: &std::fs::File) -> std::io::Result<FastMeta> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `file` is open and `st` is writable.
+        if unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` returned 0 and initialized `st`.
+        Ok(FastMeta(unsafe { st.assume_init() }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        file.metadata().map(FastMeta)
+    }
+}
+
+#[inline]
+fn is_file_fast(path: &Path) -> bool {
+    stat_fast(path).is_ok_and(|m| m.is_file())
+}
+
+#[inline]
+fn exists_fast(path: &Path) -> bool {
+    stat_fast(path).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn pread64_once_linux(
+    fd: libc::c_int,
+    buf: *mut u8,
+    len: usize,
+    offset: i64,
+) -> std::io::Result<usize> {
+    loop {
+        // SAFETY: `fd` is open and `[buf, buf + len)` is writable.
+        let n = unsafe { libc::pread(fd, buf.cast::<libc::c_void>(), len, offset) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return usize::try_from(n).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid pread count")
+        });
+    }
+}
+
+fn read_file_to_string_fast(path: &Path) -> std::io::Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read as _;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let fd = with_c_path_linux(path, |c_path| {
+            // SAFETY: `c_path` is a valid NUL-terminated path.
+            unsafe { libc::openat(libc::AT_FDCWD, c_path, flags) }
+        })?;
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a freshly opened owned descriptor.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = fstat_fast(&file)?;
+        if meta.is_dir() {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        let raw_fd = file.as_raw_fd();
+        let bytes = if meta.is_file() {
+            let expected = usize::try_from(meta.len()).unwrap_or(0);
+            if expected == 0 {
+                let mut probe = [0u8; 64];
+                let first = pread64_once_linux(raw_fd, probe.as_mut_ptr(), probe.len(), 0)?;
+                if first == 0 {
+                    Vec::new()
+                } else {
+                    let mut out = Vec::with_capacity(first.saturating_mul(2));
+                    out.extend_from_slice(&probe[..first]);
+                    let mut offset = first;
+                    let mut chunk = [0u8; 16 * 1024];
+                    loop {
+                        let got = pread64_once_linux(
+                            raw_fd,
+                            chunk.as_mut_ptr(),
+                            chunk.len(),
+                            offset as i64,
+                        )?;
+                        if got == 0 {
+                            break;
+                        }
+                        out.extend_from_slice(&chunk[..got]);
+                        offset += got;
+                    }
+                    out
+                }
+            } else {
+                let req = expected.saturating_add(1);
+                let mut buf: Vec<u8> = Vec::with_capacity(req);
+                let first = pread64_once_linux(raw_fd, buf.as_mut_ptr(), req, 0)?;
+                // SAFETY: `pread64_once_linux` initialized the first `first` bytes.
+                unsafe { buf.set_len(first) };
+                if first != expected {
+                    let mut offset = first;
+                    let mut chunk = [0u8; 16 * 1024];
+                    loop {
+                        let got = pread64_once_linux(
+                            raw_fd,
+                            chunk.as_mut_ptr(),
+                            chunk.len(),
+                            offset as i64,
+                        )?;
+                        if got == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..got]);
+                        offset += got;
+                    }
+                }
+                buf
+            }
+        } else {
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            buf
+        };
+        String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::read_to_string(path)
+    }
+}
+
+fn create_dir_all_no_statx(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        if let Ok(m) = stat_fast(path) {
+            return if m.is_dir() {
+                Ok(())
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+            };
+        }
+        let try_mkdir = |p: &Path| -> std::io::Result<()> {
+            let rc = with_c_path_linux(p, |c_path| {
+                // SAFETY: `c_path` is a valid NUL-terminated path.
+                unsafe { libc::mkdirat(libc::AT_FDCWD, c_path, 0o777) }
+            })?;
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        };
+        match try_mkdir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                if stat_fast(path).is_ok_and(|m| m.is_dir()) {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                    return Err(e);
+                };
+                create_dir_all_no_statx(parent)?;
+                match try_mkdir(path) {
+                    Ok(()) => Ok(()),
+                    Err(e2) if e2.raw_os_error() == Some(libc::EEXIST) => {
+                        if stat_fast(path).is_ok_and(|m| m.is_dir()) {
+                            Ok(())
+                        } else {
+                            Err(e2)
+                        }
+                    }
+                    Err(e2) => Err(e2),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
 /// Fast checked-cache reader for `vitest` XDG probe buckets. On Linux, avoids
 /// `std::fs::read`'s extra `statx(fd)` + trailing EOF `read() == 0` syscalls
 /// by reading up to 16 KiB into an uninitialized stack buffer (`O_NOFOLLOW |
@@ -666,7 +1019,7 @@ fn native_binary_identity_from_open_file(
     original: &Path,
     canonical: PathBuf,
     f: std::fs::File,
-    meta: &std::fs::Metadata,
+    meta: &FastMeta,
 ) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
     if looks_like_shim_path(original, &canonical) || !meta.is_file() {
         return None;
@@ -680,7 +1033,7 @@ fn native_binary_identity_from_open_file(
             let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
         }
     }
-    let stat = stat_fingerprint_from_meta(meta);
+    let stat = meta.fingerprint();
     let file_len = meta.len();
     const EDGE: usize = 4096;
     let mut head = vec![0u8; EDGE.min(file_len as usize)];
@@ -743,7 +1096,7 @@ fn native_binary_identity_file_and_edges_resolved(
         return None;
     }
     let f = std::fs::File::open(&canonical).ok()?;
-    let meta = f.metadata().ok()?;
+    let meta = fstat_fast(&f).ok()?;
     native_binary_identity_from_open_file(original, canonical, f, &meta)
 }
 
@@ -788,15 +1141,15 @@ fn find_git_root_probe_from_canonical(
     }
     for dir in canonical_start.ancestors() {
         let dot_git = dir.join(".git");
-        let Ok(lmeta) = std::fs::symlink_metadata(&dot_git) else {
+        let Ok(lmeta) = lstat_fast(dot_git.as_std_path()) else {
             continue;
         };
-        if lmeta.file_type().is_dir() {
+        if lmeta.is_dir() {
             return Some(GitRootProbe::PendingCommonDir {
                 root: dir.to_owned(),
             });
         }
-        if lmeta.file_type().is_file() || lmeta.file_type().is_symlink() {
+        if lmeta.is_file() || lmeta.is_symlink() {
             return find_git_repo(canonical_start).map(GitRootProbe::Resolved);
         }
     }
@@ -806,7 +1159,7 @@ fn find_git_root_probe_from_canonical(
 /// Resolve `common_dir` for a previously discovered `PendingCommonDir` root.
 fn resolve_git_repo_from_pending(canonical_start: &Utf8Path, root: &Utf8Path) -> Option<GitRepo> {
     let dot_git = root.join(".git");
-    match std::fs::read_to_string(dot_git.join("commondir")) {
+    match read_file_to_string_fast(dot_git.join("commondir").as_std_path()) {
         Ok(s) if !s.trim().is_empty() => find_git_repo(canonical_start),
         _ => Some(GitRepo {
             root: root.to_owned(),
@@ -954,11 +1307,11 @@ where
     // `close(fd)` on every return or unwind path.
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     let dir_stat = if need_stat {
-        let meta = file.metadata().map_err(|_| FastReadDirError::Io)?;
-        if !meta.file_type().is_dir() {
+        let meta = fstat_fast(&file).map_err(|_| FastReadDirError::Io)?;
+        if !meta.is_dir() {
             return Err(FastReadDirError::NotDirOrSymlink);
         }
-        Some(stat_fingerprint_from_meta(&meta))
+        Some(meta.fingerprint())
     } else {
         None
     };
@@ -969,10 +1322,10 @@ where
 
 #[cfg(target_os = "linux")]
 fn resolve_unknown_entry_type(dir: &Path, name: &OsStr) -> FastDirEntryType {
-    match std::fs::symlink_metadata(dir.join(name)) {
-        Ok(m) if m.file_type().is_symlink() => FastDirEntryType::Symlink,
-        Ok(m) if m.file_type().is_file() => FastDirEntryType::File,
-        Ok(m) if m.file_type().is_dir() => FastDirEntryType::Dir,
+    match lstat_fast(&dir.join(name)) {
+        Ok(m) if m.is_symlink() => FastDirEntryType::Symlink,
+        Ok(m) if m.is_file() => FastDirEntryType::File,
+        Ok(m) if m.is_dir() => FastDirEntryType::Dir,
         _ => FastDirEntryType::Other,
     }
 }
@@ -1157,15 +1510,14 @@ fn open_and_scan_vci_dir_linux(vci_dir: &Utf8Path, want_scan: bool) -> OpenVciDi
 }
 
 #[cfg(not(target_os = "linux"))]
-fn executable_file_meta(p: &Path) -> Option<std::fs::Metadata> {
-    let meta = std::fs::metadata(p).ok()?;
+fn executable_file_meta(p: &Path) -> Option<FastMeta> {
+    let meta = stat_fast(p).ok()?;
     if !meta.is_file() {
         return None;
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        if meta.permissions().mode() & 0o111 == 0 {
+        if meta.mode() & 0o111 == 0 {
             return None;
         }
     }
@@ -1176,7 +1528,7 @@ fn executable_file_meta(p: &Path) -> Option<std::fs::Metadata> {
 fn resolve_executable_path_with_meta(
     program: &OsStr,
     env: &ChildEnv,
-) -> Option<(PathBuf, std::fs::Metadata)> {
+) -> Option<(PathBuf, FastMeta)> {
     let p = Path::new(program);
     let has_sep = program.to_string_lossy().contains(['/', '\\']);
     if has_sep {
@@ -1203,33 +1555,34 @@ fn resolve_executable_path_with_meta(
 struct LinuxResolvedExecutable {
     resolved_path: PathBuf,
     canonical: PathBuf,
-    meta: std::fs::Metadata,
+    meta: FastMeta,
     open_file: Option<std::fs::File>,
 }
 
 #[cfg(target_os = "linux")]
 fn open_executable_candidate_linux(cand: &Path) -> Option<LinuxResolvedExecutable> {
-    use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::PermissionsExt as _;
 
-    let c_path = CString::new(cand.as_os_str().as_bytes()).ok()?;
     // SAFETY: `c_path` is a valid NUL-terminated path; `O_NONBLOCK` avoids
     // blocking on FIFOs and follows symlinks like `stat`/`canonicalize`.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
+    let fd = with_c_path_linux(cand, |c_path| unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c_path,
             libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
-    };
+    })
+    .ok()?;
     let (file, readable) = if fd >= 0 {
         // SAFETY: `fd` is a freshly opened owned descriptor.
         (unsafe { std::fs::File::from_raw_fd(fd) }, true)
     } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) {
         // Execute-only binary: open with `O_PATH` so `fstat` and
         // `/proc/self/fd` still work for warm validation or shim checks.
-        let pfd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        let pfd = with_c_path_linux(cand, |c_path| unsafe {
+            libc::openat(libc::AT_FDCWD, c_path, libc::O_PATH | libc::O_CLOEXEC)
+        })
+        .ok()?;
         if pfd < 0 {
             return None;
         }
@@ -1239,8 +1592,8 @@ fn open_executable_candidate_linux(cand: &Path) -> Option<LinuxResolvedExecutabl
         return None;
     };
 
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+    let meta = fstat_fast(&file).ok()?;
+    if !meta.is_file() || meta.mode() & 0o111 == 0 {
         return None;
     }
     let canonical =
@@ -1518,14 +1871,14 @@ impl NodeBinCache {
             let meta_ref = match meta_opt {
                 Some(m) => Some(m),
                 None => {
-                    fallback_meta = std::fs::metadata(&canonical).ok();
+                    fallback_meta = stat_fast(&canonical).ok();
                     fallback_meta.as_ref()
                 }
             };
             if let Some(meta) = meta_ref
                 && meta.is_file()
             {
-                let st = stat_fingerprint_from_meta(meta);
+                let st = meta.fingerprint();
                 if stat_is_stable_for_cache(&st, now_ts) {
                     let cache_key = node_elf_cache_key(&canonical);
                     if let Some(entry) = read_node_elf(&canonical, &cache_key) {
@@ -1803,11 +2156,11 @@ impl VitestFsCacheSync {
             }
         }
         let now_ts = now?;
-        let lmeta = std::fs::symlink_metadata(dir_path).ok()?;
-        if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+        let lmeta = lstat_fast(dir_path).ok()?;
+        if lmeta.is_symlink() || !lmeta.is_dir() {
             return None;
         }
-        let st = stat_fingerprint_from_meta(&lmeta);
+        let st = lmeta.fingerprint();
         if !stat_is_stable_for_cache(&st, now_ts) {
             return None;
         }
@@ -2100,7 +2453,7 @@ pub(crate) fn walk_up_find(start: &Utf8Path, rel: &str) -> Option<Utf8PathBuf> {
     let mut dir = Some(start);
     while let Some(d) = dir {
         let p = d.join(rel);
-        if p.exists() {
+        if exists_fast(p.as_std_path()) {
             return Some(p);
         }
         dir = d.parent();
@@ -2109,7 +2462,7 @@ pub(crate) fn walk_up_find(start: &Utf8Path, rel: &str) -> Option<Utf8PathBuf> {
 }
 
 fn read_json(p: &Utf8Path) -> Result<Value, AdapterError> {
-    let text = std::fs::read_to_string(p)?;
+    let text = read_file_to_string_fast(p.as_std_path())?;
     serde_json::from_str(&text).map_err(|e| AdapterError::Parse {
         what: p.to_string(),
         detail: e.to_string(),
@@ -2190,7 +2543,7 @@ fn wrapper_module_from_json(
         .and_then(Value::as_str)
         .unwrap_or("./src/wrapper.js");
     let p = plugin_dir.join(rel.trim_start_matches("./"));
-    if !p.is_file() {
+    if !is_file_fast(p.as_std_path()) {
         return Err(AdapterError::NotFound(format!(
             "wrapper module {p} missing"
         )));
@@ -2203,7 +2556,7 @@ fn wrapper_module_from_json(
 fn index_module_from_json(plugin_dir: &Utf8Path, pj: &Value) -> Result<Utf8PathBuf, AdapterError> {
     let wrapper = wrapper_module_from_json(plugin_dir, pj)?;
     let index = wrapper.parent().unwrap_or(plugin_dir).join("index.js");
-    if !index.is_file() {
+    if !is_file_fast(index.as_std_path()) {
         return Err(AdapterError::NotFound(format!(
             "plugin index module {index} missing"
         )));
@@ -2235,7 +2588,7 @@ fn main_preload_module_from_json(
         .and_then(Value::as_str)
         .unwrap_or("./src/main/preload.js");
     let p = plugin_dir.join(rel.trim_start_matches("./"));
-    if !p.is_file() {
+    if !is_file_fast(p.as_std_path()) {
         return Err(AdapterError::NotFound(format!(
             "main-process collector {p} missing (the {JS_PACKAGE_NAME} package is too old)"
         )));
@@ -2318,7 +2671,7 @@ fn path_to_file_url(p: &Utf8Path) -> String {
 fn find_user_config(root: &Utf8Path) -> Option<Utf8PathBuf> {
     for name in USER_CONFIG_NAMES {
         let p = root.join(name);
-        if p.exists() {
+        if exists_fast(p.as_std_path()) {
             return Some(p);
         }
     }
@@ -2596,11 +2949,11 @@ fn read_cached_utf8_or_disk(
     now: Option<(i64, u32)>,
 ) -> Option<String> {
     if let (Some(c), Some(now_ts)) = (cache, now)
-        && let Ok(lmeta) = std::fs::symlink_metadata(path)
-        && !lmeta.file_type().is_symlink()
+        && let Ok(lmeta) = lstat_fast(path)
+        && !lmeta.is_symlink()
         && lmeta.is_file()
     {
-        let st = stat_fingerprint_from_meta(&lmeta);
+        let st = lmeta.fingerprint();
         if stat_is_stable_for_cache(&st, now_ts)
             && let Ok(guard) = c.lock()
             && let Some(hit) = guard.files.get(path)
@@ -2611,12 +2964,12 @@ fn read_cached_utf8_or_disk(
             return Some(s.to_owned());
         }
     }
-    std::fs::read_to_string(path).ok()
+    read_file_to_string_fast(path).ok()
 }
 
 fn read_and_sha256_file_with_meta(
     path: &Path,
-    meta: &std::fs::Metadata,
+    meta: &FastMeta,
     keep_bytes: bool,
 ) -> Option<(String, Option<Vec<u8>>)> {
     use std::io::Read as _;
@@ -2939,22 +3292,20 @@ enum ColdRegularFileRead {
 /// path-walk `statx` and redundant trailing EOF `read() == 0` syscalls).
 #[cfg(target_os = "linux")]
 fn open_and_read_non_symlink_regular_linux(path: &Path, keep_bytes: bool) -> ColdRegularFileRead {
-    use std::ffi::CString;
     use std::io::Read as _;
     use std::mem::MaybeUninit;
     use std::os::fd::FromRawFd as _;
-    use std::os::unix::ffi::OsStrExt as _;
 
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return ColdRegularFileRead::Fallback;
-    };
     // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW` guarantees
     // symlinks fail with `ELOOP` and fall back to the symlink handler.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
+    let Ok(fd) = with_c_path_linux(path, |c_path| unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c_path,
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
+    }) else {
+        return ColdRegularFileRead::Fallback;
     };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
@@ -2965,7 +3316,7 @@ fn open_and_read_non_symlink_regular_linux(path: &Path, keep_bytes: bool) -> Col
     }
     // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes it on drop.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let Ok(meta) = file.metadata() else {
+    let Ok(meta) = fstat_fast(&file) else {
         return ColdRegularFileRead::Fallback;
     };
     if !meta.is_file() {
@@ -2975,13 +3326,13 @@ fn open_and_read_non_symlink_regular_linux(path: &Path, keep_bytes: bool) -> Col
     if file_len > MAX_RACY_HASH_BYTES {
         return ColdRegularFileRead::Error;
     }
-    let stat = stat_fingerprint_from_meta(&meta);
+    let stat = meta.fingerprint();
     let want_bytes = keep_bytes && file_len <= MAX_CACHED_FILE_BYTES;
 
     if file_len == 0 {
         // Still probe once in case a zero-reported virtual file has bytes.
         let mut probe = [0u8; 64];
-        match file.read(&mut probe) {
+        match pread64_once_linux(fd, probe.as_mut_ptr(), probe.len(), 0) {
             Ok(0) => {
                 let sha256 = hex::encode(Sha256::digest([]));
                 return ColdRegularFileRead::Read {
@@ -2998,25 +3349,12 @@ fn open_and_read_non_symlink_regular_linux(path: &Path, keep_bytes: bool) -> Col
     if (file_len as usize) < SMALL_STACK_CAP {
         let req = (file_len as usize) + 1;
         let mut stack_buf = MaybeUninit::<[u8; SMALL_STACK_CAP]>::uninit();
-        let buf_ptr = stack_buf.as_mut_ptr().cast::<libc::c_void>();
-        let first_n = loop {
-            // SAFETY: `fd` is open for reading and `req <= SMALL_STACK_CAP`.
-            let n = unsafe { libc::read(fd, buf_ptr, req) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return ColdRegularFileRead::Error;
-            }
-            break match usize::try_from(n) {
-                Ok(v) => v,
-                Err(_) => return ColdRegularFileRead::Error,
-            };
+        let buf_ptr = stack_buf.as_mut_ptr().cast::<u8>();
+        let Ok(first_n) = pread64_once_linux(fd, buf_ptr, req, 0) else {
+            return ColdRegularFileRead::Error;
         };
         // SAFETY: kernel initialized the first `first_n` bytes of `stack_buf`.
-        let first_slice =
-            unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>().cast_const(), first_n) };
+        let first_slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
         if first_n == file_len as usize {
             // Asked for `file_len + 1` bytes on a regular file and received
             // exactly `file_len`: kernel reached EOF in one syscall.
@@ -3031,17 +3369,18 @@ fn open_and_read_non_symlink_regular_linux(path: &Path, keep_bytes: bool) -> Col
         // Short read or concurrent file growth: drain remaining bytes to EOF.
         let mut data = Vec::with_capacity((file_len as usize).max(first_n));
         data.extend_from_slice(first_slice);
+        let mut offset = first_n;
         let mut chunk = [0u8; 16 * 1024];
         loop {
-            match file.read(&mut chunk) {
+            match pread64_once_linux(fd, chunk.as_mut_ptr(), chunk.len(), offset as i64) {
                 Ok(0) => break,
                 Ok(n) => {
                     if (data.len().saturating_add(n)) as u64 > MAX_RACY_HASH_BYTES {
                         return ColdRegularFileRead::Error;
                     }
                     data.extend_from_slice(&chunk[..n]);
+                    offset += n;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return ColdRegularFileRead::Error,
             }
         }
@@ -3237,7 +3576,7 @@ fn capture_portable_file_check_cached_mode(
     #[cfg(not(target_os = "linux"))]
     let _ = has_memo_candidate;
 
-    let lmeta = match std::fs::symlink_metadata(path) {
+    let lmeta = match lstat_fast(path) {
         Ok(m) => m,
         Err(e)
             if matches!(
@@ -3249,14 +3588,14 @@ fn capture_portable_file_check_cached_mode(
         }
         Err(_) => return None,
     };
-    let is_symlink = lmeta.file_type().is_symlink();
+    let is_symlink = lmeta.is_symlink();
     // For non-symlink regular files, validate against our stat-keyed cache
     // when the file's mtime/ctime are past the racy-timestamp window.
     if !is_symlink
         && lmeta.is_file()
         && let (Some(c), Some(now_ts)) = (cache, now)
     {
-        let st = stat_fingerprint_from_meta(&lmeta);
+        let st = lmeta.fingerprint();
         if stat_is_stable_for_cache(&st, now_ts)
             && let Ok(mut guard) = c.lock()
         {
@@ -3287,13 +3626,13 @@ fn capture_portable_file_check_cached_mode(
         if disallow_external_symlink && matches!(classified, PortablePath::External(_)) {
             return None;
         }
-        let tmeta = std::fs::metadata(&canon).ok()?;
+        let tmeta = stat_fast(&canon).ok()?;
         (Some(classified), canon, tmeta)
     } else {
         (None, path.to_path_buf(), lmeta)
     };
     if tmeta.is_file() {
-        let st = stat_fingerprint_from_meta(&tmeta);
+        let st = tmeta.fingerprint();
         let (sha256, bytes) =
             read_and_sha256_file_with_meta(&check_path, &tmeta, keep_bytes_on_read)?;
         let check = PortableFileCheck::File {
@@ -3473,7 +3812,7 @@ fn capture_node_modules_dir_check_cached(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = has_cached_entry;
-    let lmeta = match std::fs::symlink_metadata(path) {
+    let lmeta = match lstat_fast(path) {
         Ok(m) => m,
         Err(e)
             if matches!(
@@ -3485,13 +3824,13 @@ fn capture_node_modules_dir_check_cached(
         }
         Err(_) => return None,
     };
-    let is_symlink = lmeta.file_type().is_symlink();
+    let is_symlink = lmeta.is_symlink();
     let (symlink_target, check_path, tmeta) = if is_symlink {
         let canon = canonicalize_path_cached(path).ok()?;
         let canon_utf8 = Utf8PathBuf::from_path_buf(canon.clone()).ok()?;
         let classified =
             classify_portable_path(&canon_utf8, project_dir, raw_project_dir, stop_root)?;
-        let tmeta = std::fs::metadata(&canon).ok()?;
+        let tmeta = stat_fast(&canon).ok()?;
         (Some(classified), canon, tmeta)
     } else {
         (None, path.to_path_buf(), lmeta)
@@ -3499,7 +3838,7 @@ fn capture_node_modules_dir_check_cached(
     if !tmeta.is_dir() {
         return None;
     }
-    let st = stat_fingerprint_from_meta(&tmeta);
+    let st = tmeta.fingerprint();
     if !is_symlink
         && let (Some(c), Some(now_ts)) = (cache, now)
         && stat_is_stable_for_cache(&st, now_ts)
@@ -4340,26 +4679,30 @@ fn resolve_local_config_import(
             return None;
         }
         let std_p = cand.as_std_path();
-        if std_p.is_file() {
-            // Also verify canonical path stays inside `stop_root` (no symlink escape).
-            let canon = canonicalize_path_cached(std_p).ok()?;
-            if !canon.starts_with(stop_root.as_std_path()) {
-                return None;
+        match stat_fast(std_p) {
+            Ok(m) if m.is_file() => {
+                // Also verify canonical path stays inside `stop_root` (no symlink escape).
+                let canon = canonicalize_path_cached(std_p).ok()?;
+                if !canon.starts_with(stop_root.as_std_path()) {
+                    return None;
+                }
+                let (check, bytes) = capture_portable_file_check_cached(
+                    std_p,
+                    project_dir,
+                    raw_project_dir,
+                    stop_root,
+                    true,
+                    true,
+                    cache,
+                    now,
+                )?;
+                checks.insert(pp, check);
+                return Some((cand, bytes));
             }
-            let (check, bytes) = capture_portable_file_check_cached(
-                std_p,
-                project_dir,
-                raw_project_dir,
-                stop_root,
-                true,
-                true,
-                cache,
-                now,
-            )?;
-            checks.insert(pp, check);
-            return Some((cand, bytes));
-        } else if !std_p.is_dir() {
-            checks.entry(pp).or_insert(PortableFileCheck::Absent);
+            Ok(m) if m.is_dir() => {}
+            _ => {
+                checks.entry(pp).or_insert(PortableFileCheck::Absent);
+            }
         }
     }
     None
@@ -4454,7 +4797,7 @@ fn track_tsconfig_extends(
             Ok(s) => s,
             Err(_) => return Some(()),
         },
-        None => match std::fs::read_to_string(tsconfig_path) {
+        None => match read_file_to_string_fast(tsconfig_path.as_std_path()) {
             Ok(s) => {
                 owned_text = s;
                 &owned_text
@@ -4502,7 +4845,7 @@ fn track_tsconfig_extends(
                 if matches!(pp, PortablePath::External(_)) {
                     return None;
                 }
-                if cand.as_std_path().is_file() {
+                if is_file_fast(cand.as_std_path()) {
                     let canon = canonicalize_path_cached(cand.as_std_path()).ok()?;
                     if !canon.starts_with(stop_root.as_std_path()) {
                         return None;
@@ -4675,20 +5018,20 @@ fn read_dir_snapshot_cached_inner(
     #[cfg(not(target_os = "linux"))]
     let _ = has_cached_entry;
 
-    let lmeta = std::fs::symlink_metadata(dir).ok()?;
-    let is_symlink = lmeta.file_type().is_symlink();
+    let lmeta = lstat_fast(dir).ok()?;
+    let is_symlink = lmeta.is_symlink();
     if is_symlink && !allow_symlink_dir {
         return None;
     }
     let meta = if is_symlink {
-        std::fs::metadata(dir).ok()?
+        stat_fast(dir).ok()?
     } else {
         lmeta
     };
     if !meta.is_dir() {
         return None;
     }
-    let st = stat_fingerprint_from_meta(&meta);
+    let st = meta.fingerprint();
     if !is_symlink
         && let (Some(c), Some(now_ts)) = (cache, now)
         && stat_is_stable_for_cache(&st, now_ts)
@@ -4838,7 +5181,7 @@ fn capture_project_dir_checks_full(
                 let child = dir.join(name_str);
                 match kind {
                     CachedEntryKind::Symlink => {
-                        let Ok(tmeta) = std::fs::metadata(child.as_std_path()) else {
+                        let Ok(tmeta) = stat_fast(child.as_std_path()) else {
                             return None;
                         };
                         if tmeta.is_dir() {
@@ -4880,7 +5223,7 @@ fn capture_project_dir_checks_full(
                 match kind {
                     CachedEntryKind::Symlink => {
                         // Fail closed on symlinked directories (or broken symlinks) inside the project tree.
-                        let Ok(tmeta) = std::fs::metadata(child.as_std_path()) else {
+                        let Ok(tmeta) = stat_fast(child.as_std_path()) else {
                             return None;
                         };
                         if tmeta.is_dir() {
@@ -5337,14 +5680,11 @@ impl VitestAdapter {
             return match scan.entry_state(bucket_name) {
                 None | Some(BucketEntryState::Missing | BucketEntryState::NonDirOrSymlink) => false,
                 Some(BucketEntryState::Dir) => true,
-                Some(BucketEntryState::Unknown) => {
-                    std::fs::symlink_metadata(bucket_dir.as_std_path())
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
-                }
+                Some(BucketEntryState::Unknown) => lstat_fast(bucket_dir.as_std_path())
+                    .is_ok_and(|m| !m.is_symlink() && m.is_dir()),
             };
         }
-        std::fs::symlink_metadata(bucket_dir.as_std_path())
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        lstat_fast(bucket_dir.as_std_path()).is_ok_and(|m| !m.is_symlink() && m.is_dir())
     }
 
     fn resolve_lazy_git_fallback(&self, fb: &LazyGitFallback) -> Option<Utf8PathBuf> {
@@ -5794,8 +6134,8 @@ impl VitestAdapter {
         if let Ok(guard) = self.fs_cache.lock()
             && let Some(ref p) = guard.plugin
             && p.env_override == env_override
-            && p.index.as_std_path().is_file()
-            && p.main_preload.as_std_path().is_file()
+            && is_file_fast(p.index.as_std_path())
+            && is_file_fast(p.main_preload.as_std_path())
         {
             return Ok((
                 p.plugin_dir.clone(),
@@ -5919,7 +6259,7 @@ impl VitestAdapter {
                     .then_some(true)
                 })
                 .unwrap_or(false);
-            if cached_present || cand.as_std_path().exists() {
+            if cached_present || exists_fast(cand.as_std_path()) {
                 return Ok(cand);
             }
         }
@@ -5964,7 +6304,7 @@ impl VitestAdapter {
                 .join("vitest.config.vci.mjs")
         };
         if let Some(parent) = out_file.parent() {
-            std::fs::create_dir_all(parent)?;
+            create_dir_all_no_statx(parent.as_std_path())?;
         }
         let source = render_wrapper_source(&self.project_dir, config_file.as_deref(), &index_url)?;
         std::fs::write(&out_file, source)?;
@@ -6295,10 +6635,7 @@ impl VitestAdapter {
         }
 
         if !resolved_from_scan {
-            if !vci_dir_existed
-                && std::fs::symlink_metadata(vci_dir.as_std_path())
-                    .is_ok_and(|m| m.file_type().is_symlink())
-            {
+            if !vci_dir_existed && lstat_fast(vci_dir.as_std_path()).is_ok_and(|m| m.is_symlink()) {
                 return None;
             }
             if bucket.is_empty() {
@@ -6306,9 +6643,9 @@ impl VitestAdapter {
                 write_dirs.push(vci_dir);
             } else {
                 let bucket_dir = vci_dir.join(bucket);
-                match std::fs::symlink_metadata(bucket_dir.as_std_path()) {
-                    Ok(m) if m.file_type().is_symlink() => return None,
-                    Ok(m) if m.file_type().is_dir() => {
+                match lstat_fast(bucket_dir.as_std_path()) {
+                    Ok(m) if m.is_symlink() => return None,
+                    Ok(m) if m.is_dir() => {
                         read_dirs.push(bucket_dir.clone());
                         write_dirs.push(bucket_dir);
                     }
@@ -6819,7 +7156,7 @@ impl VitestAdapter {
             let abs = self.project_dir.join(&f.rel);
             let exists_as_file = match walked_set {
                 Some(ref set) => set.contains(f.rel.as_str()),
-                None => abs.as_std_path().is_file(),
+                None => is_file_fast(abs.as_std_path()),
             };
             if !exists_as_file {
                 return None;
@@ -7101,7 +7438,7 @@ impl VitestAdapter {
             if s != "tsconfig.json" && s.starts_with("tsconfig") && s.ends_with(".json") {
                 let p = self.project_dir.join(s);
                 let is_file = matches!(kind, CachedEntryKind::File)
-                    || (matches!(kind, CachedEntryKind::Symlink) && p.as_std_path().is_file());
+                    || (matches!(kind, CachedEntryKind::Symlink) && is_file_fast(p.as_std_path()));
                 if is_file {
                     let (check, bytes) = capture_portable_file_check_cached(
                         p.as_std_path(),
@@ -7292,9 +7629,7 @@ impl VitestAdapter {
         }
         self.vitest_xdg_cache_dirs(env, VITEST_COMPILE_CACHE_BUCKET)
             .into_iter()
-            .find(|dir| {
-                std::fs::create_dir_all(dir.as_std_path()).is_ok() && dir.as_std_path().is_dir()
-            })
+            .find(|dir| create_dir_all_no_statx(dir.as_std_path()).is_ok())
     }
 
     /// Spawn a background Node process to pre-seed worker & plugin modules into
@@ -7337,7 +7672,7 @@ process.exit(0);
         let Some(vitest_dir) = bin.parent() else {
             return PreseedGuard(None);
         };
-        if !vitest_dir.join("package.json").as_std_path().is_file() {
+        if !is_file_fast(vitest_dir.join("package.json").as_std_path()) {
             return PreseedGuard(None);
         }
         let mut cmd = self.node_cmd();
@@ -7367,12 +7702,12 @@ process.exit(0);
             let hash = hex::encode(Sha256::digest(src.as_bytes()));
             for dir in self.vitest_xdg_cache_dirs(env, VITEST_WRAPPER_CACHE_BUCKET) {
                 let dest = dir.join(format!("{hash}.mjs"));
-                if std::fs::symlink_metadata(dest.as_std_path())
+                if lstat_fast(dest.as_std_path())
                     .is_ok_and(|m| m.is_file() && m.len() == src.len() as u64)
                 {
                     return Ok((dest, None));
                 }
-                if std::fs::create_dir_all(dir.as_std_path()).is_ok()
+                if create_dir_all_no_statx(dir.as_std_path()).is_ok()
                     && let Ok(mut tmp) = tempfile::Builder::new()
                         .prefix(".vci-wrap-")
                         .suffix(".tmp")
@@ -9124,7 +9459,7 @@ mod static_list {
         {
             std::str::from_utf8(bytes).ok()?.trim() == "#!/usr/bin/env node\nimport './dist/cli.js'"
         } else {
-            std::fs::read_to_string(bin).ok()?.trim()
+            read_file_to_string_fast(bin.as_std_path()).ok()?.trim()
                 == "#!/usr/bin/env node\nimport './dist/cli.js'"
         };
         if pj["name"] != "vitest" || pj["version"] != "5.0.2" || !bin_matches {
@@ -9252,7 +9587,7 @@ impl Adapter for VitestAdapter {
                 ),
             });
         }
-        let text = std::fs::read_to_string(&json_path)?;
+        let text = read_file_to_string_fast(json_path.as_path())?;
         let v: Value = serde_json::from_str(&text).map_err(|e| AdapterError::Parse {
             what: "vitest list --json".into(),
             detail: e.to_string(),
@@ -11587,7 +11922,7 @@ mod tests {
             let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let fpath = base.join(format!("blob_{size}.bin"));
             std::fs::write(&fpath, &payload).unwrap();
-            let meta = std::fs::metadata(&fpath).unwrap();
+            let meta = stat_fast(fpath.as_std_path()).unwrap();
             let (got, bytes) =
                 read_and_sha256_file_with_meta(fpath.as_std_path(), &meta, false).unwrap();
             assert!(bytes.is_none());
@@ -12453,5 +12788,166 @@ mod tests {
                 vec![src_dir.join("__snapshots__/a.test.ts.snap")]
             );
         }
+    }
+
+    #[test]
+    fn fast_stat_read_and_create_dir_all_handle_symlinks_missing_and_large_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+
+        let nested = root.join("a/b/c");
+        create_dir_all_no_statx(nested.as_std_path()).unwrap();
+        assert!(stat_fast(nested.as_std_path()).unwrap().is_dir());
+        // Calling again on an existing directory is a clean no-op.
+        create_dir_all_no_statx(nested.as_std_path()).unwrap();
+
+        let file = nested.join("data.txt");
+        std::fs::write(&file, "hello world\n").unwrap();
+        assert!(create_dir_all_no_statx(file.as_std_path()).is_err());
+
+        let lmeta = lstat_fast(file.as_std_path()).unwrap();
+        assert!(lmeta.is_file() && !lmeta.is_symlink() && !lmeta.is_dir());
+        assert_eq!(lmeta.len(), 12);
+
+        let f = std::fs::File::open(file.as_std_path()).unwrap();
+        let fmeta = fstat_fast(&f).unwrap();
+        assert_eq!(lmeta.fingerprint(), fmeta.fingerprint());
+
+        assert_eq!(
+            read_file_to_string_fast(file.as_std_path()).unwrap(),
+            "hello world\n"
+        );
+
+        let empty = nested.join("empty.txt");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(read_file_to_string_fast(empty.as_std_path()).unwrap(), "");
+
+        let big = nested.join("big.txt");
+        let big_str = "x".repeat(80 * 1024);
+        std::fs::write(&big, &big_str).unwrap();
+        assert_eq!(
+            read_file_to_string_fast(big.as_std_path()).unwrap(),
+            big_str
+        );
+
+        let bad_utf8 = nested.join("bad.bin");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+        assert_eq!(
+            read_file_to_string_fast(bad_utf8.as_std_path())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        assert_eq!(
+            lstat_fast(nested.join("absent").as_std_path())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        #[cfg(unix)]
+        {
+            let link = nested.join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            let lm = lstat_fast(link.as_std_path()).unwrap();
+            assert!(lm.is_symlink() && !lm.is_file());
+            let sm = stat_fast(link.as_std_path()).unwrap();
+            assert!(sm.is_file() && !sm.is_symlink());
+            assert_eq!(
+                read_file_to_string_fast(link.as_std_path()).unwrap(),
+                "hello world\n"
+            );
+
+            let dangling = nested.join("dangling");
+            std::os::unix::fs::symlink(nested.join("does-not-exist"), &dangling).unwrap();
+            assert!(lstat_fast(dangling.as_std_path()).unwrap().is_symlink());
+            assert_eq!(
+                stat_fast(dangling.as_std_path()).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+
+            #[cfg(target_os = "linux")]
+            {
+                assert!(matches!(
+                    open_and_read_non_symlink_regular_linux(link.as_std_path(), true),
+                    ColdRegularFileRead::Fallback
+                ));
+                assert!(matches!(
+                    open_and_read_non_symlink_regular_linux(
+                        nested.join("absent").as_std_path(),
+                        true
+                    ),
+                    ColdRegularFileRead::Absent
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn snap_mutation_invalidates_portable_check_and_snapshot_dir_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let src = root.join("src");
+        let snap_dir = src.join("__snapshots__");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let snap_file = snap_dir.join("a.test.ts.snap");
+        std::fs::write(&snap_file, "exports[`a 1`] = `\"v1\"`;\n").unwrap();
+
+        let cache = VitestFsCacheSync::default();
+        let now = current_unix_time().unwrap();
+        let future_now = (now.0 + 10, 0);
+
+        let (check1, bytes1) = capture_portable_file_check_cached(
+            snap_file.as_std_path(),
+            &root,
+            &root,
+            &root,
+            true,
+            true,
+            Some(&cache),
+            Some(future_now),
+        )
+        .unwrap();
+        assert_eq!(
+            bytes1.as_deref(),
+            Some(b"exports[`a 1`] = `\"v1\"`;\n".as_slice())
+        );
+
+        // Mutate the .snap file (different length & content): zero-statx lstat path
+        // must observe the updated fingerprint and recompute SHA-256.
+        std::fs::write(&snap_file, "exports[`a 1`] = `\"v2-mutated\"`;\n").unwrap();
+        let (check2, bytes2) = capture_portable_file_check_cached(
+            snap_file.as_std_path(),
+            &root,
+            &root,
+            &root,
+            true,
+            true,
+            Some(&cache),
+            Some((future_now.0 + 10, 0)),
+        )
+        .unwrap();
+        assert_ne!(check1, check2);
+        assert_eq!(
+            bytes2.as_deref(),
+            Some(b"exports[`a 1`] = `\"v2-mutated\"`;\n".as_slice())
+        );
+
+        // Removing the .snap file transitions PortableFileCheck to Absent.
+        std::fs::remove_file(&snap_file).unwrap();
+        let (check3, bytes3) = capture_portable_file_check_cached(
+            snap_file.as_std_path(),
+            &root,
+            &root,
+            &root,
+            true,
+            true,
+            Some(&cache),
+            Some((future_now.0 + 20, 0)),
+        )
+        .unwrap();
+        assert_eq!(check3, PortableFileCheck::Absent);
+        assert!(bytes3.is_none());
     }
 }
