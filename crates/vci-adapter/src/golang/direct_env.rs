@@ -355,11 +355,17 @@ fn try_open_exec_file_linux(
     }
     // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let st = super::fstat_fd_linux(fd)?;
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || (st.st_mode & 0o111) == 0 {
-        return None;
-    }
-    let stat = super::stat_fingerprint_from_libc_stat(&st);
+    let stat = if let Some(super::wave::GoWaveLstat::RegularFile { fp, exec: true }) =
+        super::wave::get_lstat_if_cached(path)
+    {
+        fp
+    } else {
+        let st = super::fstat_fd_linux(fd)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || (st.st_mode & 0o111) == 0 {
+            return None;
+        }
+        super::stat_fingerprint_from_libc_stat(&st)
+    };
     Some((file, fd, stat))
 }
 
@@ -1569,5 +1575,47 @@ func DefaultCC(goos, goarch string) string {
             .unwrap_err(),
             "empty or relative PATH entry"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn try_open_exec_file_linux_forwards_cached_non_symlink_pre_stat_and_handles_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let _lock = crate::golang::wave::lock_wave_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let bin = root.join("go");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sym_bin = root.join("go-link");
+        symlink(&bin, &sym_bin).unwrap();
+
+        let real_fp =
+            crate::golang::stat_fingerprint_from_meta(&std::fs::symlink_metadata(&bin).unwrap());
+        let env = ChildEnv::default();
+
+        {
+            let _w = crate::golang::wave::GoWaveGuard::enter(&root, bin.as_os_str(), &env);
+            crate::golang::wave::record_lstat_if_active(
+                bin.as_std_path(),
+                &crate::golang::wave::GoWaveLstat::RegularFile {
+                    fp: real_fp.clone(),
+                    exec: true,
+                },
+            );
+            // Non-symlink regular executable hits cached `pre_stat` cleanly.
+            let (_, _, got_fp) = try_open_exec_file_linux(bin.as_std_path()).unwrap();
+            assert_eq!(got_fp, real_fp);
+
+            // Symlinked executable is never mis-served as a `RegularFile` lstat;
+            // live `fstat(fd)` returns the target's real `StatFingerprint`.
+            crate::golang::wave::record_lstat_if_active(
+                sym_bin.as_std_path(),
+                &crate::golang::wave::GoWaveLstat::Symlink,
+            );
+            let (_, _, sym_fp) = try_open_exec_file_linux(sym_bin.as_std_path()).unwrap();
+            assert_eq!(sym_fp, real_fp);
+        }
     }
 }

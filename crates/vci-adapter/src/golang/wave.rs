@@ -1161,6 +1161,10 @@ pub(super) fn get_lstat_if_cached(path: &Path) -> Option<GoWaveLstat> {
         .or_else(|| snapshot_wave_lstat_fallback(path))
 }
 
+pub(super) fn get_ancestor_if_cached(anc: &Utf8Path) -> Option<AncestorProbe> {
+    go_probe_wave().get_ancestor(anc)
+}
+
 pub(super) fn record_lstat_if_active(path: &Path, val: &GoWaveLstat) {
     seed_snapshot_wave_lstat(path, val);
     go_probe_wave().insert_lstat(path, val);
