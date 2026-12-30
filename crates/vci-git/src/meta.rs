@@ -394,7 +394,7 @@ fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
                 }
             }
         } else {
-            match std::fs::read(path.as_std_path()) {
+            match crate::gix_read::read_small_bytes_file_fast(path.as_std_path()) {
                 Ok(bytes) => {
                     // An include can point at a file this stamp does not read.
                     if config_has_include(&bytes) {
@@ -429,7 +429,7 @@ fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
         if wt_fm.id.is_none() {
             stamp.push(0);
         } else {
-            match std::fs::read(worktree_cfg_path.as_std_path()) {
+            match crate::gix_read::read_small_bytes_file_fast(worktree_cfg_path.as_std_path()) {
                 Ok(bytes) => {
                     if config_has_include(&bytes) {
                         files.push(wt_fm);
@@ -1164,6 +1164,168 @@ struct FileLock(std::fs::File);
 impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
+    }
+}
+
+const LOCK_LINE_STACK_CAP: usize = 256;
+
+struct LockLineBuf {
+    stack: [u8; LOCK_LINE_STACK_CAP],
+    len: usize,
+    heap: Option<Vec<u8>>,
+}
+
+impl LockLineBuf {
+    fn new() -> Self {
+        Self {
+            stack: [0u8; LOCK_LINE_STACK_CAP],
+            len: 0,
+            heap: None,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match &self.heap {
+            Some(v) => v.as_slice(),
+            None => &self.stack[..self.len],
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if let Some(v) = &mut self.heap {
+            v.extend_from_slice(bytes);
+            return;
+        }
+        let Some(new_len) = self.len.checked_add(bytes.len()) else {
+            let mut v = Vec::with_capacity(self.len.saturating_add(bytes.len()));
+            v.extend_from_slice(&self.stack[..self.len]);
+            v.extend_from_slice(bytes);
+            self.heap = Some(v);
+            return;
+        };
+        if new_len <= LOCK_LINE_STACK_CAP {
+            self.stack[self.len..new_len].copy_from_slice(bytes);
+            self.len = new_len;
+        } else {
+            let mut v = Vec::with_capacity(new_len);
+            v.extend_from_slice(&self.stack[..self.len]);
+            v.extend_from_slice(bytes);
+            self.heap = Some(v);
+        }
+    }
+}
+
+impl std::io::Write for LockLineBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.push_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn format_lock_holder_line<I, S>(
+    pid: u32,
+    exe: &str,
+    args: I,
+    since_secs: i64,
+    out: &mut LockLineBuf,
+) where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    use std::io::Write as _;
+    let _ = write!(out, "pid {pid} {exe} ");
+    for (idx, arg) in args.into_iter().take(3).enumerate() {
+        if idx > 0 {
+            out.push_bytes(b" ");
+        }
+        out.push_bytes(arg.as_ref().as_bytes());
+    }
+    let _ = write!(out, " since {since_secs}");
+}
+
+const MATERIALIZE_SCRATCH_MAX_DIFF_BYTES: usize = 512 * 1024;
+const MATERIALIZE_SCRATCH_MAX_VEC_CAP: usize = 1024;
+const MATERIALIZE_SCRATCH_MAX_MAP_CAP: usize = 1024;
+
+struct MaterializeScratch {
+    diff_buf: Vec<u8>,
+    removed: Vec<Key>,
+    dropped_records: Vec<Key>,
+    base_cache: HashMap<(TargetType, String), String>,
+    tomb_parsed: HashMap<String, Tombstone>,
+}
+
+impl MaterializeScratch {
+    fn new() -> Self {
+        Self {
+            diff_buf: Vec::new(),
+            removed: Vec::new(),
+            dropped_records: Vec::new(),
+            base_cache: fx_map(),
+            tomb_parsed: fx_map(),
+        }
+    }
+
+    fn reset_bounded(&mut self) {
+        self.diff_buf.clear();
+        if self.diff_buf.capacity() > MATERIALIZE_SCRATCH_MAX_DIFF_BYTES {
+            self.diff_buf = Vec::new();
+        }
+        self.removed.clear();
+        if self.removed.capacity() > MATERIALIZE_SCRATCH_MAX_VEC_CAP {
+            self.removed = Vec::new();
+        }
+        self.dropped_records.clear();
+        if self.dropped_records.capacity() > MATERIALIZE_SCRATCH_MAX_VEC_CAP {
+            self.dropped_records = Vec::new();
+        }
+        self.base_cache.clear();
+        if self.base_cache.capacity() > MATERIALIZE_SCRATCH_MAX_MAP_CAP {
+            self.base_cache = fx_map();
+        }
+        self.tomb_parsed.clear();
+        if self.tomb_parsed.capacity() > MATERIALIZE_SCRATCH_MAX_MAP_CAP {
+            self.tomb_parsed = fx_map();
+        }
+    }
+}
+
+thread_local! {
+    static MATERIALIZE_SCRATCH: RefCell<Option<MaterializeScratch>> = const { RefCell::new(None) };
+}
+
+struct MaterializeScratchGuard(Option<MaterializeScratch>);
+
+impl MaterializeScratchGuard {
+    fn take() -> Self {
+        let scratch = MATERIALIZE_SCRATCH
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_else(MaterializeScratch::new);
+        Self(Some(scratch))
+    }
+
+    fn get_mut(&mut self) -> &mut MaterializeScratch {
+        self.0
+            .as_mut()
+            .expect("materialize scratch live until drop")
+    }
+}
+
+impl Drop for MaterializeScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.0.take() {
+            scratch.reset_bounded();
+            let _ = MATERIALIZE_SCRATCH.try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(scratch);
+                }
+            });
+        }
     }
 }
 
@@ -7153,7 +7315,7 @@ impl ScratchGitDir {
                     dirs.push((path, format!("{full}/")));
                 } else if kind.is_file()
                     && !file.ends_with(".lock")
-                    && let Ok(text) = std::fs::read_to_string(&path)
+                    && let Ok(text) = crate::gix_read::read_small_text_file_fast(path.as_std_path())
                     && is_oid(text.trim())
                 {
                     out.insert(full, text.trim().to_owned());
@@ -9835,7 +9997,7 @@ impl<'a> AttestStore<'a> {
         // default 600; 0 waits forever).
         let name = path.file_name().unwrap_or("lock").to_owned();
         let holder = || {
-            std::fs::read_to_string(&path)
+            crate::gix_read::read_small_text_file_fast(path.as_std_path())
                 .unwrap_or_default()
                 .trim()
                 .to_owned()
@@ -9878,16 +10040,18 @@ impl<'a> AttestStore<'a> {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        let exe = std::env::args().next().unwrap_or_else(|| "vci".to_owned());
-        let args: Vec<String> = std::env::args().skip(1).take(3).collect();
-        let _ = lock.set_len(0);
-        let _ = write!(
-            lock,
-            "pid {} {exe} {} since {}",
+        let mut args_iter = std::env::args();
+        let exe = args_iter.next().unwrap_or_else(|| "vci".to_owned());
+        let mut line_buf = LockLineBuf::new();
+        format_lock_holder_line(
             std::process::id(),
-            args.join(" "),
-            now_ms() / 1000
+            &exe,
+            args_iter.take(3),
+            now_ms() / 1000,
+            &mut line_buf,
         );
+        let _ = lock.set_len(0);
+        let _ = lock.write_all(line_buf.as_slice());
         let _ = lock.flush();
         if waited_for_lock {
             crate::gix_read::refresh_repo_scope(self.repo.root());
@@ -10318,8 +10482,8 @@ impl<'a> AttestStore<'a> {
             && self
                 .db_path()
                 .ok()
-                .and_then(|p| std::fs::metadata(&p).ok())
-                .is_some_and(|m| m.len() > 8192)
+                .and_then(|p| live_file_len(&p))
+                .is_some_and(|len| len > 8192)
     }
 
     pub fn remove_envelopes(
@@ -23096,6 +23260,14 @@ impl<'a> AttestStore<'a> {
                     }
                     step("complete the local commit's tree", t_local);
                 }
+                let pack_dir = self
+                    .repo
+                    .common_git_dir()
+                    .ok()
+                    .map(|d| d.join("objects").join("pack"));
+                let pack_stamp_before = pack_dir
+                    .as_deref()
+                    .and_then(|p| crate::gix_read::file_stamp_live_fast(p.as_std_path()));
                 let mut fetched = fetch(if first { "tree:0" } else { "blob:none" });
                 if first && matches!(&fetched, Err(e) if e.to_string().contains("filter")) {
                     // A server that refuses tree filters (`uploadpackfilter.tree.allow
@@ -23104,7 +23276,21 @@ impl<'a> AttestStore<'a> {
                 }
                 match fetched {
                     Ok(_) => {
-                        crate::gix_read::refresh_repo_scope(self.repo.root());
+                        crate::gix_read::refresh_repo_scope_refs(self.repo.root());
+                        let after = self.read_ref(&tracking)?;
+                        let pack_stamp_after = pack_dir
+                            .as_deref()
+                            .and_then(|p| crate::gix_read::file_stamp_live_fast(p.as_std_path()));
+                        let ref_unchanged = fetched_before.is_some()
+                            && after.as_deref() == fetched_before.as_deref();
+                        let packs_unchanged =
+                            pack_stamp_before.is_some() && pack_stamp_after == pack_stamp_before;
+                        if ref_unchanged && packs_unchanged {
+                            crate::gix_read::refresh_repo_scope_loose_absence(self.repo.root());
+                        } else {
+                            crate::gix_read::refresh_repo_scope(self.repo.root());
+                        }
+                        fetched_tip = after;
                         true
                     }
                     Err(e) if is_missing_remote_ref(&e) => false,
@@ -26470,8 +26656,10 @@ impl<'a> AttestStore<'a> {
             std::borrow::Cow::Owned(BTreeMap::new());
         let mut changed_tombstones: std::borrow::Cow<'_, BTreeMap<Key, String>> =
             std::borrow::Cow::Owned(BTreeMap::new());
-        let mut removed: Vec<Key> = Vec::new();
-        let mut dropped_records: Vec<Key> = Vec::new();
+        let mut scratch_guard = MaterializeScratchGuard::take();
+        let scratch = scratch_guard.get_mut();
+        let removed = &mut scratch.removed;
+        let dropped_records = &mut scratch.dropped_records;
         // On a cold fetch from nothing whose snapshot already validated every
         // entry's mode, key, and canonical git-meta path, borrow `to_snap`'s
         // parsed maps directly instead of walking the tree or cloning all keys.
@@ -26485,45 +26673,48 @@ impl<'a> AttestStore<'a> {
             values = std::borrow::Cow::Borrowed(&to_snap.value_blobs);
             changed_tombstones = std::borrow::Cow::Borrowed(&to_snap.tombstone_blobs);
         } else {
-            let raw = match precomputed_diff {
-                Some(r) => r,
+            let owned_precomputed;
+            let raw: &[u8] = match precomputed_diff {
+                Some(r) => {
+                    owned_precomputed = r;
+                    &owned_precomputed
+                }
                 None => {
                     let _s =
                         vci_core::span!(debug, "vci.git_meta", op = "materialize.diff_commits_raw");
-                    match crate::gix_read::diff_commits_raw(
+                    scratch.diff_buf.clear();
+                    if crate::gix_read::diff_commits_raw_into(
                         self.repo.root(),
                         from_commit.as_deref(),
                         &to_commit,
+                        &mut scratch.diff_buf,
                     ) {
-                        Some(r) => r,
-                        None => {
-                            let from_tree = match &from_commit {
-                                None => self.empty_tree()?,
-                                Some(l) => format!("{l}^{{tree}}"),
-                            };
-                            self.repo
-                                .git()
-                                .args(["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id"])
-                                .arg(&from_tree)
-                                .arg(format!("{to_commit}^{{tree}}"))
-                                .run()?
-                        }
+                        &scratch.diff_buf
+                    } else {
+                        let from_tree = match &from_commit {
+                            None => self.empty_tree()?,
+                            Some(l) => format!("{l}^{{tree}}"),
+                        };
+                        scratch.diff_buf = self
+                            .repo
+                            .git()
+                            .args(["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id"])
+                            .arg(&from_tree)
+                            .arg(format!("{to_commit}^{{tree}}"))
+                            .run()?;
+                        &scratch.diff_buf
                     }
                 }
             };
-            let Some(changes) = Self::tree_changes(&raw) else {
+            let Some(changes) = Self::tree_changes(raw) else {
                 return fallback("git diff-tree output".to_owned());
             };
             let values_mut = values.to_mut();
             let tombs_mut = changed_tombstones.to_mut();
-            let mut base_cache: HashMap<(TargetType, String), String> = fx_map();
+            let base_cache = &mut scratch.base_cache;
             for ([status, old_mode, new_mode, oid], path) in changes {
                 let (key, tombstone) = match Self::classify_change_cached(
-                    status,
-                    old_mode,
-                    new_mode,
-                    path,
-                    &mut base_cache,
+                    status, old_mode, new_mode, path, base_cache,
                 ) {
                     Err(why) => return fallback(why),
                     Ok(None) => continue,
@@ -26733,15 +26924,17 @@ impl<'a> AttestStore<'a> {
                 BTreeSet<String>,
                 std::time::Instant,
             )> = None;
+            let tomb_parsed_slot = &mut scratch.tomb_parsed;
             if oids.is_empty() {
                 inline_preloaded = Some((
                     Ok((BTreeSet::new(), 0usize, None)),
-                    Some(fx_map()),
+                    Some(std::mem::take(tomb_parsed_slot)),
                     std::time::Duration::ZERO,
                 ));
             } else {
                 let t = std::time::Instant::now();
-                let mut parsed: HashMap<String, Tombstone> = fx_map_cap(oids.len());
+                let mut parsed: HashMap<String, Tombstone> = std::mem::take(tomb_parsed_slot);
+                parsed.reserve(oids.len());
                 let mut remaining: Vec<&str> = Vec::new();
                 for o in &oids {
                     if let Some(bytes) = preloaded_tombstones.get(o) {
@@ -26965,7 +27158,7 @@ impl<'a> AttestStore<'a> {
                         }
                         tombstones_applied_in_tx = true;
                         if !dropped_records.is_empty() {
-                            Self::delete_deletion_records_in_tx(tx, db_path, &dropped_records)?;
+                            Self::delete_deletion_records_in_tx(tx, db_path, dropped_records)?;
                         }
                         dropped_applied_in_tx = true;
                         if let Some((c, tree, listing)) = effective_listing
@@ -27241,6 +27434,7 @@ impl<'a> AttestStore<'a> {
                             .collect();
                         records = Some(Records::Read(tombstones, restamped));
                     }
+                    *tomb_parsed_slot = parsed;
                     Ok(true)
                 })
             })
@@ -27322,7 +27516,7 @@ impl<'a> AttestStore<'a> {
             }
         }
         if !dropped_applied_in_tx && !dropped_records.is_empty() {
-            self.delete_deletion_records(&dropped_records)?;
+            self.delete_deletion_records(dropped_records)?;
         }
         if !listing_written_in_tx && let Some((c, tree, listing)) = effective_listing {
             self.store_tree_listing(c, tree, listing, effective_listing_clean);
@@ -30330,7 +30524,7 @@ impl<'a> AttestStore<'a> {
                 .common_git_dir()
                 .map(|d| d.join("objects").join(&o[..2]).join(&o[2..]))
                 .ok()
-                .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
+                .and_then(|p| live_file_len(&p));
             match loose {
                 Some(n) => format!("{read}; a loose object file of {n} bytes exists"),
                 None => format!("{read}; no loose object file"),
@@ -30847,7 +31041,7 @@ impl<'a> AttestStore<'a> {
 
 /// The `url:` of a `.git-meta` file (`None` when the file does not exist).
 pub fn read_setup_url(path: &Utf8Path) -> Result<Option<String>, GitError> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match crate::gix_read::read_small_text_file_fast(path.as_std_path()) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -32454,5 +32648,102 @@ mod tests {
         }
 
         evict_memo_cache_for_root(&dir);
+    }
+
+    #[test]
+    fn lock_line_buf_stack_and_heap_spill_exact_format() {
+        let mut buf = LockLineBuf::new();
+        format_lock_holder_line(
+            4242,
+            "/usr/local/bin/vci",
+            ["push", "--remote", "origin"],
+            1_700_000_123,
+            &mut buf,
+        );
+        assert!(buf.heap.is_none(), "short lock line must stay on stack");
+        assert_eq!(
+            std::str::from_utf8(buf.as_slice()).unwrap(),
+            "pid 4242 /usr/local/bin/vci push --remote origin since 1700000123"
+        );
+
+        // Long exe + args (> 256 bytes) must spill cleanly to heap with exact byte parity.
+        let long_exe = format!("/{}", "a".repeat(180));
+        let long_arg = "b".repeat(120);
+        let mut spill = LockLineBuf::new();
+        format_lock_holder_line(
+            99999,
+            &long_exe,
+            [long_arg.as_str(), "--flag"],
+            1_700_000_999,
+            &mut spill,
+        );
+        assert!(spill.heap.is_some(), ">256B lock line must spill to heap");
+        assert_eq!(
+            std::str::from_utf8(spill.as_slice()).unwrap(),
+            format!("pid 99999 {long_exe} {long_arg} --flag since 1700000999")
+        );
+
+        // Empty args preserves the exact double-space format `"pid {pid} {exe}  since {secs}"`.
+        let mut empty_args = LockLineBuf::new();
+        format_lock_holder_line(7, "vci", std::iter::empty::<&str>(), 100, &mut empty_args);
+        assert_eq!(
+            std::str::from_utf8(empty_args.as_slice()).unwrap(),
+            "pid 7 vci  since 100"
+        );
+    }
+
+    #[test]
+    fn materialize_scratch_reuse_and_bounded_drop_cleanup() {
+        // First acquire: populate within bounds, then drop -> returned to TLS cleared.
+        {
+            let mut g = MaterializeScratchGuard::take();
+            let s = g.get_mut();
+            s.diff_buf.extend_from_slice(b"diff-bytes");
+            let sample_key = Key {
+                target_type: TargetType::Project,
+                target_value: "p".to_owned(),
+                key: "k".to_owned(),
+            };
+            s.removed.push(sample_key.clone());
+            s.dropped_records.push(sample_key);
+        }
+        // Second acquire: must observe empty collections with preserved small capacity.
+        {
+            let mut g = MaterializeScratchGuard::take();
+            let s = g.get_mut();
+            assert!(s.diff_buf.is_empty());
+            assert!(s.removed.is_empty());
+            assert!(s.dropped_records.is_empty());
+            assert!(s.base_cache.is_empty());
+            assert!(s.tomb_parsed.is_empty());
+            assert!(s.diff_buf.capacity() >= 10);
+
+            // Grow past hard cap -> Drop must release oversized buffer to avoid unbounded retention.
+            s.diff_buf
+                .resize(MATERIALIZE_SCRATCH_MAX_DIFF_BYTES + 1024, b'x');
+            for i in 0..(MATERIALIZE_SCRATCH_MAX_MAP_CAP + 8) {
+                s.removed.push(Key {
+                    target_type: TargetType::Project,
+                    target_value: "p".to_owned(),
+                    key: format!("r{i}"),
+                });
+            }
+        }
+        {
+            let mut g = MaterializeScratchGuard::take();
+            let s = g.get_mut();
+            assert!(s.diff_buf.is_empty());
+            assert!(s.removed.is_empty());
+            assert_eq!(
+                s.diff_buf.capacity(),
+                0,
+                "oversized diff_buf must be released on Drop"
+            );
+            assert_eq!(
+                s.removed.capacity(),
+                0,
+                "oversized removed Vec must be released on Drop"
+            );
+        }
     }
 }
