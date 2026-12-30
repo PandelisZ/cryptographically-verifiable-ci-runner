@@ -196,6 +196,33 @@ impl<'a> Collector<'a> {
                                         Ok(_) | Err(_) => None,
                                     };
                                 }
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    any(target_arch = "x86_64", target_arch = "aarch64")
+                                ))]
+                                {
+                                    match crate::externals::file_cache::lstat_nofollow_path(
+                                        std_path,
+                                    ) {
+                                        Ok(st) if !st.is_symlink => {
+                                            dir_stat_cache::store_direct_exists_snapshot(
+                                                std_path, true,
+                                            );
+                                            Some(true)
+                                        }
+                                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                            dir_stat_cache::store_direct_exists_snapshot(
+                                                std_path, false,
+                                            );
+                                            Some(false)
+                                        }
+                                        Ok(_) | Err(_) => None,
+                                    }
+                                }
+                                #[cfg(not(all(
+                                    target_os = "linux",
+                                    any(target_arch = "x86_64", target_arch = "aarch64")
+                                )))]
                                 match std::fs::symlink_metadata(std_path) {
                                     Ok(lmeta) if !lmeta.file_type().is_symlink() => {
                                         dir_stat_cache::store_direct_exists_snapshot(
@@ -280,23 +307,24 @@ impl<'a> Collector<'a> {
                                 }
                             }
                         } else {
-                            match std::fs::symlink_metadata(std_path) {
-                                Ok(lmeta) if lmeta.file_type().is_file() => {
+                            match crate::externals::file_cache::lstat_nofollow_path(std_path) {
+                                Ok(st) if st.is_file => {
                                     if snap_mode {
                                         dir_stat_cache::store_direct_exists_snapshot(
                                             std_path, true,
                                         );
-                                    } else {
-                                        let fp = dir_stat_cache::FileFingerprint::from_meta(&lmeta);
+                                    } else if let Some(fp) = st.file_fp {
                                         if fp.is_racy(self.dir_cache.now_sec()) {
                                             self.obs_cacheable = false;
                                         } else {
                                             self.record_direct_file_dep(std_path.to_path_buf(), fp);
                                         }
+                                    } else {
+                                        self.obs_cacheable = false;
                                     }
                                     true
                                 }
-                                Ok(lmeta) if !lmeta.file_type().is_symlink() => {
+                                Ok(st) if !st.is_symlink => {
                                     self.obs_cacheable = false;
                                     if snap_mode {
                                         dir_stat_cache::store_direct_exists_snapshot(
@@ -644,8 +672,18 @@ impl<'a> Collector<'a> {
             if n > 10_000 {
                 bail!("{dir} has more than 10000 entries");
             }
-            let meta = std::fs::symlink_metadata(&d);
-            if !meta.as_ref().is_ok_and(|m| m.is_dir()) {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let is_dir = crate::externals::file_cache::lstat_nofollow_path(d.as_std_path())
+                .is_ok_and(|st| st.is_dir);
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            let is_dir = std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir());
+            if !is_dir {
                 self.observe(&d)?;
                 continue;
             }
@@ -1223,6 +1261,27 @@ pub(crate) fn lstat_under_cached_dir_fd(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub(crate) fn lookup_lstat_snapshot(
+    path: &std::path::Path,
+) -> Option<std::io::Result<crate::externals::file_cache::LinuxLstat>> {
+    dir_stat_cache::lookup_lstat_snapshot(path)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn store_lstat_snapshot(
+    path: &std::path::Path,
+    res: &std::io::Result<crate::externals::file_cache::LinuxLstat>,
+) {
+    dir_stat_cache::store_lstat_snapshot(path, res)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) fn open_file_nofollow_under_cached_dir_fd(
     path: &std::path::Path,
 ) -> Option<std::io::Result<std::fs::File>> {
@@ -1440,7 +1499,7 @@ mod dir_stat_cache {
 
     pub(crate) type DirSnapshot = Arc<DirEntries>;
     type CacheMap = BTreeMap<PathBuf, (Option<DirFingerprint>, DirSnapshot)>;
-    type FileListCacheMap = BTreeMap<PathBuf, (FileFingerprint, Arc<[String]>)>;
+    type FileListCacheMap = BTreeMap<PathBuf, (Option<FileFingerprint>, Arc<[String]>)>;
     type DirSingleflight = LocalSingleflight<(PathBuf, DirFingerprint), DirSnapshot>;
     type PlanDirSingleflight = LocalSingleflight<PathBuf, (Option<DirFingerprint>, DirSnapshot)>;
     type ColdLiveDirSingleflight = LocalSingleflight<PathBuf, (DirFingerprint, DirSnapshot)>;
@@ -1452,6 +1511,70 @@ mod dir_stat_cache {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     const MAX_CACHED_DIR_FDS: usize = 24;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    const MAX_LSTAT_SNAPSHOT_ENTRIES: usize = 512;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[derive(Clone, Copy)]
+    enum SnapshotLstatEntry {
+        Found(crate::externals::file_cache::LinuxLstat),
+        NotFound,
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn lstat_snapshot_cache() -> &'static RwLock<BTreeMap<PathBuf, SnapshotLstatEntry>> {
+        static CACHE: RwLock<BTreeMap<PathBuf, SnapshotLstatEntry>> = RwLock::new(BTreeMap::new());
+        &CACHE
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn lookup_lstat_snapshot(
+        path: &Path,
+    ) -> Option<std::io::Result<crate::externals::file_cache::LinuxLstat>> {
+        let norm = crate::externals::file_cache::normalized_path_cow(path);
+        let entry = lstat_snapshot_cache()
+            .read()
+            .ok()
+            .and_then(|g| g.get(norm.as_ref()).copied())?;
+        Some(match entry {
+            SnapshotLstatEntry::Found(st) => Ok(st),
+            SnapshotLstatEntry::NotFound => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        })
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn store_lstat_snapshot(
+        path: &Path,
+        res: &std::io::Result<crate::externals::file_cache::LinuxLstat>,
+    ) {
+        let entry = match res {
+            Ok(st) => SnapshotLstatEntry::Found(*st),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SnapshotLstatEntry::NotFound,
+            Err(_) => return,
+        };
+        let norm = crate::externals::file_cache::normalized_path_cow(path);
+        if let Ok(mut g) = lstat_snapshot_cache().write() {
+            if g.len() >= MAX_LSTAT_SNAPSHOT_ENTRIES && !g.contains_key(norm.as_ref()) {
+                g.clear();
+            }
+            g.insert(norm.into_owned(), entry);
+        }
+    }
 
     #[cfg(all(
         target_os = "linux",
@@ -1671,17 +1794,33 @@ mod dir_stat_cache {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    pub(super) fn lstat_under_cached_dir_fd_under(
+    pub(super) fn lstat_under_cached_dir_fd_under_mode(
         abs: &Path,
         stop_at: Option<&Path>,
+        snapshot_mode: bool,
     ) -> Option<std::io::Result<crate::externals::file_cache::LinuxLstat>> {
         use std::os::fd::AsRawFd as _;
 
         let (fd, rel) = lookup_best_cached_dir_fd(abs, stop_at)?;
-        Some(crate::externals::file_cache::fstatat_nofollow_rel(
-            fd.as_raw_fd(),
-            rel,
-        ))
+        if snapshot_mode && let Some(hit) = lookup_lstat_snapshot(abs) {
+            return Some(hit);
+        }
+        let res = crate::externals::file_cache::fstatat_nofollow_rel(fd.as_raw_fd(), rel);
+        if snapshot_mode {
+            store_lstat_snapshot(abs, &res);
+        }
+        Some(res)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn lstat_under_cached_dir_fd_under(
+        abs: &Path,
+        stop_at: Option<&Path>,
+    ) -> Option<std::io::Result<crate::externals::file_cache::LinuxLstat>> {
+        lstat_under_cached_dir_fd_under_mode(abs, stop_at, readonly_plan_snapshot_mode())
     }
 
     #[cfg(all(
@@ -1740,15 +1879,21 @@ mod dir_stat_cache {
             if let Some(fd) = exact_fd {
                 return crate::externals::file_cache::fstat_dir_fp(fd.as_raw_fd());
             }
-            if let Some(res) = lstat_under_cached_dir_fd(dir) {
-                return res.ok().and_then(|st| st.dir_fp);
-            }
+            crate::externals::file_cache::lstat_nofollow_path(dir)
+                .ok()
+                .and_then(|st| st.dir_fp)
         }
-        let lmeta = std::fs::symlink_metadata(dir).ok()?;
-        lmeta
-            .file_type()
-            .is_dir()
-            .then(|| DirFingerprint::from_meta(&lmeta))
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let lmeta = std::fs::symlink_metadata(dir).ok()?;
+            lmeta
+                .file_type()
+                .is_dir()
+                .then(|| DirFingerprint::from_meta(&lmeta))
+        }
     }
 
     fn lstat_file_fp_live(file: &Path) -> Option<FileFingerprint> {
@@ -1756,14 +1901,22 @@ mod dir_stat_cache {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if let Some(res) = lstat_under_cached_dir_fd(file) {
-            return res.ok().and_then(|st| st.file_fp);
+        {
+            crate::externals::file_cache::lstat_nofollow_path(file)
+                .ok()
+                .and_then(|st| st.file_fp)
         }
-        let lmeta = std::fs::symlink_metadata(file).ok()?;
-        lmeta
-            .file_type()
-            .is_file()
-            .then(|| FileFingerprint::from_meta(&lmeta))
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let lmeta = std::fs::symlink_metadata(file).ok()?;
+            lmeta
+                .file_type()
+                .is_file()
+                .then(|| FileFingerprint::from_meta(&lmeta))
+        }
     }
 
     /// True when running as the single-shot, read-only `vci plan` or `vci explain`
@@ -1913,6 +2066,7 @@ mod dir_stat_cache {
         &SF
     }
 
+    #[cfg(test)]
     pub(super) fn read_file_to_string_with_meta(
         file: &Path,
     ) -> std::io::Result<(std::fs::Metadata, String)> {
@@ -1949,33 +2103,70 @@ mod dir_stat_cache {
                 .ok()
                 .and_then(|g| g.get(file).map(|(fp, v)| (*fp, Arc::clone(v))))
             {
-                return Some((hit, Some(fp)));
+                return Some((hit, fp));
             }
             if let Some((live_fp, text)) =
                 crate::externals::file_cache::lookup_shared_utf8_snapshot(file)
             {
                 let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
-                if let Some(fp) = live_fp
-                    && let Ok(mut g) = config_refs_cache().write()
-                {
+                if let Ok(mut g) = config_refs_cache().write() {
                     if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(file) {
                         g.clear();
                     }
-                    g.insert(file.to_path_buf(), (fp, Arc::clone(&lits)));
+                    g.insert(file.to_path_buf(), (live_fp, Arc::clone(&lits)));
                 }
                 return Some((lits, live_fp));
+            }
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let pre_fp = lookup_lstat_snapshot(file).and_then(|res| {
+                res.ok()
+                    .filter(|st| st.is_file && !st.is_symlink)
+                    .and_then(|st| st.file_fp)
+            });
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            let pre_fp: Option<FileFingerprint> = None;
+            if let Some(open_fp) = pre_fp {
+                // Snapshot mode already proved regular file `open_fp` via
+                // `lstat_snapshot_cache`; forward `pre_stat` and avoid `fstat`
+                // for `< 32 KiB` config files.
+                match crate::externals::file_cache::read_regular_file_direct_no_stat(file) {
+                    Ok(text) => {
+                        let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
+                        let dep = (!open_fp.is_racy(now_sec)).then_some(open_fp);
+                        if let Ok(mut g) = config_refs_cache().write() {
+                            if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(file) {
+                                g.clear();
+                            }
+                            g.insert(file.to_path_buf(), (dep, Arc::clone(&lits)));
+                        }
+                        crate::externals::file_cache::store_shared_utf8_mode(
+                            file,
+                            open_fp,
+                            Arc::from(text),
+                            now_sec,
+                            true,
+                        );
+                        return Some((lits, dep));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(_) => {}
+                }
             }
             match crate::externals::file_cache::read_regular_file_direct_fp(file) {
                 Ok((open_fp, text)) => {
                     let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
                     let dep = (!open_fp.is_racy(now_sec)).then_some(open_fp);
-                    if let Some(fp) = dep
-                        && let Ok(mut g) = config_refs_cache().write()
-                    {
+                    if let Ok(mut g) = config_refs_cache().write() {
                         if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(file) {
                             g.clear();
                         }
-                        g.insert(file.to_path_buf(), (fp, Arc::clone(&lits)));
+                        g.insert(file.to_path_buf(), (dep, Arc::clone(&lits)));
                     }
                     crate::externals::file_cache::store_shared_utf8_mode(
                         file,
@@ -1990,30 +2181,60 @@ mod dir_stat_cache {
                 Err(_) => {}
             }
         }
-        let lmeta = std::fs::symlink_metadata(file).ok()?;
-        let is_symlink = lmeta.file_type().is_symlink();
-        let meta = if is_symlink {
-            std::fs::metadata(file).ok()?
-        } else {
-            lmeta
-        };
-        if !meta.file_type().is_file() {
-            if let Ok(mut g) = config_refs_cache().write() {
-                g.remove(file);
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let (is_symlink, fp) = {
+            let st = crate::externals::file_cache::lstat_nofollow_path(file).ok()?;
+            let is_symlink = st.is_symlink;
+            let target = if is_symlink {
+                crate::externals::file_cache::stat_follow_path(file).ok()?
+            } else {
+                st
+            };
+            if !target.is_file {
+                if let Ok(mut g) = config_refs_cache().write() {
+                    g.remove(file);
+                }
+                crate::externals::file_cache::evict_shared_utf8(file);
+                let lits = std::fs::read_to_string(file)
+                    .ok()
+                    .map(|t| Arc::from(super::relative_literals(&t)))?;
+                return Some((lits, None));
             }
-            crate::externals::file_cache::evict_shared_utf8(file);
-            let lits = std::fs::read_to_string(file)
-                .ok()
-                .map(|t| Arc::from(super::relative_literals(&t)))?;
-            return Some((lits, None));
-        }
-        let fp = FileFingerprint::from_meta(&meta);
+            (is_symlink, target.file_fp?)
+        };
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let (is_symlink, fp) = {
+            let lmeta = std::fs::symlink_metadata(file).ok()?;
+            let is_symlink = lmeta.file_type().is_symlink();
+            let meta = if is_symlink {
+                std::fs::metadata(file).ok()?
+            } else {
+                lmeta
+            };
+            if !meta.file_type().is_file() {
+                if let Ok(mut g) = config_refs_cache().write() {
+                    g.remove(file);
+                }
+                crate::externals::file_cache::evict_shared_utf8(file);
+                let lits = std::fs::read_to_string(file)
+                    .ok()
+                    .map(|t| Arc::from(super::relative_literals(&t)))?;
+                return Some((lits, None));
+            }
+            (is_symlink, FileFingerprint::from_meta(&meta))
+        };
         let racy = fp.is_racy(now_sec);
         let dep = (!is_symlink && !racy).then_some(fp);
         let lookup = || {
             config_refs_cache().read().ok().and_then(|g| {
                 g.get(file)
-                    .filter(|(cfp, _)| *cfp == fp)
+                    .filter(|(cfp, _)| *cfp == Some(fp))
                     .map(|(_, v)| Arc::clone(v))
             })
         };
@@ -2029,12 +2250,9 @@ mod dir_stat_cache {
             {
                 (fp, true, Arc::from(super::relative_literals(&text)), None)
             } else {
-                let (open_meta, text) = read_file_to_string_with_meta(file).ok()?;
-                let open_fp = FileFingerprint::from_meta(&open_meta);
-                let cache_ok = !racy
-                    && open_meta.file_type().is_file()
-                    && open_fp == fp
-                    && !open_fp.is_racy(now_sec);
+                let (is_file, open_fp, text) =
+                    crate::externals::file_cache::read_file_to_string_fp(file).ok()?;
+                let cache_ok = !racy && is_file && open_fp == fp && !open_fp.is_racy(now_sec);
                 let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
                 (open_fp, cache_ok, lits, Some(text))
             };
@@ -2043,7 +2261,7 @@ mod dir_stat_cache {
                     if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(file) {
                         g.clear();
                     }
-                    g.insert(file.to_path_buf(), (open_fp, Arc::clone(&lits)));
+                    g.insert(file.to_path_buf(), (Some(open_fp), Arc::clone(&lits)));
                 } else {
                     g.remove(file);
                 }
@@ -2101,34 +2319,65 @@ mod dir_stat_cache {
                 .ok()
                 .and_then(|g| g.get(std_path).map(|(fp, v)| (*fp, Arc::clone(v))))
             {
-                return Ok((hit, Some(fp)));
+                return Ok((hit, fp));
             }
             if let Some((live_fp, text)) =
                 crate::externals::file_cache::lookup_shared_utf8_snapshot(std_path)
             {
                 let exts: Arc<[String]> = Arc::from(super::parse_tsconfig_extends(file, &text)?);
-                if let Some(fp) = live_fp
-                    && let Ok(mut g) = tsconfig_cache().write()
-                {
+                if let Ok(mut g) = tsconfig_cache().write() {
                     if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(std_path) {
                         g.clear();
                     }
-                    g.insert(std_path.to_path_buf(), (fp, Arc::clone(&exts)));
+                    g.insert(std_path.to_path_buf(), (live_fp, Arc::clone(&exts)));
                 }
                 return Ok((exts, live_fp));
+            }
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let pre_fp = lookup_lstat_snapshot(std_path).and_then(|res| {
+                res.ok()
+                    .filter(|st| st.is_file && !st.is_symlink)
+                    .and_then(|st| st.file_fp)
+            });
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            let pre_fp: Option<FileFingerprint> = None;
+            if let Some(open_fp) = pre_fp
+                && let Ok(text) =
+                    crate::externals::file_cache::read_regular_file_direct_no_stat(std_path)
+            {
+                let exts: Arc<[String]> = Arc::from(super::parse_tsconfig_extends(file, &text)?);
+                let dep = (!open_fp.is_racy(now_sec)).then_some(open_fp);
+                if let Ok(mut g) = tsconfig_cache().write() {
+                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(std_path) {
+                        g.clear();
+                    }
+                    g.insert(std_path.to_path_buf(), (dep, Arc::clone(&exts)));
+                }
+                crate::externals::file_cache::store_shared_utf8_mode(
+                    std_path,
+                    open_fp,
+                    Arc::from(text),
+                    now_sec,
+                    true,
+                );
+                return Ok((exts, dep));
             }
             if let Ok((open_fp, text)) =
                 crate::externals::file_cache::read_regular_file_direct_fp(std_path)
             {
                 let exts: Arc<[String]> = Arc::from(super::parse_tsconfig_extends(file, &text)?);
                 let dep = (!open_fp.is_racy(now_sec)).then_some(open_fp);
-                if let Some(fp) = dep
-                    && let Ok(mut g) = tsconfig_cache().write()
-                {
+                if let Ok(mut g) = tsconfig_cache().write() {
                     if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(std_path) {
                         g.clear();
                     }
-                    g.insert(std_path.to_path_buf(), (fp, Arc::clone(&exts)));
+                    g.insert(std_path.to_path_buf(), (dep, Arc::clone(&exts)));
                 }
                 crate::externals::file_cache::store_shared_utf8_mode(
                     std_path,
@@ -2140,112 +2389,114 @@ mod dir_stat_cache {
                 return Ok((exts, dep));
             }
         }
-        if let Ok(lmeta) = std::fs::symlink_metadata(std_path) {
-            let is_symlink = lmeta.file_type().is_symlink();
-            let meta_res = if is_symlink {
-                std::fs::metadata(std_path)
-            } else {
-                Ok(lmeta)
-            };
-            if let Ok(meta) = meta_res {
-                if meta.file_type().is_file() {
-                    let fp = FileFingerprint::from_meta(&meta);
-                    let racy = fp.is_racy(now_sec);
-                    let dep = (!is_symlink && !racy).then_some(fp);
-                    let lookup = || {
-                        tsconfig_cache().read().ok().and_then(|g| {
-                            g.get(std_path)
-                                .filter(|(cfp, _)| *cfp == fp)
-                                .map(|(_, v)| Arc::clone(v))
-                        })
-                    };
-                    if !racy {
-                        if let Some(hit) = lookup() {
-                            return Ok((hit, dep));
-                        }
-                        let mut load_err: Option<anyhow::Error> = None;
-                        let res =
-                            tsconfig_sf().run_or_wait((std_path.to_path_buf(), fp), lookup, || {
-                                let loaded = (|| -> Result<Arc<[String]>> {
-                                    let (open_fp, cache_ok, exts, fresh_text) = if !is_symlink
-                                        && let Some(text) =
-                                            crate::externals::file_cache::lookup_shared_utf8_with_fp(
-                                                std_path, fp,
-                                            )
-                                    {
-                                        let exts: Arc<[String]> =
-                                            Arc::from(super::parse_tsconfig_extends(file, &text)?);
-                                        (fp, true, exts, None)
-                                    } else {
-                                        let (open_meta, text) =
-                                            read_file_to_string_with_meta(std_path)
-                                                .with_context(|| format!("reading {file}"))?;
-                                        let open_fp = FileFingerprint::from_meta(&open_meta);
-                                        let cache_ok = open_meta.file_type().is_file()
-                                            && open_fp == fp
-                                            && !open_fp.is_racy(now_sec);
-                                        let exts: Arc<[String]> =
-                                            Arc::from(super::parse_tsconfig_extends(file, &text)?);
-                                        (open_fp, cache_ok, exts, Some(text))
-                                    };
-                                    if let Ok(mut g) = tsconfig_cache().write() {
-                                        if cache_ok {
-                                            if g.len() >= MAX_CACHE_ENTRIES
-                                                && !g.contains_key(std_path)
-                                            {
-                                                g.clear();
-                                            }
-                                            g.insert(
-                                                std_path.to_path_buf(),
-                                                (open_fp, Arc::clone(&exts)),
-                                            );
-                                        } else {
-                                            g.remove(std_path);
-                                        }
-                                    }
-                                    if let Some(text) = fresh_text {
-                                        if cache_ok && !is_symlink {
-                                            crate::externals::file_cache::store_shared_utf8(
-                                                std_path,
-                                                open_fp,
-                                                Arc::from(text),
-                                                now_sec,
-                                            );
-                                        } else if !cache_ok {
-                                            crate::externals::file_cache::evict_shared_utf8(
-                                                std_path,
-                                            );
-                                        }
-                                    }
-                                    Ok(exts)
-                                })();
-                                match loaded {
-                                    Ok(exts) => Some(exts),
-                                    Err(e) => {
-                                        load_err = Some(e);
-                                        None
-                                    }
-                                }
-                            });
-                        if let Some(exts) = res {
-                            return Ok((exts, dep));
-                        }
-                        if let Some(e) = load_err {
-                            return Err(e);
-                        }
-                        // Waiter observed a leader error; re-read directly to return exact error.
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let stat_res: Option<(bool, FileFingerprint)> =
+            crate::externals::file_cache::lstat_nofollow_path(std_path)
+                .ok()
+                .and_then(|st| {
+                    if st.is_symlink {
+                        crate::externals::file_cache::stat_follow_path(std_path)
+                            .ok()
+                            .and_then(|t| t.is_file.then_some(t.file_fp?).map(|fp| (true, fp)))
                     } else {
-                        crate::externals::file_cache::evict_shared_utf8(std_path);
+                        st.is_file.then_some(st.file_fp?).map(|fp| (false, fp))
+                    }
+                });
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let stat_res: Option<(bool, FileFingerprint)> =
+            std::fs::symlink_metadata(std_path).ok().and_then(|lmeta| {
+                let is_symlink = lmeta.file_type().is_symlink();
+                let meta = if is_symlink {
+                    std::fs::metadata(std_path).ok()?
+                } else {
+                    lmeta
+                };
+                meta.file_type()
+                    .is_file()
+                    .then(|| (is_symlink, FileFingerprint::from_meta(&meta)))
+            });
+        if let Some((is_symlink, fp)) = stat_res {
+            let racy = fp.is_racy(now_sec);
+            let dep = (!is_symlink && !racy).then_some(fp);
+            let lookup = || {
+                tsconfig_cache().read().ok().and_then(|g| {
+                    g.get(std_path)
+                        .filter(|(cfp, _)| *cfp == Some(fp))
+                        .map(|(_, v)| Arc::clone(v))
+                })
+            };
+            if !racy {
+                if let Some(hit) = lookup() {
+                    return Ok((hit, dep));
+                }
+                let mut load_err: Option<anyhow::Error> = None;
+                let res = tsconfig_sf().run_or_wait((std_path.to_path_buf(), fp), lookup, || {
+                    let loaded = (|| -> Result<Arc<[String]>> {
+                        let (open_fp, cache_ok, exts, fresh_text) = if !is_symlink
+                            && let Some(text) =
+                                crate::externals::file_cache::lookup_shared_utf8_with_fp(
+                                    std_path, fp,
+                                ) {
+                            let exts: Arc<[String]> =
+                                Arc::from(super::parse_tsconfig_extends(file, &text)?);
+                            (fp, true, exts, None)
+                        } else {
+                            let (is_file, open_fp, text) =
+                                crate::externals::file_cache::read_file_to_string_fp(std_path)
+                                    .with_context(|| format!("reading {file}"))?;
+                            let cache_ok = is_file && open_fp == fp && !open_fp.is_racy(now_sec);
+                            let exts: Arc<[String]> =
+                                Arc::from(super::parse_tsconfig_extends(file, &text)?);
+                            (open_fp, cache_ok, exts, Some(text))
+                        };
                         if let Ok(mut g) = tsconfig_cache().write() {
-                            g.remove(std_path);
+                            if cache_ok {
+                                if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(std_path) {
+                                    g.clear();
+                                }
+                                g.insert(
+                                    std_path.to_path_buf(),
+                                    (Some(open_fp), Arc::clone(&exts)),
+                                );
+                            } else {
+                                g.remove(std_path);
+                            }
+                        }
+                        if let Some(text) = fresh_text {
+                            if cache_ok && !is_symlink {
+                                crate::externals::file_cache::store_shared_utf8(
+                                    std_path,
+                                    open_fp,
+                                    Arc::from(text),
+                                    now_sec,
+                                );
+                            } else if !cache_ok {
+                                crate::externals::file_cache::evict_shared_utf8(std_path);
+                            }
+                        }
+                        Ok(exts)
+                    })();
+                    match loaded {
+                        Ok(exts) => Some(exts),
+                        Err(e) => {
+                            load_err = Some(e);
+                            None
                         }
                     }
-                } else {
-                    crate::externals::file_cache::evict_shared_utf8(std_path);
-                    if let Ok(mut g) = tsconfig_cache().write() {
-                        g.remove(std_path);
-                    }
+                });
+                if let Some(exts) = res {
+                    return Ok((exts, dep));
                 }
+                if let Some(e) = load_err {
+                    return Err(e);
+                }
+                // Waiter observed a leader error; re-read directly to return exact error.
             } else {
                 crate::externals::file_cache::evict_shared_utf8(std_path);
                 if let Ok(mut g) = tsconfig_cache().write() {
@@ -2258,8 +2509,8 @@ mod dir_stat_cache {
                 g.remove(std_path);
             }
         }
-        let (_, text) =
-            read_file_to_string_with_meta(std_path).with_context(|| format!("reading {file}"))?;
+        let (_, _, text) = crate::externals::file_cache::read_file_to_string_fp(std_path)
+            .with_context(|| format!("reading {file}"))?;
         Ok((Arc::from(super::parse_tsconfig_extends(file, &text)?), None))
     }
 
@@ -2708,15 +2959,32 @@ mod dir_stat_cache {
             let (fp, snap) = plan_dir_sf().run_or_wait(dir.to_path_buf(), lookup_plan, || {
                 let mut bridge_fp: Option<DirFingerprint> = None;
                 if check_vitest_bridge {
-                    let Some(lmeta) = std::fs::symlink_metadata(dir).ok() else {
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    let Some(fp) = crate::externals::file_cache::lstat_nofollow_path(dir)
+                        .ok()
+                        .and_then(|st| st.dir_fp)
+                    else {
                         record_snapshot_missing_dir(dir);
                         return None;
                     };
-                    if !lmeta.file_type().is_dir() {
-                        record_snapshot_missing_dir(dir);
-                        return None;
-                    }
-                    let fp = DirFingerprint::from_meta(&lmeta);
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )))]
+                    let fp = {
+                        let Some(lmeta) = std::fs::symlink_metadata(dir).ok() else {
+                            record_snapshot_missing_dir(dir);
+                            return None;
+                        };
+                        if !lmeta.file_type().is_dir() {
+                            record_snapshot_missing_dir(dir);
+                            return None;
+                        }
+                        DirFingerprint::from_meta(&lmeta)
+                    };
                     if let Some(snap) = lookup_vitest_dir_bridge(dir, fp) {
                         store_dir_cache(dir, Some(fp), &snap);
                         return Some((Some(fp), snap));
@@ -3111,11 +3379,18 @@ mod dir_stat_cache {
                 }
             }
             if let Some((_, raw_fd, rel)) = best {
-                return Some(crate::externals::file_cache::fstatat_nofollow_rel(
-                    raw_fd, rel,
-                ));
+                if self.snapshot_mode
+                    && let Some(hit) = lookup_lstat_snapshot(abs)
+                {
+                    return Some(hit);
+                }
+                let res = crate::externals::file_cache::fstatat_nofollow_rel(raw_fd, rel);
+                if self.snapshot_mode {
+                    store_lstat_snapshot(abs, &res);
+                }
+                return Some(res);
             }
-            lstat_under_cached_dir_fd_under(abs, Some(stop_at))
+            lstat_under_cached_dir_fd_under_mode(abs, Some(stop_at), self.snapshot_mode)
         }
 
         fn get_or_load_entry(
@@ -3446,12 +3721,14 @@ mod dir_stat_cache {
     pub(super) fn is_config_refs_cached(file: &Path) -> bool {
         config_refs_cache()
             .read()
-            .is_ok_and(|g| g.contains_key(file))
+            .is_ok_and(|g| g.get(file).is_some_and(|(fp, _)| fp.is_some()))
     }
 
     #[cfg(test)]
     pub(super) fn is_tsconfig_cached(file: &Path) -> bool {
-        tsconfig_cache().read().is_ok_and(|g| g.contains_key(file))
+        tsconfig_cache()
+            .read()
+            .is_ok_and(|g| g.get(file).is_some_and(|(fp, _)| fp.is_some()))
     }
 }
 
@@ -6698,5 +6975,38 @@ mod tests {
             lstat_under_cached_dir_fd(root.join("alt_dir").as_std_path()).is_none(),
             "dropping ScopedDirFdGuard must evict its token"
         );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn snapshot_lstat_cache_shares_proofs_and_live_recheck_bypasses() {
+        let (_t, root) = tmp_repo();
+        let target = root.join("sub/probe.txt");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let _scope = register_scoped_dir_fd(root.as_std_path());
+
+        // 1. Snapshot mode caches negative lstat proof.
+        let r1 =
+            dir_stat_cache::lstat_under_cached_dir_fd_under_mode(target.as_std_path(), None, true)
+                .expect("scoped dir-fd active");
+        assert_eq!(r1.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+
+        // 2. Create the file on disk: snapshot mode still sees the snapshot proof,
+        //    while live / VCI_PLAN_RECHECK=1 mode (`snapshot_mode = false`) MUST
+        //    bypass the snapshot cache and observe the created regular file.
+        write(&root, "sub/probe.txt", "fresh");
+        let r_snap =
+            dir_stat_cache::lstat_under_cached_dir_fd_under_mode(target.as_std_path(), None, true)
+                .expect("scoped dir-fd active");
+        assert_eq!(r_snap.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+
+        let r_live =
+            dir_stat_cache::lstat_under_cached_dir_fd_under_mode(target.as_std_path(), None, false)
+                .expect("scoped dir-fd active")
+                .expect("live mode must observe created file");
+        assert!(r_live.is_file && !r_live.is_symlink);
     }
 }

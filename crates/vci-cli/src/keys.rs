@@ -41,9 +41,40 @@ pub fn parse_public(line: &str) -> Result<(String, Vec<u8>)> {
 
 fn read_public(path: &Utf8Path) -> Result<String> {
     if path.extension() == Some("pub") {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let bytes = crate::externals::file_cache::read_file_bytes_no_stat(path.as_std_path())
+                .with_context(|| format!("reading {path}"))?;
+            return String::from_utf8(bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                .with_context(|| format!("reading {path}"));
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         return std::fs::read_to_string(path).with_context(|| format!("reading {path}"));
     }
     let pub_path = Utf8PathBuf::from(format!("{path}.pub"));
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        if let Some(text) =
+            crate::externals::file_cache::read_regular_file_if_file_fstat(pub_path.as_std_path())
+                .with_context(|| format!("reading {pub_path}"))?
+        {
+            return Ok(text);
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     if pub_path.is_file() {
         return std::fs::read_to_string(&pub_path).with_context(|| format!("reading {pub_path}"));
     }
@@ -173,5 +204,43 @@ mod tests {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
         assert_eq!(id, hex::encode(Sha256::digest(&blob))[..16]);
+    }
+
+    #[test]
+    fn load_reads_dot_pub_and_sibling_pub_regular_and_symlink() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let pub_line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGrl1rF7zZ4m9n8C7Z3pRj4gWm0M7zX5l2Y2q3xX0pQk me@x\n";
+
+        // 1. Direct `.pub` file.
+        let dot_pub = root.join("id_ed25519.pub");
+        std::fs::write(&dot_pub, pub_line).unwrap();
+        let k1 = load(&dot_pub).unwrap();
+        assert_eq!(
+            k1.public,
+            pub_line
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+
+        // 2. Private key path resolving sibling `{path}.pub` regular file.
+        let priv_path = root.join("id_ed25519");
+        std::fs::write(&priv_path, "dummy-private").unwrap();
+        let k2 = load(&priv_path).unwrap();
+        assert_eq!(k2.blob, k1.blob);
+        assert_eq!(k2.signer_id(), k1.signer_id());
+
+        // 3. Private key path whose sibling `{path}.pub` is a symlink to a `.pub` file.
+        #[cfg(unix)]
+        {
+            let link_priv = root.join("linked_key");
+            let link_pub = root.join("linked_key.pub");
+            std::fs::write(&link_priv, "dummy-private").unwrap();
+            std::os::unix::fs::symlink(&dot_pub, &link_pub).unwrap();
+            let k3 = load(&link_priv).unwrap();
+            assert_eq!(k3.blob, k1.blob);
+        }
     }
 }

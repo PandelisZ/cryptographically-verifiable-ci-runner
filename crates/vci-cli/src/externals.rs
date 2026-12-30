@@ -1200,6 +1200,34 @@ pub fn rails_native(
     }
 }
 
+/// Deterministic 64-bit FNV-1a hasher for internal lockfile/store indexes
+/// so building a `HashMap` never invokes `getrandom(16, GRND_INSECURE)`.
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl std::hash::Hasher for FnvHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type DetHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FnvHasher>>;
+
 #[derive(Debug)]
 struct HiddenLockEntry {
     version: Arc<str>,
@@ -1210,7 +1238,7 @@ struct HiddenLockEntry {
 struct HiddenLockIndex {
     /// Package name -> `(version, package_path)` entries extracted from
     /// `node_modules/.package-lock.json`'s `"packages"` object.
-    by_name: HashMap<Box<str>, Vec<HiddenLockEntry>>,
+    by_name: DetHashMap<Box<str>, Vec<HiddenLockEntry>>,
 }
 
 struct BorrowedKey<'de>(Cow<'de, str>);
@@ -1418,7 +1446,7 @@ fn parse_hidden_lock_packages(text: &str) -> Option<HiddenLockIndex> {
         }
     }
 
-    struct OptPackagesMap(Option<HashMap<String, Option<String>>>);
+    struct OptPackagesMap(Option<DetHashMap<String, Option<String>>>);
 
     impl<'de> serde::Deserialize<'de> for OptPackagesMap {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -1434,8 +1462,11 @@ fn parse_hidden_lock_packages(text: &str) -> Option<HiddenLockIndex> {
                     self,
                     mut map: A,
                 ) -> Result<Self::Value, A::Error> {
-                    let mut raw: HashMap<String, Option<String>> =
-                        HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                    let mut raw: DetHashMap<String, Option<String>> =
+                        DetHashMap::with_capacity_and_hasher(
+                            map.size_hint().unwrap_or(0),
+                            Default::default(),
+                        );
                     while let Some(path) = map.next_key::<BorrowedKey<'de>>()? {
                         let ver = map.next_value::<MetaVersion>()?.0;
                         if path.0.starts_with("node_modules/") || path.0.contains("/node_modules/")
@@ -1482,7 +1513,7 @@ fn parse_hidden_lock_packages(text: &str) -> Option<HiddenLockIndex> {
         }
     }
 
-    struct HiddenLock(Option<HashMap<String, Option<String>>>);
+    struct HiddenLock(Option<DetHashMap<String, Option<String>>>);
 
     impl<'de> serde::Deserialize<'de> for HiddenLock {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -1498,7 +1529,7 @@ fn parse_hidden_lock_packages(text: &str) -> Option<HiddenLockIndex> {
                     self,
                     mut map: A,
                 ) -> Result<Self::Value, A::Error> {
-                    let mut packages: Option<HashMap<String, Option<String>>> = None;
+                    let mut packages: Option<DetHashMap<String, Option<String>>> = None;
                     while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
                         if key.0 == "packages" {
                             packages = map.next_value::<OptPackagesMap>()?.0;
@@ -1514,7 +1545,8 @@ fn parse_hidden_lock_packages(text: &str) -> Option<HiddenLockIndex> {
     }
 
     let raw = serde_json::from_str::<HiddenLock>(text).ok()?.0?;
-    let mut by_name: HashMap<Box<str>, Vec<HiddenLockEntry>> = HashMap::with_capacity(raw.len());
+    let mut by_name: DetHashMap<Box<str>, Vec<HiddenLockEntry>> =
+        DetHashMap::with_capacity_and_hasher(raw.len(), Default::default());
     for (path, version) in raw {
         let Some(version) = version else {
             continue;
@@ -1558,7 +1590,7 @@ fn parse_hidden_lock_packages(text: &str) -> Option<HiddenLockIndex> {
 /// lookups while preserving exact prefix-and-delimiter matching for every
 /// package name and version string.
 pub(crate) struct PnpmStoreIndex {
-    by_pkg: HashMap<Box<str>, Vec<Arc<str>>>,
+    by_pkg: DetHashMap<Box<str>, Vec<Arc<str>>>,
 }
 
 impl PnpmStoreIndex {
@@ -1588,7 +1620,7 @@ impl PnpmStoreIndex {
     where
         I: IntoIterator<Item = Arc<str>>,
     {
-        let mut by_pkg: HashMap<Box<str>, Vec<Arc<str>>> = HashMap::new();
+        let mut by_pkg: DetHashMap<Box<str>, Vec<Arc<str>>> = DetHashMap::default();
         for name in names {
             if let Some(bucket) = Self::bucket_key(&name) {
                 by_pkg.entry(Box::from(bucket)).or_default().push(name);
@@ -1607,13 +1639,12 @@ impl PnpmStoreIndex {
 #[cfg(unix)]
 pub(crate) mod file_cache {
     use std::borrow::Cow;
-    use std::collections::{BTreeMap, BTreeSet, HashMap};
-    use std::hash::Hash;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io::{Read as _, Write as _};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+    use std::sync::{Arc, Condvar, Mutex, RwLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use camino::Utf8Path;
@@ -1624,7 +1655,7 @@ pub(crate) mod file_cache {
         parse_package_json_version, parse_uv_lock,
     };
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub(crate) struct DirFingerprint {
         pub(crate) dev: u64,
         pub(crate) ino: u64,
@@ -1636,6 +1667,14 @@ pub(crate) mod file_cache {
     }
 
     impl DirFingerprint {
+        #[cfg_attr(
+            all(
+                not(test),
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            allow(dead_code)
+        )]
         pub(crate) fn from_meta(m: &std::fs::Metadata) -> Self {
             Self {
                 dev: m.dev(),
@@ -1659,7 +1698,18 @@ pub(crate) mod file_cache {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    #[derive(
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        serde::Serialize,
+        serde::Deserialize,
+    )]
     pub(crate) struct FileFingerprint {
         pub(crate) dev: u64,
         pub(crate) ino: u64,
@@ -1705,15 +1755,25 @@ pub(crate) mod file_cache {
     /// Panic-safe singleflight coalescing concurrent cold misses for identical
     /// `(normalized_path, live_fingerprint)` pairs across worker threads.
     /// Tracks active waiters so uncontended calls skip `Condvar::notify_all()`
-    /// (`futex(FUTEX_WAKE_PRIVATE)`).
+    /// (`futex(FUTEX_WAKE_PRIVATE)`), and uses a small `Vec` instead of
+    /// `HashMap` to avoid `RandomState` `getrandom` syscalls.
     pub(crate) struct Singleflight<K, V> {
-        inflight: Mutex<HashMap<K, Slot<V>>>,
+        inflight: Mutex<Vec<(K, Slot<V>)>>,
     }
 
-    impl<K: Eq + Hash + Clone, V: Clone> Singleflight<K, V> {
-        pub(crate) fn new() -> Self {
+    impl<K, V> Singleflight<K, V> {
+        pub(crate) const fn new() -> Self {
             Self {
-                inflight: Mutex::new(HashMap::new()),
+                inflight: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl<K: Eq + Clone, V: Clone> Singleflight<K, V> {
+        fn remove_key(&self, key: &K) {
+            let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = g.iter().position(|(k, _)| k == key) {
+                g.swap_remove(pos);
             }
         }
 
@@ -1727,7 +1787,7 @@ pub(crate) mod file_cache {
                 if let Some(hit) = lookup_cache() {
                     return Some(hit);
                 }
-                if let Some(existing) = g.get(&key) {
+                if let Some((_, existing)) = g.iter().find(|(k, _)| k == &key) {
                     let wait_slot = Arc::clone(existing);
                     drop(g);
                     let mut st = wait_slot.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -1747,26 +1807,22 @@ pub(crate) mod file_cache {
                     }),
                     Condvar::new(),
                 ));
-                g.insert(key.clone(), Arc::clone(&s));
+                g.push((key.clone(), Arc::clone(&s)));
                 s
             };
 
-            struct Guard<'a, K: Eq + Hash, V> {
+            struct Guard<'a, K: Eq + Clone, V: Clone> {
                 sf: &'a Singleflight<K, V>,
                 key: Option<K>,
                 slot: Slot<V>,
                 done: bool,
             }
 
-            impl<K: Eq + Hash, V> Drop for Guard<'_, K, V> {
+            impl<K: Eq + Clone, V: Clone> Drop for Guard<'_, K, V> {
                 fn drop(&mut self) {
                     if !self.done {
                         if let Some(k) = self.key.take() {
-                            self.sf
-                                .inflight
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(&k);
+                            self.sf.remove_key(&k);
                         }
                         if Arc::strong_count(&self.slot) > 1 {
                             let had_waiters = {
@@ -1790,10 +1846,7 @@ pub(crate) mod file_cache {
             };
             let result = compute();
             if let Some(k) = guard.key.take() {
-                self.inflight
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&k);
+                self.remove_key(&k);
             }
             // Once removed from `inflight`, no new waiter can clone `guard.slot`.
             // When `Arc::get_mut` succeeds (refcount == 1 with Acquire sync),
@@ -1844,15 +1897,17 @@ pub(crate) mod file_cache {
     #[derive(Clone)]
     struct SharedUtf8Entry {
         live_fp: Option<FileFingerprint>,
-        text: Arc<str>,
+        /// `None` = snapshot-mode-only negative proof (absent / non-regular);
+        /// never consulted in live mode (`live_fp` is always `None`).
+        text: Option<Arc<str>>,
     }
 
-    type UvLockCacheMap = HashMap<PathBuf, UvLockEntry>;
-    type UvLockFpCacheMap = HashMap<FileFingerprint, Arc<LockedPackages>>;
-    type PkgJsonCacheMap = HashMap<PathBuf, PkgJsonEntry>;
-    type HiddenLockCacheMap = HashMap<PathBuf, HiddenLockEntry>;
-    type PnpmStoreCacheMap = HashMap<PathBuf, PnpmStoreEntry>;
-    type SharedUtf8CacheMap = HashMap<PathBuf, SharedUtf8Entry>;
+    type UvLockCacheMap = BTreeMap<PathBuf, UvLockEntry>;
+    type UvLockFpCacheMap = BTreeMap<FileFingerprint, Arc<LockedPackages>>;
+    type PkgJsonCacheMap = BTreeMap<PathBuf, PkgJsonEntry>;
+    type HiddenLockCacheMap = BTreeMap<PathBuf, HiddenLockEntry>;
+    type PnpmStoreCacheMap = BTreeMap<PathBuf, PnpmStoreEntry>;
+    type SharedUtf8CacheMap = BTreeMap<PathBuf, SharedUtf8Entry>;
 
     type UvLockSf = Singleflight<(PathBuf, FileFingerprint), Arc<LockedPackages>>;
     type UvLockFpSf = Singleflight<FileFingerprint, Arc<LockedPackages>>;
@@ -1865,7 +1920,7 @@ pub(crate) mod file_cache {
     type PlanPkgJsonSf = Singleflight<PathBuf, Option<Option<Arc<str>>>>;
     type PlanHiddenLockSf = Singleflight<PathBuf, Option<Arc<HiddenLockIndex>>>;
     type PlanPnpmStoreSf = Singleflight<PathBuf, Option<Arc<PnpmStoreIndex>>>;
-    type PlanSharedUtf8Sf = Singleflight<PathBuf, Arc<str>>;
+    type PlanSharedUtf8Sf = Singleflight<PathBuf, Option<Arc<str>>>;
 
     const MAX_LOCK_CACHE_ENTRIES: usize = 128;
     const MAX_PNPM_STORE_CACHE_ENTRIES: usize = 128;
@@ -1892,28 +1947,28 @@ pub(crate) mod file_cache {
     }
 
     fn uv_lock_cache() -> &'static RwLock<UvLockCacheMap> {
-        static CACHE: OnceLock<RwLock<UvLockCacheMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        static CACHE: RwLock<UvLockCacheMap> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn uv_lock_fp_cache() -> &'static RwLock<UvLockFpCacheMap> {
-        static CACHE: OnceLock<RwLock<UvLockFpCacheMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        static CACHE: RwLock<UvLockFpCacheMap> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn uv_lock_sf() -> &'static UvLockSf {
-        static SF: OnceLock<UvLockSf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: UvLockSf = Singleflight::new();
+        &SF
     }
 
     fn uv_lock_fp_sf() -> &'static UvLockFpSf {
-        static SF: OnceLock<UvLockFpSf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: UvLockFpSf = Singleflight::new();
+        &SF
     }
 
     fn plan_uv_lock_sf() -> &'static PlanUvLockSf {
-        static SF: OnceLock<PlanUvLockSf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: PlanUvLockSf = Singleflight::new();
+        &SF
     }
 
     fn lookup_uv_lock_fp(fp: FileFingerprint) -> Option<Arc<LockedPackages>> {
@@ -1943,48 +1998,48 @@ pub(crate) mod file_cache {
     }
 
     fn pkg_json_cache() -> &'static RwLock<PkgJsonCacheMap> {
-        static CACHE: OnceLock<RwLock<PkgJsonCacheMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        static CACHE: RwLock<PkgJsonCacheMap> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn pkg_json_sf() -> &'static PkgJsonSf {
-        static SF: OnceLock<PkgJsonSf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: PkgJsonSf = Singleflight::new();
+        &SF
     }
 
     fn plan_pkg_json_sf() -> &'static PlanPkgJsonSf {
-        static SF: OnceLock<PlanPkgJsonSf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: PlanPkgJsonSf = Singleflight::new();
+        &SF
     }
 
     fn hidden_lock_cache() -> &'static RwLock<HiddenLockCacheMap> {
-        static CACHE: OnceLock<RwLock<HiddenLockCacheMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        static CACHE: RwLock<HiddenLockCacheMap> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn hidden_lock_sf() -> &'static HiddenLockSf {
-        static SF: OnceLock<HiddenLockSf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: HiddenLockSf = Singleflight::new();
+        &SF
     }
 
     fn plan_hidden_lock_sf() -> &'static PlanHiddenLockSf {
-        static SF: OnceLock<PlanHiddenLockSf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: PlanHiddenLockSf = Singleflight::new();
+        &SF
     }
 
     fn pnpm_store_cache() -> &'static RwLock<PnpmStoreCacheMap> {
-        static CACHE: OnceLock<RwLock<PnpmStoreCacheMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        static CACHE: RwLock<PnpmStoreCacheMap> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn pnpm_store_sf() -> &'static PnpmStoreSf {
-        static SF: OnceLock<PnpmStoreSf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: PnpmStoreSf = Singleflight::new();
+        &SF
     }
 
     fn plan_pnpm_store_sf() -> &'static PlanPnpmStoreSf {
-        static SF: OnceLock<PlanPnpmStoreSf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: PlanPnpmStoreSf = Singleflight::new();
+        &SF
     }
 
     fn store_pnpm_store_entry(path: &Path, entry: PnpmStoreEntry) {
@@ -1997,18 +2052,18 @@ pub(crate) mod file_cache {
     }
 
     fn shared_utf8_cache() -> &'static RwLock<SharedUtf8CacheMap> {
-        static CACHE: OnceLock<RwLock<SharedUtf8CacheMap>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        static CACHE: RwLock<SharedUtf8CacheMap> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn shared_utf8_sf() -> &'static SharedUtf8Sf {
-        static SF: OnceLock<SharedUtf8Sf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: SharedUtf8Sf = Singleflight::new();
+        &SF
     }
 
     fn plan_shared_utf8_sf() -> &'static PlanSharedUtf8Sf {
-        static SF: OnceLock<PlanSharedUtf8Sf> = OnceLock::new();
-        SF.get_or_init(Singleflight::new)
+        static SF: PlanSharedUtf8Sf = Singleflight::new();
+        &SF
     }
 
     /// Normalize redundant `/` and `/./` segments with zero syscalls, leaving
@@ -2024,7 +2079,7 @@ pub(crate) mod file_cache {
         }
     }
 
-    fn evict_if_present<V>(cache: &RwLock<HashMap<PathBuf, V>>, path: &Path) {
+    fn evict_if_present<V>(cache: &RwLock<BTreeMap<PathBuf, V>>, path: &Path) {
         let has = cache
             .read()
             .ok()
@@ -2252,7 +2307,8 @@ pub(crate) mod file_cache {
         #[cfg(target_arch = "aarch64")]
         const SYS_NEWFSTATAT: c_long = 79;
 
-        const AT_SYMLINK_NOFOLLOW: c_long = 0x100;
+        pub(super) const AT_FDCWD: RawFd = -100;
+        pub(super) const AT_SYMLINK_NOFOLLOW: c_long = 0x100;
 
         #[cfg(target_arch = "x86_64")]
         pub(super) const OPEN_NOFOLLOW_NONBLOCK_CLOEXEC: i32 =
@@ -2274,10 +2330,12 @@ pub(crate) mod file_cache {
         const S_IFDIR: u32 = 0o040000;
         const S_IFREG: u32 = 0o100000;
         const S_IFLNK: u32 = 0o120000;
+        pub(super) const ENOENT: i32 = 2;
+        pub(super) const EACCES: i32 = 13;
+        pub(super) const ENOTDIR: i32 = 20;
         pub(super) const EISDIR: i32 = 21;
         pub(super) const ESPIPE: i32 = 29;
         pub(super) const ELOOP: i32 = 40;
-        pub(super) const ENOTDIR: i32 = 20;
         pub(super) const SMALL_FILE_PREAD_STACK_CAP: usize = 32 * 1024;
         const GETDENTS64_TLS_BYTES: usize = 64 * 1024;
         const GETDENTS64_TLS_U64S: usize = GETDENTS64_TLS_BYTES / std::mem::size_of::<u64>();
@@ -2356,14 +2414,15 @@ pub(crate) mod file_cache {
             Ok(unsafe { st.assume_init() })
         }
 
-        pub(super) fn fstatat_nofollow_bytes(
+        pub(super) fn fstatat_bytes(
             dir_fd: RawFd,
             rel: &[u8],
+            flags: c_long,
         ) -> std::io::Result<LinuxStat> {
             if rel.is_empty() || rel.contains(&0) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "invalid relative path for newfstatat",
+                    "invalid path for newfstatat",
                 ));
             }
             let mut st = MaybeUninit::<LinuxStat>::uninit();
@@ -2380,25 +2439,22 @@ pub(crate) mod file_cache {
                         dir_fd,
                         ptr.cast_const(),
                         st.as_mut_ptr(),
-                        AT_SYMLINK_NOFOLLOW,
+                        flags,
                     )
                 }
             } else {
                 let cstr = std::ffi::CString::new(rel).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "interior NUL in relative path",
-                    )
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL in path")
                 })?;
-                // SAFETY: `dir_fd` is an open directory fd, `cstr` is a valid
-                // NUL-terminated path, and `st` is valid writable memory.
+                // SAFETY: `dir_fd` is `AT_FDCWD` or an open directory fd, `cstr`
+                // is a valid NUL-terminated path, and `st` is valid writable memory.
                 unsafe {
                     syscall(
                         SYS_NEWFSTATAT,
                         dir_fd,
                         cstr.as_ptr(),
                         st.as_mut_ptr(),
-                        AT_SYMLINK_NOFOLLOW,
+                        flags,
                     )
                 }
             };
@@ -2407,6 +2463,13 @@ pub(crate) mod file_cache {
             }
             // SAFETY: `SYS_newfstatat` returned 0 and initialized `st`.
             Ok(unsafe { st.assume_init() })
+        }
+
+        pub(super) fn fstatat_nofollow_bytes(
+            dir_fd: RawFd,
+            rel: &[u8],
+        ) -> std::io::Result<LinuxStat> {
+            fstatat_bytes(dir_fd, rel, AT_SYMLINK_NOFOLLOW)
         }
 
         pub(super) fn openat_bytes(
@@ -2660,12 +2723,7 @@ pub(crate) mod file_cache {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    pub(crate) fn fstatat_nofollow_rel(
-        dir_fd: std::os::fd::RawFd,
-        rel: &Path,
-    ) -> std::io::Result<LinuxLstat> {
-        use std::os::unix::ffi::OsStrExt as _;
-        let st = linux_fstat::fstatat_nofollow_bytes(dir_fd, rel.as_os_str().as_bytes())?;
+    fn linux_stat_to_lstat(st: linux_fstat::LinuxStat) -> std::io::Result<LinuxLstat> {
         let is_file = st.is_regular_file();
         let is_dir = st.is_dir();
         let is_symlink = st.is_symlink();
@@ -2682,6 +2740,172 @@ pub(crate) mod file_cache {
             file_fp,
             dir_fp,
         })
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn fstatat_nofollow_rel(
+        dir_fd: std::os::fd::RawFd,
+        rel: &Path,
+    ) -> std::io::Result<LinuxLstat> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let st = linux_fstat::fstatat_nofollow_bytes(dir_fd, rel.as_os_str().as_bytes())?;
+        linux_stat_to_lstat(st)
+    }
+
+    /// Zero-`statx` Linux `lstat(path)` via `SYS_newfstatat`: tries any cached
+    /// open directory fd first (sharing snapshot-mode lstat proofs when active),
+    /// then falls back to `SYS_newfstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW)`.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn lstat_nofollow_path(path: &Path) -> std::io::Result<LinuxLstat> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        if let Some(res) = crate::global::lstat_under_cached_dir_fd(path) {
+            return res;
+        }
+        let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
+        if snapshot_mode && let Some(cached) = crate::global::lookup_lstat_snapshot(path) {
+            return cached;
+        }
+        let res =
+            linux_fstat::fstatat_nofollow_bytes(linux_fstat::AT_FDCWD, path.as_os_str().as_bytes())
+                .and_then(linux_stat_to_lstat);
+        if snapshot_mode {
+            crate::global::store_lstat_snapshot(path, &res);
+        }
+        res
+    }
+
+    /// Zero-`statx` Linux `stat(path)` (following symlinks) via
+    /// `SYS_newfstatat(AT_FDCWD, path, 0)`.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn stat_follow_path(path: &Path) -> std::io::Result<LinuxLstat> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let st = linux_fstat::fstatat_bytes(linux_fstat::AT_FDCWD, path.as_os_str().as_bytes(), 0)?;
+        linux_stat_to_lstat(st)
+    }
+
+    /// Open `path` (following symlinks), check `S_IFREG` via `fstat(fd)`, and
+    /// read as UTF-8 with a 32 KiB stack `pread64` — zero `statx` syscalls.
+    /// Returns `Ok(None)` when `path` does not exist or is not a regular file,
+    /// and preserves `EACCES` errors when `path` resolves to an unreadable
+    /// regular file (matching `path.is_file()` + `std::fs::read_to_string`).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn read_regular_file_if_file_fstat(path: &Path) -> std::io::Result<Option<String>> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let mut f = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(linux_fstat::OPEN_NONBLOCK_CLOEXEC)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(linux_fstat::ENOENT | linux_fstat::ENOTDIR | linux_fstat::ELOOP)
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) if e.raw_os_error() == Some(linux_fstat::EACCES) => {
+                return match stat_follow_path(path) {
+                    Ok(st) if st.is_file => Err(e),
+                    _ => Ok(None),
+                };
+            }
+            Err(e) => return Err(e),
+        };
+        let st = linux_fstat::fstat_fd(f.as_raw_fd())?;
+        if !st.is_regular_file() {
+            return Ok(None);
+        }
+        read_open_file_with_len(&mut f, st.size_u64()).map(Some)
+    }
+
+    /// Open `file` (following symlinks), inspect `fstat(fd)` (zero `statx` on
+    /// Linux), and read UTF-8 text. Returns `(is_regular_file, open_fp, text)`.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn read_file_to_string_fp(
+        file: &Path,
+    ) -> std::io::Result<(bool, FileFingerprint, String)> {
+        use std::os::fd::AsRawFd as _;
+
+        let mut f = std::fs::File::open(file)?;
+        let st = linux_fstat::fstat_fd(f.as_raw_fd())?;
+        let is_file = st.is_regular_file();
+        let fp = st.to_file_fingerprint()?;
+        let text = read_open_file_with_len(&mut f, fp.len)?;
+        Ok((is_file, fp, text))
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(crate) fn read_file_to_string_fp(
+        file: &Path,
+    ) -> std::io::Result<(bool, FileFingerprint, String)> {
+        let (meta, text) = read_file_to_string_sized(file)?;
+        Ok((
+            meta.file_type().is_file(),
+            FileFingerprint::from_meta(&meta),
+            text,
+        ))
+    }
+
+    /// Probe `path` as a regular file (following symlinks when `lstat` finds a
+    /// symlink), returning `(is_symlink, FileFingerprint)` without `statx` on
+    /// Linux.
+    fn stat_regular_file_fp(path: &Path) -> Option<(bool, FileFingerprint)> {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let st = lstat_nofollow_path(path).ok()?;
+            if st.is_symlink {
+                let target = stat_follow_path(path).ok()?;
+                return target
+                    .is_file
+                    .then_some(target.file_fp?)
+                    .map(|fp| (true, fp));
+            }
+            st.is_file.then_some(st.file_fp?).map(|fp| (false, fp))
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let lmeta = std::fs::symlink_metadata(path).ok()?;
+            if lmeta.file_type().is_symlink() {
+                let meta = std::fs::metadata(path).ok()?;
+                meta.file_type()
+                    .is_file()
+                    .then(|| (true, FileFingerprint::from_meta(&meta)))
+            } else if lmeta.file_type().is_file() {
+                Some((false, FileFingerprint::from_meta(&lmeta)))
+            } else {
+                None
+            }
+        }
     }
 
     #[cfg(all(
@@ -2741,10 +2965,20 @@ pub(crate) mod file_cache {
             }
         }
 
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(linux_fstat::OPEN_NONBLOCK_CLOEXEC)
-            .open(file)?;
+        let f = match crate::global::open_file_nofollow_under_cached_dir_fd(file) {
+            Some(Ok(f)) => f,
+            Some(Err(e)) if e.raw_os_error() == Some(linux_fstat::ELOOP) => {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(linux_fstat::OPEN_NONBLOCK_CLOEXEC)
+                    .open(file)?
+            }
+            Some(Err(e)) => return Err(e),
+            None => std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(linux_fstat::OPEN_NONBLOCK_CLOEXEC)
+                .open(file)?,
+        };
         let fd = f.as_raw_fd();
         let mut stack = MaybeUninit::<[u8; linux_fstat::SMALL_FILE_PREAD_STACK_CAP]>::uninit();
         let buf_ptr = stack.as_mut_ptr().cast::<u8>();
@@ -3069,7 +3303,7 @@ pub(crate) mod file_cache {
         if let Some(hit) = shared_utf8_cache().read().ok().and_then(|g| {
             g.get(norm.as_ref())
                 .filter(|e| e.live_fp == Some(fp))
-                .map(|e| Arc::clone(&e.text))
+                .and_then(|e| e.text.as_ref().map(Arc::clone))
         }) {
             return Some(hit);
         }
@@ -3094,13 +3328,19 @@ pub(crate) mod file_cache {
         st.is_dir().then(|| st.to_dir_fingerprint())
     }
 
+    fn lookup_shared_utf8_snapshot_state(
+        norm: &Path,
+    ) -> Option<Option<(Option<FileFingerprint>, Arc<str>)>> {
+        shared_utf8_cache().read().ok().and_then(|g| {
+            g.get(norm)
+                .map(|e| e.text.as_ref().map(|t| (e.live_fp, Arc::clone(t))))
+        })
+    }
+
     fn lookup_shared_utf8_snapshot_entry(
         norm: &Path,
     ) -> Option<(Option<FileFingerprint>, Arc<str>)> {
-        shared_utf8_cache()
-            .read()
-            .ok()
-            .and_then(|g| g.get(norm).map(|e| (e.live_fp, Arc::clone(&e.text))))
+        lookup_shared_utf8_snapshot_state(norm).flatten()
     }
 
     pub(crate) fn lookup_shared_utf8_snapshot(
@@ -3143,7 +3383,13 @@ pub(crate) mod file_cache {
             if g.len() >= MAX_SHARED_UTF8_ENTRIES && !g.contains_key(norm.as_ref()) {
                 g.clear();
             }
-            g.insert(norm.into_owned(), SharedUtf8Entry { live_fp, text });
+            g.insert(
+                norm.into_owned(),
+                SharedUtf8Entry {
+                    live_fp,
+                    text: Some(text),
+                },
+            );
         }
     }
 
@@ -3161,7 +3407,22 @@ pub(crate) mod file_cache {
                 norm.into_owned(),
                 SharedUtf8Entry {
                     live_fp: None,
-                    text,
+                    text: Some(text),
+                },
+            );
+        }
+    }
+
+    fn store_shared_utf8_snapshot_missing(norm: &Path) {
+        if let Ok(mut g) = shared_utf8_cache().write() {
+            if g.len() >= MAX_SHARED_UTF8_ENTRIES && !g.contains_key(norm) {
+                g.clear();
+            }
+            g.insert(
+                norm.to_path_buf(),
+                SharedUtf8Entry {
+                    live_fp: None,
+                    text: None,
                 },
             );
         }
@@ -3196,8 +3457,8 @@ pub(crate) mod file_cache {
         let norm = normalized_path_cow(path);
         if snapshot_mode {
             let lookup_plan =
-                || lookup_shared_utf8_snapshot_entry(norm.as_ref()).map(|(_, text)| text);
-            if let Some(hit) = lookup_plan() {
+                || lookup_shared_utf8_snapshot_entry(norm.as_ref()).map(|(_, text)| Some(text));
+            if let Some(Some(hit)) = lookup_plan() {
                 return Ok(hit);
             }
             let mut load_err: Option<std::io::Error> = None;
@@ -3206,17 +3467,16 @@ pub(crate) mod file_cache {
                     Ok(text) => {
                         let text: Arc<str> = Arc::from(text);
                         store_shared_utf8_snapshot_no_fp(norm.as_ref(), Arc::clone(&text));
-                        Some(text)
+                        Some(Some(text))
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         load_err = Some(e);
                         None
                     }
-                    Err(_) => match read_file_to_string_sized(path) {
-                        Ok((open_meta, text)) => {
+                    Err(_) => match read_file_to_string_fp(path) {
+                        Ok((is_file, open_fp, text)) => {
                             let text: Arc<str> = Arc::from(text);
-                            if open_meta.file_type().is_file() {
-                                let open_fp = FileFingerprint::from_meta(&open_meta);
+                            if is_file {
                                 store_shared_utf8_mode(
                                     norm.as_ref(),
                                     open_fp,
@@ -3225,7 +3485,7 @@ pub(crate) mod file_cache {
                                     true,
                                 );
                             }
-                            Some(text)
+                            Some(Some(text))
                         }
                         Err(e) => {
                             load_err = Some(e);
@@ -3234,27 +3494,54 @@ pub(crate) mod file_cache {
                     },
                 }
             });
-            if let Some(text) = res {
+            if let Some(Some(text)) = res {
                 return Ok(text);
             }
             if let Some(e) = load_err {
                 return Err(e);
             }
-            let (_, text) = read_file_to_string_sized(path)?;
+            let (_, _, text) = read_file_to_string_fp(path)?;
             return Ok(Arc::from(text));
         }
-        let meta = match std::fs::metadata(path) {
-            Ok(m) => m,
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let fp = match stat_follow_path(path) {
+            Ok(st) if st.is_file => match st.file_fp {
+                Some(fp) => fp,
+                None => {
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return std::fs::read_to_string(path).map(Arc::from);
+                }
+            },
+            Ok(_) => {
+                evict_if_present(shared_utf8_cache(), norm.as_ref());
+                return std::fs::read_to_string(path).map(Arc::from);
+            }
             Err(e) => {
                 evict_if_present(shared_utf8_cache(), norm.as_ref());
                 return Err(e);
             }
         };
-        if !meta.file_type().is_file() {
-            evict_if_present(shared_utf8_cache(), norm.as_ref());
-            return std::fs::read_to_string(path).map(Arc::from);
-        }
-        let fp = FileFingerprint::from_meta(&meta);
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let fp = {
+            let meta = match std::fs::metadata(path) {
+                Ok(m) => m,
+                Err(e) => {
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return Err(e);
+                }
+            };
+            if !meta.file_type().is_file() {
+                evict_if_present(shared_utf8_cache(), norm.as_ref());
+                return std::fs::read_to_string(path).map(Arc::from);
+            }
+            FileFingerprint::from_meta(&meta)
+        };
         let racy = fp.is_racy(now_sec);
         let lookup = || lookup_shared_utf8_with_fp(norm.as_ref(), fp);
         if !racy {
@@ -3263,14 +3550,10 @@ pub(crate) mod file_cache {
             }
             let mut load_err: Option<std::io::Error> = None;
             let res = shared_utf8_sf().run_or_wait((norm.to_path_buf(), fp), lookup, || {
-                match read_file_to_string_sized(path) {
-                    Ok((open_meta, text)) => {
-                        let open_fp = FileFingerprint::from_meta(&open_meta);
+                match read_file_to_string_fp(path) {
+                    Ok((is_file, open_fp, text)) => {
                         let text: Arc<str> = Arc::from(text);
-                        if open_meta.file_type().is_file()
-                            && open_fp == fp
-                            && !open_fp.is_racy(now_sec)
-                        {
+                        if is_file && open_fp == fp && !open_fp.is_racy(now_sec) {
                             store_shared_utf8(norm.as_ref(), open_fp, Arc::clone(&text), now_sec);
                         } else {
                             evict_if_present(shared_utf8_cache(), norm.as_ref());
@@ -3292,7 +3575,7 @@ pub(crate) mod file_cache {
         } else {
             evict_if_present(shared_utf8_cache(), norm.as_ref());
         }
-        let (_, text) = read_file_to_string_sized(path)?;
+        let (_, _, text) = read_file_to_string_fp(path)?;
         Ok(Arc::from(text))
     }
 
@@ -3319,51 +3602,53 @@ pub(crate) mod file_cache {
     ) -> Option<Arc<str>> {
         let norm = normalized_path_cow(path);
         if snapshot_mode {
-            let lookup_plan =
-                || lookup_shared_utf8_snapshot_entry(norm.as_ref()).map(|(_, text)| text);
+            let lookup_plan = || {
+                lookup_shared_utf8_snapshot_state(norm.as_ref())
+                    .map(|opt| opt.map(|(_, text)| text))
+            };
             if let Some(hit) = lookup_plan() {
-                return Some(hit);
+                return hit;
             }
-            return plan_shared_utf8_sf().run_or_wait(norm.to_path_buf(), lookup_plan, || {
-                match read_regular_file_direct_no_stat(path) {
-                    Ok(text) => {
-                        let text: Arc<str> = Arc::from(text);
-                        store_shared_utf8_snapshot_no_fp(norm.as_ref(), Arc::clone(&text));
-                        return Some(text);
+            return plan_shared_utf8_sf()
+                .run_or_wait(norm.to_path_buf(), lookup_plan, || {
+                    match read_regular_file_direct_no_stat(path) {
+                        Ok(text) => {
+                            let text: Arc<str> = Arc::from(text);
+                            store_shared_utf8_snapshot_no_fp(norm.as_ref(), Arc::clone(&text));
+                            return Some(Some(text));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            store_shared_utf8_snapshot_missing(norm.as_ref());
+                            return Some(None);
+                        }
+                        Err(_) => {}
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return None;
+                    let Some((_, fp)) = stat_regular_file_fp(path) else {
+                        store_shared_utf8_snapshot_missing(norm.as_ref());
+                        return Some(None);
+                    };
+                    if !fp.is_racy(now_sec)
+                        && let Some(hit) = lookup_shared_utf8_with_fp(norm.as_ref(), fp)
+                    {
+                        store_shared_utf8_mode(norm.as_ref(), fp, Arc::clone(&hit), now_sec, true);
+                        return Some(Some(hit));
                     }
-                    Err(_) => {}
-                }
-                let lmeta = std::fs::symlink_metadata(path).ok()?;
-                let meta = if lmeta.file_type().is_symlink() {
-                    let m = std::fs::metadata(path).ok()?;
-                    if !m.file_type().is_file() {
-                        return None;
+                    let (is_file, open_fp, text) = read_file_to_string_fp(path).ok()?;
+                    if !is_file {
+                        store_shared_utf8_snapshot_missing(norm.as_ref());
+                        return Some(None);
                     }
-                    m
-                } else if lmeta.file_type().is_file() {
-                    lmeta
-                } else {
-                    return None;
-                };
-                let fp = FileFingerprint::from_meta(&meta);
-                if !fp.is_racy(now_sec)
-                    && let Some(hit) = lookup_shared_utf8_with_fp(norm.as_ref(), fp)
-                {
-                    store_shared_utf8_mode(norm.as_ref(), fp, Arc::clone(&hit), now_sec, true);
-                    return Some(hit);
-                }
-                let (open_meta, text) = read_file_to_string_sized(path).ok()?;
-                if !open_meta.file_type().is_file() {
-                    return None;
-                }
-                let open_fp = FileFingerprint::from_meta(&open_meta);
-                let text: Arc<str> = Arc::from(text);
-                store_shared_utf8_mode(norm.as_ref(), open_fp, Arc::clone(&text), now_sec, true);
-                Some(text)
-            });
+                    let text: Arc<str> = Arc::from(text);
+                    store_shared_utf8_mode(
+                        norm.as_ref(),
+                        open_fp,
+                        Arc::clone(&text),
+                        now_sec,
+                        true,
+                    );
+                    Some(Some(text))
+                })
+                .flatten();
         }
         let has_live_entry = shared_utf8_cache()
             .read()
@@ -3372,7 +3657,7 @@ pub(crate) mod file_cache {
         if !has_live_entry {
             // Cold path: open directly with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
             // + `fstat(fd)` instead of `statx` + `open` + `fstat`. Symlinks
-            // (`ELOOP`) and non-regular files fall through to `symlink_metadata`.
+            // (`ELOOP`) and non-regular files fall through to `stat_regular_file_fp`.
             match read_regular_file_direct_fp(path) {
                 Ok((open_fp, text)) => {
                     let text: Arc<str> = Arc::from(text);
@@ -3389,40 +3674,21 @@ pub(crate) mod file_cache {
                 }
                 Err(_) => {
                     // Symlink (`ELOOP`), non-regular file, or other error: fall
-                    // through to live `symlink_metadata` / `metadata`.
+                    // through to live `stat_regular_file_fp`.
                 }
             }
         }
-        let lmeta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(_) => {
-                evict_if_present(shared_utf8_cache(), norm.as_ref());
-                return None;
-            }
-        };
-        let meta = if lmeta.file_type().is_symlink() {
-            match std::fs::metadata(path) {
-                Ok(m) if m.file_type().is_file() => m,
-                _ => {
-                    evict_if_present(shared_utf8_cache(), norm.as_ref());
-                    return None;
-                }
-            }
-        } else if lmeta.file_type().is_file() {
-            lmeta
-        } else {
+        let Some((_, fp)) = stat_regular_file_fp(path) else {
             evict_if_present(shared_utf8_cache(), norm.as_ref());
             return None;
         };
-        let fp = FileFingerprint::from_meta(&meta);
         let racy = fp.is_racy(now_sec);
         if !racy && let Some(hit) = lookup_shared_utf8_with_fp(norm.as_ref(), fp) {
             return Some(hit);
         }
-        let (open_meta, text) = read_file_to_string_sized(path).ok()?;
-        let open_fp = FileFingerprint::from_meta(&open_meta);
+        let (is_file, open_fp, text) = read_file_to_string_fp(path).ok()?;
         let text: Arc<str> = Arc::from(text);
-        if !racy && open_meta.file_type().is_file() && open_fp == fp && !open_fp.is_racy(now_sec) {
+        if !racy && is_file && open_fp == fp && !open_fp.is_racy(now_sec) {
             store_shared_utf8(norm.as_ref(), open_fp, Arc::clone(&text), now_sec);
         } else {
             evict_if_present(shared_utf8_cache(), norm.as_ref());
@@ -3840,30 +4106,40 @@ pub(crate) mod file_cache {
             match res {
                 Ok(st) if st.is_file => return Some((false, st.file_fp?)),
                 Ok(st) if st.is_symlink => {
-                    let meta = std::fs::metadata(std_path).ok()?;
-                    return meta
-                        .file_type()
-                        .is_file()
-                        .then(|| (true, FileFingerprint::from_meta(&meta)));
+                    let target = stat_follow_path(std_path).ok()?;
+                    return target
+                        .is_file
+                        .then_some(target.file_fp?)
+                        .map(|fp| (true, fp));
                 }
                 Ok(_) | Err(_) => return None,
             }
+        }
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let _ = use_cached_dir_fd;
+            stat_regular_file_fp(std_path)
         }
         #[cfg(not(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         )))]
-        let _ = use_cached_dir_fd;
-        let lmeta = std::fs::symlink_metadata(std_path).ok()?;
-        if lmeta.file_type().is_symlink() {
-            let meta = std::fs::metadata(std_path).ok()?;
-            meta.file_type()
-                .is_file()
-                .then(|| (true, FileFingerprint::from_meta(&meta)))
-        } else if lmeta.file_type().is_file() {
-            Some((false, FileFingerprint::from_meta(&lmeta)))
-        } else {
-            None
+        {
+            let _ = use_cached_dir_fd;
+            let lmeta = std::fs::symlink_metadata(std_path).ok()?;
+            if lmeta.file_type().is_symlink() {
+                let meta = std::fs::metadata(std_path).ok()?;
+                meta.file_type()
+                    .is_file()
+                    .then(|| (true, FileFingerprint::from_meta(&meta)))
+            } else if lmeta.file_type().is_file() {
+                Some((false, FileFingerprint::from_meta(&lmeta)))
+            } else {
+                None
+            }
         }
     }
 
@@ -3997,83 +4273,122 @@ pub(crate) mod file_cache {
                     None
                 };
                 if try_direct_open && opened_disk_cache.is_none() {
-                    match read_regular_file_direct_fp(std_path) {
-                        Ok((open_fp, text)) => {
-                            let live_ok = !open_fp.is_racy(now_sec);
-                            let parsed_res = if live_ok {
-                                let mut fp_err: Option<String> = None;
-                                let fp_hit = uv_lock_fp_sf().run_or_wait(
-                                    open_fp,
-                                    || lookup_uv_lock_fp(open_fp),
-                                    || match parse_uv_lock(&text).map(Arc::new) {
-                                        Ok(parsed) => {
-                                            store_uv_lock_fp(open_fp, &parsed);
-                                            Some(parsed)
-                                        }
-                                        Err(e) => {
-                                            fp_err = Some(e);
-                                            None
-                                        }
-                                    },
-                                );
-                                match fp_hit {
-                                    Some(parsed) => Ok(parsed),
-                                    None => match fp_err {
-                                        Some(e) => Err(e),
-                                        None => parse_uv_lock(&text).map(Arc::new),
-                                    },
-                                }
-                            } else {
-                                parse_uv_lock(&text).map(Arc::new)
-                            };
-                            match parsed_res {
+                    if disk_cache_info.is_none() {
+                        // In snapshot mode without an XDG disk cache to write,
+                        // skip `fstat(fd)` for `< 32 KiB` lockfiles.
+                        match read_regular_file_direct_no_stat(std_path) {
+                            Ok(text) => match parse_uv_lock(&text).map(Arc::new) {
                                 Ok(parsed) => {
-                                    if live_ok {
-                                        store_uv_lock_fp(open_fp, &parsed);
-                                    }
                                     store_uv_lock_entry(
                                         norm.as_ref(),
                                         UvLockEntry {
-                                            live_fp: live_ok.then_some(open_fp),
+                                            live_fp: None,
                                             val: Some(Arc::clone(&parsed)),
                                         },
                                     );
-                                    store_shared_utf8_mode(
+                                    store_shared_utf8_snapshot_no_fp(
                                         norm.as_ref(),
-                                        open_fp,
                                         Arc::from(text),
-                                        now_sec,
-                                        true,
                                     );
-                                    if live_ok && let Some((dir, ref cache_file)) = disk_cache_info
-                                    {
-                                        save_uv_lock_disk_cache(
-                                            dir,
-                                            cache_file,
-                                            norm.as_ref(),
-                                            open_fp,
-                                            &parsed,
-                                        );
-                                    }
                                     return Some(Some(parsed));
                                 }
                                 Err(e) => {
                                     load_err = Some(format!("parsing {path}: {e}"));
                                     return None;
                                 }
+                            },
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                store_uv_lock_entry(
+                                    norm.as_ref(),
+                                    UvLockEntry {
+                                        live_fp: None,
+                                        val: None,
+                                    },
+                                );
+                                return Some(None);
                             }
+                            Err(_) => {}
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            store_uv_lock_entry(
-                                norm.as_ref(),
-                                UvLockEntry {
-                                    live_fp: None,
-                                    val: None,
-                                },
-                            );
-                            return Some(None);
+                    } else {
+                        match read_regular_file_direct_fp(std_path) {
+                            Ok((open_fp, text)) => {
+                                let live_ok = !open_fp.is_racy(now_sec);
+                                let parsed_res = if live_ok {
+                                    let mut fp_err: Option<String> = None;
+                                    let fp_hit = uv_lock_fp_sf().run_or_wait(
+                                        open_fp,
+                                        || lookup_uv_lock_fp(open_fp),
+                                        || match parse_uv_lock(&text).map(Arc::new) {
+                                            Ok(parsed) => {
+                                                store_uv_lock_fp(open_fp, &parsed);
+                                                Some(parsed)
+                                            }
+                                            Err(e) => {
+                                                fp_err = Some(e);
+                                                None
+                                            }
+                                        },
+                                    );
+                                    match fp_hit {
+                                        Some(parsed) => Ok(parsed),
+                                        None => match fp_err {
+                                            Some(e) => Err(e),
+                                            None => parse_uv_lock(&text).map(Arc::new),
+                                        },
+                                    }
+                                } else {
+                                    parse_uv_lock(&text).map(Arc::new)
+                                };
+                                match parsed_res {
+                                    Ok(parsed) => {
+                                        if live_ok {
+                                            store_uv_lock_fp(open_fp, &parsed);
+                                        }
+                                        store_uv_lock_entry(
+                                            norm.as_ref(),
+                                            UvLockEntry {
+                                                live_fp: live_ok.then_some(open_fp),
+                                                val: Some(Arc::clone(&parsed)),
+                                            },
+                                        );
+                                        store_shared_utf8_mode(
+                                            norm.as_ref(),
+                                            open_fp,
+                                            Arc::from(text),
+                                            now_sec,
+                                            true,
+                                        );
+                                        if live_ok
+                                            && let Some((dir, ref cache_file)) = disk_cache_info
+                                        {
+                                            save_uv_lock_disk_cache(
+                                                dir,
+                                                cache_file,
+                                                norm.as_ref(),
+                                                open_fp,
+                                                &parsed,
+                                            );
+                                        }
+                                        return Some(Some(parsed));
+                                    }
+                                    Err(e) => {
+                                        load_err = Some(format!("parsing {path}: {e}"));
+                                        return None;
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                store_uv_lock_entry(
+                                    norm.as_ref(),
+                                    UvLockEntry {
+                                        live_fp: None,
+                                        val: None,
+                                    },
+                                );
+                                return Some(None);
+                            }
+                            Err(_) => {}
                         }
-                        Err(_) => {}
                     }
                 }
                 let Some((is_symlink, fp)) = stat_uv_lock_regular(std_path, true) else {
@@ -4123,13 +4438,48 @@ pub(crate) mod file_cache {
                                         }
                                     {
                                         (hit, fp, true, None, true)
+                                    } else if !is_symlink {
+                                        // Snapshot mode already proved non-symlink regular file
+                                        // `fp` via `stat_uv_lock_regular`; forward `pre_stat`
+                                        // using cached dir-fd `openat(O_NOFOLLOW)` and avoid
+                                        // redundant `fstat` for `< 32 KiB` files.
+                                        match read_regular_file_direct_no_stat(std_path) {
+                                            Ok(text) => {
+                                                let parsed =
+                                                    Arc::new(parse_uv_lock(&text).map_err(
+                                                        |e| format!("parsing {path}: {e}"),
+                                                    )?);
+                                                (parsed, fp, true, Some(text), false)
+                                            }
+                                            Err(_) => {
+                                                let (is_file, open_fp, text) =
+                                                    read_file_to_string_fp(std_path).map_err(
+                                                        |e| format!("reading {path}: {e}"),
+                                                    )?;
+                                                if !is_file {
+                                                    return Err(format!(
+                                                        "reading {path}: not a regular file"
+                                                    ));
+                                                }
+                                                let parsed =
+                                                    Arc::new(parse_uv_lock(&text).map_err(
+                                                        |e| format!("parsing {path}: {e}"),
+                                                    )?);
+                                                (
+                                                    parsed,
+                                                    open_fp,
+                                                    !open_fp.is_racy(now_sec),
+                                                    Some(text),
+                                                    false,
+                                                )
+                                            }
+                                        }
                                     } else {
-                                        let (open_meta, text) = read_file_to_string_sized(std_path)
-                                            .map_err(|e| format!("reading {path}: {e}"))?;
-                                        let open_fp = FileFingerprint::from_meta(&open_meta);
-                                        let live_ok = open_meta.file_type().is_file()
-                                            && open_fp == fp
-                                            && !open_fp.is_racy(now_sec);
+                                        let (is_file, open_fp, text) =
+                                            read_file_to_string_fp(std_path)
+                                                .map_err(|e| format!("reading {path}: {e}"))?;
+                                        let live_ok =
+                                            is_file && open_fp == fp && !open_fp.is_racy(now_sec);
                                         let parsed = Arc::new(
                                             parse_uv_lock(&text)
                                                 .map_err(|e| format!("parsing {path}: {e}"))?,
@@ -4207,13 +4557,29 @@ pub(crate) mod file_cache {
                     evict_uv_lock_fp(fp);
                 }
                 let loaded = (|| -> Result<Arc<LockedPackages>, String> {
-                    let (open_meta, text) = read_file_to_string_sized(std_path)
+                    if !is_symlink && racy {
+                        let text = match read_regular_file_direct_no_stat(std_path) {
+                            Ok(t) => t,
+                            Err(_) => read_file_to_string_fp(std_path)
+                                .map(|(_, _, t)| t)
+                                .map_err(|e| format!("reading {path}: {e}"))?,
+                        };
+                        let parsed = Arc::new(
+                            parse_uv_lock(&text).map_err(|e| format!("parsing {path}: {e}"))?,
+                        );
+                        store_uv_lock_entry(
+                            norm.as_ref(),
+                            UvLockEntry {
+                                live_fp: None,
+                                val: Some(Arc::clone(&parsed)),
+                            },
+                        );
+                        store_shared_utf8_snapshot_no_fp(norm.as_ref(), Arc::from(text));
+                        return Ok(parsed);
+                    }
+                    let (is_file, open_fp, text) = read_file_to_string_fp(std_path)
                         .map_err(|e| format!("reading {path}: {e}"))?;
-                    let open_fp = FileFingerprint::from_meta(&open_meta);
-                    let live_ok = !racy
-                        && open_meta.file_type().is_file()
-                        && open_fp == fp
-                        && !open_fp.is_racy(now_sec);
+                    let live_ok = !racy && is_file && open_fp == fp && !open_fp.is_racy(now_sec);
                     let parsed =
                         Arc::new(parse_uv_lock(&text).map_err(|e| format!("parsing {path}: {e}"))?);
                     if live_ok {
@@ -4244,7 +4610,7 @@ pub(crate) mod file_cache {
                 return Some(Err(e));
             }
             // Waiter observed a leader error; fall through to direct read for exact error.
-            let (_, text) = match read_file_to_string_sized(std_path) {
+            let (_, _, text) = match read_file_to_string_fp(std_path) {
                 Ok(t) => t,
                 Err(e) => return Some(Err(format!("reading {path}: {e}"))),
             };
@@ -4406,25 +4772,18 @@ pub(crate) mod file_cache {
                                         match read_regular_file_direct_fp(std_path) {
                                             Ok((fp, text)) => (fp, true, text),
                                             Err(_) => {
-                                                let (open_meta, text) = read_file_to_string_sized(
-                                                    std_path,
-                                                )
-                                                .map_err(|e| format!("reading {path}: {e}"))?;
-                                                (
-                                                    FileFingerprint::from_meta(&open_meta),
-                                                    open_meta.file_type().is_file(),
-                                                    text,
-                                                )
+                                                let (is_file, open_fp, text) =
+                                                    read_file_to_string_fp(std_path).map_err(
+                                                        |e| format!("reading {path}: {e}"),
+                                                    )?;
+                                                (open_fp, is_file, text)
                                             }
                                         }
                                     } else {
-                                        let (open_meta, text) = read_file_to_string_sized(std_path)
-                                            .map_err(|e| format!("reading {path}: {e}"))?;
-                                        (
-                                            FileFingerprint::from_meta(&open_meta),
-                                            open_meta.file_type().is_file(),
-                                            text,
-                                        )
+                                        let (is_file, open_fp, text) =
+                                            read_file_to_string_fp(std_path)
+                                                .map_err(|e| format!("reading {path}: {e}"))?;
+                                        (open_fp, is_file, text)
                                     };
                                     let cache_ok =
                                         is_reg && open_fp == fp && !open_fp.is_racy(now_sec);
@@ -4518,7 +4877,7 @@ pub(crate) mod file_cache {
             evict_if_present(uv_lock_cache(), norm.as_ref());
             evict_if_present(shared_utf8_cache(), norm.as_ref());
         }
-        let (_, text) = match read_file_to_string_sized(std_path) {
+        let (_, _, text) = match read_file_to_string_fp(std_path) {
             Ok(t) => t,
             Err(e) => return Some(Err(format!("reading {path}: {e}"))),
         };
@@ -4619,7 +4978,7 @@ pub(crate) mod file_cache {
                         }
                         Err(_) => {}
                     }
-                    let Ok(lmeta) = std::fs::symlink_metadata(std_path) else {
+                    let Some((_, fp)) = stat_regular_file_fp(std_path) else {
                         store_pkg_json_entry(
                             norm.as_ref(),
                             PkgJsonEntry {
@@ -4629,46 +4988,16 @@ pub(crate) mod file_cache {
                         );
                         return Some(None);
                     };
-                    let meta = if lmeta.file_type().is_symlink() {
-                        match std::fs::metadata(std_path) {
-                            Ok(m) if m.file_type().is_file() => m,
-                            _ => {
-                                store_pkg_json_entry(
-                                    norm.as_ref(),
-                                    PkgJsonEntry {
-                                        live_fp: None,
-                                        val: None,
-                                    },
-                                );
-                                return Some(None);
-                            }
-                        }
-                    } else if lmeta.file_type().is_file() {
-                        lmeta
-                    } else {
-                        store_pkg_json_entry(
-                            norm.as_ref(),
-                            PkgJsonEntry {
-                                live_fp: None,
-                                val: None,
-                            },
-                        );
-                        return Some(None);
-                    };
-                    let fp = FileFingerprint::from_meta(&meta);
                     let racy = fp.is_racy(now_sec);
                     let (parsed, open_fp, live_ok, fresh_text) = if !racy
                         && let Some(text) = lookup_shared_utf8_with_fp(norm.as_ref(), fp)
                     {
                         (parse_package_json_version(&text), fp, true, None)
                     } else {
-                        match read_file_to_string_sized(std_path) {
-                            Ok((open_meta, text)) => {
-                                let open_fp = FileFingerprint::from_meta(&open_meta);
-                                let live_ok = !racy
-                                    && open_meta.file_type().is_file()
-                                    && open_fp == fp
-                                    && !open_fp.is_racy(now_sec);
+                        match read_file_to_string_fp(std_path) {
+                            Ok((is_file, open_fp, text)) => {
+                                let live_ok =
+                                    !racy && is_file && open_fp == fp && !open_fp.is_racy(now_sec);
                                 (
                                     parse_package_json_version(&text),
                                     open_fp,
@@ -4715,31 +5044,11 @@ pub(crate) mod file_cache {
                 .flatten();
         }
 
-        let lmeta = match std::fs::symlink_metadata(std_path) {
-            Ok(m) => m,
-            Err(_) => {
-                evict_if_present(pkg_json_cache(), norm.as_ref());
-                evict_if_present(shared_utf8_cache(), norm.as_ref());
-                return None;
-            }
-        };
-        let meta = if lmeta.file_type().is_symlink() {
-            match std::fs::metadata(std_path) {
-                Ok(m) if m.file_type().is_file() => m,
-                _ => {
-                    evict_if_present(pkg_json_cache(), norm.as_ref());
-                    evict_if_present(shared_utf8_cache(), norm.as_ref());
-                    return None;
-                }
-            }
-        } else if lmeta.file_type().is_file() {
-            lmeta
-        } else {
+        let Some((_, fp)) = stat_regular_file_fp(std_path) else {
             evict_if_present(pkg_json_cache(), norm.as_ref());
             evict_if_present(shared_utf8_cache(), norm.as_ref());
             return None;
         };
-        let fp = FileFingerprint::from_meta(&meta);
         let racy = fp.is_racy(now_sec);
         let lookup = || {
             pkg_json_cache().read().ok().and_then(|g| {
@@ -4756,12 +5065,8 @@ pub(crate) mod file_cache {
                 if !racy && let Some(text) = lookup_shared_utf8_with_fp(norm.as_ref(), fp) {
                     (parse_package_json_version(&text), fp, true, None)
                 } else {
-                    let (open_meta, text) = read_file_to_string_sized(std_path).ok()?;
-                    let open_fp = FileFingerprint::from_meta(&open_meta);
-                    let cache_ok = !racy
-                        && open_meta.file_type().is_file()
-                        && open_fp == fp
-                        && !open_fp.is_racy(now_sec);
+                    let (is_file, open_fp, text) = read_file_to_string_fp(std_path).ok()?;
+                    let cache_ok = !racy && is_file && open_fp == fp && !open_fp.is_racy(now_sec);
                     let parsed = parse_package_json_version(&text);
                     (parsed, open_fp, cache_ok, Some(text))
                 };
@@ -4879,7 +5184,7 @@ pub(crate) mod file_cache {
                         }
                         Err(_) => {}
                     }
-                    let Ok(lmeta) = std::fs::symlink_metadata(std_path) else {
+                    let Some((_, fp)) = stat_regular_file_fp(std_path) else {
                         store_hidden_lock_entry(
                             norm.as_ref(),
                             HiddenLockEntry {
@@ -4889,33 +5194,6 @@ pub(crate) mod file_cache {
                         );
                         return Some(None);
                     };
-                    let meta = if lmeta.file_type().is_symlink() {
-                        match std::fs::metadata(std_path) {
-                            Ok(m) if m.file_type().is_file() => m,
-                            _ => {
-                                store_hidden_lock_entry(
-                                    norm.as_ref(),
-                                    HiddenLockEntry {
-                                        live_fp: None,
-                                        val: None,
-                                    },
-                                );
-                                return Some(None);
-                            }
-                        }
-                    } else if lmeta.file_type().is_file() {
-                        lmeta
-                    } else {
-                        store_hidden_lock_entry(
-                            norm.as_ref(),
-                            HiddenLockEntry {
-                                live_fp: None,
-                                val: None,
-                            },
-                        );
-                        return Some(None);
-                    };
-                    let fp = FileFingerprint::from_meta(&meta);
                     let racy = fp.is_racy(now_sec);
                     let (parsed, open_fp, live_ok, fresh_text) = if !racy
                         && let Some(text) = lookup_shared_utf8_with_fp(norm.as_ref(), fp)
@@ -4927,13 +5205,10 @@ pub(crate) mod file_cache {
                             None,
                         )
                     } else {
-                        match read_file_to_string_sized(std_path) {
-                            Ok((open_meta, text)) => {
-                                let open_fp = FileFingerprint::from_meta(&open_meta);
-                                let live_ok = !racy
-                                    && open_meta.file_type().is_file()
-                                    && open_fp == fp
-                                    && !open_fp.is_racy(now_sec);
+                        match read_file_to_string_fp(std_path) {
+                            Ok((is_file, open_fp, text)) => {
+                                let live_ok =
+                                    !racy && is_file && open_fp == fp && !open_fp.is_racy(now_sec);
                                 (
                                     parse_hidden_lock_packages(&text).map(Arc::new),
                                     open_fp,
@@ -4976,31 +5251,11 @@ pub(crate) mod file_cache {
                 .flatten();
         }
 
-        let lmeta = match std::fs::symlink_metadata(std_path) {
-            Ok(m) => m,
-            Err(_) => {
-                evict_if_present(hidden_lock_cache(), norm.as_ref());
-                evict_if_present(shared_utf8_cache(), norm.as_ref());
-                return None;
-            }
-        };
-        let meta = if lmeta.file_type().is_symlink() {
-            match std::fs::metadata(std_path) {
-                Ok(m) if m.file_type().is_file() => m,
-                _ => {
-                    evict_if_present(hidden_lock_cache(), norm.as_ref());
-                    evict_if_present(shared_utf8_cache(), norm.as_ref());
-                    return None;
-                }
-            }
-        } else if lmeta.file_type().is_file() {
-            lmeta
-        } else {
+        let Some((_, fp)) = stat_regular_file_fp(std_path) else {
             evict_if_present(hidden_lock_cache(), norm.as_ref());
             evict_if_present(shared_utf8_cache(), norm.as_ref());
             return None;
         };
-        let fp = FileFingerprint::from_meta(&meta);
         let racy = fp.is_racy(now_sec);
         let lookup = || {
             hidden_lock_cache().read().ok().and_then(|g| {
@@ -5022,12 +5277,8 @@ pub(crate) mod file_cache {
                         None,
                     )
                 } else {
-                    let (open_meta, text) = read_file_to_string_sized(std_path).ok()?;
-                    let open_fp = FileFingerprint::from_meta(&open_meta);
-                    let cache_ok = !racy
-                        && open_meta.file_type().is_file()
-                        && open_fp == fp
-                        && !open_fp.is_racy(now_sec);
+                    let (is_file, open_fp, text) = read_file_to_string_fp(std_path).ok()?;
+                    let cache_ok = !racy && is_file && open_fp == fp && !open_fp.is_racy(now_sec);
                     let parsed = parse_hidden_lock_packages(&text).map(Arc::new);
                     (parsed, open_fp, cache_ok, Some(text))
                 };
@@ -5226,25 +5477,58 @@ pub(crate) mod file_cache {
                 .flatten();
         }
 
-        let lmeta = match std::fs::symlink_metadata(std_path) {
-            Ok(m) => m,
-            Err(_) => {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let fp = {
+            let st = match lstat_nofollow_path(std_path) {
+                Ok(s) => s,
+                Err(_) => {
+                    evict_if_present(pnpm_store_cache(), norm.as_ref());
+                    return None;
+                }
+            };
+            if st.is_symlink {
+                evict_if_present(pnpm_store_cache(), norm.as_ref());
+                return match stat_follow_path(std_path) {
+                    Ok(m) if m.is_dir => read_pnpm_dir_entries_portable(std_path),
+                    _ => None,
+                };
+            }
+            match st.dir_fp {
+                Some(fp) => fp,
+                None => {
+                    evict_if_present(pnpm_store_cache(), norm.as_ref());
+                    return None;
+                }
+            }
+        };
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let fp = {
+            let lmeta = match std::fs::symlink_metadata(std_path) {
+                Ok(m) => m,
+                Err(_) => {
+                    evict_if_present(pnpm_store_cache(), norm.as_ref());
+                    return None;
+                }
+            };
+            if lmeta.file_type().is_symlink() {
+                evict_if_present(pnpm_store_cache(), norm.as_ref());
+                return match std::fs::metadata(std_path) {
+                    Ok(m) if m.file_type().is_dir() => read_pnpm_dir_entries_portable(std_path),
+                    _ => None,
+                };
+            }
+            if !lmeta.file_type().is_dir() {
                 evict_if_present(pnpm_store_cache(), norm.as_ref());
                 return None;
             }
+            DirFingerprint::from_meta(&lmeta)
         };
-        if lmeta.file_type().is_symlink() {
-            evict_if_present(pnpm_store_cache(), norm.as_ref());
-            return match std::fs::metadata(std_path) {
-                Ok(m) if m.file_type().is_dir() => read_pnpm_dir_entries_portable(std_path),
-                _ => None,
-            };
-        }
-        if !lmeta.file_type().is_dir() {
-            evict_if_present(pnpm_store_cache(), norm.as_ref());
-            return None;
-        }
-        let fp = DirFingerprint::from_meta(&lmeta);
         let racy = fp.is_racy(now_sec);
         let lookup = || {
             pnpm_store_cache().read().ok().and_then(|g| {
@@ -5375,10 +5659,10 @@ pub(crate) mod file_cache {
     #[cfg(test)]
     pub(crate) fn is_shared_utf8_cached(path: &Path) -> bool {
         let norm = normalized_path_cow(path);
-        shared_utf8_cache()
-            .read()
-            .ok()
-            .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()))
+        shared_utf8_cache().read().ok().is_some_and(|g| {
+            g.get(norm.as_ref())
+                .is_some_and(|e| e.live_fp.is_some() && e.text.is_some())
+        })
     }
 
     #[cfg(test)]
@@ -7472,5 +7756,101 @@ source = { virtual = "." }
         // Delete `uv.lock`: must observe absence immediately.
         std::fs::remove_file(&shared_lock).unwrap();
         assert!(uv_lock_packages(&app, &root).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_negative_utf8_cache_bypasses_in_live_recheck_mode() {
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let missing = root.join("maybe.json");
+        let future = file_cache::now_unix_secs() + 3600;
+
+        // Snapshot mode records negative proof for a missing file.
+        assert!(file_cache::read_utf8_if_file_mode(missing.as_std_path(), future, true).is_none());
+        assert!(file_cache::is_shared_utf8_snapshot_cached(
+            missing.as_std_path()
+        ));
+        assert!(!file_cache::is_shared_utf8_cached(missing.as_std_path()));
+
+        // Create the file on disk: live / VCI_PLAN_RECHECK=1 mode (`snapshot_mode = false`)
+        // MUST bypass the snapshot negative proof and observe the new contents immediately.
+        std::fs::write(&missing, r#"{"version":"1.2.3"}"#).unwrap();
+        let live = file_cache::read_utf8_if_file_mode(missing.as_std_path(), future, false)
+            .expect("live mode must observe newly created file");
+        assert_eq!(live.as_ref(), r#"{"version":"1.2.3"}"#);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn linux_lstat_nofollow_and_read_regular_file_if_file_fstat_parity() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let small = root.join("small.txt");
+        let exact32k = root.join("exact32k.txt");
+        let large = root.join("large.txt");
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&small, "hello-vci").unwrap();
+        std::fs::write(&exact32k, "a".repeat(32 * 1024)).unwrap();
+        std::fs::write(&large, "b".repeat(40 * 1024)).unwrap();
+
+        let sym_file = root.join("sym_small");
+        let sym_dir = root.join("sym_dir");
+        symlink(&small, &sym_file).unwrap();
+        symlink(&sub, &sym_dir).unwrap();
+
+        let st_file = file_cache::lstat_nofollow_path(small.as_std_path()).unwrap();
+        assert!(st_file.is_file && !st_file.is_dir && !st_file.is_symlink);
+        assert_eq!(
+            st_file.file_fp,
+            Some(file_cache::FileFingerprint::from_meta(
+                &std::fs::symlink_metadata(&small).unwrap()
+            ))
+        );
+
+        let st_sym = file_cache::lstat_nofollow_path(sym_file.as_std_path()).unwrap();
+        assert!(st_sym.is_symlink && !st_sym.is_file);
+        let st_follow = file_cache::stat_follow_path(sym_file.as_std_path()).unwrap();
+        assert!(st_follow.is_file && !st_follow.is_symlink);
+
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(small.as_std_path()).unwrap(),
+            Some("hello-vci".to_owned())
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(exact32k.as_std_path())
+                .unwrap()
+                .map(|s| s.len()),
+            Some(32 * 1024)
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(large.as_std_path())
+                .unwrap()
+                .map(|s| s.len()),
+            Some(40 * 1024)
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(sym_file.as_std_path()).unwrap(),
+            Some("hello-vci".to_owned())
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(sub.as_std_path()).unwrap(),
+            None
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(sym_dir.as_std_path()).unwrap(),
+            None
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(root.join("missing").as_std_path())
+                .unwrap(),
+            None
+        );
     }
 }

@@ -140,7 +140,13 @@ pub fn open_context(repo: &Repo, command: &str) -> OpenContext {
         Ok(d) => (d.into_std_path_buf(), true),
         Err(_) => (repo.root().join(".git").into_std_path_buf(), false),
     };
-    let git_common_dir = common_dir(&git_dir);
+    let git_common_dir = if has_verified_git_dir {
+        repo.common_git_dir()
+            .map(camino::Utf8PathBuf::into_std_path_buf)
+            .unwrap_or_else(|_| common_dir(&git_dir))
+    } else {
+        common_dir(&git_dir)
+    };
     if has_verified_git_dir {
         crate::metrics::cache_git_common_dir(repo.root().as_std_path(), &git_common_dir);
     }
@@ -1234,5 +1240,29 @@ mod tests {
             crate::metrics::lookup_cached_git_common_dir_for_test(non_git.path()),
             None
         );
+    }
+
+    #[test]
+    fn open_context_reuses_repo_common_git_dir_for_linked_worktree() {
+        let (_t, main_repo) = git_repo();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_dir = wt_parent.path().join("linked-wt");
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(main_repo.root().as_str())
+            .args(["worktree", "add", "-q", "-b", "wt-branch"])
+            .arg(&wt_dir)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git worktree add failed");
+
+        let wt_utf8 = camino::Utf8PathBuf::from_path_buf(wt_dir.canonicalize().unwrap()).unwrap();
+        let wt_repo = Repo::discover(&wt_utf8).unwrap();
+        let main_ctx = open_context(&main_repo, "plan");
+        let wt_ctx = open_context(&wt_repo, "plan");
+
+        assert_ne!(wt_ctx.git_dir, main_ctx.git_dir);
+        assert_eq!(wt_ctx.git_common_dir, main_ctx.git_common_dir);
+        assert_eq!(wt_ctx.git_common_dir, common_dir(&wt_ctx.git_dir));
     }
 }

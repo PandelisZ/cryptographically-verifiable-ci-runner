@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
 use vci_core::hash::blake3_hex;
@@ -398,6 +399,10 @@ impl FileEnv {
 #[derive(Debug, Clone, Default)]
 pub struct ChildEnvMap {
     vars: BTreeMap<String, OsString>,
+    /// Pre-materialized `(key, value)` pairs for [`Self::to_child_env`] so
+    /// sibling projects reusing a memoized `ChildEnvMap` clone a contiguous
+    /// slice instead of re-walking `BTreeMap` nodes. Cleared on [`Self::set`].
+    cached_pairs: Option<Arc<[(OsString, OsString)]>>,
     /// `true` when the child environment is given explicitly (always, once
     /// built by [`build_child_env`]); `false` (the default, for tests and
     /// fallbacks) inherits vci's environment.
@@ -415,12 +420,16 @@ impl ChildEnvMap {
 
     /// Set a variable the adapter sets for every test process.
     pub fn set(&mut self, k: &str, v: OsString) {
+        self.cached_pairs = None;
         self.vars.insert(k.to_owned(), v);
     }
 
     /// For the adapter: `None` = inherit, `Some` = exactly these vars.
     pub fn to_child_env(&self) -> vci_adapter::ChildEnv {
         if self.explicit {
+            if let Some(pairs) = &self.cached_pairs {
+                return Some(pairs.as_ref().to_vec());
+            }
             Some(
                 self.vars
                     .iter()
@@ -433,18 +442,54 @@ impl ChildEnvMap {
     }
 }
 
-/// Build the environment the test processes of a project see, from the
-/// project-wide policy ([`FileEnv::for_project`] with its built-in lists).
-/// Strict mode keeps the variables of every class but stripped; loose mode
-/// keeps everything. Then every `set` variable gets its declared value.
-/// The store's secrets ([`vci_store::select::NEVER_TO_CHILDREN`],
-/// `VCI_STORE_URL`, `VCI_STORE_TOKEN` and `VCI_STORE`) are in no test's
-/// environment, in either mode: vci removes them from its own environment
-/// at start-up, and this drops them again.
-pub fn build_child_env(
-    policy: &FileEnv,
-    parent: impl IntoIterator<Item = (OsString, OsString)>,
-) -> ChildEnvMap {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildEnvPolicyKey {
+    mode: EnvMode,
+    set: BTreeMap<String, String>,
+    hash: Vec<String>,
+    ignore: Vec<String>,
+    builtin_hash: Vec<String>,
+    builtin_ignore: Vec<String>,
+}
+
+impl ChildEnvPolicyKey {
+    fn matches(&self, policy: &FileEnv) -> bool {
+        self.mode == policy.mode
+            && self.set == policy.set
+            && self.hash == policy.hash
+            && self.ignore == policy.ignore
+            && self.builtin_hash == policy.builtin_hash
+            && self.builtin_ignore == policy.builtin_ignore
+    }
+
+    fn from_policy(policy: &FileEnv) -> Self {
+        Self {
+            mode: policy.mode,
+            set: policy.set.clone(),
+            hash: policy.hash.clone(),
+            ignore: policy.ignore.clone(),
+            builtin_hash: policy.builtin_hash.clone(),
+            builtin_ignore: policy.builtin_ignore.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedChildEnv {
+    policy: ChildEnvPolicyKey,
+    parent: Arc<[(OsString, OsString)]>,
+    child: ChildEnvMap,
+}
+
+const MAX_CHILD_ENV_CACHE_ENTRIES: usize = 16;
+const MAX_CHILD_ENV_CACHE_PARENT_VARS: usize = 512;
+
+fn child_env_cache() -> &'static RwLock<Vec<CachedChildEnv>> {
+    static CACHE: RwLock<Vec<CachedChildEnv>> = RwLock::new(Vec::new());
+    &CACHE
+}
+
+fn build_child_env_uncached(policy: &FileEnv, parent: &[(OsString, OsString)]) -> ChildEnvMap {
     let mut vars = BTreeMap::new();
     for (k, v) in parent {
         // Non-UTF-8 names cannot be matched or hashed; drop them (a test
@@ -455,7 +500,7 @@ pub fn build_child_env(
             EnvMode::Strict => policy.classify(ks).visible(),
         };
         if keep {
-            vars.insert(ks.to_owned(), v);
+            vars.insert(ks.to_owned(), v.clone());
         }
     }
     for (k, v) in &policy.set {
@@ -464,10 +509,69 @@ pub fn build_child_env(
     for k in vci_store::select::NEVER_TO_CHILDREN {
         vars.remove(*k);
     }
+    let pairs: Arc<[(OsString, OsString)]> = vars
+        .iter()
+        .map(|(k, v)| (OsString::from(k), v.clone()))
+        .collect::<Vec<_>>()
+        .into();
     ChildEnvMap {
         vars,
+        cached_pairs: Some(pairs),
         explicit: true,
     }
+}
+
+/// Build the environment the test processes of a project see, from the
+/// project-wide policy ([`FileEnv::for_project`] with its built-in lists).
+/// Strict mode keeps the variables of every class but stripped; loose mode
+/// keeps everything. Then every `set` variable gets its declared value.
+/// The store's secrets ([`vci_store::select::NEVER_TO_CHILDREN`],
+/// `VCI_STORE_URL`, `VCI_STORE_TOKEN` and `VCI_STORE`) are in no test's
+/// environment, in either mode: vci removes them from its own environment
+/// at start-up, and this drops them again.
+///
+/// Memoizes resolved [`ChildEnvMap`]s across sibling projects sharing an
+/// identical [`FileEnv`] policy and exact parent-environment snapshot without
+/// hashing/seeding a `HashMap`, automatically missing whenever any parent env
+/// variable or policy field changes.
+pub fn build_child_env(
+    policy: &FileEnv,
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+) -> ChildEnvMap {
+    let parent_vec: Vec<(OsString, OsString)> = parent.into_iter().collect();
+    if parent_vec.len() <= MAX_CHILD_ENV_CACHE_PARENT_VARS {
+        if let Ok(guard) = child_env_cache().read()
+            && let Some(hit) = guard.iter().find(|entry| {
+                entry.policy.matches(policy) && entry.parent.as_ref() == parent_vec.as_slice()
+            })
+        {
+            debug_assert!(
+                vci_store::select::NEVER_TO_CHILDREN
+                    .iter()
+                    .all(|k| !hit.child.vars.contains_key(*k))
+            );
+            return hit.child.clone();
+        }
+        let child = build_child_env_uncached(policy, &parent_vec);
+        if let Ok(mut guard) = child_env_cache().write() {
+            if let Some(existing) = guard.iter_mut().find(|entry| {
+                entry.policy.matches(policy) && entry.parent.as_ref() == parent_vec.as_slice()
+            }) {
+                existing.child = child.clone();
+            } else {
+                if guard.len() >= MAX_CHILD_ENV_CACHE_ENTRIES {
+                    guard.remove(0);
+                }
+                guard.push(CachedChildEnv {
+                    policy: ChildEnvPolicyKey::from_policy(policy),
+                    parent: parent_vec.into(),
+                    child: child.clone(),
+                });
+            }
+        }
+        return child;
+    }
+    build_child_env_uncached(policy, &parent_vec)
 }
 
 pub fn lookup<'a>(child: &'a ChildEnvMap) -> impl Fn(&str) -> Option<OsString> + Sync + 'a {
@@ -1258,5 +1362,99 @@ set = { TZ = "Asia/Tokyo" }
             Config::parse("[env]\nset = { N = 1 }\n").is_err(),
             "strings only"
         );
+    }
+
+    #[test]
+    fn build_child_env_memoizes_siblings_and_invalidates_on_env_or_policy_change() {
+        let mut cfg = EnvConfig::default();
+        cfg.hash.push("APP_*".into());
+        cfg.set.insert("TZ".into(), "UTC".into());
+        let policy = FileEnv::for_project(&cfg).with_builtins(&["LANG"], &["PATH"]);
+
+        let parent_a = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("APP_MODE"), OsString::from("test")),
+            (OsString::from("STRIPPED_VAR"), OsString::from("hidden")),
+        ];
+        let c1 = build_child_env(&policy, parent_a.clone());
+        let c2 = build_child_env(&policy, parent_a.clone());
+        assert_eq!(c1.to_child_env(), c2.to_child_env());
+        assert!(
+            Arc::ptr_eq(
+                c1.cached_pairs.as_ref().expect("memoized pairs"),
+                c2.cached_pairs.as_ref().expect("memoized pairs"),
+            ),
+            "sibling projects with identical policy + parent env must hit memoized ChildEnvMap"
+        );
+
+        // Mutating PATH invalidates immediately.
+        let parent_b = vec![
+            (
+                OsString::from("PATH"),
+                OsString::from("/custom/bin:/usr/bin"),
+            ),
+            (OsString::from("APP_MODE"), OsString::from("test")),
+            (OsString::from("STRIPPED_VAR"), OsString::from("hidden")),
+        ];
+        let c3 = build_child_env(&policy, parent_b);
+        assert_eq!(c3.get("PATH"), Some(OsString::from("/custom/bin:/usr/bin")));
+        assert_ne!(c1.to_child_env(), c3.to_child_env());
+
+        // Mutating policy invalidates immediately.
+        let mut cfg2 = cfg.clone();
+        cfg2.set.insert("TZ".into(), "Asia/Tokyo".into());
+        let policy2 = FileEnv::for_project(&cfg2).with_builtins(&["LANG"], &["PATH"]);
+        let c4 = build_child_env(&policy2, parent_a);
+        assert_eq!(c4.get("TZ"), Some(OsString::from("Asia/Tokyo")));
+
+        // `ChildEnvMap::set` clears cached_pairs so `to_child_env` reflects the override.
+        let mut c5 = c2;
+        c5.set("EXTRA_FORCED", OsString::from("1"));
+        assert!(c5.cached_pairs.is_none());
+        let pairs = c5.to_child_env().expect("explicit child env");
+        assert!(pairs.iter().any(|(k, v)| k == "EXTRA_FORCED" && v == "1"));
+    }
+
+    #[test]
+    fn build_child_env_strips_never_to_children_in_both_modes_across_memoized_hits() {
+        for mode in [EnvMode::Strict, EnvMode::Loose] {
+            let mut cfg = EnvConfig {
+                mode,
+                ..EnvConfig::default()
+            };
+            cfg.hash.push("VCI_*".into());
+            for secret in vci_store::select::NEVER_TO_CHILDREN {
+                cfg.set
+                    .insert((*secret).to_owned(), "leaked-from-set".to_owned());
+            }
+            let policy = FileEnv::for_project(&cfg).with_builtins(&[], &["PATH", "VCI_*"]);
+            let mut parent = vec![
+                (OsString::from("PATH"), OsString::from("/usr/bin")),
+                (OsString::from("VCI_JOBS"), OsString::from("4")),
+            ];
+            for secret in vci_store::select::NEVER_TO_CHILDREN {
+                parent.push((
+                    OsString::from(*secret),
+                    OsString::from("super-secret-token"),
+                ));
+            }
+
+            // Exercise both cold build and warm memoized sibling hit.
+            for pass in 0..2 {
+                let child = build_child_env(&policy, parent.clone());
+                let env_vec = child.to_child_env().expect("explicit child env");
+                for secret in vci_store::select::NEVER_TO_CHILDREN {
+                    assert!(
+                        child.get(secret).is_none(),
+                        "{mode:?} pass {pass}: {secret} leaked in ChildEnvMap"
+                    );
+                    assert!(
+                        !env_vec.iter().any(|(k, _)| k == *secret),
+                        "{mode:?} pass {pass}: {secret} leaked in to_child_env"
+                    );
+                }
+                assert_eq!(child.get("VCI_JOBS"), Some(OsString::from("4")));
+            }
+        }
     }
 }
