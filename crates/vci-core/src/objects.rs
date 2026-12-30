@@ -128,11 +128,33 @@ pub const DESCRIPTOR_MAX: usize = 1 << 20;
 pub const MAX_GROUPS: usize = 255;
 /// The descriptor's group byte for a unit in no group.
 pub const NO_GROUP: u8 = 0xff;
+/// Wire version byte for [`ExternalsLayer`] (stored under `ObjectKind::Tables`).
+pub const EXTERNALS_LAYER_VERSION: u8 = 2;
+/// Wire version byte for [`LayerShape`] (stored under `ObjectKind::Shape`).
+pub const LAYER_SHAPE_VERSION: u8 = 2;
+/// Maximum number of composable layers a single Predicate v3 unit may reference.
+pub const MAX_LAYERS: usize = 16;
+/// Default minimum entry count for an equivalence class to become a standalone
+/// [`LayerShape`] in [`LayeredRun::build`].
+pub const DEFAULT_MIN_LAYER_ENTRIES: usize = 4;
 
 const MAGIC: &[u8; 2] = b"vo";
 const VERSION: u8 = 1;
 /// The longest minimal LEB128 encoding of a `u64`.
 const UV_MAX_BYTES: usize = 10;
+
+/// Whether an entry kind's observation is strictly set-independent and therefore
+/// sound to place inside a shared [`LayerShape`].
+///
+/// Context-dependent kinds (`DirListing`, `Excluded`, `AutoloadMiss`,
+/// `AutoloadDir`) depend on the unit's full exclusion set or autoload directory
+/// set and MUST remain in the unit's `own` entries.
+pub fn is_layer_safe_kind(kind: EntryKind) -> bool {
+    matches!(
+        kind,
+        EntryKind::File | EntryKind::Symlink | EntryKind::Absent | EntryKind::Dir
+    )
+}
 
 /// What a decoder refused and why (section 1.6). A record or object that
 /// fails one of these fails its candidate's `envelope`, `statement` or
@@ -197,6 +219,12 @@ pub enum DecodeError {
     EnvKey(String),
     #[error("toolchain: {0}")]
     Toolchain(String),
+    #[error("layer shape entry of context-dependent kind {0:?} must stay in unit own entries")]
+    ContextDependentLayerEntry(EntryKind),
+    #[error("layer shape repeats path {0:?}")]
+    DuplicateLayerPath(String),
+    #[error("entry path {0:?} appears in more than one layer or in both a layer and own")]
+    LayerOverlap(String),
 }
 
 /// Why a value cannot be encoded canonically (a writer's error, never a
@@ -229,6 +257,10 @@ pub enum EncodeError {
     EnvKey(String),
     #[error("toolchain JSON: {0}")]
     Json(String),
+    #[error("layer shape entry of context-dependent kind {0:?} must stay in unit own entries")]
+    ContextDependentLayerEntry(EntryKind),
+    #[error("layer shape repeats path {0:?}")]
+    DuplicateLayerPath(String),
 }
 
 // ---------------------------------------------------------------- primitives
@@ -364,6 +396,16 @@ impl<'a> Reader<'a> {
 
     /// The object header: magic, the kind the caller expects, version 1.
     fn object(&mut self, kind: ObjectKind) -> Result<(), DecodeError> {
+        self.object_version(kind, VERSION)
+    }
+
+    /// The object header: magic, the kind the caller expects, and an explicit
+    /// version byte.
+    fn object_version(
+        &mut self,
+        kind: ObjectKind,
+        expected_version: u8,
+    ) -> Result<(), DecodeError> {
         if self.bytes(2, "magic")? != MAGIC {
             return Err(DecodeError::Magic);
         }
@@ -375,7 +417,7 @@ impl<'a> Reader<'a> {
             });
         }
         let v = self.u8("version")?;
-        if v != VERSION {
+        if v != expected_version {
             return Err(DecodeError::Version(v));
         }
         Ok(())
@@ -444,10 +486,14 @@ fn encoded(kind: ObjectKind, out: Vec<u8>) -> Result<Vec<u8>, EncodeError> {
 }
 
 fn start(kind: ObjectKind, capacity: usize) -> Vec<u8> {
+    start_version(kind, VERSION, capacity)
+}
+
+fn start_version(kind: ObjectKind, version: u8, capacity: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(MAGIC);
     out.push(kind as u8);
-    out.push(VERSION);
+    out.push(version);
     out
 }
 
@@ -1094,6 +1140,190 @@ impl Shape {
     }
 }
 
+// ---------------------------------------------------------------- composable layers
+
+/// A standalone content-addressed externals table (wire version 2 under
+/// [`ObjectKind::Tables`]).
+///
+/// Decoupling externals from per-header [`Tables`] allows runs that share the
+/// same dependency lockfile (across header groups, shards, and commits) to
+/// reference a single content-addressed object instead of duplicating the full
+/// externals list in every `Tables` blob.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExternalsLayer {
+    pub externals: Vec<External>,
+}
+
+impl ExternalsLayer {
+    /// Store object kind used to persist an [`ExternalsLayer`].
+    pub const STORAGE_KIND: ObjectKind = ObjectKind::Tables;
+
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.encode",
+            kind = "externals_layer",
+            externals = self.externals.len()
+        );
+        let mut out = start_version(
+            Self::STORAGE_KIND,
+            EXTERNALS_LAYER_VERSION,
+            16 + self.externals.len() * 24,
+        );
+        put_externals(&mut out, "externals layer", &self.externals)?;
+        encoded(Self::STORAGE_KIND, out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.decode",
+            kind = "externals_layer",
+            bytes = bytes.len()
+        );
+        check_object_size(
+            "externals layer",
+            bytes.len(),
+            Self::STORAGE_KIND.max_bytes(),
+        )?;
+        let mut r = Reader::new(bytes);
+        r.object_version(Self::STORAGE_KIND, EXTERNALS_LAYER_VERSION)?;
+        let externals = read_externals(&mut r, "externals layer")?;
+        r.finish()?;
+        Ok(ExternalsLayer { externals })
+    }
+}
+
+/// A standalone content-addressed, set-independent subset of `(path, kind, exec)`
+/// shape entries (wire version 2 under [`ObjectKind::Shape`]).
+///
+/// Every entry MUST have a set-independent kind (`File`, `Symlink`, `Absent`, or
+/// `Dir`) and strictly increasing `RepoPath` (no duplicate paths). Context-
+/// dependent kinds (`DirListing`, `Excluded`, `AutoloadMiss`, `AutoloadDir`) are
+/// forbidden at both encode and decode time so that a layer's observed
+/// [`InputManifest::layer_root_of`] is an intrinsic function of `(LayerShape,
+/// checkout)` and can be verified once per `vci plan` and memoized in O(1)
+/// across all units referencing `(layer_shape_id, expected_layer_root)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LayerShape {
+    pub entries: Vec<ShapeEntry>,
+}
+
+impl LayerShape {
+    /// Store object kind used to persist a [`LayerShape`].
+    pub const STORAGE_KIND: ObjectKind = ObjectKind::Shape;
+
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.encode",
+            kind = "layer_shape",
+            entries = self.entries.len()
+        );
+        for (i, e) in self.entries.iter().enumerate() {
+            if !is_layer_safe_kind(e.kind) {
+                return Err(EncodeError::ContextDependentLayerEntry(e.kind));
+            }
+            if i > 0 {
+                let prev = &self.entries[i - 1];
+                if prev.path == e.path {
+                    return Err(EncodeError::DuplicateLayerPath(e.path.to_string()));
+                }
+                if prev.path > e.path {
+                    return Err(EncodeError::Unsorted("layer shape entries"));
+                }
+            }
+        }
+        let mut out = start_version(
+            Self::STORAGE_KIND,
+            LAYER_SHAPE_VERSION,
+            16 + self.entries.len() * 14,
+        );
+        put_uv(&mut out, self.entries.len() as u64);
+        let mut pw = PrefixWriter::default();
+        for e in &self.entries {
+            pw.write(&mut out, e.path.as_str());
+            out.push(kind_byte(e.kind, e.exec));
+        }
+        encoded(Self::STORAGE_KIND, out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.decode",
+            kind = "layer_shape",
+            bytes = bytes.len()
+        );
+        check_object_size("layer shape", bytes.len(), Self::STORAGE_KIND.max_bytes())?;
+        let mut r = Reader::new(bytes);
+        r.object_version(Self::STORAGE_KIND, LAYER_SHAPE_VERSION)?;
+        let n = r.count("layer shape entries", 3)?;
+        let mut entries: Vec<ShapeEntry> = Vec::with_capacity(n);
+        let mut pr = PrefixReader::default();
+        for _ in 0..n {
+            let path = pr.path(&mut r, "layer shape entries")?;
+            let (kind, exec) = parse_kind_byte(r.u8("layer shape entries")?)?;
+            if !is_layer_safe_kind(kind) {
+                return Err(DecodeError::ContextDependentLayerEntry(kind));
+            }
+            if let Some(prev) = entries.last() {
+                if prev.path == path {
+                    return Err(DecodeError::DuplicateLayerPath(path.to_string()));
+                }
+                if prev.path > path {
+                    return Err(DecodeError::Unsorted("layer shape entries"));
+                }
+            }
+            entries.push(ShapeEntry { path, kind, exec });
+        }
+        r.finish()?;
+        Ok(LayerShape { entries })
+    }
+
+    /// Whether `path` appears in this layer (O(log |entries|)).
+    pub fn contains_path(&self, path: &RepoPath) -> bool {
+        self.entries.binary_search_by(|e| e.path.cmp(path)).is_ok()
+    }
+}
+
+/// Checks that no [`RepoPath`] appears in more than one [`LayerShape`] in `layers`.
+pub fn check_layers_disjoint(layers: &[&LayerShape]) -> Result<(), DecodeError> {
+    for i in 0..layers.len() {
+        let a = &layers[i].entries;
+        for layer_b in &layers[(i + 1)..] {
+            let b = &layer_b.entries;
+            let (mut ia, mut ib) = (0, 0);
+            while ia < a.len() && ib < b.len() {
+                match a[ia].path.cmp(&b[ib].path) {
+                    std::cmp::Ordering::Equal => {
+                        return Err(DecodeError::LayerOverlap(a[ia].path.to_string()));
+                    }
+                    std::cmp::Ordering::Less => ia += 1,
+                    std::cmp::Ordering::Greater => ib += 1,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that no [`RepoPath`] appears in two layers or in both a layer and `own`.
+pub fn check_layer_disjointness(
+    layers: &[&LayerShape],
+    own: &[&ShapeEntry],
+) -> Result<(), DecodeError> {
+    check_layers_disjoint(layers)?;
+    for entry in own {
+        for layer in layers {
+            if layer.contains_path(&entry.path) {
+                return Err(DecodeError::LayerOverlap(entry.path.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- state
 
 /// The state object (kind 4, section 1.3): every entry of every unit of a
@@ -1194,6 +1424,16 @@ impl Descriptor {
 
     /// The descriptor's bytes; the tables give the bitmaps their lengths.
     pub fn encode(&self, tables: &Tables) -> Result<Vec<u8>, EncodeError> {
+        self.encode_with_externals(&tables.env_names, &tables.externals)
+    }
+
+    /// The descriptor's bytes using an explicit env-name slice and externals
+    /// slice (e.g., from a standalone [`ExternalsLayer`]).
+    pub fn encode_with_externals(
+        &self,
+        env_names: &[String],
+        externals_table: &[External],
+    ) -> Result<Vec<u8>, EncodeError> {
         let _s = crate::span!(debug, "vci.object.encode", kind = "descriptor");
         if !strictly_increasing(&self.own) {
             return Err(EncodeError::Unsorted("own entries"));
@@ -1217,19 +1457,19 @@ impl Descriptor {
             if prev.is_some_and(|p| p >= *i) {
                 return Err(EncodeError::Unsorted("env overrides"));
             }
-            if *i >= tables.env_names.len() {
+            if *i >= env_names.len() {
                 return Err(EncodeError::Index {
                     what: "env override",
                     index: *i,
-                    len: tables.env_names.len(),
+                    len: env_names.len(),
                 });
             }
             prev = Some(*i);
             put_uv(&mut out, *i as u64);
             out.extend_from_slice(h);
         }
-        put_bitmap(&mut out, tables.env_names.len(), &self.env_read)?;
-        put_bitmap(&mut out, tables.externals.len(), &self.externals)?;
+        put_bitmap(&mut out, env_names.len(), &self.env_read)?;
+        put_bitmap(&mut out, externals_table.len(), &self.externals)?;
         put_uv(&mut out, self.extras.len() as u64);
         for x in &self.extras {
             put_str(&mut out, &x.name);
@@ -1242,6 +1482,16 @@ impl Descriptor {
     /// names (rules 3 and 4 as far as the tables decide them; the shape's
     /// checks are [`Descriptor::resolve`]'s).
     pub fn decode(bytes: &[u8], tables: &Tables) -> Result<Self, DecodeError> {
+        Self::decode_with_externals(bytes, &tables.env_names, &tables.externals)
+    }
+
+    /// Decodes a descriptor against an explicit env-name slice and externals
+    /// slice (e.g., from a standalone [`ExternalsLayer`]).
+    pub fn decode_with_externals(
+        bytes: &[u8],
+        env_names: &[String],
+        externals_table: &[External],
+    ) -> Result<Self, DecodeError> {
         let _s = crate::span!(
             debug,
             "vci.object.decode",
@@ -1260,7 +1510,7 @@ impl Descriptor {
         let k = r.count("env overrides", 33)?;
         let mut env_values: Vec<(usize, [u8; 32])> = Vec::with_capacity(k);
         for _ in 0..k {
-            let i = r.index("env override", tables.env_names.len())?;
+            let i = r.index("env override", env_names.len())?;
             let h = r.hash("env override")?;
             if env_values.last().is_some_and(|(p, _)| *p >= i) {
                 return Err(DecodeError::EnvOverride("indices not strictly increasing"));
@@ -1270,13 +1520,13 @@ impl Descriptor {
             }
             env_values.push((i, h));
         }
-        let env_read = read_bitmap(&mut r, "env names", tables.env_names.len())?;
+        let env_read = read_bitmap(&mut r, "env names", env_names.len())?;
         for (i, _) in &env_values {
             if env_read.binary_search(i).is_err() {
                 return Err(DecodeError::EnvOverride("the name's bitmap bit is clear"));
             }
         }
-        let externals = read_bitmap(&mut r, "externals", tables.externals.len())?;
+        let externals = read_bitmap(&mut r, "externals", externals_table.len())?;
         let m = r.count("inline externals", 2)?;
         let mut extras: Vec<External> = Vec::with_capacity(m);
         for _ in 0..m {
@@ -1307,8 +1557,19 @@ impl Descriptor {
     /// shape or tables, a group the shape lacks, an own entry the group has,
     /// or an inline external the tables have.
     pub fn resolve(&self, shape: &Shape, tables: &Tables) -> Result<ResolvedManifest, DecodeError> {
+        self.resolve_with_externals(shape, &tables.env_names, &tables.externals)
+    }
+
+    /// [`Descriptor::resolve`] using an explicit env-name slice and externals
+    /// slice (e.g., from a standalone [`ExternalsLayer`]).
+    pub fn resolve_with_externals(
+        &self,
+        shape: &Shape,
+        env_names: &[String],
+        externals_table: &[External],
+    ) -> Result<ResolvedManifest, DecodeError> {
         let _s = crate::span!(debug, "vci.object.resolve_descriptor");
-        let r = self.resolve_indices(shape, tables)?;
+        let r = self.resolve_indices_with_externals(shape, env_names, externals_table)?;
         Ok(ResolvedManifest {
             set: r.set.iter().map(|&i| shape.entries[i].clone()).collect(),
             externals: r.externals,
@@ -1323,6 +1584,17 @@ impl Descriptor {
         &self,
         shape: &Shape,
         tables: &Tables,
+    ) -> Result<ResolvedIndices, DecodeError> {
+        self.resolve_indices_with_externals(shape, &tables.env_names, &tables.externals)
+    }
+
+    /// [`Descriptor::resolve_indices`] using an explicit env-name slice and
+    /// externals slice (e.g., from a standalone [`ExternalsLayer`]).
+    pub fn resolve_indices_with_externals(
+        &self,
+        shape: &Shape,
+        env_names: &[String],
+        externals_table: &[External],
     ) -> Result<ResolvedIndices, DecodeError> {
         let group: &[usize] = match self.group {
             None => &[],
@@ -1363,7 +1635,7 @@ impl Descriptor {
         let mut env = Vec::with_capacity(self.env_read.len());
         let mut values = self.env_values.iter().peekable();
         for &i in &self.env_read {
-            let key = tables.env_names[table("env name", i, tables.env_names.len())?].clone();
+            let key = env_names[table("env name", i, env_names.len())?].clone();
             let hash = match values.peek() {
                 Some((vi, h)) if *vi == i => {
                     values.next();
@@ -1379,12 +1651,12 @@ impl Descriptor {
         let mut externals: Vec<External> =
             Vec::with_capacity(self.externals.len() + self.extras.len());
         for &i in &self.externals {
-            externals.push(tables.externals[table("external", i, tables.externals.len())?].clone());
+            externals.push(externals_table[table("external", i, externals_table.len())?].clone());
         }
         // An extra the table holds is refused whether or not its bit is set
         // (one encoding per externals list: a pair in the table is a bit).
         for x in &self.extras {
-            if tables.externals.binary_search(x).is_ok() {
+            if externals_table.binary_search(x).is_ok() {
                 return Err(DecodeError::Extra(format!("{} {}", x.name, x.version)));
             }
         }
@@ -1658,6 +1930,413 @@ impl Run {
         }
         Ok(Run {
             shape,
+            state,
+            tables,
+            units: records,
+        })
+    }
+}
+
+/// What a unit's Predicate v3 record carries of a [`LayeredRun`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayeredUnitRecord {
+    pub descriptor: Descriptor,
+    /// Sorted distinct `(layer_shape_id, layer_root)` pairs referenced by this unit.
+    pub layers: Vec<(ObjectId, String)>,
+    /// BLAKE3(`vci/layer-root/v1` || sorted own entries).
+    pub own_root: String,
+    /// Composite layered input root (`InputManifest::layered_root`).
+    pub input_root: String,
+    /// Optional run-wide [`ExternalsLayer`] id (present when any unit has externals).
+    pub ext_layer: Option<ObjectId>,
+    /// The unit's `waived` ids into its tables' waiver table, sorted.
+    pub waived: Vec<u16>,
+}
+
+/// The objects and per-unit records produced by BuildKit DAG-style orthogonal
+/// layer decomposition (Predicate v3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayeredRun {
+    /// Standalone content-addressed [`LayerShape`] objects shared by `>= 2` units,
+    /// sorted strictly increasing by [`ObjectId`].
+    pub layers: Vec<Encoded<LayerShape>>,
+    /// Standalone content-addressed [`ExternalsLayer`] across the run, if any
+    /// unit has externals.
+    pub externals: Option<Encoded<ExternalsLayer>>,
+    /// Compact per-run [`Shape`] containing only non-layer `own` entries (`groups` empty).
+    pub own_shape: Encoded<Shape>,
+    /// Per-run [`State`] over all entries (layers ∪ own) for `vci explain`.
+    pub state: Encoded<State>,
+    /// Per header group: compact [`Tables`] (waivers + env_names; `externals` empty
+    /// whenever `self.externals` is `Some`).
+    pub tables: Vec<Encoded<Tables>>,
+    /// In the order of the units given.
+    pub units: Vec<LayeredUnitRecord>,
+}
+
+impl LayeredRun {
+    /// Builds a composable-layer run using [`DEFAULT_MIN_LAYER_ENTRIES`].
+    pub fn build(units: &[UnitInputs<'_>]) -> Result<LayeredRun, EncodeError> {
+        Self::build_with_min_entries(units, DEFAULT_MIN_LAYER_ENTRIES)
+    }
+
+    /// Builds a composable-layer run using BuildKit DAG-style equivalence-class
+    /// partitioning:
+    ///
+    /// - Only set-independent entries (`File`, `Symlink`, `Absent`, `Dir`) whose
+    ///   `RepoPath` has a single `(kind, exec)` across the run are eligible for
+    ///   shared layers; all context-dependent entries (`DirListing`, `Excluded`,
+    ///   `AutoloadMiss`, `AutoloadDir`) remain in each unit's `own` entries.
+    /// - Eligible entries are grouped by the exact set of referencing units; each
+    ///   class shared by `>= 2` units with `>= min_layer_entries` entries becomes
+    ///   a standalone content-addressed [`LayerShape`].
+    /// - Each unit references at most [`MAX_LAYERS`] layers (preferring the
+    ///   largest layers; overflow entries stay in `own`).
+    /// - All externals across the run are hoisted into one standalone
+    ///   [`ExternalsLayer`], keeping per-header [`Tables`] small and stable.
+    pub fn build_with_min_entries(
+        units: &[UnitInputs<'_>],
+        min_layer_entries: usize,
+    ) -> Result<LayeredRun, EncodeError> {
+        use std::cmp::Reverse;
+        use std::collections::HashMap;
+
+        let _s = crate::span!(
+            info,
+            "vci.object.build_layered_run",
+            units = units.len(),
+            min_layer_entries
+        );
+        let min_entries = min_layer_entries.max(1);
+
+        // Full state across all units (layers ∪ own) for `vci explain`.
+        let state_set: BTreeSet<InputEntry> = units
+            .iter()
+            .flat_map(|u| u.manifest.entries.iter().cloned())
+            .collect();
+        let state_entries: Vec<InputEntry> = state_set.into_iter().collect();
+        let state = State {
+            entries: state_entries,
+        };
+        let state = Encoded::new(state.clone(), state.encode()?);
+
+        // 1. Track (kind, exec) variants per path and referencing units per ShapeEntry.
+        let mut path_variants: HashMap<&RepoPath, BTreeSet<(EntryKind, bool)>> = HashMap::new();
+        let mut entry_users: BTreeMap<ShapeEntry, Vec<u32>> = BTreeMap::new();
+        for (ui, u) in units.iter().enumerate() {
+            let ui = ui as u32;
+            for e in &u.manifest.entries {
+                path_variants
+                    .entry(&e.path)
+                    .or_default()
+                    .insert((e.kind, e.exec));
+                if is_layer_safe_kind(e.kind) {
+                    let users = entry_users.entry(ShapeEntry::of(e)).or_default();
+                    if users.last().copied() != Some(ui) {
+                        users.push(ui);
+                    }
+                }
+            }
+        }
+
+        // 2. Group unambiguous, set-independent entries shared by >= 2 units by exact user set.
+        let mut classes: BTreeMap<Vec<u32>, Vec<ShapeEntry>> = BTreeMap::new();
+        for (se, users) in entry_users {
+            if users.len() < 2 {
+                continue;
+            }
+            if path_variants
+                .get(&se.path)
+                .is_none_or(|variants| variants.len() != 1)
+            {
+                continue;
+            }
+            classes.entry(users).or_default().push(se);
+        }
+
+        // 3. Encode candidate layers meeting `min_entries`.
+        let mut cand_layers: Vec<(Encoded<LayerShape>, Vec<u32>)> = Vec::new();
+        for (users, mut entries) in classes {
+            if entries.len() < min_entries {
+                continue;
+            }
+            entries.sort();
+            let ls = LayerShape { entries };
+            let enc = Encoded::new(ls.clone(), ls.encode()?);
+            cand_layers.push((enc, users));
+        }
+
+        // 4. Enforce per-unit MAX_LAYERS cap (keeping largest layers; ties broken by ObjectId).
+        let mut unit_cands: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
+        for (ci, (_, users)) in cand_layers.iter().enumerate() {
+            for &ui in users {
+                unit_cands[ui as usize].push(ci);
+            }
+        }
+        for cands in &mut unit_cands {
+            if cands.len() > MAX_LAYERS {
+                cands.sort_unstable_by(|&a, &b| {
+                    let la = &cand_layers[a].0;
+                    let lb = &cand_layers[b].0;
+                    (Reverse(la.value.entries.len()), la.id)
+                        .cmp(&(Reverse(lb.value.entries.len()), lb.id))
+                });
+                cands.truncate(MAX_LAYERS);
+            }
+        }
+
+        // Drop any candidate layer that fell below 2 referencing units after capping.
+        let mut ref_counts = vec![0usize; cand_layers.len()];
+        for cands in &unit_cands {
+            for &ci in cands {
+                ref_counts[ci] += 1;
+            }
+        }
+        let mut surviving: Vec<(usize, Encoded<LayerShape>)> = cand_layers
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ci, (enc, _))| (ref_counts[ci] >= 2).then_some((ci, enc)))
+            .collect();
+        // Sort final layers strictly increasing by ObjectId.
+        surviving.sort_by_key(|a| a.1.id);
+
+        let mut old_to_new: HashMap<usize, usize> = HashMap::with_capacity(surviving.len());
+        let mut layers: Vec<Encoded<LayerShape>> = Vec::with_capacity(surviving.len());
+        for (new_idx, (old_idx, enc)) in surviving.into_iter().enumerate() {
+            old_to_new.insert(old_idx, new_idx);
+            layers.push(enc);
+        }
+
+        let mut unit_layers: Vec<Vec<usize>> = Vec::with_capacity(units.len());
+        for cands in unit_cands {
+            let mut mapped: Vec<usize> = cands
+                .into_iter()
+                .filter_map(|ci| old_to_new.get(&ci).copied())
+                .collect();
+            mapped.sort_unstable();
+            mapped.dedup();
+            unit_layers.push(mapped);
+        }
+
+        // Map each path inside any final layer -> final layer index (disjoint by construction).
+        let mut layer_of_path: HashMap<&RepoPath, usize> = HashMap::new();
+        for (li, layer) in layers.iter().enumerate() {
+            for se in &layer.value.entries {
+                layer_of_path.insert(&se.path, li);
+            }
+        }
+
+        // 5. Precompute layer_root once per LayerShape whenever every entry in the
+        //    layer has a unique InputEntry across the run (the normal case).
+        let mut by_shape: HashMap<ShapeEntry, Vec<&InputEntry>> =
+            HashMap::with_capacity(state.value.entries.len());
+        for e in &state.value.entries {
+            by_shape.entry(ShapeEntry::of(e)).or_default().push(e);
+        }
+        let common_layer_roots: Vec<Option<String>> = layers
+            .iter()
+            .map(|layer| {
+                let mut entries: Vec<&InputEntry> = Vec::with_capacity(layer.value.entries.len());
+                for se in &layer.value.entries {
+                    let vals = by_shape.get(se)?;
+                    if vals.len() != 1 {
+                        return None;
+                    }
+                    entries.push(vals[0]);
+                }
+                Some(InputManifest::layer_root_of(entries))
+            })
+            .collect();
+
+        // 6. Partition every unit's entries into assigned layers vs `own`, and build own_shape.
+        let mut unit_own_entries: Vec<Vec<&InputEntry>> = Vec::with_capacity(units.len());
+        let mut unit_layer_roots: Vec<Vec<(ObjectId, String)>> = Vec::with_capacity(units.len());
+        let mut own_shape_set: BTreeSet<ShapeEntry> = BTreeSet::new();
+
+        for (ui, u) in units.iter().enumerate() {
+            let assigned = &unit_layers[ui];
+            let needs_per_unit_bucket = assigned.iter().any(|&li| common_layer_roots[li].is_none());
+            let mut per_layer_buckets: Vec<Vec<&InputEntry>> = if needs_per_unit_bucket {
+                vec![Vec::new(); assigned.len()]
+            } else {
+                Vec::new()
+            };
+            let mut own = Vec::new();
+            for e in &u.manifest.entries {
+                if let Some(&li) = layer_of_path.get(&e.path)
+                    && let Ok(pos) = assigned.binary_search(&li)
+                {
+                    if needs_per_unit_bucket && common_layer_roots[li].is_none() {
+                        per_layer_buckets[pos].push(e);
+                    }
+                    continue;
+                }
+                own_shape_set.insert(ShapeEntry::of(e));
+                own.push(e);
+            }
+            let mut lrefs = Vec::with_capacity(assigned.len());
+            for (pos, &li) in assigned.iter().enumerate() {
+                let root = match &common_layer_roots[li] {
+                    Some(r) => r.clone(),
+                    None => {
+                        InputManifest::layer_root_of(std::mem::take(&mut per_layer_buckets[pos]))
+                    }
+                };
+                lrefs.push((layers[li].id, root));
+            }
+            unit_layer_roots.push(lrefs);
+            unit_own_entries.push(own);
+        }
+
+        let own_shape = Shape {
+            entries: own_shape_set.into_iter().collect(),
+            groups: Vec::new(),
+        };
+        let own_shape = Encoded::new(own_shape.clone(), own_shape.encode()?);
+
+        // 7. Build one standalone ExternalsLayer across all units (if any unit has externals).
+        let all_externals: BTreeSet<External> = units
+            .iter()
+            .flat_map(|u| u.manifest.externals.iter().cloned())
+            .collect();
+        let externals: Option<Encoded<ExternalsLayer>> = if all_externals.is_empty() {
+            None
+        } else {
+            let ext = ExternalsLayer {
+                externals: all_externals.into_iter().collect(),
+            };
+            Some(Encoded::new(ext.clone(), ext.encode()?))
+        };
+        let ext_slice: &[External] = externals
+            .as_ref()
+            .map_or(&[], |e| e.value.externals.as_slice());
+
+        // 8. One compact Tables object per header group (externals hoisted to ExternalsLayer).
+        let headers = units.iter().map(|u| u.header + 1).max().unwrap_or(0);
+        let mut tables = Vec::with_capacity(headers);
+        for h in 0..headers {
+            let mine = units.iter().filter(|u| u.header == h);
+            if mine.clone().next().is_none() {
+                return Err(EncodeError::Header(h));
+            }
+            let waivers: BTreeSet<String> = mine
+                .clone()
+                .flat_map(|u| u.waived.iter().cloned())
+                .collect();
+            if waivers.len() > usize::from(u16::MAX) + 1 {
+                return Err(EncodeError::WaiverTable(waivers.len()));
+            }
+            let env_names: BTreeSet<String> = mine
+                .flat_map(|u| u.manifest.env.iter().map(|e| e.key.clone()))
+                .collect();
+            let t = Tables {
+                waivers: waivers.into_iter().collect(),
+                env_names: env_names.into_iter().collect(),
+                externals: Vec::new(),
+            };
+            tables.push(Encoded::new(t.clone(), t.encode()?));
+        }
+
+        // 9. Build each unit's Descriptor, layer roots, own_root, and composite input_root.
+        let mut records = Vec::with_capacity(units.len());
+        let ext_layer_id = externals.as_ref().map(|e| e.id);
+        for (ui, u) in units.iter().enumerate() {
+            let t = &tables[u.header].value;
+            let own_entries = &unit_own_entries[ui];
+            let own_indices: BTreeSet<usize> = own_entries
+                .iter()
+                .map(|e| {
+                    own_shape
+                        .value
+                        .entries
+                        .binary_search(&ShapeEntry::of(e))
+                        .expect("every own entry is in own_shape")
+                })
+                .collect();
+            let own_indices: Vec<usize> = own_indices.into_iter().collect();
+            let own_root = InputManifest::layer_root_of(own_entries.clone());
+
+            let lrefs = std::mem::take(&mut unit_layer_roots[ui]);
+            let layer_pairs: Vec<(String, &str)> = lrefs
+                .iter()
+                .map(|(id, root)| (hex32(id), root.as_str()))
+                .collect();
+            let layer_pair_refs: Vec<(&str, &str)> = layer_pairs
+                .iter()
+                .map(|(id, root)| (id.as_str(), *root))
+                .collect();
+            let input_root = InputManifest::layered_root(
+                &layer_pair_refs,
+                &own_root,
+                &u.manifest.externals,
+                &u.manifest.env,
+            );
+
+            let lookup =
+                |what: &'static str, list: &[String], s: &str| -> Result<usize, EncodeError> {
+                    list.binary_search_by(|x| x.as_str().cmp(s))
+                        .map_err(|_| EncodeError::Index {
+                            what,
+                            index: usize::MAX,
+                            len: list.len(),
+                        })
+                };
+            let mut env_read = BTreeSet::new();
+            let mut env_values = BTreeMap::new();
+            for e in &u.manifest.env {
+                if !valid_env_key(&e.key) {
+                    return Err(EncodeError::EnvKey(e.key.clone()));
+                }
+                let i = lookup("env name", &t.env_names, &e.key)?;
+                env_read.insert(i);
+                if e.hash != ABSENT_HASH {
+                    let h = parse_hex32(&e.hash).ok_or_else(|| EncodeError::Hash {
+                        path: format!("env:{}", e.key),
+                        hash: e.hash.clone(),
+                    })?;
+                    env_values.insert(i, h);
+                }
+            }
+            let ext_indices: BTreeSet<usize> = u
+                .manifest
+                .externals
+                .iter()
+                .map(|x| {
+                    ext_slice.binary_search(x).map_err(|_| EncodeError::Index {
+                        what: "external",
+                        index: usize::MAX,
+                        len: ext_slice.len(),
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let waived: BTreeSet<u16> = u
+                .waived
+                .iter()
+                .map(|w| lookup("waiver", &t.waivers, w).map(|i| i as u16))
+                .collect::<Result<_, _>>()?;
+
+            records.push(LayeredUnitRecord {
+                descriptor: Descriptor {
+                    shape: own_shape.id,
+                    group: None,
+                    own: own_indices,
+                    env_read: env_read.into_iter().collect(),
+                    env_values: env_values.into_iter().collect(),
+                    externals: ext_indices.into_iter().collect(),
+                    extras: Vec::new(),
+                },
+                layers: lrefs,
+                own_root,
+                input_root,
+                ext_layer: ext_layer_id,
+                waived: waived.into_iter().collect(),
+            });
+        }
+
+        Ok(LayeredRun {
+            layers,
+            externals,
+            own_shape,
             state,
             tables,
             units: records,

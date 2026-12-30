@@ -26,14 +26,18 @@ pub use manifest::{
     autoload_name, env_value_hash,
 };
 pub use objects::{
-    DecodeError, Descriptor, EncodeError, Encoded, Hdr, ObjectId, ObjectKind, ResolvedIndices,
-    ResolvedManifest, Run, Shape, ShapeEntry, State, Tables, UnitInputs, UnitRecord, object_id,
+    DEFAULT_MIN_LAYER_ENTRIES, DecodeError, Descriptor, EXTERNALS_LAYER_VERSION, EncodeError,
+    Encoded, ExternalsLayer, Hdr, LAYER_SHAPE_VERSION, LayerShape, LayeredRun, LayeredUnitRecord,
+    MAX_LAYERS, ObjectId, ObjectKind, ResolvedIndices, ResolvedManifest, Run, Shape, ShapeEntry,
+    State, Tables, UnitInputs, UnitRecord, check_layer_disjointness, check_layers_disjoint,
+    is_layer_safe_kind, object_id,
 };
 pub use path::{PathError, RepoPath};
 pub use predicate::{
-    Context, PREDICATE_TYPE, PREDICATE_TYPE_V2, PRIVILEGES_DIFF, PYTHON_LIBS_DIFF, Predicate,
-    PredicateError, RUBY_LIBS_DIFF, ResolvedPredicate, TestResult, Toolchain, V2View, VciPredicate,
-    VciPredicateV2, sorted_compact_json, test_key,
+    Context, ContextV3, LayerRef, PREDICATE_TYPE, PREDICATE_TYPE_V2, PREDICATE_TYPE_V3,
+    PRIVILEGES_DIFF, PYTHON_LIBS_DIFF, Predicate, PredicateError, RUBY_LIBS_DIFF,
+    ResolvedPredicate, TestResult, Toolchain, V2View, V3View, VciPredicate, VciPredicateV2,
+    VciPredicateV3, sorted_compact_json, test_key,
 };
 
 #[cfg(test)]

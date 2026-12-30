@@ -13,6 +13,14 @@ pub const ABSENT_HASH: &str = "0000000000000000000000000000000000000000000000000
 
 /// Domain tag for [`crate::InputManifest::root`].
 pub const INPUT_ROOT_DOMAIN: &[u8] = b"vci/input-root/v1";
+/// Domain tag for [`crate::InputManifest::layered_root`] (Predicate v3 composable layers).
+pub const INPUT_ROOT_V2_DOMAIN: &[u8] = b"vci/input-root/v2";
+/// Domain tag for [`crate::InputManifest::layer_root_of`] (per-layer entry root).
+pub const LAYER_ROOT_DOMAIN: &[u8] = b"vci/layer-root/v1";
+/// Domain tag for [`crate::InputManifest::externals_root_of`].
+pub const EXTERNALS_ROOT_DOMAIN: &[u8] = b"vci/externals-root/v1";
+/// Domain tag for [`crate::InputManifest::env_root_of`].
+pub const ENV_ROOT_DOMAIN: &[u8] = b"vci/env-root/v1";
 /// Domain tag for the hash of a [`crate::EntryKind::DirListing`] entry.
 pub const DIR_LISTING_DOMAIN: &[u8] = b"vci/dir-listing/v1";
 

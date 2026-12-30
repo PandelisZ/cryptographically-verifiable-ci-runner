@@ -10,9 +10,10 @@ use vci_adapter::Observed;
 use vci_attest::keyless::KeylessSigner;
 use vci_attest::{FrameExt, Statement, Subject};
 use vci_core::{
-    Encoded, External, Frame, Hdr, InputManifest, ObjectKind, Observation, PREDICATE_TYPE,
-    PREDICATE_TYPE_V2, Predicate, RepoPath, Tables, Toolchain, UnitInputs, UnitRecord,
-    VciPredicateV2, sorted_compact_json,
+    Encoded, External, ExternalsLayer, Frame, Hdr, InputManifest, LayeredUnitRecord, ObjectKind,
+    Observation, PREDICATE_TYPE, PREDICATE_TYPE_V2, PREDICATE_TYPE_V3, Predicate, RepoPath,
+    ResolvedPredicate, Tables, Toolchain, UnitInputs, UnitRecord, VciPredicateV2, VciPredicateV3,
+    sorted_compact_json,
 };
 use vci_store::{
     AttestationStore, Columns, KeyHint, NewAttestation, NewObject, Prefetch, Record, StoreError,
@@ -219,6 +220,20 @@ struct Signed {
     record: Vec<u8>,
     /// The listing columns ([`ToStore::columns`]).
     columns: Option<Columns>,
+    /// Optional `(input_root, storage_key)` override for Predicate v3 records
+    /// (which use the composite `vci/input-root/v2` digest instead of v1/v2's
+    /// `p.core.input_root`).
+    input_root_override: Option<Box<(String, String)>>,
+}
+
+/// Whether `vci run` should emit Predicate v3 composable orthogonal input
+/// layers (`LayerShape` + `ExternalsLayer` + signed per-layer `layer_roots`).
+///
+/// Opt-in via `VCI_LAYERED_INPUTS=1` so existing Format 3 / Predicate v2
+/// workflows and tests remain unchanged by default while `vci plan` verifies
+/// v1, v2, and v3 unconditionally.
+pub(crate) fn layered_inputs_enabled() -> bool {
+    std::env::var("VCI_LAYERED_INPUTS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 /// What [`run_units`]' writer thread does for one unit, in unit order.
@@ -3362,6 +3377,7 @@ pub fn run_units(
                         let signed = sign_predicate(&key, &a.predicate).map(|record| Signed {
                             record,
                             columns: None,
+                            input_root_override: None,
                         });
                         add(&tm_sign, t);
                         signed
@@ -3398,7 +3414,11 @@ pub fn run_units(
                     _ => None,
                 })
                 .collect();
-            let built = build_run3(&attestable, settings.explain_hashes);
+            let built = if layered_inputs_enabled() {
+                build_run3_layered(&attestable, settings.explain_hashes)
+            } else {
+                build_run3(&attestable, settings.explain_hashes)
+            };
             crate::plan::timing(
                 &format!(
                     "{}: build the run's format-3 objects over {} unit(s)",
@@ -3674,31 +3694,46 @@ pub fn run_units(
                         let p = &a.predicate;
                         let unit = match signed {
                             Err(e) => Err((label, e)),
-                            Ok(Signed { record, columns }) => Ok(Box::new(ToStore {
-                                // A format-1 record's manifest, encoded on its
-                                // group's shared one; a format-3 record has
-                                // none (its inputs are in the run's objects).
-                                manifest: match (mode, &columns) {
-                                    (StoreMode::SignOnly, _) | (StoreMode::Write, Some(_)) => None,
-                                    (StoreMode::Write, None) => {
-                                        Some(match manifest_bases.get(&group_key(&out.files[i])) {
-                                            Some(b) => a.manifest.to_compact_on(b),
-                                            None => a.manifest.to_compact(),
-                                        })
-                                    }
-                                },
-                                entries: a.manifest.entries.len(),
-                                label,
-                                test_id: p.core.test_id.clone(),
-                                input_root: p.core.input_root.clone(),
-                                storage_key: storage_key(&vci_core::ResolvedPredicate::v1(p)),
-                                hint: record_hint(p),
-                                envelope: record,
+                            Ok(Signed {
+                                record,
                                 columns,
-                                doomed,
-                                doomed_objects,
-                                waived: p.waived.clone(),
-                            })),
+                                input_root_override,
+                            }) => {
+                                let (input_root, skey) = match input_root_override {
+                                    Some(ovr) => *ovr,
+                                    None => (
+                                        p.core.input_root.clone(),
+                                        storage_key(&vci_core::ResolvedPredicate::v1(p)),
+                                    ),
+                                };
+                                Ok(Box::new(ToStore {
+                                    // A format-1 record's manifest, encoded on its
+                                    // group's shared one; a format-3 record has
+                                    // none (its inputs are in the run's objects).
+                                    manifest: match (mode, &columns) {
+                                        (StoreMode::SignOnly, _) | (StoreMode::Write, Some(_)) => {
+                                            None
+                                        }
+                                        (StoreMode::Write, None) => Some(
+                                            match manifest_bases.get(&group_key(&out.files[i])) {
+                                                Some(b) => a.manifest.to_compact_on(b),
+                                                None => a.manifest.to_compact(),
+                                            },
+                                        ),
+                                    },
+                                    entries: a.manifest.entries.len(),
+                                    label,
+                                    test_id: p.core.test_id.clone(),
+                                    input_root,
+                                    storage_key: skey,
+                                    hint: record_hint(p),
+                                    envelope: record,
+                                    columns,
+                                    doomed,
+                                    doomed_objects,
+                                    waived: p.waived.clone(),
+                                }))
+                            }
                         };
                         Job::Attestable { warnings, unit }
                     }
@@ -3743,18 +3778,35 @@ pub fn run_units(
             dropped_objects.extend(done.dropped_objects);
             let total_check_commit = check_sign_elapsed + t_commit.elapsed();
             if let Some(r) = &run3 {
-                vci_core::timing_line!(
-                    "{}: format-3 run: {} hdr, {} tables, 1 shape, {} state object(s) over {} unit(s); objects {} bytes put, records {} bytes stored, {} batch(es) ({:.1}s)",
-                    project.label(),
-                    r.headers.len(),
-                    r.tables.len(),
-                    usize::from(r.state.is_some()),
-                    r.units.len(),
-                    done.objects_bytes,
-                    done.records_bytes,
-                    done.batches,
-                    total_check_commit.as_secs_f64()
-                );
+                if r.layered {
+                    vci_core::timing_line!(
+                        "{}: format-3 layered run: {} hdr, {} tables, {} ext_layer, {} layer_shape(s), 1 own_shape, {} state object(s) over {} unit(s); objects {} bytes put, records {} bytes stored, {} batch(es) ({:.1}s)",
+                        project.label(),
+                        r.headers.len(),
+                        r.tables.len(),
+                        usize::from(r.externals.is_some()),
+                        r.layer_count,
+                        usize::from(r.state.is_some()),
+                        r.units.len(),
+                        done.objects_bytes,
+                        done.records_bytes,
+                        done.batches,
+                        total_check_commit.as_secs_f64()
+                    );
+                } else {
+                    vci_core::timing_line!(
+                        "{}: format-3 run: {} hdr, {} tables, 1 shape, {} state object(s) over {} unit(s); objects {} bytes put, records {} bytes stored, {} batch(es) ({:.1}s)",
+                        project.label(),
+                        r.headers.len(),
+                        r.tables.len(),
+                        usize::from(r.state.is_some()),
+                        r.units.len(),
+                        done.objects_bytes,
+                        done.records_bytes,
+                        done.batches,
+                        total_check_commit.as_secs_f64()
+                    );
+                }
             }
             vci_core::timing_line!(
                 "check, sign and store {} unit(s) of {} ({unit_jobs} at a time) ({:.1}s)",
@@ -4134,6 +4186,10 @@ fn superseded_by(
                 supersede_add(3, t);
                 let (os, arch) = found?;
                 let mut objects = vec![m.hdr.clone(), m.tables.clone()];
+                if let Some(ext) = m.ext_layer {
+                    objects.push(ext);
+                }
+                objects.extend(m.layer_shapes);
                 if let Ok(shape) = vci_core::Descriptor::shape_id(&frame.descriptor) {
                     objects.push(vci_core::objects::hex32(&shape));
                 }
@@ -4541,11 +4597,18 @@ struct RunObject {
     id: vci_core::ObjectId,
 }
 
+/// Per-unit record inside [`Run3`]: either classic Format 3 / Predicate v2
+/// (`UnitRecord`) or composable-layers Predicate v3 (`LayeredUnitRecord`).
+enum Unit3Record {
+    V2(UnitRecord),
+    V3(LayeredUnitRecord),
+}
+
 /// What one attestable unit takes from a built run: its header group, its
 /// descriptor and waived ids, and its manifest's entries root.
 struct Unit3 {
     header: usize,
-    record: UnitRecord,
+    record: Unit3Record,
     entries_root: String,
 }
 
@@ -4555,14 +4618,23 @@ struct Unit3 {
 /// same toolchain and global inputs names the one before), the tables per
 /// header group, the shape over every unit (its groups today's shared
 /// bases) and the state over every entry (unless `explain_hashes =
-/// false`).
+/// false`). In composable-layers mode (`VCI_LAYERED_INPUTS=1`), also holds
+/// standalone [`ExternalsLayer`] and [`LayerShape`] objects.
 struct Run3 {
-    /// In put order: the hdr objects, the tables, the shape, the state.
+    /// In put order: hdrs, tables, optional externals layer, layer shapes, shape, state.
     objects: Vec<RunObject>,
     /// Per header group: the hdr id and the tables id.
     headers: Vec<(vci_core::ObjectId, vci_core::ObjectId)>,
+    /// Per header group: decoded Hdr value (used to compute Predicate v3 storage keys).
+    hdr_values: Vec<Hdr>,
     tables: Vec<Encoded<Tables>>,
-    /// The shape's id, hex.
+    /// Standalone run-wide [`ExternalsLayer`] (Predicate v3 only).
+    externals: Option<Encoded<ExternalsLayer>>,
+    /// Number of standalone [`LayerShape`] objects emitted (Predicate v3 only).
+    layer_count: usize,
+    /// Whether this run uses Predicate v3 composable layers.
+    layered: bool,
+    /// The shape's id, hex (the `own_shape` id in Predicate v3).
     shape: String,
     /// The state object's id, hex, when it is written.
     state: Option<String>,
@@ -4576,29 +4648,36 @@ struct Run3 {
     failed: BTreeMap<usize, String>,
 }
 
-/// Build the run over `units` (unit index, the unit, its shared-base group
-/// key). Fails as a whole when the shape, state or a tables object cannot
-/// be encoded.
-fn build_run3(
-    units: &[(usize, &Attestable, String)],
-    explain_hashes: bool,
-) -> Result<Run3, String> {
-    let _s = vci_core::span!(info, "vci.run.build_run3", units = units.len());
+/// Collect header objects and [`UnitInputs`] shared by [`build_run3`] and
+/// [`build_run3_layered`].
+#[allow(clippy::type_complexity)]
+fn collect_run3_inputs<'a>(
+    units: &'a [(usize, &'a Attestable, String)],
+) -> (
+    Vec<RunObject>,
+    Vec<Hdr>,
+    Vec<UnitInputs<'a>>,
+    Vec<usize>,
+    Vec<String>,
+    Vec<KeyHint>,
+    BTreeMap<usize, String>,
+) {
     let mut header_of: BTreeMap<String, usize> = BTreeMap::new();
     let mut hdrs: Vec<RunObject> = Vec::new();
-    let mut inputs: Vec<UnitInputs<'_>> = Vec::with_capacity(units.len());
+    let mut hdr_values: Vec<Hdr> = Vec::new();
+    let mut inputs: Vec<UnitInputs<'a>> = Vec::with_capacity(units.len());
     let mut indices: Vec<usize> = Vec::with_capacity(units.len());
     let mut entries_roots: Vec<String> = Vec::with_capacity(units.len());
     let mut hints: Vec<KeyHint> = Vec::new();
     let mut failed = BTreeMap::new();
     for (i, a, group) in units {
-        let bytes = a
+        let encoded_hdr = a
             .predicate
             .hdr()
             .map_err(|e| e.to_string())
-            .and_then(|h| h.encode().map_err(|e| e.to_string()));
-        let bytes = match bytes {
-            Ok(b) => b,
+            .and_then(|h| h.encode().map_err(|e| e.to_string()).map(|b| (h, b)));
+        let (hdr_val, bytes) = match encoded_hdr {
+            Ok(pair) => pair,
             Err(e) => {
                 failed.insert(*i, format!("encoding the run's header object: {e}"));
                 continue;
@@ -4616,6 +4695,7 @@ fn build_run3(
                     bytes,
                     id,
                 });
+                hdr_values.push(hdr_val);
                 h
             }
         };
@@ -4633,6 +4713,27 @@ fn build_run3(
             hints.push(h);
         }
     }
+    (
+        hdrs,
+        hdr_values,
+        inputs,
+        indices,
+        entries_roots,
+        hints,
+        failed,
+    )
+}
+
+/// Build the run over `units` (unit index, the unit, its shared-base group
+/// key). Fails as a whole when the shape, state or a tables object cannot
+/// be encoded.
+fn build_run3(
+    units: &[(usize, &Attestable, String)],
+    explain_hashes: bool,
+) -> Result<Run3, String> {
+    let _s = vci_core::span!(info, "vci.run.build_run3", units = units.len());
+    let (hdrs, hdr_values, inputs, indices, entries_roots, hints, failed) =
+        collect_run3_inputs(units);
     let run =
         vci_core::Run::build(&inputs).map_err(|e| format!("building the run's objects: {e}"))?;
     let vci_core::Run {
@@ -4675,7 +4776,7 @@ fn build_run3(
                 i,
                 Unit3 {
                     header: u.header,
-                    record,
+                    record: Unit3Record::V2(record),
                     entries_root,
                 },
             )
@@ -4684,8 +4785,102 @@ fn build_run3(
     Ok(Run3 {
         objects,
         headers,
+        hdr_values,
         tables,
+        externals: None,
+        layer_count: 0,
+        layered: false,
         shape: vci_core::objects::hex32(&shape.id),
+        state: state_id,
+        hints,
+        units,
+        failed,
+    })
+}
+
+/// Build a composable-layers Predicate v3 run over `units`
+/// (`VCI_LAYERED_INPUTS=1`).
+fn build_run3_layered(
+    units: &[(usize, &Attestable, String)],
+    explain_hashes: bool,
+) -> Result<Run3, String> {
+    let _s = vci_core::span!(info, "vci.run.build_run3_layered", units = units.len());
+    let (hdrs, hdr_values, inputs, indices, entries_roots, hints, failed) =
+        collect_run3_inputs(units);
+    let run = vci_core::LayeredRun::build(&inputs)
+        .map_err(|e| format!("building the run's layered objects: {e}"))?;
+    let vci_core::LayeredRun {
+        layers,
+        externals,
+        own_shape,
+        state,
+        tables,
+        units: records,
+    } = run;
+    let headers: Vec<(vci_core::ObjectId, vci_core::ObjectId)> = hdrs
+        .iter()
+        .zip(&tables)
+        .map(|(h, t)| (h.id, t.id))
+        .collect();
+    let mut objects = hdrs;
+    objects.extend(tables.iter().map(|t| RunObject {
+        kind: ObjectKind::Tables,
+        bytes: t.bytes.clone(),
+        id: t.id,
+    }));
+    if let Some(ext) = &externals {
+        objects.push(RunObject {
+            kind: ExternalsLayer::STORAGE_KIND,
+            bytes: ext.bytes.clone(),
+            id: ext.id,
+        });
+    }
+    let layer_count = layers.len();
+    for layer in layers {
+        objects.push(RunObject {
+            kind: vci_core::LayerShape::STORAGE_KIND,
+            bytes: layer.bytes,
+            id: layer.id,
+        });
+    }
+    objects.push(RunObject {
+        kind: ObjectKind::Shape,
+        bytes: own_shape.bytes,
+        id: own_shape.id,
+    });
+    let state_id = explain_hashes.then(|| {
+        objects.push(RunObject {
+            kind: ObjectKind::State,
+            bytes: state.bytes,
+            id: state.id,
+        });
+        vci_core::objects::hex32(&state.id)
+    });
+    let units: BTreeMap<usize, Unit3> = indices
+        .into_iter()
+        .zip(inputs)
+        .zip(records)
+        .zip(entries_roots)
+        .map(|(((i, u), record), entries_root)| {
+            (
+                i,
+                Unit3 {
+                    header: u.header,
+                    record: Unit3Record::V3(record),
+                    entries_root,
+                },
+            )
+        })
+        .collect();
+    Ok(Run3 {
+        objects,
+        headers,
+        hdr_values,
+        tables,
+        externals,
+        layer_count,
+        layered: true,
+        shape: vci_core::objects::hex32(&own_shape.id),
         state: state_id,
         hints,
         units,
@@ -4705,43 +4900,91 @@ fn record_hint(p: &VciPredicate) -> Option<KeyHint> {
 }
 
 /// Sign unit `u` of a built run as a format-3 record (STORE-V2 section 1.4
-/// step 3): the v2 statement (the hdr and tables ids, the entries root,
-/// the waived ids) as compact sorted-key JSON, signed over those bytes
-/// exactly as a format-1 statement is signed, the descriptor, the text
-/// frame; with the listing columns copied from what was signed.
+/// step 3): either Predicate v2 or composable-layers Predicate v3.
 fn sign_format3(key: &Signer<'_>, a: &Attestable, run: &Run3, u: &Unit3) -> Result<Signed> {
     let _s = vci_core::span!(debug, "vci.run.sign_format3");
     let (hdr, tables_id) = &run.headers[u.header];
     let tables = &run.tables[u.header].value;
     let p = &a.predicate;
-    let v2 = p
-        .to_v2(hdr, tables_id, tables, &u.entries_root)
-        .map_err(|e| anyhow::anyhow!("the v2 statement: {e}"))?;
-    let mut digest = BTreeMap::new();
-    digest.insert("blake3".to_owned(), p.core.input_root.clone());
-    let stmt = Statement::new(
-        vec![Subject {
-            name: p.core.test_id.clone(),
-            digest,
-        }],
-        PREDICATE_TYPE_V2,
-        serde_json::to_value(&v2)?,
-    );
-    let statement = sorted_compact_json(&stmt)?.into_bytes();
-    let descriptor = u
-        .record
-        .descriptor
-        .encode(tables)
-        .map_err(|e| anyhow::anyhow!("encoding the descriptor: {e}"))?;
-    let frame = key.sign_frame(statement, descriptor)?;
-    let record = frame
-        .encode()
-        .map_err(|e| anyhow::anyhow!("encoding the record: {e}"))?;
-    let columns = columns_for(p, &v2, &run.shape, run.state.as_deref());
-    Ok(Signed {
-        record: record.into_bytes(),
-        columns: Some(columns),
-    })
+    match &u.record {
+        Unit3Record::V2(rec) => {
+            let v2 = p
+                .to_v2(hdr, tables_id, tables, &u.entries_root)
+                .map_err(|e| anyhow::anyhow!("the v2 statement: {e}"))?;
+            let mut digest = BTreeMap::new();
+            digest.insert("blake3".to_owned(), p.core.input_root.clone());
+            let stmt = Statement::new(
+                vec![Subject {
+                    name: p.core.test_id.clone(),
+                    digest,
+                }],
+                PREDICATE_TYPE_V2,
+                serde_json::to_value(&v2)?,
+            );
+            let statement = sorted_compact_json(&stmt)?.into_bytes();
+            let descriptor = rec
+                .descriptor
+                .encode(tables)
+                .map_err(|e| anyhow::anyhow!("encoding the descriptor: {e}"))?;
+            let frame = key.sign_frame(statement, descriptor)?;
+            let record = frame
+                .encode()
+                .map_err(|e| anyhow::anyhow!("encoding the record: {e}"))?;
+            let columns = columns_for(p, &v2, &run.shape, run.state.as_deref());
+            Ok(Signed {
+                record: record.into_bytes(),
+                columns: Some(columns),
+                input_root_override: None,
+            })
+        }
+        Unit3Record::V3(rec) => {
+            let v3 = p
+                .to_v3(
+                    hdr,
+                    tables_id,
+                    tables,
+                    rec.ext_layer.as_ref(),
+                    &rec.layers,
+                    &u.entries_root,
+                )
+                .map_err(|e| anyhow::anyhow!("the v3 statement: {e}"))?;
+            let mut digest = BTreeMap::new();
+            digest.insert("blake3".to_owned(), rec.input_root.clone());
+            let stmt = Statement::new(
+                vec![Subject {
+                    name: p.core.test_id.clone(),
+                    digest,
+                }],
+                PREDICATE_TYPE_V3,
+                serde_json::to_value(&v3)?,
+            );
+            let statement = sorted_compact_json(&stmt)?.into_bytes();
+            let ext_slice = run
+                .externals
+                .as_ref()
+                .map_or(tables.externals.as_slice(), |e| {
+                    e.value.externals.as_slice()
+                });
+            let descriptor = rec
+                .descriptor
+                .encode_with_externals(&tables.env_names, ext_slice)
+                .map_err(|e| anyhow::anyhow!("encoding the v3 descriptor: {e}"))?;
+            let frame = key.sign_frame(statement, descriptor)?;
+            let record = frame
+                .encode()
+                .map_err(|e| anyhow::anyhow!("encoding the v3 record: {e}"))?;
+            let resolved =
+                ResolvedPredicate::v3(&v3, &rec.input_root, &run.hdr_values[u.header], tables)
+                    .map_err(|e| anyhow::anyhow!("resolving the v3 statement: {e}"))?;
+            let skey = storage_key(&resolved);
+            let columns = columns_for_v3(p, &v3, &run.shape, run.state.as_deref());
+            Ok(Signed {
+                record: record.into_bytes(),
+                columns: Some(columns),
+                input_root_override: Some(Box::new((rec.input_root.clone(), skey))),
+            })
+        }
+    }
 }
 
 /// A format-3 record's listing columns (STORE-V2 section 2.1), copied from
@@ -4758,6 +5001,27 @@ fn columns_for(p: &VciPredicate, v2: &VciPredicateV2, shape: &str, state: Option
         expires: crate::util::parse_rfc3339(&v2.expires_at).ok(),
         hdr: Some(v2.hdr.clone()),
         tables: Some(v2.tables.clone()),
+        shape: Some(shape.to_owned()),
+        state_obj: state.map(str::to_owned),
+    }
+}
+
+fn columns_for_v3(
+    p: &VciPredicate,
+    v3: &VciPredicateV3,
+    shape: &str,
+    state: Option<&str>,
+) -> Columns {
+    let tc = &p.core.toolchain;
+    Columns {
+        format: Some(3),
+        commit: Some(v3.commit.clone()),
+        platform: Some(format!("{}-{}", tc.os, tc.arch)),
+        state: Some(v3.result.state.clone()),
+        duration_ms: Some(v3.result.duration_ms),
+        expires: crate::util::parse_rfc3339(&v3.expires_at).ok(),
+        hdr: Some(v3.hdr.clone()),
+        tables: Some(v3.tables.clone()),
         shape: Some(shape.to_owned()),
         state_obj: state.map(str::to_owned),
     }
@@ -4802,25 +5066,46 @@ struct FrameMeta {
     entries_root: String,
     hdr: String,
     tables: String,
+    ext_layer: Option<String>,
+    layer_shapes: Vec<String>,
     duration_ms: u64,
 }
 
 fn frame_meta(frame: &Frame) -> Option<FrameMeta> {
     let v: serde_json::Value = serde_json::from_slice(&frame.statement).ok()?;
-    if v["predicateType"].as_str() != Some(PREDICATE_TYPE_V2) {
-        return None;
+    match v["predicateType"].as_str()? {
+        PREDICATE_TYPE_V2 => {
+            let p: VciPredicateV2 = serde_json::from_value(v["predicate"].clone()).ok()?;
+            Some(FrameMeta {
+                test_id: p.test_id,
+                issued_at: crate::util::parse_rfc3339(&p.issued_at).ok()?,
+                commit: p.commit,
+                tree: p.tree,
+                entries_root: p.entries_root,
+                hdr: p.hdr,
+                tables: p.tables,
+                ext_layer: None,
+                layer_shapes: Vec::new(),
+                duration_ms: p.result.duration_ms,
+            })
+        }
+        PREDICATE_TYPE_V3 => {
+            let p: VciPredicateV3 = serde_json::from_value(v["predicate"].clone()).ok()?;
+            Some(FrameMeta {
+                test_id: p.test_id,
+                issued_at: crate::util::parse_rfc3339(&p.issued_at).ok()?,
+                commit: p.commit,
+                tree: p.tree,
+                entries_root: p.entries_root,
+                hdr: p.hdr,
+                tables: p.tables,
+                ext_layer: p.ext_layer,
+                layer_shapes: p.layers.into_iter().map(|l| l.shape).collect(),
+                duration_ms: p.result.duration_ms,
+            })
+        }
+        _ => None,
     }
-    let p: VciPredicateV2 = serde_json::from_value(v["predicate"].clone()).ok()?;
-    Some(FrameMeta {
-        test_id: p.test_id,
-        issued_at: crate::util::parse_rfc3339(&p.issued_at).ok()?,
-        commit: p.commit,
-        tree: p.tree,
-        entries_root: p.entries_root,
-        hdr: p.hdr,
-        tables: p.tables,
-        duration_ms: p.result.duration_ms,
-    })
 }
 
 /// The platform (`toolchain.os`, `toolchain.arch`) of each hdr object

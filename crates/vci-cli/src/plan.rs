@@ -14,10 +14,11 @@ use vci_attest::keyless::{IDENTITIES_FILE, Identities, TRUSTED_ROOT_FILE, Truste
 use vci_attest::{AllowedSigners, Envelope, Frame, VerifyError, verify_envelope};
 use vci_core::objects::{hex32, parse_hex32};
 use vci_core::{
-    CasePrefixIndex, CheckoutCache, Descriptor, EntryKind, Hdr, InputEntry, InputManifest,
-    Mismatch, ObjectKind, Observation, PREDICATE_TYPE, PREDICATE_TYPE_V2, RepoPath,
-    ResolvedPredicate, Shape, ShapeEntry, ShapeObservations, State, Tables, VciPredicateV2,
-    env_value_hash, object_id,
+    CasePrefixIndex, CheckoutCache, Descriptor, EXTERNALS_LAYER_VERSION, EntryKind, ExternalsLayer,
+    Hdr, InputEntry, InputManifest, LAYER_SHAPE_VERSION, LayerShape, Mismatch, ObjectKind,
+    Observation, PREDICATE_TYPE, PREDICATE_TYPE_V2, PREDICATE_TYPE_V3, RepoPath, ResolvedPredicate,
+    Shape, ShapeEntry, ShapeObservations, State, Tables, VciPredicateV2, VciPredicateV3,
+    check_layers_disjoint, env_value_hash, object_id,
 };
 use vci_git::Repo;
 use vci_store::{
@@ -402,6 +403,15 @@ fn current_refs(repo: &Repo) -> Vec<String> {
     refs
 }
 
+type InputsCheckResult = (
+    Vec<vci_core::External>,
+    Vec<vci_core::EnvEntry>,
+    Vec<Mismatch>,
+    Vec<Detail>,
+);
+type LayerObsSlot = Arc<std::sync::OnceLock<Result<Arc<LayerObs>, String>>>;
+type LayerTupleSlot = Arc<std::sync::OnceLock<Arc<LayerTupleCheck>>>;
+
 /// Everything computed once per project.
 struct Verifier<'a> {
     ctx: &'a Ctx,
@@ -477,6 +487,18 @@ struct Verifier<'a> {
     /// What each descriptor (by tables id and descriptor bytes) observes
     /// (see [`SeenInputs`]).
     inputs_seen: Mutex<HashMap<DescriptorKey, Arc<SeenInputs>>>,
+    /// Predicate v3: per-`LayerShape` single-flight observation memo (observed
+    /// at most once per `LayerShape` id across all Rayon threads in this
+    /// `vci plan`, giving strict O(1) verification reuse without thundering
+    /// herd).
+    layer_obs: Mutex<HashMap<String, LayerObsSlot>>,
+    /// Predicate v3: per unique sorted layer-id tuple (len >= 2) single-flight
+    /// disjointness and combined case-prefix memo.
+    layer_tuples: Mutex<HashMap<Vec<String>, LayerTupleSlot>>,
+    /// Count of fresh `LayerShape` observations performed during this plan
+    /// (for metrics and O(1) memoization verification in tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    layer_obs_computes: std::sync::atomic::AtomicUsize,
     /// `VCI_PLAN_RECHECK=1`: no outcome is kept for a later round, no
     /// observation is shared between candidates and a unit's global
     /// manifests are made again in each round (every candidate checked in
@@ -484,6 +506,26 @@ struct Verifier<'a> {
     recheck: bool,
     /// Where the verdicts phase spends its time (`VCI_TIMING=1`).
     timers: Timers,
+}
+
+/// Memoized observation of one [`LayerShape`] against the current checkout.
+struct LayerObs {
+    /// Observed BLAKE3(`vci/layer-root/v1` || sorted observed entries).
+    root: String,
+    /// Case-folded directory prefix trie of the layer's paths.
+    prefixes: CasePrefixIndex,
+    /// Result of checking case collisions within this layer alone.
+    collisions: Result<(), String>,
+    /// Foreign Python extension shadows observed in this layer (when pytest).
+    shadows: Vec<Detail>,
+}
+
+/// Memoized layer × layer disjointness and combined case-prefix trie for a
+/// sorted tuple of `>= 2` [`LayerShape`] ids.
+struct LayerTupleCheck {
+    disjoint: Result<(), String>,
+    prefixes: CasePrefixIndex,
+    collisions: Result<(), String>,
 }
 
 /// What a format-3 candidate's set observes at HEAD, kept for every
@@ -829,7 +871,9 @@ const VERDICT_OBJECT_BYTES: usize = 16 << 20;
 enum Object {
     Hdr(Arc<Hdr>),
     Tables(Arc<Tables>),
+    Externals(Arc<ExternalsLayer>),
     Shape(Arc<Shape>),
+    LayerShape(Arc<LayerShape>),
     State(Arc<State>),
 }
 
@@ -837,9 +881,20 @@ impl Object {
     fn kind(&self) -> ObjectKind {
         match self {
             Object::Hdr(_) => ObjectKind::Hdr,
-            Object::Tables(_) => ObjectKind::Tables,
-            Object::Shape(_) => ObjectKind::Shape,
+            Object::Tables(_) | Object::Externals(_) => ObjectKind::Tables,
+            Object::Shape(_) | Object::LayerShape(_) => ObjectKind::Shape,
             Object::State(_) => ObjectKind::State,
+        }
+    }
+
+    fn type_name(&self) -> &'static str {
+        match self {
+            Object::Hdr(_) => "hdr",
+            Object::Tables(_) => "tables",
+            Object::Externals(_) => "externals layer",
+            Object::Shape(_) => "shape",
+            Object::LayerShape(_) => "layer shape",
+            Object::State(_) => "state",
         }
     }
 }
@@ -952,7 +1007,13 @@ impl ObjectLoader {
             };
             match kind {
                 ObjectKind::Hdr => Hdr::decode(bytes).map(|h| Object::Hdr(Arc::new(h))),
+                ObjectKind::Tables if bytes.get(3) == Some(&EXTERNALS_LAYER_VERSION) => {
+                    ExternalsLayer::decode(bytes).map(|e| Object::Externals(Arc::new(e)))
+                }
                 ObjectKind::Tables => Tables::decode(bytes).map(|t| Object::Tables(Arc::new(t))),
+                ObjectKind::Shape if bytes.get(3) == Some(&LAYER_SHAPE_VERSION) => {
+                    LayerShape::decode(bytes).map(|l| Object::LayerShape(Arc::new(l)))
+                }
                 ObjectKind::Shape => Shape::decode(bytes).map(|s| Object::Shape(Arc::new(s))),
                 ObjectKind::State => State::decode(bytes).map(|s| Object::State(Arc::new(s))),
             }
@@ -1220,7 +1281,27 @@ impl ObjectLoader {
     ) -> Result<Arc<Tables>, ObjectUnavailable> {
         match self.get(store, timers, ObjectKind::Tables, id)? {
             Object::Tables(t) => Ok(t),
-            _ => unreachable!("get checks the kind"),
+            other => Err(ObjectUnavailable {
+                what: format!("tables object {id} is of another kind"),
+                actual: format!("a {} object", other.type_name()),
+                past_cap: false,
+            }),
+        }
+    }
+
+    fn externals_layer(
+        &self,
+        store: &dyn AttestationStore,
+        timers: &Timers,
+        id: &str,
+    ) -> Result<Arc<ExternalsLayer>, ObjectUnavailable> {
+        match self.get(store, timers, ObjectKind::Tables, id)? {
+            Object::Externals(e) => Ok(e),
+            other => Err(ObjectUnavailable {
+                what: format!("externals layer object {id} is of another kind"),
+                actual: format!("a {} object", other.type_name()),
+                past_cap: false,
+            }),
         }
     }
 
@@ -1232,7 +1313,27 @@ impl ObjectLoader {
     ) -> Result<Arc<Shape>, ObjectUnavailable> {
         match self.get(store, timers, ObjectKind::Shape, id)? {
             Object::Shape(s) => Ok(s),
-            _ => unreachable!("get checks the kind"),
+            other => Err(ObjectUnavailable {
+                what: format!("shape object {id} is of another kind"),
+                actual: format!("a {} object", other.type_name()),
+                past_cap: false,
+            }),
+        }
+    }
+
+    fn layer_shape(
+        &self,
+        store: &dyn AttestationStore,
+        timers: &Timers,
+        id: &str,
+    ) -> Result<Arc<LayerShape>, ObjectUnavailable> {
+        match self.get(store, timers, ObjectKind::Shape, id)? {
+            Object::LayerShape(l) => Ok(l),
+            other => Err(ObjectUnavailable {
+                what: format!("layer shape object {id} is of another kind"),
+                actual: format!("a {} object", other.type_name()),
+                past_cap: false,
+            }),
         }
     }
 
@@ -1398,6 +1499,10 @@ impl ObjectLoader {
                     .externals
                     .iter()
                     .any(|e| e.name.starts_with(crate::externals::NATIVE_PREFIX)),
+                Some(Ok(Object::Externals(ext))) => ext
+                    .externals
+                    .iter()
+                    .any(|e| e.name.starts_with(crate::externals::NATIVE_PREFIX)),
                 _ => false,
             })
     }
@@ -1430,20 +1535,39 @@ type RankedIds = ((bool, Option<i64>), ObjectIds);
 type ObjectIds = Vec<(ObjectKind, String)>;
 
 /// The verdict objects a format-3 record names (its hdr and tables, from
-/// its statement, and its shape, from its descriptor; whichever can be
-/// read), and its tables id; `None` for any other value.
+/// its statement, plus optional externals layer and layer shapes for v3,
+/// and its shape, from its descriptor; whichever can be read), and its
+/// externals-bearing tables id; `None` for any other value.
 fn verdict_objects_of(bytes: &[u8]) -> Option<(ObjectIds, Option<String>)> {
     let Ok(Record::FormatThree(frame)) = decode_record(bytes) else {
         return None;
     };
-    let mut ids = Vec::with_capacity(3);
+    let mut ids = Vec::with_capacity(4);
     let mut tables = None;
-    if let Ok(st) = serde_json::from_slice::<vci_attest::Statement>(&frame.statement)
-        && let Ok(p) = serde_json::from_value::<VciPredicateV2>(st.predicate)
-    {
-        tables = Some(p.tables.clone());
-        ids.push((ObjectKind::Hdr, p.hdr));
-        ids.push((ObjectKind::Tables, p.tables));
+    if let Ok(st) = serde_json::from_slice::<vci_attest::Statement>(&frame.statement) {
+        match st.predicate_type.as_str() {
+            PREDICATE_TYPE_V2 => {
+                if let Ok(p) = serde_json::from_value::<VciPredicateV2>(st.predicate) {
+                    tables = Some(p.tables.clone());
+                    ids.push((ObjectKind::Hdr, p.hdr));
+                    ids.push((ObjectKind::Tables, p.tables));
+                }
+            }
+            PREDICATE_TYPE_V3 => {
+                if let Ok(p) = serde_json::from_value::<VciPredicateV3>(st.predicate) {
+                    tables = p.ext_layer.clone().or_else(|| Some(p.tables.clone()));
+                    ids.push((ObjectKind::Hdr, p.hdr));
+                    ids.push((ObjectKind::Tables, p.tables));
+                    if let Some(ext) = p.ext_layer {
+                        ids.push((ExternalsLayer::STORAGE_KIND, ext));
+                    }
+                    for layer in p.layers {
+                        ids.push((LayerShape::STORAGE_KIND, layer.shape));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     if let Ok(shape) = Descriptor::shape_id(&frame.descriptor) {
         ids.push((ObjectKind::Shape, hex32(&shape)));
@@ -2218,10 +2342,8 @@ impl Verifier<'_> {
             return Some(c.clone());
         }
         let group = shape.groups.get(g as usize)?;
-        let entries: Vec<&ShapeEntry> = group
-            .iter()
-            .filter_map(|&i| shape.entries.get(i))
-            .collect();
+        let entries: Vec<&ShapeEntry> =
+            group.iter().filter_map(|&i| shape.entries.get(i)).collect();
         let (prefixes, collisions) = InputManifest::case_prefix_index_and_collisions_of(&entries);
         let gc = Arc::new(GroupCase {
             prefixes,
@@ -3557,6 +3679,9 @@ fn plan_with(
                     shapes_seen: Mutex::default(),
                     globals_by_unit: Mutex::default(),
                     inputs_seen: Mutex::default(),
+                    layer_obs: Mutex::default(),
+                    layer_tuples: Mutex::default(),
+                    layer_obs_computes: std::sync::atomic::AtomicUsize::new(0),
                     recheck,
                     timers: Timers::default(),
                 })
@@ -3594,6 +3719,9 @@ fn plan_with(
                     shapes_seen: Mutex::default(),
                     globals_by_unit: Mutex::default(),
                     inputs_seen: Mutex::default(),
+                    layer_obs: Mutex::default(),
+                    layer_tuples: Mutex::default(),
+                    layer_obs_computes: std::sync::atomic::AtomicUsize::new(0),
                     recheck,
                     timers: Timers::default(),
                 }),
@@ -3625,13 +3753,10 @@ fn plan_with(
                     let top_group = by_id
                         .get(f.test_id.as_str())
                         .and_then(|cands| {
-                            cands
-                                .iter()
-                                .filter(|s| s.error.is_none())
-                                .max_by_key(|s| {
-                                    let same_tree = s.tree.is_some() && s.tree == head16;
-                                    (same_tree, issued_hint(s))
-                                })
+                            cands.iter().filter(|s| s.error.is_none()).max_by_key(|s| {
+                                let same_tree = s.tree.is_some() && s.tree == head16;
+                                (same_tree, issued_hint(s))
+                            })
                         })
                         .and_then(|s| match decode_record(&s.bytes).ok()? {
                             Record::FormatThree(frame) => {
@@ -3700,7 +3825,11 @@ fn plan_with(
     }
     let verdicts: Vec<Vec<FileVerdict>> = verdicts
         .into_iter()
-        .map(|row| row.into_iter().map(|v| v.expect("verdict computed")).collect())
+        .map(|row| {
+            row.into_iter()
+                .map(|v| v.expect("verdict computed"))
+                .collect()
+        })
         .collect();
     timing("verdicts (rehash inputs, check candidates)", t_verdicts);
     if let Some(h) = prime_handle.take() {
@@ -5549,7 +5678,7 @@ impl Verifier<'_> {
         input_root: &str,
         check_foreign_shadows: bool,
         lasting: &mut bool,
-    ) -> Result<(Vec<vci_core::External>, Vec<vci_core::EnvEntry>, Vec<Mismatch>, Vec<Detail>), Failure> {
+    ) -> Result<InputsCheckResult, Failure> {
         let inputs = |what: String, expected: String, actual: String| {
             Failure::one("inputs", 15, what, expected, actual)
         };
@@ -5751,6 +5880,361 @@ impl Verifier<'_> {
         Ok((resolved.externals, resolved.env, diff, shadows))
     }
 
+    /// Observe a [`LayerShape`] against `self.checkout` once per `layer_id`
+    /// across the whole `vci plan` (unless `self.recheck` is true), caching
+    /// its observed `layer_root`, case-prefix trie, collision check, and
+    /// pytest foreign-extension shadows.
+    fn layer_observation(
+        &self,
+        layer_id: &str,
+        layer: &LayerShape,
+        check_foreign_shadows: bool,
+        lasting: &mut bool,
+    ) -> Result<Arc<LayerObs>, Failure> {
+        let compute = || -> Result<Arc<LayerObs>, String> {
+            self.layer_obs_computes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let observed = InputManifest::observe_layer(&layer.entries, self.checkout)
+                .map_err(|e| e.to_string())?;
+            let root = InputManifest::layer_root_of(observed.iter().collect());
+            let refs: Vec<&ShapeEntry> = layer.entries.iter().collect();
+            let (prefixes, collisions) = InputManifest::case_prefix_index_and_collisions_of(&refs);
+            let collisions = collisions.map_err(|e| e.to_string());
+            let shadows = if check_foreign_shadows {
+                foreign_extension_shadows_entries(&self.ctx.root, observed.iter())
+            } else {
+                Vec::new()
+            };
+            Ok(Arc::new(LayerObs {
+                root,
+                prefixes,
+                collisions,
+                shadows,
+            }))
+        };
+        let res = if self.recheck {
+            compute()
+        } else {
+            let slot = {
+                let mut map = self.layer_obs.lock().unwrap_or_else(|p| p.into_inner());
+                map.entry(layer_id.to_owned())
+                    .or_insert_with(|| Arc::new(std::sync::OnceLock::new()))
+                    .clone()
+            };
+            slot.get_or_init(compute).clone()
+        };
+        res.map_err(|e| {
+            *lasting = false;
+            Failure::one("inputs", 15, "rehash", "re-hashable", e)
+        })
+    }
+
+    /// Check layer × layer path disjointness and combined case collisions once
+    /// per unique sorted tuple of `>= 2` [`LayerShape`] ids.
+    fn layer_tuple_check(
+        &self,
+        key: Vec<String>,
+        layers: &[Arc<LayerShape>],
+    ) -> Arc<LayerTupleCheck> {
+        let compute = || {
+            let refs: Vec<&LayerShape> = layers.iter().map(|l| l.as_ref()).collect();
+            let disjoint = check_layers_disjoint(&refs).map_err(|e| e.to_string());
+            let total: usize = layers.iter().map(|l| l.entries.len()).sum();
+            let mut all: Vec<&ShapeEntry> = Vec::with_capacity(total);
+            for l in layers {
+                all.extend(l.entries.iter());
+            }
+            let (prefixes, collisions) = InputManifest::case_prefix_index_and_collisions_of(&all);
+            Arc::new(LayerTupleCheck {
+                disjoint,
+                prefixes,
+                collisions: collisions.map_err(|e| e.to_string()),
+            })
+        };
+        if self.recheck {
+            return compute();
+        }
+        let slot = {
+            let mut map = self.layer_tuples.lock().unwrap_or_else(|p| p.into_inner());
+            map.entry(key)
+                .or_insert_with(|| Arc::new(std::sync::OnceLock::new()))
+                .clone()
+        };
+        slot.get_or_init(compute).clone()
+    }
+
+    /// Predicate v3 composable orthogonal input layer verification:
+    ///
+    /// 1. Load & verify every referenced [`LayerShape`] (content hash + version-2
+    ///    set-independent decoder).
+    /// 2. Observe each layer ONCE per `vci plan` (`self.layer_obs`) and compare
+    ///    `obs.root == layer_ref.root` in **O(1)** — immediately failing `inputs`
+    ///    if any shared layer changed.
+    /// 3. Load `own_shape` and decode/resolve `Descriptor` against `(tables,
+    ///    ext_layer)`, checking `autoload_policy` on `own`.
+    /// 4. Enforce strict path disjointness (layer × layer memoized per tuple;
+    ///    own × layer via O(log |L|) binary search) and case-collision freedom.
+    /// 5. Observe ONLY `own` entries (honoring `DirListing`, `Excluded`,
+    ///    `AutoloadMiss`, `AutoloadDir`, and `extra_excluded`), compute
+    ///    `own_root`, fold `(layers, own_root, externals, env)` into
+    ///    `InputManifest::layered_root`, and require exact equality with the
+    ///    signed `input_root`.
+    #[allow(clippy::too_many_arguments)]
+    fn inputs_v3(
+        &self,
+        frame: &Frame,
+        p3: &VciPredicateV3,
+        tables: &Tables,
+        ext_layer: Option<&Arc<ExternalsLayer>>,
+        input_root: &str,
+        check_foreign_shadows: bool,
+        lasting: &mut bool,
+    ) -> Result<InputsCheckResult, Failure> {
+        let inputs = |what: String, expected: String, actual: String| {
+            Failure::one("inputs", 15, what, expected, actual)
+        };
+        Timers::count(&self.timers.rehashed);
+        let t_rehash = std::time::Instant::now();
+
+        // 1. Load every LayerShape referenced by the signed predicate.
+        let mut layer_shapes: Vec<Arc<LayerShape>> = Vec::with_capacity(p3.layers.len());
+        for lr in &p3.layers {
+            let ls = self
+                .objects
+                .layer_shape(self.store, &self.timers, &lr.shape)
+                .map_err(|u| {
+                    *lasting = false;
+                    inputs(
+                        u.what,
+                        format!("the layer shape object {} the statement names", lr.shape),
+                        u.actual,
+                    )
+                })?;
+            layer_shapes.push(ls);
+        }
+
+        // 2. O(1) memoized layer observation & fast-fail root check.
+        let mut layer_obs_list: Vec<Arc<LayerObs>> = Vec::with_capacity(p3.layers.len());
+        for (lr, ls) in p3.layers.iter().zip(&layer_shapes) {
+            let obs = self.layer_observation(&lr.shape, ls, check_foreign_shadows, lasting)?;
+            if obs.root != lr.root {
+                Timers::add(&self.timers.rehash, t_rehash);
+                return Err(Failure::one(
+                    "inputs",
+                    15,
+                    format!("layer {}", lr.shape),
+                    lr.root.clone(),
+                    obs.root.clone(),
+                ));
+            }
+            if let Err(e) = &obs.collisions {
+                Timers::add(&self.timers.rehash, t_rehash);
+                return Err(Failure::one(
+                    "inputs",
+                    15,
+                    "case collisions",
+                    "none",
+                    e.clone(),
+                ));
+            }
+            layer_obs_list.push(obs);
+        }
+
+        // 3. Load `own_shape` and decode/resolve descriptor against (tables, ext_layer).
+        let shape_id = Descriptor::shape_id(&frame.descriptor).map_err(|e| {
+            inputs(
+                "descriptor".into(),
+                "a descriptor naming the run's shape object".into(),
+                e.to_string(),
+            )
+        })?;
+        let shape_id = hex32(&shape_id);
+        let own_shape = self
+            .objects
+            .shape(self.store, &self.timers, &shape_id)
+            .map_err(|u| {
+                *lasting = false;
+                inputs(
+                    u.what,
+                    format!("the shape object {shape_id} the descriptor names"),
+                    u.actual,
+                )
+            })?;
+        let ext_slice = ext_layer.map_or(tables.externals.as_slice(), |e| e.externals.as_slice());
+        let descriptor =
+            Descriptor::decode_with_externals(&frame.descriptor, &tables.env_names, ext_slice)
+                .map_err(|e| {
+                    inputs(
+                        "descriptor".into(),
+                        "a descriptor over the record's tables and externals objects".into(),
+                        e.to_string(),
+                    )
+                })?;
+        let resolved = descriptor
+            .resolve_indices_with_externals(&own_shape, &tables.env_names, ext_slice)
+            .map_err(|e| {
+                inputs(
+                    "descriptor".into(),
+                    format!("a descriptor over the shape object {shape_id} and tables"),
+                    e.to_string(),
+                )
+            })?;
+        let own_refs: Vec<&ShapeEntry> = resolved
+            .set
+            .iter()
+            .map(|&i| &own_shape.entries[i])
+            .collect();
+        self.autoload_policy(own_refs.iter().map(|e| e.kind))?;
+
+        // 4. Disjointness (layer × layer memoized per tuple; own × layer via binary search)
+        //    and case-collision check (O(|own|) against memoized layer prefix trie).
+        let t_coll = std::time::Instant::now();
+        for o in &own_refs {
+            for ls in &layer_shapes {
+                if ls.contains_path(&o.path) {
+                    Timers::add(&self.timers.collisions, t_coll);
+                    return Err(inputs(
+                        "layer overlap".into(),
+                        "disjoint paths across layers and own entries".into(),
+                        format!(
+                            "entry path {:?} appears in both a layer and own",
+                            o.path.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
+        let full_collision_check = || -> Result<(), String> {
+            let total: usize =
+                layer_shapes.iter().map(|l| l.entries.len()).sum::<usize>() + own_refs.len();
+            let mut all: Vec<&ShapeEntry> = Vec::with_capacity(total);
+            for ls in &layer_shapes {
+                all.extend(ls.entries.iter());
+            }
+            all.extend(own_refs.iter().copied());
+            InputManifest::check_case_collisions_of(&all).map_err(|e| e.to_string())
+        };
+        let collisions: Result<(), String> = match layer_shapes.len() {
+            0 => InputManifest::case_prefix_index_and_collisions_of(&own_refs)
+                .1
+                .map_err(|e| e.to_string()),
+            1 => {
+                if !InputManifest::prefixes_collide_with_of(&own_refs, &layer_obs_list[0].prefixes)
+                {
+                    Ok(())
+                } else {
+                    full_collision_check()
+                }
+            }
+            _ => {
+                let tuple_key: Vec<String> = p3.layers.iter().map(|lr| lr.shape.clone()).collect();
+                let tuple = self.layer_tuple_check(tuple_key, &layer_shapes);
+                if let Err(e) = &tuple.disjoint {
+                    Timers::add(&self.timers.collisions, t_coll);
+                    return Err(inputs(
+                        "layer overlap".into(),
+                        "disjoint paths across layers".into(),
+                        e.clone(),
+                    ));
+                }
+                if let Err(e) = &tuple.collisions {
+                    Err(e.clone())
+                } else if !InputManifest::prefixes_collide_with_of(&own_refs, &tuple.prefixes) {
+                    Ok(())
+                } else {
+                    full_collision_check()
+                }
+            }
+        };
+        Timers::add(&self.timers.collisions, t_coll);
+        collisions.map_err(|e| Failure::one("inputs", 15, "case collisions", "none", e))?;
+
+        // 5. Observe ONLY `own` entries (full DirListing / Excluded / AutoloadMiss /
+        //    AutoloadDir / extra_excluded handling).
+        let t_ign = std::time::Instant::now();
+        let listings = InputManifest {
+            entries: own_refs
+                .iter()
+                .filter(|e| e.kind == EntryKind::DirListing)
+                .map(|e| path_entry(e))
+                .collect(),
+            externals: vec![],
+            env: vec![],
+        };
+        let extra = self.ignored.of(self.checkout, &listings);
+        Timers::add(&self.timers.ignored, t_ign);
+
+        let observed_own =
+            InputManifest::observe_own(&own_refs, self.checkout, &extra).map_err(|e| {
+                *lasting = false;
+                Failure::one("inputs", 15, "rehash", "re-hashable", e.to_string())
+            })?;
+        let mut sorted_own: Vec<&InputEntry> = observed_own.iter().collect();
+        sorted_own.sort();
+        let own_root = InputManifest::layer_root_of(sorted_own.clone());
+
+        // 6. Verify composite signed `input_root` (`vci/input-root/v2`).
+        let layer_pairs: Vec<(&str, &str)> = p3
+            .layers
+            .iter()
+            .zip(&layer_obs_list)
+            .map(|(lr, obs)| (lr.shape.as_str(), obs.root.as_str()))
+            .collect();
+        let computed_root = InputManifest::layered_root(
+            &layer_pairs,
+            &own_root,
+            &resolved.externals,
+            &resolved.env,
+        );
+        if computed_root != input_root {
+            let kinds = kind_mismatches(own_refs.iter().copied(), &sorted_own);
+            Timers::add(&self.timers.rehash, t_rehash);
+            return Err(Failure {
+                check: "inputs",
+                rank: 15,
+                details: or_root_changed(kinds, input_root, &computed_root)
+                    .into_iter()
+                    .map(detail_of)
+                    .collect(),
+            });
+        }
+
+        // 7. Combine foreign extension shadows from layers (memoized) and own.
+        let mut shadows = Vec::new();
+        if check_foreign_shadows {
+            for obs in &layer_obs_list {
+                shadows.extend(obs.shadows.iter().cloned());
+            }
+            shadows.extend(foreign_extension_shadows_entries(
+                &self.ctx.root,
+                sorted_own.iter().copied(),
+            ));
+        }
+        Timers::add(&self.timers.rehash, t_rehash);
+
+        // 8. Check attested env against child environment.
+        let mut diff = Vec::new();
+        let env = lookup(&self.child);
+        for e in &resolved.env {
+            let act = env_value_hash(env(&e.key).as_deref());
+            if act != e.hash {
+                let show = |h: &str| {
+                    if h == vci_core::ABSENT_HASH {
+                        "unset".to_owned()
+                    } else {
+                        format!("blake3={h}")
+                    }
+                };
+                diff.push(Mismatch {
+                    what: format!("env:{}", e.key),
+                    expected: show(&e.hash),
+                    actual: show(&act),
+                });
+            }
+        }
+        Ok((resolved.externals, resolved.env, diff, shadows))
+    }
+
     /// The `entry:` details of format-3 candidates' `inputs` failures made
     /// again with their run's state object (STORE-V2 section 1.5 step 9):
     /// `records` are records of one run, whose descriptors name the shape
@@ -5797,7 +6281,7 @@ impl Verifier<'_> {
                     | EntryKind::Excluded
             )
         };
-        let units: Vec<Option<Vec<usize>>> = records
+        let units: Vec<Option<(Vec<usize>, Vec<String>)>> = records
             .par_iter()
             .map(|s| self.unit_indices(s, &shape))
             .collect();
@@ -5805,9 +6289,32 @@ impl Verifier<'_> {
         // (Marked, not sorted: a run of 2,000 units of 4,000 entries each
         // is 8 million indices.)
         let mut named = vec![false; shape.entries.len()];
-        for &i in units.iter().flatten().flatten() {
-            named[i] = true;
+        let mut unique_layers: BTreeSet<String> = BTreeSet::new();
+        for (idx, layer_ids) in units.iter().flatten() {
+            for &i in idx {
+                named[i] = true;
+            }
+            for lid in layer_ids {
+                unique_layers.insert(lid.clone());
+            }
         }
+        // Any shared LayerShape referenced by Predicate v3 failing units is
+        // observed once and diffed against `state`.
+        let layer_changed: HashMap<String, Vec<Detail>> = unique_layers
+            .into_iter()
+            .filter_map(|lid| {
+                let ls = self
+                    .objects
+                    .layer_shape(self.store, &self.timers, &lid)
+                    .ok()?;
+                let observed = InputManifest::observe_layer(&ls.entries, self.checkout).ok()?;
+                let details: Vec<Detail> = observed
+                    .iter()
+                    .filter_map(|o| state_mismatch(o, state).map(detail_of))
+                    .collect();
+                Some((lid, details))
+            })
+            .collect();
         let shared: Vec<usize> = (0..shape.entries.len())
             .filter(|&i| named[i] && !per_unit(shape.entries[i].kind))
             .collect();
@@ -5822,8 +6329,8 @@ impl Verifier<'_> {
             .collect();
         units
             .par_iter()
-            .map(|idx| {
-                let idx = idx.as_ref()?;
+            .map(|entry| {
+                let (idx, layer_ids) = entry.as_ref()?;
                 let mut out: Vec<(usize, Detail)> = idx
                     .iter()
                     .filter_map(|i| changed.get(i).map(|d| (*i, d.clone())))
@@ -5859,27 +6366,57 @@ impl Verifier<'_> {
                     );
                 }
                 out.sort_by_key(|(i, _)| *i);
-                let details: Vec<Detail> = out.into_iter().map(|(_, d)| d).collect();
+                let mut details: Vec<Detail> = out.into_iter().map(|(_, d)| d).collect();
+                for lid in layer_ids {
+                    if let Some(ld) = layer_changed.get(lid) {
+                        details.extend(ld.iter().cloned());
+                    }
+                }
+                if !layer_ids.is_empty() {
+                    details.sort_by(|a, b| a.what.cmp(&b.what));
+                }
                 (!details.is_empty()).then_some(details)
             })
             .collect()
     }
 
-    /// The shape entries a format-3 record's unit names, by index, sorted:
-    /// its descriptor's group and own entries, as [`Descriptor::resolve`]
-    /// merges them; `None` when the record or its descriptor does not decode
-    /// or an index is out of the shape.
-    fn unit_indices(&self, s: &StoredEnvelope, shape: &Shape) -> Option<Vec<usize>> {
+    /// The shape entries a format-3 record's unit names, by index, sorted
+    /// (plus any Predicate v3 layer shape ids): `None` when the record or
+    /// its descriptor does not decode or an index is out of the shape.
+    fn unit_indices(&self, s: &StoredEnvelope, shape: &Shape) -> Option<(Vec<usize>, Vec<String>)> {
         let Ok(Record::FormatThree(frame)) = decode_record(&s.bytes) else {
             return None;
         };
         let st: vci_attest::Statement = serde_json::from_slice(&frame.statement).ok()?;
-        let p: VciPredicateV2 = serde_json::from_value(st.predicate).ok()?;
+        let (tables_id, ext_layer_id, layer_ids) = match st.predicate_type.as_str() {
+            PREDICATE_TYPE_V2 => {
+                let p: VciPredicateV2 = serde_json::from_value(st.predicate).ok()?;
+                (p.tables, None, Vec::new())
+            }
+            PREDICATE_TYPE_V3 => {
+                let p: VciPredicateV3 = serde_json::from_value(st.predicate).ok()?;
+                let lids = p.layers.into_iter().map(|l| l.shape).collect();
+                (p.tables, p.ext_layer, lids)
+            }
+            _ => return None,
+        };
         let tables = self
             .objects
-            .tables(self.store, &self.timers, &p.tables)
+            .tables(self.store, &self.timers, &tables_id)
             .ok()?;
-        let d = Descriptor::decode(&frame.descriptor, &tables).ok()?;
+        let ext_layer = match ext_layer_id {
+            Some(eid) => Some(
+                self.objects
+                    .externals_layer(self.store, &self.timers, &eid)
+                    .ok()?,
+            ),
+            None => None,
+        };
+        let ext_slice = ext_layer
+            .as_ref()
+            .map_or(tables.externals.as_slice(), |e| e.externals.as_slice());
+        let d = Descriptor::decode_with_externals(&frame.descriptor, &tables.env_names, ext_slice)
+            .ok()?;
         let mut idx: Vec<usize> = match d.group {
             Some(g) => shape.groups.get(g as usize)?.clone(),
             None => Vec::new(),
@@ -5887,7 +6424,7 @@ impl Verifier<'_> {
         idx.extend(d.own.iter().copied());
         idx.sort_unstable();
         idx.dedup();
-        (idx.last().is_none_or(|&i| i < shape.entries.len())).then_some(idx)
+        (idx.last().is_none_or(|&i| i < shape.entries.len())).then_some((idx, layer_ids))
     }
 
     /// Lookups instead of listings (2.5.0) only where the base policy
@@ -6061,21 +6598,26 @@ impl Verifier<'_> {
         }
 
         // Statement / predicate shape: the v1 predicate in a format-1
-        // record, the v2 predicate (its hdr and tables objects by signed
+        // record, the v2 or v3 predicate (its hdr and tables objects by signed
         // id, STORE-V2 section 1.5 step 5) in a format-3 record.
         let st = &verified.statement;
-        let predicate_type = if frame.is_some() {
-            PREDICATE_TYPE_V2
+        let predicate_type_ok = if frame.is_some() {
+            st.predicate_type == PREDICATE_TYPE_V2 || st.predicate_type == PREDICATE_TYPE_V3
         } else {
-            PREDICATE_TYPE
+            st.predicate_type == PREDICATE_TYPE
         };
-        if st.predicate_type != predicate_type {
+        if !predicate_type_ok {
+            let expected = if frame.is_some() {
+                format!("{PREDICATE_TYPE_V2} or {PREDICATE_TYPE_V3}")
+            } else {
+                PREDICATE_TYPE.to_owned()
+            };
             return Err(Failure::one(
                 "statement",
                 4,
                 "predicateType",
                 st.predicate_type.clone(),
-                predicate_type,
+                expected,
             ));
         }
         let unparseable = |e: serde_json::Error| {
@@ -6087,10 +6629,16 @@ impl Verifier<'_> {
                 "a vci test predicate",
             )
         };
-        /// The predicate as parsed, with the objects a v2 one names.
+        /// The predicate as parsed, with the objects a v2/v3 one names.
         enum Owned {
             V1(Box<VciPredicate>),
             V2(Box<VciPredicateV2>, Arc<Hdr>, Arc<Tables>),
+            V3(
+                Box<VciPredicateV3>,
+                Arc<Hdr>,
+                Arc<Tables>,
+                Option<Arc<ExternalsLayer>>,
+            ),
         }
         let input_root: String;
         let owned: Owned = match frame {
@@ -6148,7 +6696,7 @@ impl Verifier<'_> {
                 input_root = p.core.input_root.clone();
                 Owned::V1(Box::new(p))
             }
-            Some(_) => {
+            Some(_) if st.predicate_type == PREDICATE_TYPE_V2 => {
                 let p: VciPredicateV2 =
                     serde_json::from_value(st.predicate.clone()).map_err(unparseable)?;
                 // The subject names the unit and its input root (a v2
@@ -6193,6 +6741,59 @@ impl Verifier<'_> {
                     })?;
                 Owned::V2(Box::new(p), hdr, tables)
             }
+            Some(_) => {
+                let p: VciPredicateV3 =
+                    serde_json::from_value(st.predicate.clone()).map_err(unparseable)?;
+                let digest = (st.subject.len() == 1 && st.subject[0].name == p.test_id)
+                    .then(|| st.subject[0].digest.get("blake3"))
+                    .flatten()
+                    .filter(|d| parse_hex32(d).is_some());
+                let Some(digest) = digest else {
+                    return Err(Failure::one(
+                        "statement",
+                        4,
+                        "subject",
+                        format!("{:?}", st.subject),
+                        format!("{} blake3=<64 lowercase hex digits>", p.test_id),
+                    ));
+                };
+                input_root = digest.clone();
+                let object = |what: &'static str, id: &str, u: ObjectUnavailable| {
+                    Failure::one(
+                        "statement",
+                        4,
+                        u.what,
+                        format!("the {what} object {id} the statement names"),
+                        u.actual,
+                    )
+                };
+                let hdr = self
+                    .objects
+                    .hdr(self.store, &self.timers, &p.hdr)
+                    .map_err(|u| {
+                        *lasting = false;
+                        object("hdr", &p.hdr, u)
+                    })?;
+                let tables = self
+                    .objects
+                    .tables(self.store, &self.timers, &p.tables)
+                    .map_err(|u| {
+                        *lasting = false;
+                        object("tables", &p.tables, u)
+                    })?;
+                let ext_layer = match &p.ext_layer {
+                    Some(eid) => Some(
+                        self.objects
+                            .externals_layer(self.store, &self.timers, eid)
+                            .map_err(|u| {
+                                *lasting = false;
+                                object("externals layer", eid, u)
+                            })?,
+                    ),
+                    None => None,
+                };
+                Owned::V3(Box::new(p), hdr, tables, ext_layer)
+            }
         };
         let p: ResolvedPredicate<'_> = match &owned {
             Owned::V1(p) => ResolvedPredicate::v1(p),
@@ -6204,6 +6805,16 @@ impl Verifier<'_> {
                         "waived",
                         format!("{:?}", p.waived),
                         format!("sorted distinct ids into the tables object's waiver table: {e}"),
+                    )
+                })?,
+            Owned::V3(p, hdr, tables, _) => ResolvedPredicate::v3(p, &input_root, hdr, tables)
+                .map_err(|e| {
+                    Failure::one(
+                        "statement",
+                        4,
+                        "predicate",
+                        format!("v3 predicate validation failed: {e}"),
+                        "valid v3 waived ids, layers and extLayer",
                     )
                 })?,
         };
@@ -6568,7 +7179,28 @@ impl Verifier<'_> {
                     diff,
                 )
             }
-            (Owned::V2(..), None) => unreachable!("a v2 predicate comes from a frame"),
+            (Owned::V3(p3, _, tables, ext_layer), Some(frame)) => {
+                let (externals, env, diff, shadows) = self.inputs_v3(
+                    frame,
+                    p3,
+                    tables,
+                    ext_layer.as_ref(),
+                    &input_root,
+                    is_pytest,
+                    lasting,
+                )?;
+                (
+                    CheckedInputs::V2 {
+                        externals,
+                        env,
+                        shadows,
+                    },
+                    diff,
+                )
+            }
+            (Owned::V2(..) | Owned::V3(..), None) => {
+                unreachable!("a v2/v3 predicate comes from a frame")
+            }
         };
         let (env_diff, file_diff): (Vec<_>, Vec<_>) =
             diff.into_iter().partition(|m| m.what.starts_with("env:"));
@@ -9391,5 +10023,1384 @@ adapter = "pytest"
         assert_eq!(newest_hinted_first(&cands, 2), vec![2, 1]);
         let only_unhinted = [cand(None, None, 1), cand(None, None, 2)];
         assert_eq!(newest_hinted_first(&only_unhinted, 2).len(), 2);
+    }
+
+    #[test]
+    fn object_loader_enforces_version_isolation_and_native_boot_hint_on_externals_layer() {
+        use vci_core::{External, ExternalsLayer, LayerShape};
+        use vci_store::NewObject;
+
+        let store = crate::store::mem::MemStore::new().objects(true);
+        let ext = ExternalsLayer {
+            externals: vec![
+                External {
+                    name: "native:libvips.42.dylib".into(),
+                    version: "1".into(),
+                },
+                External {
+                    name: "rack".into(),
+                    version: "3.0.0".into(),
+                },
+            ],
+        };
+        let ext_bytes = ext.encode().unwrap();
+        let ext_id = hex32(&object_id(&ext_bytes));
+
+        let tables = Tables {
+            waivers: vec![],
+            env_names: vec![],
+            externals: vec![],
+        };
+        let tables_bytes = tables.encode().unwrap();
+        let tables_id = hex32(&object_id(&tables_bytes));
+
+        let layer = LayerShape {
+            entries: vec![ShapeEntry {
+                path: RepoPath::new("shared/a.ts").unwrap(),
+                kind: EntryKind::File,
+                exec: false,
+            }],
+        };
+        let layer_bytes = layer.encode().unwrap();
+        let layer_id = hex32(&object_id(&layer_bytes));
+
+        let shape = Shape {
+            entries: layer.entries.clone(),
+            groups: vec![],
+        };
+        let shape_bytes = shape.encode().unwrap();
+        let shape_id = hex32(&object_id(&shape_bytes));
+
+        store
+            .put_objects(&[
+                NewObject::new(ExternalsLayer::STORAGE_KIND, &ext_bytes),
+                NewObject::new(ObjectKind::Tables, &tables_bytes),
+                NewObject::new(LayerShape::STORAGE_KIND, &layer_bytes),
+                NewObject::new(ObjectKind::Shape, &shape_bytes),
+            ])
+            .unwrap();
+
+        let loader = ObjectLoader::default();
+        let timers = Timers::default();
+        assert_eq!(
+            *loader.externals_layer(&store, &timers, &ext_id).unwrap(),
+            ext
+        );
+        assert_eq!(*loader.tables(&store, &timers, &tables_id).unwrap(), tables);
+        assert_eq!(
+            *loader.layer_shape(&store, &timers, &layer_id).unwrap(),
+            layer
+        );
+        assert_eq!(*loader.shape(&store, &timers, &shape_id).unwrap(), shape);
+
+        // Zero version/kind confusion: requesting Tables id as ExternalsLayer or vice versa fails!
+        assert!(loader.tables(&store, &timers, &ext_id).is_err());
+        assert!(loader.externals_layer(&store, &timers, &tables_id).is_err());
+        assert!(loader.shape(&store, &timers, &layer_id).is_err());
+        assert!(loader.layer_shape(&store, &timers, &shape_id).is_err());
+
+        // `names_native_library` inspects ExternalsLayer too.
+        {
+            let mut c = loader.lock();
+            c.tables_by_key.insert("k_ext".into(), ext_id.clone());
+            c.tables_by_key.insert("k_empty".into(), tables_id.clone());
+        }
+        let mk = |k: &str| StoredEnvelope {
+            target: "t".into(),
+            key: k.into(),
+            test_key: String::new(),
+            signer: String::new(),
+            storage_key: String::new(),
+            issued: None,
+            tree: None,
+            bytes: vec![],
+            error: None,
+        };
+        let (c_ext, c_empty) = (mk("k_ext"), mk("k_empty"));
+        assert!(loader.names_native_library([&c_ext].into_iter()));
+        assert!(!loader.names_native_library([&c_empty].into_iter()));
+    }
+
+    #[test]
+    fn verdict_objects_of_collects_predicate_v3_layers_and_externals() {
+        use vci_core::{Frame, FrameSig, LayerRef, TestResult};
+
+        let hdr = "11".repeat(32);
+        let tables = "22".repeat(32);
+        let ext = "33".repeat(32);
+        let l1 = "44".repeat(32);
+        let l2 = "55".repeat(32);
+        let own_shape = [0x66u8; 32];
+        let v3 = VciPredicateV3 {
+            arch_specific: vec![],
+            argv: vec!["test".into()],
+            cfg_predicates: vec![],
+            commit: "a".repeat(40),
+            declared_inputs: vec![],
+            entries_root: "aa".repeat(32),
+            expires_at: "2027-01-01T00:00:00Z".into(),
+            ext_layer: Some(ext.clone()),
+            hdr: hdr.clone(),
+            issued_at: "2026-12-23T00:00:00Z".into(),
+            layers: vec![
+                LayerRef {
+                    shape: l1.clone(),
+                    root: "bb".repeat(32),
+                },
+                LayerRef {
+                    shape: l2.clone(),
+                    root: "cc".repeat(32),
+                },
+            ],
+            platform_specific: vec![],
+            result: TestResult {
+                state: "passed".into(),
+                tests: 1,
+                failed: 0,
+                skipped: 0,
+                duration_ms: 10,
+            },
+            tables: tables.clone(),
+            tainted: vec![],
+            test_id: "t.test.ts".into(),
+            tree: None,
+            tree_dirty: false,
+            waived: vec![],
+        };
+        let mut digest = BTreeMap::new();
+        digest.insert("blake3".into(), "dd".repeat(32));
+        let stmt = vci_attest::Statement::new(
+            vec![vci_attest::Subject {
+                name: "t.test.ts".into(),
+                digest,
+            }],
+            PREDICATE_TYPE_V3,
+            serde_json::to_value(&v3).unwrap(),
+        );
+        let desc = Descriptor {
+            shape: own_shape,
+            ..Descriptor::default()
+        }
+        .encode(&Tables::default())
+        .unwrap();
+        let frame = Frame {
+            statement: vci_core::sorted_compact_json(&stmt).unwrap().into_bytes(),
+            keyid: String::new(),
+            descriptor: desc,
+            sig: FrameSig::SshSig(vec![1, 2, 3]),
+        };
+        let bytes = frame.encode().unwrap().into_bytes();
+        let (ids, tbl) = verdict_objects_of(&bytes).unwrap();
+        assert_eq!(tbl.as_deref(), Some(ext.as_str()));
+        assert_eq!(
+            ids,
+            vec![
+                (ObjectKind::Hdr, hdr),
+                (ObjectKind::Tables, tables),
+                (ObjectKind::Tables, ext),
+                (ObjectKind::Shape, l1),
+                (ObjectKind::Shape, l2),
+                (ObjectKind::Shape, hex32(&own_shape)),
+            ]
+        );
+    }
+
+    #[test]
+    fn verifier_inputs_v3_o1_shared_layer_memoization_and_adversarial_soundness() {
+        use std::fs;
+        use std::process::Command;
+        use std::sync::atomic::Ordering;
+        use vci_core::{
+            External, ExternalsLayer, Frame, FrameSig, LayerRef, LayerShape, LayeredRun,
+            TestResult, UnitInputs,
+        };
+        use vci_store::NewObject;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            root.join("vci.toml"),
+            "project = \".\"\nadapter = \"node-test\"\n[policy]\nrails_autoload_lookups = true\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("shared")).unwrap();
+        fs::create_dir_all(root.join("fixtures")).unwrap();
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        for i in 0..80 {
+            fs::write(root.join(format!("shared/f{i:03}.js")), format!("// {i}\n")).unwrap();
+        }
+        fs::write(root.join("fixtures/a.json"), "{}\n").unwrap();
+        fs::write(root.join("models/user.rb"), "class User; end\n").unwrap();
+
+        let n_units = 50usize;
+        let cache = CheckoutCache::new(&root);
+        let mut manifests = Vec::with_capacity(n_units);
+        let exts = vec![External {
+            name: "pkg-a".into(),
+            version: "1.0.0".into(),
+        }];
+        for u in 0..n_units {
+            let tf = format!("tests/u{u:03}.test.js");
+            fs::write(root.join(&tf), format!("// unit {u}\n")).unwrap();
+            let mut obs = Vec::with_capacity(84);
+            for i in 0..80 {
+                obs.push((
+                    RepoPath::new(&format!("shared/f{i:03}.js")).unwrap(),
+                    Observation::Read,
+                ));
+            }
+            obs.push((RepoPath::new("fixtures").unwrap(), Observation::ReadDir));
+            obs.push((
+                RepoPath::new("models/.vci-autoload").unwrap(),
+                Observation::AutoloadDir,
+            ));
+            obs.push((
+                RepoPath::new(".vci-autoload/ghost").unwrap(),
+                Observation::AutoloadMiss,
+            ));
+            obs.push((RepoPath::new(&tf).unwrap(), Observation::Read));
+            manifests.push(
+                InputManifest::capture_cached(&cache, &obs, exts.clone(), &[], |_| None).unwrap(),
+            );
+        }
+
+        let units: Vec<UnitInputs<'_>> = manifests
+            .iter()
+            .map(|m| UnitInputs {
+                header: 0,
+                group: Some("g"),
+                manifest: m,
+                waived: &[],
+            })
+            .collect();
+        let layered = LayeredRun::build(&units).unwrap();
+        assert_eq!(layered.layers.len(), 1);
+        let shared_layer = &layered.layers[0];
+        let ext_layer = layered.externals.as_ref().unwrap();
+        let tables = &layered.tables[0];
+
+        let put_all = |store: &crate::store::mem::MemStore| {
+            store
+                .put_objects(&[
+                    NewObject::new(ObjectKind::Tables, &tables.bytes),
+                    NewObject::new(ExternalsLayer::STORAGE_KIND, &ext_layer.bytes),
+                    NewObject::new(LayerShape::STORAGE_KIND, &shared_layer.bytes),
+                    NewObject::new(ObjectKind::Shape, &layered.own_shape.bytes),
+                ])
+                .unwrap();
+        };
+
+        let store = crate::store::mem::MemStore::new().objects(true);
+        put_all(&store);
+
+        let repo = vci_git::Repo::discover(&root).unwrap();
+        let cfg = Config::parse(&fs::read_to_string(root.join("vci.toml")).unwrap()).unwrap();
+        let ctx = Ctx::new(repo, root.clone(), cfg).unwrap();
+        let allowed = AllowedSigners::parse("").unwrap();
+        let ignored = IgnoredChildren::default();
+
+        let make_frame_and_pred = |ui: usize| -> (Frame, VciPredicateV3, String) {
+            let rec = &layered.units[ui];
+            let desc = rec
+                .descriptor
+                .encode_with_externals(&tables.value.env_names, &ext_layer.value.externals)
+                .unwrap();
+            let frame = Frame {
+                statement: vec![],
+                keyid: String::new(),
+                descriptor: desc,
+                sig: FrameSig::SshSig(vec![]),
+            };
+            let p3 = VciPredicateV3 {
+                arch_specific: vec![],
+                argv: vec![],
+                cfg_predicates: vec![],
+                commit: "a".repeat(40),
+                declared_inputs: vec![],
+                entries_root: manifests[ui].entries_root(),
+                expires_at: "2027-01-01T00:00:00Z".into(),
+                ext_layer: Some(hex32(&ext_layer.id)),
+                hdr: "11".repeat(32),
+                issued_at: "2026-12-23T00:00:00Z".into(),
+                layers: rec
+                    .layers
+                    .iter()
+                    .map(|(id, r)| LayerRef {
+                        shape: hex32(id),
+                        root: r.clone(),
+                    })
+                    .collect(),
+                platform_specific: vec![],
+                result: TestResult {
+                    state: "passed".into(),
+                    tests: 1,
+                    failed: 0,
+                    skipped: 0,
+                    duration_ms: 5,
+                },
+                tables: hex32(&tables.id),
+                tainted: vec![],
+                test_id: format!("tests/u{ui:03}.test.js"),
+                tree: None,
+                tree_dirty: false,
+                waived: vec![],
+            };
+            (frame, p3, rec.input_root.clone())
+        };
+
+        fn make_verifier<'a>(
+            ctx: &'a Ctx,
+            allowed: &'a AllowedSigners,
+            ignored: &'a IgnoredChildren,
+            store: &'a dyn AttestationStore,
+            objects: &'a ObjectLoader,
+            checkout: &'a CheckoutCache,
+        ) -> Verifier<'a> {
+            Verifier {
+                ctx,
+                store,
+                head_tree: None,
+                project: &ctx.projects[0],
+                allowed,
+                keyless: None,
+                now: 0,
+                max_ttl: 3600,
+                repo_id: "r".into(),
+                versions: Default::default(),
+                child: Default::default(),
+                no_skip_ref: None,
+                python_externals: None,
+                go_modules: None,
+                cargo_lock: None,
+                rails_gems: None,
+                declared: None,
+                natives: std::sync::OnceLock::new(),
+                manifests: ManifestLoader::default(),
+                objects,
+                hdr_checks: Mutex::default(),
+                checkout,
+                ignored,
+                globals: Mutex::default(),
+                collisions: Mutex::default(),
+                base_checks: Mutex::default(),
+                group_cases: Mutex::default(),
+                outcomes: Mutex::default(),
+                shapes_seen: Mutex::default(),
+                globals_by_unit: Mutex::default(),
+                inputs_seen: Mutex::default(),
+                layer_obs: Mutex::default(),
+                layer_tuples: Mutex::default(),
+                layer_obs_computes: std::sync::atomic::AtomicUsize::new(0),
+                recheck: false,
+                timers: Timers::default(),
+            }
+        }
+
+        let ext_arc = Arc::new(ext_layer.value.clone());
+
+        // 1. O(1) shared-layer verification memoization across all 50 units!
+        let objects = ObjectLoader::default();
+        let ck = CheckoutCache::new(&root);
+        let v = make_verifier(&ctx, &allowed, &ignored, &store, &objects, &ck);
+        for ui in 0..n_units {
+            let (frame, p3, iroot) = make_frame_and_pred(ui);
+            let mut lasting = true;
+            let (got_ext, _, diff, _) = v
+                .inputs_v3(
+                    &frame,
+                    &p3,
+                    &tables.value,
+                    Some(&ext_arc),
+                    &iroot,
+                    false,
+                    &mut lasting,
+                )
+                .unwrap();
+            assert!(lasting);
+            assert!(diff.is_empty());
+            assert_eq!(got_ext, exts);
+        }
+        assert_eq!(
+            v.layer_obs_computes.load(Ordering::Relaxed),
+            1,
+            "shared LayerShape must be observed exactly ONCE across all 50 units"
+        );
+
+        // 2. Boundary soundness: adding a file to DirListing fails inputs_v3!
+        fs::write(root.join("fixtures/added.json"), "{}\n").unwrap();
+        {
+            let objects = ObjectLoader::default();
+            let ck = CheckoutCache::new(&root);
+            let v = make_verifier(&ctx, &allowed, &ignored, &store, &objects, &ck);
+            let (frame, p3, iroot) = make_frame_and_pred(0);
+            let mut lasting = true;
+            assert!(
+                v.inputs_v3(
+                    &frame,
+                    &p3,
+                    &tables.value,
+                    Some(&ext_arc),
+                    &iroot,
+                    false,
+                    &mut lasting
+                )
+                .is_err(),
+                "adding file to DirListing directory must fail verification"
+            );
+        }
+        fs::remove_file(root.join("fixtures/added.json")).unwrap();
+
+        // 3. Boundary soundness: adding a matching file to AutoloadDir invalidates AutoloadMiss!
+        fs::write(root.join("models/ghost.rb"), "class Ghost; end\n").unwrap();
+        {
+            let objects = ObjectLoader::default();
+            let ck = CheckoutCache::new(&root);
+            let v = make_verifier(&ctx, &allowed, &ignored, &store, &objects, &ck);
+            let (frame, p3, iroot) = make_frame_and_pred(0);
+            let mut lasting = true;
+            assert!(
+                v.inputs_v3(
+                    &frame,
+                    &p3,
+                    &tables.value,
+                    Some(&ext_arc),
+                    &iroot,
+                    false,
+                    &mut lasting
+                )
+                .is_err(),
+                "adding file matching AutoloadMiss must fail verification"
+            );
+        }
+        fs::remove_file(root.join("models/ghost.rb")).unwrap();
+
+        // 4. Editing a file inside the shared layer invalidates ALL 50 units with O(1) reuse!
+        fs::write(root.join("shared/f000.js"), "// X\n").unwrap();
+        {
+            let objects = ObjectLoader::default();
+            let ck = CheckoutCache::new(&root);
+            let v = make_verifier(&ctx, &allowed, &ignored, &store, &objects, &ck);
+            for ui in 0..n_units {
+                let (frame, p3, iroot) = make_frame_and_pred(ui);
+                let mut lasting = true;
+                assert!(
+                    v.inputs_v3(
+                        &frame,
+                        &p3,
+                        &tables.value,
+                        Some(&ext_arc),
+                        &iroot,
+                        false,
+                        &mut lasting
+                    )
+                    .is_err()
+                );
+            }
+            assert_eq!(
+                v.layer_obs_computes.load(Ordering::Relaxed),
+                1,
+                "invalidated LayerShape must also be observed ONCE across all 50 fast-fails"
+            );
+        }
+        fs::write(root.join("shared/f000.js"), "// 0\n").unwrap();
+
+        // 5. Adversarial: mismatched layer_root fails inputs_v3!
+        {
+            let objects = ObjectLoader::default();
+            let ck = CheckoutCache::new(&root);
+            let v = make_verifier(&ctx, &allowed, &ignored, &store, &objects, &ck);
+            let (frame, mut p3, iroot) = make_frame_and_pred(0);
+            p3.layers[0].root = "ff".repeat(32);
+            let mut lasting = true;
+            assert!(
+                v.inputs_v3(
+                    &frame,
+                    &p3,
+                    &tables.value,
+                    Some(&ext_arc),
+                    &iroot,
+                    false,
+                    &mut lasting
+                )
+                .is_err()
+            );
+        }
+
+        // 6. Adversarial: missing LayerShape object in store fails inputs_v3!
+        {
+            let empty_store = crate::store::mem::MemStore::new().objects(true);
+            let objects = ObjectLoader::default();
+            let ck = CheckoutCache::new(&root);
+            let v = make_verifier(&ctx, &allowed, &ignored, &empty_store, &objects, &ck);
+            let (frame, p3, iroot) = make_frame_and_pred(0);
+            let mut lasting = true;
+            assert!(
+                v.inputs_v3(
+                    &frame,
+                    &p3,
+                    &tables.value,
+                    Some(&ext_arc),
+                    &iroot,
+                    false,
+                    &mut lasting
+                )
+                .is_err()
+            );
+            assert!(!lasting);
+        }
+
+        // 7. Adversarial: tampered LayerShape bytes returned under expected id fails inputs_v3!
+        {
+            let empty_store = crate::store::mem::MemStore::new().objects(true);
+            let mut tampered = shared_layer.bytes.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0xff;
+            let lid = hex32(&shared_layer.id);
+            let objects = ObjectLoader::default();
+            objects.insert(LayerShape::STORAGE_KIND, &lid, &tampered);
+            let ck = CheckoutCache::new(&root);
+            let v = make_verifier(&ctx, &allowed, &ignored, &empty_store, &objects, &ck);
+            let (frame, p3, iroot) = make_frame_and_pred(0);
+            let mut lasting = true;
+            let err = v
+                .inputs_v3(
+                    &frame,
+                    &p3,
+                    &tables.value,
+                    Some(&ext_arc),
+                    &iroot,
+                    false,
+                    &mut lasting,
+                )
+                .unwrap_err();
+            assert!(
+                err.summary().contains("corrupt"),
+                "expected corrupt object failure, got: {}",
+                err.summary()
+            );
+        }
+
+        // 8. Adversarial: kind/version confusion (Shape v1 ID named in layers[].shape) fails!
+        {
+            let objects = ObjectLoader::default();
+            let ck = CheckoutCache::new(&root);
+            let v = make_verifier(&ctx, &allowed, &ignored, &store, &objects, &ck);
+            let (frame, mut p3, iroot) = make_frame_and_pred(0);
+            p3.layers[0].shape = hex32(&layered.own_shape.id);
+            let mut lasting = true;
+            assert!(
+                v.inputs_v3(
+                    &frame,
+                    &p3,
+                    &tables.value,
+                    Some(&ext_arc),
+                    &iroot,
+                    false,
+                    &mut lasting
+                )
+                .is_err()
+            );
+        }
+
+        // 9. Adversarial: overlapping path between two LayerShapes fails inputs_v3!
+        {
+            let overlap_ls = LayerShape {
+                entries: vec![ShapeEntry {
+                    path: RepoPath::new("shared/f000.js").unwrap(),
+                    kind: EntryKind::File,
+                    exec: false,
+                }],
+            };
+            let overlap_bytes = overlap_ls.encode().unwrap();
+            let overlap_id = hex32(&object_id(&overlap_bytes));
+            let ck = CheckoutCache::new(&root);
+            let obs = InputManifest::observe_layer(&overlap_ls.entries, &ck).unwrap();
+            let overlap_root = InputManifest::layer_root_of(obs.iter().collect());
+
+            let overlap_store = crate::store::mem::MemStore::new().objects(true);
+            put_all(&overlap_store);
+            overlap_store
+                .put_objects(&[NewObject::new(LayerShape::STORAGE_KIND, &overlap_bytes)])
+                .unwrap();
+
+            let objects = ObjectLoader::default();
+            let v = make_verifier(&ctx, &allowed, &ignored, &overlap_store, &objects, &ck);
+            let (frame, mut p3, iroot) = make_frame_and_pred(0);
+            p3.layers.push(LayerRef {
+                shape: overlap_id,
+                root: overlap_root,
+            });
+            p3.layers.sort_by(|a, b| a.shape.cmp(&b.shape));
+            let mut lasting = true;
+            let err = v
+                .inputs_v3(
+                    &frame,
+                    &p3,
+                    &tables.value,
+                    Some(&ext_arc),
+                    &iroot,
+                    false,
+                    &mut lasting,
+                )
+                .unwrap_err();
+            assert!(
+                err.summary().contains("layer overlap"),
+                "expected layer overlap error, got: {}",
+                err.summary()
+            );
+        }
+
+        // 10. Adversarial: case collision between LayerShape and own fails inputs_v3!
+        {
+            let coll_path = RepoPath::new("shared/F000.js").unwrap();
+            let mut coll_shape = layered.own_shape.value.clone();
+            coll_shape.entries.push(ShapeEntry {
+                path: coll_path.clone(),
+                kind: EntryKind::File,
+                exec: false,
+            });
+            coll_shape.entries.sort();
+            let coll_shape_bytes = coll_shape.encode().unwrap();
+            let coll_shape_id = object_id(&coll_shape_bytes);
+            let coll_idx = coll_shape
+                .entries
+                .binary_search(&ShapeEntry {
+                    path: coll_path,
+                    kind: EntryKind::File,
+                    exec: false,
+                })
+                .unwrap();
+
+            let coll_store = crate::store::mem::MemStore::new().objects(true);
+            put_all(&coll_store);
+            coll_store
+                .put_objects(&[NewObject::new(ObjectKind::Shape, &coll_shape_bytes)])
+                .unwrap();
+
+            let mut desc = Descriptor {
+                shape: coll_shape_id,
+                group: None,
+                own: vec![coll_idx],
+                env_read: vec![],
+                env_values: vec![],
+                externals: vec![0],
+                extras: vec![],
+            };
+            desc.own.sort();
+            let desc_bytes = desc
+                .encode_with_externals(&tables.value.env_names, &ext_layer.value.externals)
+                .unwrap();
+            let (mut frame, p3, iroot) = make_frame_and_pred(0);
+            frame.descriptor = desc_bytes;
+
+            let objects = ObjectLoader::default();
+            let ck = CheckoutCache::new(&root);
+            let v = make_verifier(&ctx, &allowed, &ignored, &coll_store, &objects, &ck);
+            let mut lasting = true;
+            let err = v
+                .inputs_v3(
+                    &frame,
+                    &p3,
+                    &tables.value,
+                    Some(&ext_arc),
+                    &iroot,
+                    false,
+                    &mut lasting,
+                )
+                .unwrap_err();
+            assert!(
+                err.summary().contains("case collisions"),
+                "expected case collisions error, got: {}",
+                err.summary()
+            );
+        }
+    }
+
+    /// Reproducible scaled benchmark (`21`, `200`, `1,000` units) comparing
+    /// Format 3 / Predicate v2 (`Run::build` + `Verifier::inputs_v2`) against
+    /// Composable Input Layers / Predicate v3 (`LayeredRun::build` +
+    /// `Verifier::inputs_v3`) on identical on-disk trees and in-memory stores.
+    ///
+    /// Run with:
+    /// `cargo test --release -p vci-cli --bin vci -- plan::tests::bench_composable_layers_scale --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: run explicitly with --release --ignored --nocapture"]
+    fn bench_composable_layers_scale() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+        use vci_core::objects::{ExternalsLayer, LayeredRun, Run, UnitInputs, hex32};
+        use vci_core::{
+            External, FrameSig, InputManifest, LayerRef, ObjectKind, RepoPath, TestResult,
+            VciPredicateV3,
+        };
+        use vci_store::NewObject;
+
+        fn gzip_len(blobs: &[&[u8]]) -> usize {
+            let mut total = 0usize;
+            for b in blobs {
+                let mut child = Command::new("gzip")
+                    .arg("-6")
+                    .arg("-c")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("gzip");
+                child.stdin.as_mut().unwrap().write_all(b).unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success());
+                total += out.stdout.len();
+            }
+            total
+        }
+
+        fn median_ms(mut samples: Vec<f64>) -> f64 {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            samples[samples.len() / 2]
+        }
+
+        struct ScaleCfg {
+            name: &'static str,
+            n_units: usize,
+            n_boot: usize,
+            n_subsystems: usize,
+            sub_files: usize,
+            n_externals: usize,
+            n_own: usize,
+            shards: usize,
+            commits: usize,
+        }
+
+        let configs = [
+            ScaleCfg {
+                name: "21_units_demo_like",
+                n_units: 21,
+                n_boot: 40,
+                n_subsystems: 3,
+                sub_files: 15,
+                n_externals: 80,
+                n_own: 5,
+                shards: 3,
+                commits: 5,
+            },
+            ScaleCfg {
+                name: "200_units_medium",
+                n_units: 200,
+                n_boot: 200,
+                n_subsystems: 4,
+                sub_files: 60,
+                n_externals: 250,
+                n_own: 8,
+                shards: 8,
+                commits: 10,
+            },
+            ScaleCfg {
+                name: "1000_units_monorepo",
+                n_units: 1000,
+                n_boot: 250,
+                n_subsystems: 4,
+                sub_files: 80,
+                n_externals: 350,
+                n_own: 8,
+                shards: 8,
+                commits: 10,
+            },
+        ];
+
+        for cfg in &configs {
+            let td = tempfile::tempdir().unwrap();
+            let root = camino::Utf8PathBuf::from_path_buf(td.path().to_path_buf()).unwrap();
+            assert!(
+                Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(&root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::write(
+                root.join("vci.toml"),
+                "project = \".\"\nadapter = \"node-test\"\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(root.join("boot")).unwrap();
+            for s in 0..cfg.n_subsystems {
+                std::fs::create_dir_all(root.join(format!("sub_{s}"))).unwrap();
+            }
+            std::fs::create_dir_all(root.join("units")).unwrap();
+
+            let mut boot_paths = Vec::with_capacity(cfg.n_boot);
+            for i in 0..cfg.n_boot {
+                let rel = format!("boot/b_{i:04}.rb");
+                let content = format!("# boot file {i:04}\n{}", "x".repeat(256));
+                std::fs::write(root.join(&rel), &content).unwrap();
+                boot_paths.push((RepoPath::new(&rel).unwrap(), vci_core::Observation::Read));
+            }
+            let mut sub_paths = Vec::with_capacity(cfg.n_subsystems);
+            for s in 0..cfg.n_subsystems {
+                let mut v = Vec::with_capacity(cfg.sub_files);
+                for j in 0..cfg.sub_files {
+                    let rel = format!("sub_{s}/m_{j:04}.rb");
+                    let content = format!("# sub {s} mod {j:04}\n{}", "y".repeat(256));
+                    std::fs::write(root.join(&rel), &content).unwrap();
+                    v.push((RepoPath::new(&rel).unwrap(), vci_core::Observation::Read));
+                }
+                sub_paths.push(v);
+            }
+            let externals: Vec<External> = (0..cfg.n_externals)
+                .map(|i| External {
+                    name: format!("pkg:gem/dep-{i:04}"),
+                    version: format!("1.{}.0", i % 20),
+                })
+                .collect();
+            let env_names = vec!["TZ".to_string(), "RAILS_ENV".to_string()];
+
+            let cap_cache = CheckoutCache::new(&root);
+            let mut manifests = Vec::with_capacity(cfg.n_units);
+            for u in 0..cfg.n_units {
+                let sub = u % cfg.n_subsystems;
+                let mut obs = Vec::with_capacity(cfg.n_boot + cfg.sub_files + cfg.n_own);
+                obs.extend(boot_paths.iter().cloned());
+                obs.extend(sub_paths[sub].iter().cloned());
+                for k in 0..cfg.n_own {
+                    let rel = format!("units/u_{u:04}_{k}.rb");
+                    let content = format!("# unit {u} own {k}\n");
+                    std::fs::write(root.join(&rel), &content).unwrap();
+                    obs.push((RepoPath::new(&rel).unwrap(), vci_core::Observation::Read));
+                }
+                manifests.push(
+                    InputManifest::capture_cached(
+                        &cap_cache,
+                        &obs,
+                        externals.clone(),
+                        &env_names,
+                        |k| match k {
+                            "TZ" => Some("UTC".into()),
+                            "RAILS_ENV" => Some("test".into()),
+                            _ => None,
+                        },
+                    )
+                    .unwrap(),
+                );
+            }
+
+            let unit_inputs: Vec<UnitInputs<'_>> = manifests
+                .iter()
+                .map(|m| UnitInputs {
+                    header: 0,
+                    group: None,
+                    manifest: m,
+                    waived: &[],
+                })
+                .collect();
+
+            // 1. Build time (median of 5)
+            let mut v2_build_ms = Vec::new();
+            let mut v3_build_ms = Vec::new();
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let _ = Run::build(&unit_inputs).unwrap();
+                v2_build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = Instant::now();
+                let _ = LayeredRun::build(&unit_inputs).unwrap();
+                v3_build_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let v2_run = Run::build(&unit_inputs).unwrap();
+            let v3_run = LayeredRun::build(&unit_inputs).unwrap();
+
+            let v2_descs: Vec<Vec<u8>> = v2_run
+                .units
+                .iter()
+                .map(|u| u.descriptor.encode(&v2_run.tables[0].value).unwrap())
+                .collect();
+            let v3_ext_ref = v3_run.externals.as_ref().unwrap();
+            let v3_descs: Vec<Vec<u8>> = v3_run
+                .units
+                .iter()
+                .map(|u| {
+                    u.descriptor
+                        .encode_with_externals(
+                            &v3_run.tables[0].value.env_names,
+                            &v3_ext_ref.value.externals,
+                        )
+                        .unwrap()
+                })
+                .collect();
+
+            // Single-run verdict objects (excluding hdr, identical in v2 & v3)
+            let v2_single_blobs: Vec<&[u8]> = v2_run
+                .tables
+                .iter()
+                .map(|t| t.bytes.as_slice())
+                .chain(std::iter::once(v2_run.shape.bytes.as_slice()))
+                .collect();
+            let v2_single_raw: usize = v2_single_blobs.iter().map(|b| b.len()).sum();
+            let v2_single_gz = gzip_len(&v2_single_blobs);
+            let v2_desc_bytes: usize = v2_descs.iter().map(Vec::len).sum();
+
+            let mut v3_single_blobs: Vec<&[u8]> = v3_run
+                .tables
+                .iter()
+                .map(|t| t.bytes.as_slice())
+                .chain(std::iter::once(v3_run.own_shape.bytes.as_slice()))
+                .collect();
+            if let Some(ext) = &v3_run.externals {
+                v3_single_blobs.push(ext.bytes.as_slice());
+            }
+            for l in &v3_run.layers {
+                v3_single_blobs.push(l.bytes.as_slice());
+            }
+            let v3_single_raw: usize = v3_single_blobs.iter().map(|b| b.len()).sum();
+            let v3_single_gz = gzip_len(&v3_single_blobs);
+            let v3_desc_bytes: usize = v3_descs.iter().map(Vec::len).sum();
+
+            // 2. Mixed-subsystem sharded CI runs (contiguous chunks so every shard spans all subsystems)
+            let mut v2_shard_objs: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+            let mut v3_shard_objs: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+            let chunk = cfg.n_units.div_ceil(cfg.shards);
+            for s in 0..cfg.shards {
+                let lo = s * chunk;
+                let hi = ((s + 1) * chunk).min(cfg.n_units);
+                if lo >= hi {
+                    continue;
+                }
+                let slice = &unit_inputs[lo..hi];
+                let r2 = Run::build(slice).unwrap();
+                for t in r2.tables {
+                    v2_shard_objs.insert(t.id, t.bytes);
+                }
+                v2_shard_objs.insert(r2.shape.id, r2.shape.bytes);
+
+                let r3 = LayeredRun::build(slice).unwrap();
+                for t in r3.tables {
+                    v3_shard_objs.insert(t.id, t.bytes);
+                }
+                if let Some(e) = r3.externals {
+                    v3_shard_objs.insert(e.id, e.bytes);
+                }
+                for l in r3.layers {
+                    v3_shard_objs.insert(l.id, l.bytes);
+                }
+                v3_shard_objs.insert(r3.own_shape.id, r3.own_shape.bytes);
+            }
+            let v2_shard_refs: Vec<&[u8]> = v2_shard_objs.values().map(Vec::as_slice).collect();
+            let v3_shard_refs: Vec<&[u8]> = v3_shard_objs.values().map(Vec::as_slice).collect();
+            let v2_shard_raw: usize = v2_shard_refs.iter().map(|b| b.len()).sum();
+            let v3_shard_raw: usize = v3_shard_refs.iter().map(|b| b.len()).sum();
+            let v2_shard_gz = gzip_len(&v2_shard_refs);
+            let v3_shard_gz = gzip_len(&v3_shard_refs);
+
+            // 3. Multi-commit sequence: each commit adds 1 new file in subsystem `sidx` (changing Shape!)
+            //    and re-runs units in `sidx` alongside a canary unit from other subsystems.
+            let mut v2_mc_objs: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+            let mut v3_mc_objs: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+            for t in &v2_run.tables {
+                v2_mc_objs.insert(t.id, t.bytes.clone());
+            }
+            v2_mc_objs.insert(v2_run.shape.id, v2_run.shape.bytes.clone());
+            for t in &v3_run.tables {
+                v3_mc_objs.insert(t.id, t.bytes.clone());
+            }
+            if let Some(e) = &v3_run.externals {
+                v3_mc_objs.insert(e.id, e.bytes.clone());
+            }
+            for l in &v3_run.layers {
+                v3_mc_objs.insert(l.id, l.bytes.clone());
+            }
+            v3_mc_objs.insert(v3_run.own_shape.id, v3_run.own_shape.bytes.clone());
+
+            for c in 1..=cfg.commits {
+                let sidx = c % cfg.n_subsystems;
+                let mut mc_manifests = Vec::new();
+                let new_rel = format!("sub_{sidx}/added_c{c}.rb");
+                std::fs::write(root.join(&new_rel), format!("# c{c}\n")).unwrap();
+                let added = InputManifest::capture_cached(
+                    &cap_cache,
+                    &[(
+                        RepoPath::new(&new_rel).unwrap(),
+                        vci_core::Observation::Read,
+                    )],
+                    vec![],
+                    &[],
+                    |_| None,
+                )
+                .unwrap();
+                let new_entry = added.entries[0].clone();
+                std::fs::remove_file(root.join(&new_rel)).unwrap();
+
+                for (u, base) in manifests.iter().enumerate() {
+                    if u % cfg.n_subsystems == sidx {
+                        let mut m = base.clone();
+                        m.entries.push(new_entry.clone());
+                        m.entries.sort_by(|a, b| a.path.cmp(&b.path));
+                        mc_manifests.push(m);
+                    } else if u < cfg.n_subsystems * 2 {
+                        mc_manifests.push(base.clone());
+                    }
+                }
+                let mc_in: Vec<UnitInputs<'_>> = mc_manifests
+                    .iter()
+                    .map(|m| UnitInputs {
+                        header: 0,
+                        group: None,
+                        manifest: m,
+                        waived: &[],
+                    })
+                    .collect();
+                let r2 = Run::build(&mc_in).unwrap();
+                for t in r2.tables {
+                    v2_mc_objs.insert(t.id, t.bytes);
+                }
+                v2_mc_objs.insert(r2.shape.id, r2.shape.bytes);
+
+                let r3 = LayeredRun::build(&mc_in).unwrap();
+                for t in r3.tables {
+                    v3_mc_objs.insert(t.id, t.bytes);
+                }
+                if let Some(e) = r3.externals {
+                    v3_mc_objs.insert(e.id, e.bytes);
+                }
+                for l in r3.layers {
+                    v3_mc_objs.insert(l.id, l.bytes);
+                }
+                v3_mc_objs.insert(r3.own_shape.id, r3.own_shape.bytes);
+            }
+            let v2_mc_refs: Vec<&[u8]> = v2_mc_objs.values().map(Vec::as_slice).collect();
+            let v3_mc_refs: Vec<&[u8]> = v3_mc_objs.values().map(Vec::as_slice).collect();
+            let v2_mc_raw: usize = v2_mc_refs.iter().map(|b| b.len()).sum();
+            let v3_mc_raw: usize = v3_mc_refs.iter().map(|b| b.len()).sum();
+            let v2_mc_gz = gzip_len(&v2_mc_refs);
+            let v3_mc_gz = gzip_len(&v3_mc_refs);
+
+            // 4. Real on-disk Verifier::inputs_v2 vs Verifier::inputs_v3
+            let store_v2 = crate::store::mem::MemStore::new().objects(true);
+            store_v2
+                .put_objects(&[
+                    NewObject::new(ObjectKind::Tables, &v2_run.tables[0].bytes),
+                    NewObject::new(ObjectKind::Shape, &v2_run.shape.bytes),
+                ])
+                .unwrap();
+
+            let store_v3 = crate::store::mem::MemStore::new().objects(true);
+            store_v3
+                .put_objects(&[
+                    NewObject::new(ObjectKind::Tables, &v3_run.tables[0].bytes),
+                    NewObject::new(ObjectKind::Shape, &v3_run.own_shape.bytes),
+                ])
+                .unwrap();
+            if let Some(e) = &v3_run.externals {
+                store_v3
+                    .put_objects(&[NewObject::new(ExternalsLayer::STORAGE_KIND, &e.bytes)])
+                    .unwrap();
+            }
+            for l in &v3_run.layers {
+                store_v3
+                    .put_objects(&[NewObject::new(LayerShape::STORAGE_KIND, &l.bytes)])
+                    .unwrap();
+            }
+
+            let v2_frames: Vec<(Frame, String)> = v2_descs
+                .into_iter()
+                .zip(&manifests)
+                .map(|(desc, m)| {
+                    (
+                        Frame {
+                            statement: vec![],
+                            keyid: String::new(),
+                            descriptor: desc,
+                            sig: FrameSig::SshSig(vec![]),
+                        },
+                        m.root(),
+                    )
+                })
+                .collect();
+            let v2_tables_id = hex32(&v2_run.tables[0].id);
+
+            let v3_ext_arc = Arc::new(v3_ext_ref.value.clone());
+            let v3_frames: Vec<(Frame, VciPredicateV3, String)> = v3_run
+                .units
+                .iter()
+                .zip(v3_descs)
+                .enumerate()
+                .map(|(ui, (rec, desc))| {
+                    let frame = Frame {
+                        statement: vec![],
+                        keyid: String::new(),
+                        descriptor: desc,
+                        sig: FrameSig::SshSig(vec![]),
+                    };
+                    let p3 = VciPredicateV3 {
+                        arch_specific: vec![],
+                        argv: vec![],
+                        cfg_predicates: vec![],
+                        commit: "a".repeat(40),
+                        declared_inputs: vec![],
+                        entries_root: manifests[ui].entries_root(),
+                        expires_at: "2027-01-01T00:00:00Z".into(),
+                        ext_layer: Some(hex32(&v3_ext_ref.id)),
+                        hdr: "11".repeat(32),
+                        issued_at: "2026-12-23T00:00:00Z".into(),
+                        layers: rec
+                            .layers
+                            .iter()
+                            .map(|(id, r)| LayerRef {
+                                shape: hex32(id),
+                                root: r.clone(),
+                            })
+                            .collect(),
+                        platform_specific: vec![],
+                        result: TestResult {
+                            state: "passed".into(),
+                            tests: 1,
+                            failed: 0,
+                            skipped: 0,
+                            duration_ms: 5,
+                        },
+                        tables: hex32(&v3_run.tables[0].id),
+                        tainted: vec![],
+                        test_id: format!("u{ui:04}"),
+                        tree: None,
+                        tree_dirty: false,
+                        waived: vec![],
+                    };
+                    (frame, p3, rec.input_root.clone())
+                })
+                .collect();
+
+            let repo = vci_git::Repo::discover(&root).unwrap();
+            let vci_cfg =
+                Config::parse(&std::fs::read_to_string(root.join("vci.toml")).unwrap()).unwrap();
+            let ctx = Ctx::new(repo, root.clone(), vci_cfg).unwrap();
+            let allowed = AllowedSigners::parse("").unwrap();
+            let ignored = IgnoredChildren::default();
+
+            fn mk_verifier<'a>(
+                ctx: &'a Ctx,
+                allowed: &'a AllowedSigners,
+                ignored: &'a IgnoredChildren,
+                store: &'a dyn AttestationStore,
+                objects: &'a ObjectLoader,
+                checkout: &'a CheckoutCache,
+            ) -> Verifier<'a> {
+                Verifier {
+                    ctx,
+                    store,
+                    head_tree: None,
+                    project: &ctx.projects[0],
+                    allowed,
+                    keyless: None,
+                    now: 0,
+                    max_ttl: 3600,
+                    repo_id: "r".into(),
+                    versions: Default::default(),
+                    child: Default::default(),
+                    no_skip_ref: None,
+                    python_externals: None,
+                    go_modules: None,
+                    cargo_lock: None,
+                    rails_gems: None,
+                    declared: None,
+                    natives: std::sync::OnceLock::new(),
+                    manifests: ManifestLoader::default(),
+                    objects,
+                    hdr_checks: Mutex::default(),
+                    checkout,
+                    ignored,
+                    globals: Mutex::default(),
+                    collisions: Mutex::default(),
+                    base_checks: Mutex::default(),
+                    group_cases: Mutex::default(),
+                    outcomes: Mutex::default(),
+                    shapes_seen: Mutex::default(),
+                    globals_by_unit: Mutex::default(),
+                    inputs_seen: Mutex::default(),
+                    layer_obs: Mutex::default(),
+                    layer_tuples: Mutex::default(),
+                    layer_obs_computes: std::sync::atomic::AtomicUsize::new(0),
+                    recheck: false,
+                    timers: Timers::default(),
+                }
+            }
+
+            let run_v2_pass = |expect_ok: usize| -> f64 {
+                let objects = ObjectLoader::default();
+                let ck = CheckoutCache::new(&root);
+                let v = mk_verifier(&ctx, &allowed, &ignored, &store_v2, &objects, &ck);
+                let t0 = Instant::now();
+                let ok_cnt: usize = v2_frames
+                    .par_iter()
+                    .filter(|(frame, iroot)| {
+                        let mut lasting = true;
+                        v.inputs_v2(
+                            frame,
+                            &v2_tables_id,
+                            &v2_run.tables[0].value,
+                            iroot,
+                            false,
+                            &mut lasting,
+                        )
+                        .is_ok()
+                    })
+                    .count();
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(ok_cnt, expect_ok);
+                dt
+            };
+
+            let run_v3_pass = |expect_ok: usize| -> (f64, usize) {
+                let objects = ObjectLoader::default();
+                let ck = CheckoutCache::new(&root);
+                let v = mk_verifier(&ctx, &allowed, &ignored, &store_v3, &objects, &ck);
+                let t0 = Instant::now();
+                let ok_cnt: usize = v3_frames
+                    .par_iter()
+                    .filter(|(frame, p3, iroot)| {
+                        let mut lasting = true;
+                        v.inputs_v3(
+                            frame,
+                            p3,
+                            &v3_run.tables[0].value,
+                            Some(&v3_ext_arc),
+                            iroot,
+                            false,
+                            &mut lasting,
+                        )
+                        .is_ok()
+                    })
+                    .count();
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(ok_cnt, expect_ok);
+                (
+                    dt,
+                    v.layer_obs_computes
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                )
+            };
+
+            // Warm page cache once
+            let _ = run_v2_pass(cfg.n_units);
+            let _ = run_v3_pass(cfg.n_units);
+
+            // All-skip (5 iterations)
+            let v2_skip_ms = median_ms((0..5).map(|_| run_v2_pass(cfg.n_units)).collect());
+            let mut v3_skip_samples = Vec::new();
+            let mut v3_skip_computes = 0;
+            for _ in 0..5 {
+                let (dt, c) = run_v3_pass(cfg.n_units);
+                v3_skip_samples.push(dt);
+                v3_skip_computes = c;
+            }
+            let v3_skip_ms = median_ms(v3_skip_samples);
+
+            // 1 subsystem file edited
+            let sub0_path = root.join("sub_0/m_0000.rb");
+            let sub0_orig = std::fs::read(&sub0_path).unwrap();
+            std::fs::write(&sub0_path, b"# edited sub_0\n").unwrap();
+            let expect_sub_ok = (0..cfg.n_units)
+                .filter(|u| u % cfg.n_subsystems != 0)
+                .count();
+            let v2_sub_ms = median_ms((0..5).map(|_| run_v2_pass(expect_sub_ok)).collect());
+            let v3_sub_ms = median_ms((0..5).map(|_| run_v3_pass(expect_sub_ok).0).collect());
+            std::fs::write(&sub0_path, &sub0_orig).unwrap();
+
+            // 1 shared boot file edited
+            let boot0_path = root.join("boot/b_0000.rb");
+            let boot0_orig = std::fs::read(&boot0_path).unwrap();
+            std::fs::write(&boot0_path, b"# edited boot\n").unwrap();
+            let v2_boot_ms = median_ms((0..5).map(|_| run_v2_pass(0)).collect());
+            let mut v3_boot_samples = Vec::new();
+            let mut v3_boot_computes = 0;
+            for _ in 0..5 {
+                let (dt, c) = run_v3_pass(0);
+                v3_boot_samples.push(dt);
+                v3_boot_computes = c;
+            }
+            let v3_boot_ms = median_ms(v3_boot_samples);
+            std::fs::write(&boot0_path, &boot0_orig).unwrap();
+
+            println!(
+                "BENCH {} (units={}, boot={}, subs={}x{}, ext={}, own={}):",
+                cfg.name,
+                cfg.n_units,
+                cfg.n_boot,
+                cfg.n_subsystems,
+                cfg.sub_files,
+                cfg.n_externals,
+                cfg.n_own
+            );
+            println!(
+                "  build_ms:       v2={:.2} ms  v3={:.2} ms  (ratio={:.2}x)",
+                median_ms(v2_build_ms.clone()),
+                median_ms(v3_build_ms.clone()),
+                median_ms(v3_build_ms) / median_ms(v2_build_ms)
+            );
+            println!(
+                "  single_run:     v2={} objs / {} B raw / {} B gz (desc={} B) | v3={} objs ({} layers) / {} B raw / {} B gz (desc={} B)",
+                v2_single_blobs.len(),
+                v2_single_raw,
+                v2_single_gz,
+                v2_desc_bytes,
+                v3_single_blobs.len(),
+                v3_run.layers.len(),
+                v3_single_raw,
+                v3_single_gz,
+                v3_desc_bytes
+            );
+            println!(
+                "  {}_shards:      v2={} objs / {} B raw / {} B gz | v3={} objs / {} B raw / {} B gz (raw={:+.1}%, gz={:+.1}%)",
+                cfg.shards,
+                v2_shard_objs.len(),
+                v2_shard_raw,
+                v2_shard_gz,
+                v3_shard_objs.len(),
+                v3_shard_raw,
+                v3_shard_gz,
+                (v3_shard_raw as f64 / v2_shard_raw as f64 - 1.0) * 100.0,
+                (v3_shard_gz as f64 / v2_shard_gz as f64 - 1.0) * 100.0
+            );
+            println!(
+                "  {}_commits:     v2={} objs / {} B raw / {} B gz | v3={} objs / {} B raw / {} B gz (raw={:+.1}%, gz={:+.1}%)",
+                cfg.commits,
+                v2_mc_objs.len(),
+                v2_mc_raw,
+                v2_mc_gz,
+                v3_mc_objs.len(),
+                v3_mc_raw,
+                v3_mc_gz,
+                (v3_mc_raw as f64 / v2_mc_raw as f64 - 1.0) * 100.0,
+                (v3_mc_gz as f64 / v2_mc_gz as f64 - 1.0) * 100.0
+            );
+            println!(
+                "  verify_skip:    v2={:.2} ms  v3={:.2} ms  (speedup={:.2}x, layer_computes={})",
+                v2_skip_ms,
+                v3_skip_ms,
+                v2_skip_ms / v3_skip_ms,
+                v3_skip_computes
+            );
+            println!(
+                "  verify_sub0:    v2={:.2} ms  v3={:.2} ms  (speedup={:.2}x)",
+                v2_sub_ms,
+                v3_sub_ms,
+                v2_sub_ms / v3_sub_ms
+            );
+            println!(
+                "  verify_boot0:   v2={:.2} ms  v3={:.2} ms  (speedup={:.2}x, layer_computes={})",
+                v2_boot_ms,
+                v3_boot_ms,
+                v2_boot_ms / v3_boot_ms,
+                v3_boot_computes
+            );
+        }
     }
 }
