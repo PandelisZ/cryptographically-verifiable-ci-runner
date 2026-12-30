@@ -364,7 +364,15 @@ fn try_open_exec_file_linux(
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || (st.st_mode & 0o111) == 0 {
             return None;
         }
-        super::stat_fingerprint_from_libc_stat(&st)
+        let fp = super::stat_fingerprint_from_libc_stat(&st);
+        super::wave::record_lstat_if_active(
+            path,
+            &super::wave::GoWaveLstat::RegularFile {
+                fp: fp.clone(),
+                exec: true,
+            },
+        );
+        fp
     };
     Some((file, fd, stat))
 }

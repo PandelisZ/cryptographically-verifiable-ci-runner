@@ -2203,10 +2203,18 @@ pub(crate) fn scan_module_test_dirs_with_stamps(
         Some(true) => return Err("vendor dir present"),
         Some(false) => {}
         None => {
-            let vendor_probe =
-                super::dirfd_scope::lstat_rel_from_root("vendor").unwrap_or_else(|| {
-                    super::wave::GoWaveLstat::probe_live(root.join("vendor").as_std_path())
+            let vendor_path = root.join("vendor");
+            let vendor_probe = if super::wave::snapshot_wave_is_active()
+                && let Some(cached) = super::wave::get_lstat_if_cached(vendor_path.as_std_path())
+            {
+                cached
+            } else {
+                let live = super::dirfd_scope::lstat_rel_from_root("vendor").unwrap_or_else(|| {
+                    super::wave::GoWaveLstat::probe_live(vendor_path.as_std_path())
                 });
+                super::wave::record_lstat_if_active(vendor_path.as_std_path(), &live);
+                live
+            };
             if !matches!(vendor_probe, super::wave::GoWaveLstat::NotFound) {
                 return Err("vendor dir present");
             }

@@ -61,10 +61,10 @@ use sha2::{Digest as _, Sha256};
 use crate::cache_util::probe_cache_dirs;
 use crate::cache_util::{
     GitRepo, NativeBinaryIdentity, StatFingerprint, apply_env, canonicalize_path_cached,
-    canonicalize_utf8_cached, describe, env_var_pub, env_var_ref, find_git_repo,
-    find_git_root_fast, hash_env_matching, hash_optional_file, native_binary_identity_at,
-    probe_cache_dirs_with_git, probe_cache_disabled, read_checked_cache, resolve_for_containment,
-    resolve_native_executable, write_checked_cache,
+    canonicalize_utf8_cached, describe, env_var_ref, find_git_repo, find_git_root_fast,
+    hash_env_matching, hash_optional_file, native_binary_identity_at, probe_cache_dirs_with_git,
+    probe_cache_disabled, read_checked_cache, resolve_for_containment, resolve_native_executable,
+    write_checked_cache,
 };
 use crate::{
     Adapter, AdapterError, ChildEnv, InstalledExternals, ListedFile, Observed, RunOutput,
@@ -484,7 +484,7 @@ impl GoAdapter {
         let path_key = if go_str.contains('/') || go_str.contains('\\') {
             None
         } else {
-            env_var_pub(env, "PATH")
+            env_var_ref(env, "PATH")
         };
         {
             let guard = self
@@ -492,7 +492,7 @@ impl GoAdapter {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(cached) = guard.as_ref()
-                && cached.path_env == path_key
+                && cached.path_env.as_deref() == path_key.as_deref()
                 && stat_fingerprint_no_follow(Path::new(&cached.id.canonical_path)).as_ref()
                     == Some(&cached.id.stat)
             {
@@ -505,7 +505,7 @@ impl GoAdapter {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         *guard = Some(CachedGoBinId {
-            path_env: path_key,
+            path_env: path_key.map(std::borrow::Cow::into_owned),
             id: id.clone(),
         });
         Some(id)
@@ -2642,11 +2642,13 @@ fn open_dir_entries_fast_linux(
     // SAFETY: `fd` is a freshly opened owned directory descriptor; `File` closes on drop.
     let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
     let dir_stat = if need_stat {
-        if let Some(fp) = dirfd_scope::get_pre_stat(std_dir)
+        let pre_dir_stat = dirfd_scope::get_pre_stat(std_dir)
             .filter(|fp| (fp.mode & libc::S_IFMT) == libc::S_IFDIR)
-        {
-            Some(fp)
-        } else if let Some(wave::GoWaveLstat::Dir(fp)) = wave::get_lstat_if_cached(std_dir) {
+            .or_else(|| match wave::get_lstat_if_cached(std_dir) {
+                Some(wave::GoWaveLstat::Dir(fp)) => Some(fp),
+                _ => None,
+            });
+        if let Some(fp) = pre_dir_stat {
             Some(fp)
         } else {
             let st = fstat_fd_linux(fd).ok_or("read_dir failed")?;
@@ -3668,19 +3670,19 @@ fn go_deps_tree_digest(root: &Utf8Path) -> Option<String> {
 
 impl GoAdapter {
     fn cache_dirs_for(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
-        let xdg_cache_home = env_var_pub(env, "XDG_CACHE_HOME");
+        let xdg_cache_home = env_var_ref(env, "XDG_CACHE_HOME");
         #[cfg(windows)]
-        let user_home = env_var_pub(env, "LOCALAPPDATA");
+        let user_home = env_var_ref(env, "LOCALAPPDATA");
         #[cfg(not(windows))]
-        let user_home = env_var_pub(env, "HOME");
+        let user_home = env_var_ref(env, "HOME");
         {
             let guard = self
                 .cache_base_dirs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(cached) = guard.as_ref()
-                && cached.xdg_cache_home == xdg_cache_home
-                && cached.user_home == user_home
+                && cached.xdg_cache_home.as_deref() == xdg_cache_home.as_deref()
+                && cached.user_home.as_deref() == user_home.as_deref()
             {
                 let bases = if portable {
                     &cached.portable_bases
@@ -3717,8 +3719,8 @@ impl GoAdapter {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         *guard = Some(CachedCacheBaseDirs {
-            xdg_cache_home,
-            user_home,
+            xdg_cache_home: xdg_cache_home.map(std::borrow::Cow::into_owned),
+            user_home: user_home.map(std::borrow::Cow::into_owned),
             portable_bases,
             non_portable_bases,
         });
@@ -3982,8 +3984,16 @@ impl GoAdapter {
             h.update(b"vendor=no\0");
             false
         } else {
-            let vendor_st = dirfd_scope::lstat_rel_from_root("vendor")
-                .unwrap_or_else(|| wave::wave_lstat_shared(vendor_dir.as_std_path()));
+            let vendor_st = if wave::snapshot_wave_is_active()
+                && let Some(cached) = wave::get_lstat_if_cached(vendor_dir.as_std_path())
+            {
+                cached
+            } else {
+                let live = dirfd_scope::lstat_rel_from_root("vendor")
+                    .unwrap_or_else(|| wave::wave_lstat_shared(vendor_dir.as_std_path()));
+                wave::record_lstat_if_active(vendor_dir.as_std_path(), &live);
+                live
+            };
             let present = match vendor_st {
                 wave::GoWaveLstat::Dir(_) => {
                     h.update(b"vendor=dir\0");
@@ -4620,8 +4630,23 @@ impl GoAdapter {
                 return Err("go version < 1.17");
             }
             let sum_path = self.project_dir.join("go.sum");
-            let sum_probe = dirfd_scope::lstat_rel_from_root("go.sum")
-                .unwrap_or_else(|| wave::GoWaveLstat::probe_live(sum_path.as_std_path()));
+            let sum_probe = if let Some(fp) = dirfd_scope::get_pre_stat(sum_path.as_std_path())
+                .filter(|fp| (fp.mode & libc::S_IFMT) == libc::S_IFREG)
+            {
+                wave::GoWaveLstat::RegularFile {
+                    exec: (fp.mode & 0o111) != 0,
+                    fp,
+                }
+            } else if wave::snapshot_wave_is_active()
+                && let Some(cached) = wave::get_lstat_if_cached(sum_path.as_std_path())
+            {
+                cached
+            } else {
+                let live = dirfd_scope::lstat_rel_from_root("go.sum")
+                    .unwrap_or_else(|| wave::GoWaveLstat::probe_live(sum_path.as_std_path()));
+                wave::record_lstat_if_active(sum_path.as_std_path(), &live);
+                live
+            };
             match sum_probe {
                 wave::GoWaveLstat::RegularFile { fp, .. } => {
                     dirfd_scope::record_pre_stat(sum_path.as_std_path(), fp);
@@ -6114,9 +6139,17 @@ impl GoAdapter {
             if let Some(entries) = self.root_entries() {
                 return entries.iter().any(|(name, _)| name == "vendor");
             }
-            let st = dirfd_scope::lstat_rel_from_root("vendor").unwrap_or_else(|| {
-                wave::wave_lstat_shared(self.project_dir.join("vendor").as_std_path())
-            });
+            let vendor_path = self.project_dir.join("vendor");
+            let st = if wave::snapshot_wave_is_active()
+                && let Some(cached) = wave::get_lstat_if_cached(vendor_path.as_std_path())
+            {
+                cached
+            } else {
+                let live = dirfd_scope::lstat_rel_from_root("vendor")
+                    .unwrap_or_else(|| wave::wave_lstat_shared(vendor_path.as_std_path()));
+                wave::record_lstat_if_active(vendor_path.as_std_path(), &live);
+                live
+            };
             !matches!(st, wave::GoWaveLstat::NotFound)
         })
     }
