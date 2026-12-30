@@ -56,6 +56,8 @@ use crate::pytest::{
     hash_optional_file, hash_required_file, per_file_jobs, probe_cache_disabled,
     read_checked_cache, stat_fingerprint,
 };
+#[cfg(target_os = "linux")]
+use crate::rails_probe::canonicalize_dir_opath_linux;
 #[cfg(all(test, target_os = "linux"))]
 use crate::rails_probe::rails_warm_wave_thread_parent_fd_lstat_hits;
 #[cfg(test)]
@@ -106,10 +108,6 @@ use crate::rails_probe::{lookup_readonly_external_dir_owner, seed_readonly_exter
 #[cfg(test)]
 use crate::rails_probe::{
     rails_warm_wave_thread_lstat_live_calls, rails_warm_wave_thread_stat_live_calls,
-};
-#[cfg(target_os = "linux")]
-use crate::rails_probe::{
-    seed_proven_non_symlink_ancestors_if_plan_wave, stat_opt_uid_and_canonicalize_opath_linux,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -1005,17 +1003,8 @@ fn canonicalize_utf8_with_known_canonical_ancestor(
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::unnecessary_cast)]
 fn canonicalize_dir_via_proc_self_fd(path: &Utf8Path) -> Option<Utf8PathBuf> {
-    let (fp, uid, canon) = stat_opt_uid_and_canonicalize_opath_linux(path.as_std_path())?;
-    if (fp.mode & (libc::S_IFMT as u32)) != (libc::S_IFDIR as u32) {
-        return None;
-    }
-    if let Some(uid) = uid {
-        seed_readonly_external_dir_owner(&canon, &fp, uid);
-    }
-    seed_warm_lstat_if_plan_wave(&canon, WarmLstatResult::Dir(fp));
-    seed_proven_non_symlink_ancestors_if_plan_wave(&canon);
+    let canon = canonicalize_dir_opath_linux(path.as_std_path())?;
     Utf8PathBuf::from_path_buf(canon).ok()
 }
 
