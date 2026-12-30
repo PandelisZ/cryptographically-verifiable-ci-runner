@@ -46,11 +46,13 @@ use sha2::{Digest as _, Sha256};
 
 #[allow(dead_code, unused_imports)]
 pub(crate) use crate::cache_util::env_var_pub;
+#[cfg(any(test, not(target_os = "linux")))]
+use crate::cache_util::stat_fingerprint_from_meta;
 use crate::cache_util::{
     ExternalCacheRoots, FxBuildHasher, FxHashMap, FxHashSet, GitRepo, apply_env, describe, env_var,
     find_git_repo, is_inside_any, looks_like_shim_path, os_bytes, probe_cache_dirs_with_git,
     push_unique, read_checked_cache_with_path, resolve_executable_path, resolve_for_containment,
-    stat_fingerprint_from_meta, write_checked_cache_returning_path,
+    write_checked_cache_returning_path,
 };
 pub(crate) use crate::cache_util::{
     NativeBinaryIdentity, StatFingerprint, hash_env_matching, hash_optional_file,
@@ -652,10 +654,10 @@ fn linux_opath_canon_and_stat(
     if !path.is_absolute() {
         return None;
     }
-    match crate::cache_util::stat_and_canonicalize_path_linux(path) {
-        Ok((meta, canon)) => {
-            let is_dir = meta.file_type().is_dir();
-            let fp = stat_fingerprint_from_meta(&meta);
+    match crate::cache_util::stat_fp_and_canonicalize_path_linux(path) {
+        Ok((fp, canon)) => {
+            #[allow(clippy::unnecessary_cast)]
+            let is_dir = (fp.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32);
             Some(Ok((canon, fp, is_dir)))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Err(err)),
@@ -697,8 +699,10 @@ fn linux_open_regular_canon_and_stat(
         return None;
     }
     let canon = linux_readlink_proc_fd(file.as_raw_fd())?;
+    let fp = stat_fingerprint_from_libc_stat(&st);
     record_lstat_memo_linux(&canon, WaveLstatEntry::Stat(st));
-    Some((file, stat_fingerprint_from_libc_stat(&st), canon))
+    crate::cache_util::seed_active_canon_from_fd(original, &canon, &fp);
+    Some((file, fp, canon))
 }
 
 #[derive(Debug, Default)]
@@ -1207,7 +1211,7 @@ impl CanonCache {
 fn canonicalize_cached(cache: Option<&CanonCache>, path: &Path) -> std::io::Result<PathBuf> {
     match cache {
         Some(c) => c.canonicalize(path),
-        None => std::fs::canonicalize(path),
+        None => crate::cache_util::canonicalize_path_cached(path),
     }
 }
 
@@ -1217,7 +1221,7 @@ fn canonicalize_with_leaf_stat_cached(
 ) -> std::io::Result<(PathBuf, Option<StatFingerprint>)> {
     match cache {
         Some(c) => c.canonicalize_with_leaf_stat(path),
-        None => Ok((std::fs::canonicalize(path)?, None)),
+        None => Ok((crate::cache_util::canonicalize_path_cached(path)?, None)),
     }
 }
 
@@ -2580,6 +2584,71 @@ fn read_open_small_regular_reusing_known_stat_linux(
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
 #[inline]
+fn stat_fp_is_reg(fp: &StatFingerprint) -> bool {
+    (fp.mode & (libc::S_IFMT as u32)) == (libc::S_IFREG as u32)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+fn stat_fp_is_dir(fp: &StatFingerprint) -> bool {
+    (fp.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_plan_snapshot_lstat_non_recheck_linux(
+    path: &Path,
+) -> crate::cache_util::PlanSnapshotLstat {
+    if pytest_probe_wave().any_recheck.load(Ordering::Relaxed)
+        || !crate::cache_util::plan_snapshot_wave_active()
+    {
+        return crate::cache_util::PlanSnapshotLstat::Miss;
+    }
+    crate::cache_util::lookup_plan_snapshot_lstat(path)
+}
+
+#[cfg(target_os = "linux")]
+type ReusedFpRead = (Vec<u8>, StatFingerprint, Option<libc::stat>);
+
+/// Companion to [`read_open_small_regular_reusing_known_stat_linux`] for
+/// callers that hold a verified non-symlink [`StatFingerprint`] (e.g. from
+/// `PlanSnapshotLstat`) and do not require `st_nlink`. Fails closed to live
+/// `fstat_fd_linux` if `known_fp` is empty/racy/`>= 32 KiB` or if the live
+/// byte count diverges from `known_fp.size`.
+#[cfg(target_os = "linux")]
+fn read_open_small_regular_reusing_known_fp_linux(
+    fd: std::os::fd::RawFd,
+    known_fp: StatFingerprint,
+) -> std::io::Result<Option<ReusedFpRead>> {
+    if !stat_fp_is_reg(&known_fp) {
+        return Ok(None);
+    }
+    let can_elide_fstat = known_fp.size > 0
+        && known_fp.size < SMALL_FILE_PREAD_STACK_CAP as u64
+        && known_fp.ino != 0
+        && current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&known_fp, now));
+
+    if can_elide_fstat {
+        let Some(bytes) = read_open_regular_fd_bytes_no_stat_linux(fd, None)? else {
+            return Ok(None);
+        };
+        if bytes.len() as u64 == known_fp.size {
+            return Ok(Some((bytes, known_fp, None)));
+        }
+    }
+
+    let st = fstat_fd_linux(fd)?;
+    if !libc_stat_is_reg(&st) {
+        return Ok(None);
+    }
+    let fp = stat_fingerprint_from_libc_stat(&st);
+    let bytes = read_all_from_fd_pread64_linux(fd, 0, fp.size)?;
+    Ok(Some((bytes, fp, Some(st))))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
 fn stat_fingerprint_from_libc_stat(st: &libc::stat) -> StatFingerprint {
     StatFingerprint {
         dev: st.st_dev as u64,
@@ -2781,11 +2850,18 @@ fn read_non_symlink_file_and_stat_at_with_presence_and_path(
         }
     }
 
-    let known_st = match lookup_any_lstat_memo_linux(full_path) {
+    let (known_st, known_snap_fp) = match lookup_any_lstat_memo_linux(full_path) {
         Some(WaveLstatEntry::NotFound) => return Ok(None),
         Some(WaveLstatEntry::Stat(st)) if !libc_stat_is_reg(&st) => return Err(()),
-        Some(WaveLstatEntry::Stat(st)) => Some(st),
-        None => None,
+        Some(WaveLstatEntry::Stat(st)) => (Some(st), None),
+        None => match lookup_plan_snapshot_lstat_non_recheck_linux(full_path) {
+            crate::cache_util::PlanSnapshotLstat::Enoent => return Ok(None),
+            crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) if !stat_fp_is_reg(&fp) => {
+                return Err(());
+            }
+            crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) => (None, Some(fp)),
+            crate::cache_util::PlanSnapshotLstat::Miss => (None, None),
+        },
     };
 
     // SAFETY: `dir_fd` is an open directory fd and `rel` is a valid NUL-terminated
@@ -2817,6 +2893,17 @@ fn read_non_symlink_file_and_stat_at_with_presence_and_path(
         };
         record_lstat_memo_linux(full_path, WaveLstatEntry::Stat(final_st));
         return Ok(Some((bytes, stat_fingerprint_from_libc_stat(&final_st))));
+    }
+    if let Some(fp) = known_snap_fp {
+        let Some((bytes, final_fp, live_st)) =
+            read_open_small_regular_reusing_known_fp_linux(file.as_raw_fd(), fp).map_err(|_| ())?
+        else {
+            return Err(());
+        };
+        if let Some(st) = live_st {
+            record_lstat_memo_linux(full_path, WaveLstatEntry::Stat(st));
+        }
+        return Ok(Some((bytes, final_fp)));
     }
     let st = fstat_fd_linux(file.as_raw_fd()).map_err(|_| ())?;
     record_lstat_memo_linux(full_path, WaveLstatEntry::Stat(st));
@@ -2862,7 +2949,15 @@ where
                     && current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&fp, now)))
                 .then_some(fp)
             }
-            _ => None,
+            Some(_) => None,
+            None => match lookup_plan_snapshot_lstat_non_recheck_linux(dp) {
+                crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) if stat_fp_is_dir(&fp) => (fp
+                    .ino
+                    != 0
+                    && current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&fp, now)))
+                .then_some(fp),
+                _ => None,
+            },
         });
         if let Some(fp) = memo_st {
             Some(fp)
@@ -4105,7 +4200,8 @@ impl WaveUvPythonDir {
         let managed_dir_stat = match dir.as_deref() {
             Some(d) => match pytest_probe_wave().stat_shared_path(Path::new(d), true) {
                 WavePathStat::Stat(st) => Some(st),
-                _ => return None,
+                WavePathStat::NotFound => None,
+                WavePathStat::Other => return None,
             },
             None => None,
         };
@@ -4130,8 +4226,9 @@ impl WaveUvPythonDir {
         }
         match (self.dir.as_deref(), self.managed_dir_stat.as_ref()) {
             (Some(d), Some(exp)) => stat_follow_fingerprint(Path::new(d)).as_ref() == Some(exp),
+            (Some(d), None) => stat_follow_fingerprint(Path::new(d)).is_none(),
             (None, None) => true,
-            _ => false,
+            (None, Some(_)) => false,
         }
     }
 }
@@ -7015,6 +7112,18 @@ fn record_lstat_memo_with_opts_linux(
     });
     wave.insert_wave_lstat(path, entry);
     wave.insert_process_stdlib_fstatat(path, entry, allow_process_not_found);
+    if crate::cache_util::plan_snapshot_wave_active() {
+        match entry {
+            WaveLstatEntry::Stat(ref st) if !libc_stat_is_symlink(st) => {
+                let fp = stat_fingerprint_from_libc_stat(st);
+                crate::cache_util::record_plan_snapshot_non_symlink_lstat(path, &fp);
+            }
+            WaveLstatEntry::NotFound => {
+                crate::cache_util::record_plan_snapshot_enoent(path);
+            }
+            WaveLstatEntry::Stat(_) => {}
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -7220,6 +7329,13 @@ fn fstatat_follow_linux_result(path: &Path) -> std::io::Result<libc::stat> {
 
 #[cfg(target_os = "linux")]
 fn stat_follow_linux(path: &Path) -> Option<StatFingerprint> {
+    if lookup_any_lstat_memo_linux(path).is_none() {
+        match lookup_plan_snapshot_lstat_non_recheck_linux(path) {
+            crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) => return Some(fp),
+            crate::cache_util::PlanSnapshotLstat::Enoent => return None,
+            crate::cache_util::PlanSnapshotLstat::Miss => {}
+        }
+    }
     fstatat_follow_linux_result(path)
         .ok()
         .map(|st| stat_fingerprint_from_libc_stat(&st))
@@ -7227,6 +7343,15 @@ fn stat_follow_linux(path: &Path) -> Option<StatFingerprint> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn stat_follow_kind_via_wave_linux(path: &Path) -> Option<(bool, bool)> {
+    if lookup_any_lstat_memo_linux(path).is_none() {
+        match lookup_plan_snapshot_lstat_non_recheck_linux(path) {
+            crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) => {
+                return Some((stat_fp_is_dir(&fp), stat_fp_is_reg(&fp)));
+            }
+            crate::cache_util::PlanSnapshotLstat::Enoent => return None,
+            crate::cache_util::PlanSnapshotLstat::Miss => {}
+        }
+    }
     fstatat_follow_linux_result(path)
         .ok()
         .map(|st| (libc_stat_is_dir(&st), libc_stat_is_reg(&st)))
@@ -7287,6 +7412,13 @@ fn path_exists_follow(path: &Path) -> bool {
 fn stat_non_symlink_or_absent(path: &Path) -> Option<Option<StatFingerprint>> {
     #[cfg(target_os = "linux")]
     {
+        if lookup_any_lstat_memo_linux(path).is_none() {
+            match lookup_plan_snapshot_lstat_non_recheck_linux(path) {
+                crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) => return Some(Some(fp)),
+                crate::cache_util::PlanSnapshotLstat::Enoent => return Some(None),
+                crate::cache_util::PlanSnapshotLstat::Miss => {}
+            }
+        }
         match lstat_via_wave_parent_fd_linux(path) {
             Ok(st) if !libc_stat_is_symlink(&st) => {
                 Some(Some(stat_fingerprint_from_libc_stat(&st)))
@@ -7312,6 +7444,15 @@ fn stat_non_symlink_or_absent(path: &Path) -> Option<Option<StatFingerprint>> {
 fn stat_non_symlink_reg_or_absent(path: &Path) -> Option<Option<StatFingerprint>> {
     #[cfg(target_os = "linux")]
     {
+        if lookup_any_lstat_memo_linux(path).is_none() {
+            match lookup_plan_snapshot_lstat_non_recheck_linux(path) {
+                crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) => {
+                    return stat_fp_is_reg(&fp).then_some(Some(fp));
+                }
+                crate::cache_util::PlanSnapshotLstat::Enoent => return Some(None),
+                crate::cache_util::PlanSnapshotLstat::Miss => {}
+            }
+        }
         match lstat_via_wave_parent_fd_linux(path) {
             Ok(st) if libc_stat_is_reg(&st) => Some(Some(stat_fingerprint_from_libc_stat(&st))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
@@ -7732,6 +7873,69 @@ fn utf8_tmp(t: &tempfile::TempDir) -> Result<Utf8PathBuf, AdapterError> {
     Utf8Path::from_path(t.path())
         .map(Utf8Path::to_owned)
         .ok_or_else(|| AdapterError::NotFound("non-UTF-8 temp dir".into()))
+}
+
+/// RAII wrapper around a `tempfile::TempDir` whose expected child filenames
+/// are known (e.g. a single `<sha256>.jsonl` in `run_one` or `vci_probe.py`
+/// in `run_probe`). On Unix, `Drop` unlinks each registered file and calls
+/// `rmdir` directly (zero `statx`/`getdents64`), falling back cleanly to
+/// `std::fs::remove_dir_all` if `rmdir` returns `ENOTEMPTY` or any unexpected
+/// error.
+struct FastTempDirCleanup {
+    path: PathBuf,
+    known_files: Vec<String>,
+}
+
+impl FastTempDirCleanup {
+    fn new(dir: tempfile::TempDir) -> Self {
+        Self {
+            path: dir.keep(),
+            known_files: Vec::new(),
+        }
+    }
+
+    fn utf8_path(&self) -> Result<Utf8PathBuf, AdapterError> {
+        Utf8Path::from_path(&self.path)
+            .map(Utf8Path::to_owned)
+            .ok_or_else(|| AdapterError::NotFound("non-UTF-8 temp dir".into()))
+    }
+
+    fn register_file(&mut self, name: impl Into<String>) {
+        self.known_files.push(name.into());
+    }
+}
+
+impl Drop for FastTempDirCleanup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            for name in &self.known_files {
+                let child = self.path.join(name);
+                let _ = with_stack_cstr(child.as_os_str().as_bytes(), |cstr| {
+                    // SAFETY: `cstr` is a valid NUL-terminated path string.
+                    unsafe { libc::unlink(cstr.as_ptr()) }
+                });
+            }
+            let rmdir_done = with_stack_cstr(self.path.as_os_str().as_bytes(), |cstr| {
+                // SAFETY: `cstr` is a valid NUL-terminated path string.
+                let rc = unsafe { libc::rmdir(cstr.as_ptr()) };
+                if rc == 0 {
+                    true
+                } else {
+                    std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+                }
+            })
+            .unwrap_or(false);
+            if !rmdir_done {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -9522,8 +9726,10 @@ impl PytestAdapter {
                 }
             }
             let _canon_recheck = crate::cache_util::CanonWaveGuard::recheck_bypass();
-            let tmp = tempfile::Builder::new().prefix("vci-probe-").tempdir()?;
-            let script = utf8_tmp(&tmp)?.join("vci_probe.py");
+            let mut tmp =
+                FastTempDirCleanup::new(tempfile::Builder::new().prefix("vci-probe-").tempdir()?);
+            tmp.register_file("vci_probe.py");
+            let script = tmp.utf8_path()?.join("vci_probe.py");
             std::fs::write(&script, PROBE_SCRIPT)?;
             let mut cmd = self.probe_cmd(env, &script);
             let _s = vci_core::span!(info, "vci.adapter.tool", tool = "uv run python (probe)");
@@ -9619,7 +9825,7 @@ impl PytestAdapter {
                 fast_uv_config_clean = true;
                 Some(fast_managed)
             } else {
-                self.uv_python_dir_with_uv_bin(env, known_uv_bin)
+                self.uv_python_dir_fallback_with_uv_bin(env, known_uv_bin)
             };
             (
                 Ok((probe, line, Some(deps), py_bin, Some(precomputed))),
@@ -9639,7 +9845,8 @@ impl PytestAdapter {
             (run_uv_fallback_probe(), Some(fast_managed))
         } else {
             std::thread::scope(|s| {
-                let uv_dir_handle = s.spawn(|| self.uv_python_dir_with_uv_bin(env, known_uv_bin));
+                let uv_dir_handle =
+                    s.spawn(|| self.uv_python_dir_fallback_with_uv_bin(env, known_uv_bin));
                 let res = run_uv_fallback_probe();
                 let managed = uv_dir_handle.join().ok().flatten();
                 (res, managed)
@@ -9936,8 +10143,9 @@ impl PytestAdapter {
         direct: Option<&VerifiedDirectVenv>,
         skip_batch_precompile: bool,
     ) -> Result<OneRun, AdapterError> {
-        let out_dir = tempfile::Builder::new().prefix("vci-out-").tempdir()?;
-        let out_p = utf8_tmp(&out_dir)?;
+        let mut out_dir =
+            FastTempDirCleanup::new(tempfile::Builder::new().prefix("vci-out-").tempdir()?);
+        let out_p = out_dir.utf8_path()?;
         let batch_script = batch_script_for_plugin(plugin);
         let mut cmd = if let Some(venv) = direct
             && let Some(mut c) =
@@ -9976,6 +10184,12 @@ impl PytestAdapter {
         log.extend_from_slice(&out.stdout);
         log.extend_from_slice(&out.stderr);
         let files = parse_jsonl_dir(&out_p)?;
+        for obs in &files {
+            out_dir.register_file(format!(
+                "{}.jsonl",
+                sha256_bytes_hex(obs.test_id.as_bytes())
+            ));
+        }
         Ok((out.status.code(), files, log))
     }
 
@@ -10266,6 +10480,18 @@ impl PytestAdapter {
             let _uv_bin = self.resolve_native_uv(env)?;
         }
 
+        // Fail closed before `UV_PYTHON_INSTALL_DIR` when any config or
+        // working-dir override is present (`uv python dir` rejects invalid
+        // `UV_CONFIG_FILE` / `UV_NO_CONFIG` even when `UV_PYTHON_INSTALL_DIR`
+        // is set, and `UV_WORKING_DIR` / `UV_PROJECT` can alter ancestor walks).
+        if non_empty_env(env, "UV_CONFIG_FILE")
+            || non_empty_env(env, "UV_NO_CONFIG")
+            || non_empty_env(env, "UV_WORKING_DIR")
+            || non_empty_env(env, "UV_PROJECT")
+        {
+            return None;
+        }
+
         // In uv, `UV_PYTHON_INSTALL_DIR` takes precedence over config files.
         if let Some(install_dir) = env_var(env, "UV_PYTHON_INSTALL_DIR").filter(|v| !v.is_empty()) {
             let s = install_dir.to_str()?;
@@ -10279,10 +10505,6 @@ impl PytestAdapter {
             {
                 return Some((s.to_owned(), None));
             }
-            return None;
-        }
-
-        if non_empty_env(env, "UV_CONFIG_FILE") {
             return None;
         }
 
@@ -10734,7 +10956,15 @@ impl PytestAdapter {
                 p.join(".local").join("share").join("uv").join("python")
             };
 
-        let is_dir = match self.canon_cache.canonicalize_with_leaf_stat(&candidate) {
+        let cand_str = candidate.to_str()?;
+        if cand_str.starts_with('~')
+            || candidate
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let candidate_ok = match self.canon_cache.canonicalize_with_leaf_stat(&candidate) {
             Ok((canon_cand, leaf_stat)) => {
                 if self.canon_cache.is_known_real_dir(&canon_cand) {
                     true
@@ -10749,12 +10979,30 @@ impl PytestAdapter {
                     stat_is_dir || path_is_dir_follow(&canon_cand)
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // On Linux, `uv python dir` resolves `$XDG_DATA_HOME/uv/python`
+                // (or `$HOME/.local/share/uv/python`) unconditionally even when
+                // the directory has not been created yet. Confirm via `lstat`
+                // that the path is genuinely `ENOENT` (not a dangling symlink
+                // or non-directory parent) before returning it in-process.
+                #[cfg(target_os = "linux")]
+                {
+                    matches!(
+                        lstat_via_wave_parent_fd_linux(&candidate),
+                        Err(le) if le.raw_os_error() == Some(libc::ENOENT)
+                    )
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+            }
             Err(_) => false,
         };
-        if !is_dir {
+        if !candidate_ok {
             return None;
         }
-        candidate.to_str().map(str::to_owned)
+        Some(cand_str.to_owned())
     }
 
     /// Resolve `uv python dir` with a fail-closed standard-path fast-path and
@@ -10773,7 +11021,14 @@ impl PytestAdapter {
         if let Some(dir) = self.fast_path_uv_python_dir(env, known_uv_bin) {
             return Some(dir);
         }
+        self.uv_python_dir_fallback_with_uv_bin(env, known_uv_bin)
+    }
 
+    fn uv_python_dir_fallback_with_uv_bin(
+        &self,
+        env: &ChildEnv,
+        known_uv_bin: Option<&NativeBinaryIdentity>,
+    ) -> Option<String> {
         let git_repo = self.git_repo();
         let raw_git_repo = self.raw_git_repo();
         let cache_key = self.uv_python_dir_cache_key(env);
@@ -13689,7 +13944,7 @@ fn pycache_precompile_done_dir(
             .resolve_for_containment(&raw_xdg)
             .map(|(p, _)| p)
             .unwrap_or_else(|| raw_xdg.clone()),
-        None => std::fs::canonicalize(raw_xdg.as_std_path())
+        None => crate::cache_util::canonicalize_path_cached(raw_xdg.as_std_path())
             .ok()
             .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
             .unwrap_or_else(|| raw_xdg.clone()),
@@ -18658,10 +18913,12 @@ impl PytestAdapter {
         } else {
             None
         };
+        let mut canon_venv_for_memo = venv.clone();
+        canon_venv_for_memo.base_lib_dir = Some(base_lib_dir.clone());
         let deferred_direct_venv =
             (base_interp_write.is_some() || python_elf_write.is_some() || taken_task.is_some())
                 .then(|| DeferredDirectVenvCacheWrites {
-                    venv: venv.clone(),
+                    venv: canon_venv_for_memo.clone(),
                     base_interp_write,
                     python_elf_write,
                     direct_venv_task: taken_task,
@@ -18672,7 +18929,7 @@ impl PytestAdapter {
         if let Some(key) = cache_key_for_memo
             && let Ok(mut guard) = self.probe_verified_venv.lock()
         {
-            *guard = Some((key, venv.clone()));
+            *guard = Some((key, canon_venv_for_memo));
         }
         let mut known_canonical_paths: BTreeSet<String> = BTreeSet::new();
         known_canonical_paths.insert(venv.canon_venv.as_str().to_owned());
@@ -22137,7 +22394,7 @@ fn read_exact_venv_site_packages_detailed_inner(
                 return None;
             }
             let full = site_packages.as_std_path().join(&os_name);
-            let target = std::fs::canonicalize(&full).ok()?;
+            let target = crate::cache_util::canonicalize_path_cached(&full).ok()?;
             if !target.starts_with(canon_venv.as_std_path()) {
                 return None;
             }
@@ -24206,7 +24463,9 @@ fn write_pytest_probe_stat_cache_entry_for_project_with_dedup(
                     if !stat_is_stable_for_cache(&lstat, now) {
                         return (false, false);
                     }
-                    let Ok(canon) = std::fs::canonicalize(raw_venv.as_std_path()) else {
+                    let Ok(canon) =
+                        crate::cache_util::canonicalize_path_cached(raw_venv.as_std_path())
+                    else {
                         return (false, false);
                     };
                     if !is_real_non_symlink_dir(&canon) {
@@ -27827,12 +28086,12 @@ fn path_inside_any_roots(path: &Path, roots: &[Utf8PathBuf]) -> bool {
     if roots.iter().any(|r| path.starts_with(r.as_std_path())) {
         return true;
     }
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    if let Ok(canon) = crate::cache_util::canonicalize_path_cached(path) {
         for r in roots {
             if canon.starts_with(r.as_std_path()) {
                 return true;
             }
-            if let Ok(cr) = std::fs::canonicalize(r.as_std_path())
+            if let Ok(cr) = crate::cache_util::canonicalize_path_cached(r.as_std_path())
                 && canon.starts_with(&cr)
             {
                 return true;
@@ -28755,12 +29014,21 @@ fn read_file_and_optional_non_symlink_stat(
 
         let wave = pytest_probe_wave();
         #[cfg(target_os = "linux")]
-        let known_reg_st = match lookup_any_lstat_memo_linux(path) {
+        let (known_reg_st, known_snap_fp) = match lookup_any_lstat_memo_linux(path) {
             Some(WaveLstatEntry::NotFound) => {
                 return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
             }
-            Some(WaveLstatEntry::Stat(st)) if libc_stat_is_reg(&st) => Some(st),
-            _ => None,
+            Some(WaveLstatEntry::Stat(st)) if libc_stat_is_reg(&st) => (Some(st), None),
+            Some(_) => (None, None),
+            None => match lookup_plan_snapshot_lstat_non_recheck_linux(path) {
+                crate::cache_util::PlanSnapshotLstat::Enoent => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+                }
+                crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) if stat_fp_is_reg(&fp) => {
+                    (None, Some(fp))
+                }
+                _ => (None, None),
+            },
         };
         if !wave.any_recheck.load(Ordering::Relaxed)
             && wave.has_concurrent_siblings()
@@ -28810,24 +29078,47 @@ fn read_file_and_optional_non_symlink_stat(
                         };
                         return Ok((buf, None));
                     }
-                    let (buf, st) = if let Some(kst) = known_reg_st {
-                        let Some(pair) =
+                    if let Some(kst) = known_reg_st {
+                        let Some((buf, st)) =
                             read_open_small_regular_reusing_known_stat_linux(f.as_raw_fd(), kst)?
                         else {
                             return Err(std::io::Error::other("not a regular file"));
                         };
-                        record_lstat_memo_linux(path, WaveLstatEntry::Stat(pair.1));
-                        pair
-                    } else {
-                        let st = fstat_fd_linux(f.as_raw_fd())?;
                         record_lstat_memo_linux(path, WaveLstatEntry::Stat(st));
-                        if !libc_stat_is_reg(&st) {
-                            return Err(std::io::Error::other("not a regular file"));
+                        #[allow(clippy::unnecessary_cast)]
+                        let is_hardlinked = (st.st_nlink as u64) > 1;
+                        let fp = stat_fingerprint_from_libc_stat(&st);
+                        if wave.has_concurrent_siblings() {
+                            wave.insert_wave_non_symlink_stat(path, &fp);
+                            wave.insert_shared_file(
+                                path.to_path_buf(),
+                                fp.clone(),
+                                is_hardlinked,
+                                &buf,
+                            );
                         }
-                        let fp_size = u64::try_from(st.st_size).unwrap_or(0);
-                        let buf = read_all_from_file(&mut f, fp_size)?;
-                        (buf, st)
-                    };
+                        return Ok((buf, Some(fp)));
+                    }
+                    if !wave.has_concurrent_siblings()
+                        && let Some(kfp) = known_snap_fp
+                    {
+                        let Some((buf, fp, live_st)) =
+                            read_open_small_regular_reusing_known_fp_linux(f.as_raw_fd(), kfp)?
+                        else {
+                            return Err(std::io::Error::other("not a regular file"));
+                        };
+                        if let Some(st) = live_st {
+                            record_lstat_memo_linux(path, WaveLstatEntry::Stat(st));
+                        }
+                        return Ok((buf, Some(fp)));
+                    }
+                    let st = fstat_fd_linux(f.as_raw_fd())?;
+                    record_lstat_memo_linux(path, WaveLstatEntry::Stat(st));
+                    if !libc_stat_is_reg(&st) {
+                        return Err(std::io::Error::other("not a regular file"));
+                    }
+                    let fp_size = u64::try_from(st.st_size).unwrap_or(0);
+                    let buf = read_all_from_file(&mut f, fp_size)?;
                     #[allow(clippy::unnecessary_cast)]
                     let is_hardlinked = (st.st_nlink as u64) > 1;
                     let fp = stat_fingerprint_from_libc_stat(&st);
@@ -28895,11 +29186,18 @@ fn read_non_symlink_file_and_stat(path: &Path) -> Result<Option<(Vec<u8>, StatFi
         use std::os::fd::AsRawFd as _;
 
         let wave = pytest_probe_wave();
-        let known_reg_st = match lookup_any_lstat_memo_linux(path) {
+        let (known_reg_st, known_snap_fp) = match lookup_any_lstat_memo_linux(path) {
             Some(WaveLstatEntry::NotFound) => return Ok(None),
             Some(WaveLstatEntry::Stat(st)) if !libc_stat_is_reg(&st) => return Err(()),
-            Some(WaveLstatEntry::Stat(st)) => Some(st),
-            None => None,
+            Some(WaveLstatEntry::Stat(st)) => (Some(st), None),
+            None => match lookup_plan_snapshot_lstat_non_recheck_linux(path) {
+                crate::cache_util::PlanSnapshotLstat::Enoent => return Ok(None),
+                crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) if !stat_fp_is_reg(&fp) => {
+                    return Err(());
+                }
+                crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) => (None, Some(fp)),
+                crate::cache_util::PlanSnapshotLstat::Miss => (None, None),
+            },
         };
         if !wave.any_recheck.load(Ordering::Relaxed)
             && wave.has_concurrent_siblings()
@@ -28930,24 +29228,44 @@ fn read_non_symlink_file_and_stat(path: &Path) -> Result<Option<(Vec<u8>, StatFi
             }
             Err(_) => return Err(()),
         };
-        let (buf, st) = if let Some(kst) = known_reg_st {
-            let Some(pair) = read_open_small_regular_reusing_known_stat_linux(f.as_raw_fd(), kst)
-                .map_err(|_| ())?
+        if let Some(kst) = known_reg_st {
+            let Some((buf, st)) =
+                read_open_small_regular_reusing_known_stat_linux(f.as_raw_fd(), kst)
+                    .map_err(|_| ())?
             else {
                 return Err(());
             };
-            record_lstat_memo_linux(path, WaveLstatEntry::Stat(pair.1));
-            pair
-        } else {
-            let st = fstat_fd_linux(f.as_raw_fd()).map_err(|_| ())?;
             record_lstat_memo_linux(path, WaveLstatEntry::Stat(st));
-            if !libc_stat_is_reg(&st) {
-                return Err(());
+            #[allow(clippy::unnecessary_cast)]
+            let is_hardlinked = (st.st_nlink as u64) > 1;
+            let fp = stat_fingerprint_from_libc_stat(&st);
+            if wave.has_concurrent_siblings() {
+                wave.insert_wave_non_symlink_stat(path, &fp);
+                wave.insert_shared_file(path.to_path_buf(), fp.clone(), is_hardlinked, &buf);
             }
-            let fp_size = u64::try_from(st.st_size).unwrap_or(0);
-            let buf = read_all_from_file(&mut f, fp_size).map_err(|_| ())?;
-            (buf, st)
-        };
+            return Ok(Some((buf, fp)));
+        }
+        if !wave.has_concurrent_siblings()
+            && let Some(kfp) = known_snap_fp
+        {
+            let Some((buf, fp, live_st)) =
+                read_open_small_regular_reusing_known_fp_linux(f.as_raw_fd(), kfp)
+                    .map_err(|_| ())?
+            else {
+                return Err(());
+            };
+            if let Some(st) = live_st {
+                record_lstat_memo_linux(path, WaveLstatEntry::Stat(st));
+            }
+            return Ok(Some((buf, fp)));
+        }
+        let st = fstat_fd_linux(f.as_raw_fd()).map_err(|_| ())?;
+        record_lstat_memo_linux(path, WaveLstatEntry::Stat(st));
+        if !libc_stat_is_reg(&st) {
+            return Err(());
+        }
+        let fp_size = u64::try_from(st.st_size).unwrap_or(0);
+        let buf = read_all_from_file(&mut f, fp_size).map_err(|_| ())?;
         #[allow(clippy::unnecessary_cast)]
         let is_hardlinked = (st.st_nlink as u64) > 1;
         let fp = stat_fingerprint_from_libc_stat(&st);
@@ -29138,15 +29456,24 @@ fn read_pytest_checked_cache_file_with_optional_stat<T: for<'de> Deserialize<'de
     #[cfg(target_os = "linux")]
     let (bytes, fp) = {
         use std::os::fd::AsRawFd as _;
-        let known_reg_st = if need_stat {
+        let (known_reg_st, known_snap_fp) = if need_stat {
             match lookup_any_lstat_memo_linux(path.as_std_path()) {
                 Some(WaveLstatEntry::NotFound) => return None,
                 Some(WaveLstatEntry::Stat(st)) if !libc_stat_is_reg(&st) => return None,
-                Some(WaveLstatEntry::Stat(st)) => Some(st),
-                None => None,
+                Some(WaveLstatEntry::Stat(st)) => (Some(st), None),
+                None => match lookup_plan_snapshot_lstat_non_recheck_linux(path.as_std_path()) {
+                    crate::cache_util::PlanSnapshotLstat::Enoent => return None,
+                    crate::cache_util::PlanSnapshotLstat::NonSymlink(fp)
+                        if !stat_fp_is_reg(&fp) =>
+                    {
+                        return None;
+                    }
+                    crate::cache_util::PlanSnapshotLstat::NonSymlink(fp) => (None, Some(fp)),
+                    crate::cache_util::PlanSnapshotLstat::Miss => (None, None),
+                },
             }
         } else {
-            None
+            (None, None)
         };
         let mut f = open_via_wave_parent_fd_linux(
             path.as_std_path(),
@@ -29159,6 +29486,13 @@ fn read_pytest_checked_cache_file_with_optional_stat<T: for<'de> Deserialize<'de
                     read_open_small_regular_reusing_known_stat_linux(f.as_raw_fd(), kst).ok()??;
                 record_lstat_memo_linux(path.as_std_path(), WaveLstatEntry::Stat(final_st));
                 (bytes, Some(stat_fingerprint_from_libc_stat(&final_st)))
+            } else if let Some(kfp) = known_snap_fp {
+                let (bytes, final_fp, live_st) =
+                    read_open_small_regular_reusing_known_fp_linux(f.as_raw_fd(), kfp).ok()??;
+                if let Some(st) = live_st {
+                    record_lstat_memo_linux(path.as_std_path(), WaveLstatEntry::Stat(st));
+                }
+                (bytes, Some(final_fp))
             } else {
                 let st = fstat_fd_linux(f.as_raw_fd()).ok()?;
                 record_lstat_memo_linux(path.as_std_path(), WaveLstatEntry::Stat(st));
@@ -46674,5 +47008,339 @@ os.utime(os.path.dirname(dst), (1700000000, 1700000000))
         let deferred =
             finish_deferred_uv_identity(bin.clone(), live_fp, &mut f, &edges_live.head).unwrap();
         assert_eq!(deferred.edge_sha256, id_live.edge_sha256);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_inside_any_roots_uses_canon_wave_and_detects_symlink_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let repo_link = root.join("repo-link");
+        std::os::unix::fs::symlink(&repo, &repo_link).unwrap();
+        let inside_file = repo.join("sub/a.py");
+        let outside_file = outside.join("b.py");
+        std::fs::write(&inside_file, "x = 1\n").unwrap();
+        std::fs::write(&outside_file, "y = 2\n").unwrap();
+        let link_to_inside = outside.join("link_in.py");
+        let link_to_outside = repo.join("link_out.py");
+        std::os::unix::fs::symlink(&inside_file, &link_to_inside).unwrap();
+        std::os::unix::fs::symlink(&outside_file, &link_to_outside).unwrap();
+
+        let _canon_wave = crate::cache_util::CanonWaveGuard::enter(vec![root.clone()]);
+        let roots = vec![Utf8PathBuf::from_path_buf(repo_link).unwrap()];
+
+        assert!(path_inside_any_roots(&inside_file, &roots));
+        assert!(path_inside_any_roots(&link_to_inside, &roots));
+        assert!(!path_inside_any_roots(&outside_file, &roots));
+        assert!(!path_inside_any_roots(&link_to_outside, &roots));
+        assert!(!path_inside_any_roots(&outside.join("missing.py"), &roots));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_path_uv_python_dir_in_process_absent_xdg_and_fail_closed_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.as_std_path()).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+        std::fs::create_dir_all(root.join(".git").as_std_path()).unwrap();
+
+        let existing_install = root.join("custom-install");
+        std::fs::create_dir_all(existing_install.as_std_path()).unwrap();
+        let xdg_absent = root.join("fresh-xdg-data");
+        let home_absent = root.join("fresh-home");
+        let cfg_home = root.join("cfg");
+        std::fs::create_dir_all(xdg_absent.as_std_path()).unwrap();
+        std::fs::create_dir_all(home_absent.as_std_path()).unwrap();
+        std::fs::create_dir_all(cfg_home.as_std_path()).unwrap();
+
+        let fake_uv = NativeBinaryIdentity {
+            canonical_path: "/usr/bin/uv".to_owned(),
+            stat: StatFingerprint {
+                dev: 1,
+                ino: 2,
+                size: 3,
+                mtime_sec: 4,
+                mtime_nsec: 0,
+                ctime_sec: 4,
+                ctime_nsec: 0,
+                mode: 0o100755,
+            },
+            edge_sha256: "ab".repeat(32),
+        };
+        let a = PytestAdapter::new(&proj);
+
+        let make_env = |pairs: &[(&str, &str)]| -> ChildEnv {
+            let mut m: Vec<(OsString, OsString)> = vec![
+                (OsString::from("HOME"), OsString::from(home_absent.as_str())),
+                (
+                    OsString::from("XDG_CONFIG_HOME"),
+                    OsString::from(cfg_home.as_str()),
+                ),
+                (
+                    OsString::from("XDG_CONFIG_DIRS"),
+                    OsString::from(cfg_home.as_str()),
+                ),
+            ];
+            for (k, v) in pairs {
+                m.push((OsString::from(*k), OsString::from(*v)));
+            }
+            Some(m)
+        };
+
+        // 1. Absent `$XDG_DATA_HOME/uv/python` resolves in-process on Linux.
+        let env_xdg_absent = make_env(&[("XDG_DATA_HOME", xdg_absent.as_str())]);
+        let expected_xdg = xdg_absent.join("uv").join("python").into_string();
+        assert_eq!(
+            a.fast_path_uv_python_dir(&env_xdg_absent, Some(&fake_uv)),
+            Some(expected_xdg.clone())
+        );
+
+        // 2. Absent `$HOME/.local/share/uv/python` resolves in-process on Linux.
+        let env_home_absent = make_env(&[]);
+        let expected_home = home_absent
+            .join(".local")
+            .join("share")
+            .join("uv")
+            .join("python")
+            .into_string();
+        assert_eq!(
+            a.fast_path_uv_python_dir(&env_home_absent, Some(&fake_uv)),
+            Some(expected_home)
+        );
+
+        // 3. WaveUvPythonDir tracks absent managed dir and invalidates on creation.
+        let wave_entry =
+            WaveUvPythonDir::capture_with_known(&proj, Some(expected_xdg.clone()), None, None)
+                .expect("capture absent managed dir");
+        assert!(wave_entry.is_valid_live(&proj));
+        std::fs::create_dir_all(&expected_xdg).unwrap();
+        assert!(
+            !wave_entry.is_valid_live(&proj),
+            "creating managed_dir must invalidate absent WaveUvPythonDir"
+        );
+        std::fs::remove_dir_all(xdg_absent.join("uv").as_std_path()).unwrap();
+
+        // 4. `UV_CONFIG_FILE` / `UV_NO_CONFIG` / `UV_WORKING_DIR` / `UV_PROJECT`
+        //    fail closed EVEN when `UV_PYTHON_INSTALL_DIR` is set.
+        for (k, v) in [
+            ("UV_CONFIG_FILE", "/tmp/nonexistent-uv.toml"),
+            ("UV_NO_CONFIG", "1"),
+            ("UV_WORKING_DIR", proj.as_str()),
+            ("UV_PROJECT", proj.as_str()),
+        ] {
+            let env_ov = make_env(&[("UV_PYTHON_INSTALL_DIR", existing_install.as_str()), (k, v)]);
+            assert_eq!(
+                a.fast_path_uv_python_dir(&env_ov, Some(&fake_uv)),
+                None,
+                "{k} must fail closed even with UV_PYTHON_INSTALL_DIR"
+            );
+        }
+
+        // 5. Relative `XDG_DATA_HOME`, dangling symlink, regular file, and
+        //    non-dir parent must all fail closed.
+        let env_rel = make_env(&[("XDG_DATA_HOME", "relative/xdg")]);
+        assert_eq!(a.fast_path_uv_python_dir(&env_rel, Some(&fake_uv)), None);
+
+        let xdg_dangling = root.join("xdg-dangling");
+        std::fs::create_dir_all(xdg_dangling.join("uv").as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("no-such-target").as_std_path(),
+            xdg_dangling.join("uv/python").as_std_path(),
+        )
+        .unwrap();
+        let env_dangling = make_env(&[("XDG_DATA_HOME", xdg_dangling.as_str())]);
+        assert_eq!(
+            a.fast_path_uv_python_dir(&env_dangling, Some(&fake_uv)),
+            None,
+            "dangling symlink at candidate must fail closed"
+        );
+
+        let xdg_file = root.join("xdg-file");
+        std::fs::write(xdg_file.as_std_path(), "not-a-dir").unwrap();
+        let env_file = make_env(&[("XDG_DATA_HOME", xdg_file.as_str())]);
+        assert_eq!(
+            a.fast_path_uv_python_dir(&env_file, Some(&fake_uv)),
+            None,
+            "ENOTDIR parent must fail closed"
+        );
+
+        // 6. Live parity check against `uv python dir` when `uv` is installed.
+        if let Some(uv_path) = resolve_executable_path(OsStr::new("uv"), &None) {
+            let out = Command::new(&uv_path)
+                .current_dir(&proj)
+                .args(["python", "dir"])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", home_absent.as_str())
+                .env("XDG_DATA_HOME", xdg_absent.as_str())
+                .env("XDG_CONFIG_HOME", cfg_home.as_str())
+                .env("XDG_CONFIG_DIRS", cfg_home.as_str())
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
+                let live = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                assert_eq!(
+                    a.fast_path_uv_python_dir(&env_xdg_absent, Some(&fake_uv))
+                        .as_deref(),
+                    Some(live.as_str()),
+                    "in-process resolution must match live `uv python dir` byte-for-byte"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_opath_canon_and_stat_matches_stat_fp_for_file_dir_symlink_and_enoent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir_p = root.join("sub");
+        std::fs::create_dir_all(&dir_p).unwrap();
+        let file_p = dir_p.join("hello.txt");
+        std::fs::write(&file_p, "hello\n").unwrap();
+        let file_link = root.join("file_link");
+        let dir_link = root.join("dir_link");
+        std::os::unix::fs::symlink(&file_p, &file_link).unwrap();
+        std::os::unix::fs::symlink(&dir_p, &dir_link).unwrap();
+
+        let (c_file, fp_file, is_dir_file) =
+            linux_opath_canon_and_stat(&file_link).unwrap().unwrap();
+        assert_eq!(c_file, file_p);
+        assert!(!is_dir_file);
+        assert_eq!(fp_file, stat_non_symlink(&file_p).unwrap());
+
+        let (c_dir, fp_dir, is_dir_dir) = linux_opath_canon_and_stat(&dir_link).unwrap().unwrap();
+        assert_eq!(c_dir, dir_p);
+        assert!(is_dir_dir);
+        assert_eq!(fp_dir, stat_non_symlink(&dir_p).unwrap());
+
+        let missing = linux_opath_canon_and_stat(&root.join("missing")).unwrap();
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(linux_opath_canon_and_stat(Path::new("relative/path")).is_none());
+    }
+
+    #[test]
+    fn fast_temp_dir_cleanup_direct_unlink_rmdir_and_enotempty_fallback() {
+        // 1. Single known file removed via direct unlink + rmdir.
+        let p1 = {
+            let mut td = FastTempDirCleanup::new(
+                tempfile::Builder::new()
+                    .prefix("vci-fast-")
+                    .tempdir()
+                    .unwrap(),
+            );
+            let p = td.utf8_path().unwrap();
+            std::fs::write(p.join("abc.jsonl"), "{}\n").unwrap();
+            td.register_file("abc.jsonl");
+            p
+        };
+        assert!(!p1.exists(), "single-file temp dir must be removed on drop");
+
+        // 2. Empty temp dir removed via direct rmdir.
+        let p2 = {
+            let td = FastTempDirCleanup::new(
+                tempfile::Builder::new()
+                    .prefix("vci-fast-")
+                    .tempdir()
+                    .unwrap(),
+            );
+            td.utf8_path().unwrap()
+        };
+        assert!(!p2.exists(), "empty temp dir must be removed on drop");
+
+        // 3. Unexpected extra file + nested subdir triggers ENOTEMPTY fallback.
+        let p3 = {
+            let mut td = FastTempDirCleanup::new(
+                tempfile::Builder::new()
+                    .prefix("vci-fast-")
+                    .tempdir()
+                    .unwrap(),
+            );
+            let p = td.utf8_path().unwrap();
+            std::fs::write(p.join("known.jsonl"), "{}\n").unwrap();
+            std::fs::create_dir_all(p.join("nested")).unwrap();
+            std::fs::write(p.join("nested/extra.txt"), "extra").unwrap();
+            td.register_file("known.jsonl");
+            p
+        };
+        assert!(
+            !p3.exists(),
+            "non-empty temp dir must fall back cleanly to remove_dir_all"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_snapshot_lstat_pre_stat_folding_and_size_mismatch_fail_closed() {
+        use std::os::fd::AsRawFd as _;
+
+        let _lock = crate::cache_util::lock_plan_snapshot_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let file_p = root.join("small.toml");
+        std::fs::write(&file_p, b"version = 1\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(35));
+
+        let dir_fp = stat_non_symlink(&root).unwrap();
+        let file_fp = stat_non_symlink(&file_p).unwrap();
+        let absent_p = root.join("absent.toml");
+
+        let _canon_wave = crate::cache_util::CanonWaveGuard::enter(vec![root.clone()]);
+        let _snap_wave = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+        crate::cache_util::record_plan_snapshot_non_symlink_lstat(&root, &dir_fp);
+        crate::cache_util::record_plan_snapshot_non_symlink_lstat(&file_p, &file_fp);
+        crate::cache_util::record_plan_snapshot_enoent(&absent_p);
+
+        // 1. Directory scan reuses PlanSnapshotLstat fingerprint.
+        let dir_f = open_dir_no_symlink_via_wave_parent_fd_linux(&root).unwrap();
+        let mut seen = Vec::new();
+        let got_dir_fp =
+            for_each_dir_entry_from_fd_at_path(&dir_f, Some(&root), None, true, |name, _| {
+                seen.push(String::from_utf8_lossy(name).into_owned());
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_dir_fp, dir_fp);
+        assert!(seen.iter().any(|n| n == "small.toml"));
+
+        // 2. Small regular read reuses non-racy PlanSnapshotLstat without live fstat.
+        let f = std::fs::File::open(&file_p).unwrap();
+        let (bytes, reused_fp, live_st) =
+            read_open_small_regular_reusing_known_fp_linux(f.as_raw_fd(), file_fp.clone())
+                .unwrap()
+                .unwrap();
+        assert_eq!(bytes, b"version = 1\n");
+        assert_eq!(reused_fp, file_fp);
+        assert!(live_st.is_none(), "stable pre-stat must elide live fstat");
+
+        // 3. Stale size in known_fp fails closed to live fstat.
+        let mut wrong_size = file_fp.clone();
+        wrong_size.size += 5;
+        let f2 = std::fs::File::open(&file_p).unwrap();
+        let (bytes2, live_fp2, live_st2) =
+            read_open_small_regular_reusing_known_fp_linux(f2.as_raw_fd(), wrong_size)
+                .unwrap()
+                .unwrap();
+        assert_eq!(bytes2, b"version = 1\n");
+        assert_eq!(live_fp2, file_fp);
+        assert!(
+            live_st2.is_some(),
+            "size mismatch must fail closed to fstat"
+        );
+
+        // 4. `read_non_symlink_file_and_stat` reuses PlanSnapshotLstat Enoent & file.
+        assert_eq!(read_non_symlink_file_and_stat(&absent_p).unwrap(), None);
+        let (r_bytes, r_fp) = read_non_symlink_file_and_stat(&file_p).unwrap().unwrap();
+        assert_eq!(r_bytes, b"version = 1\n");
+        assert_eq!(r_fp, file_fp);
     }
 }
