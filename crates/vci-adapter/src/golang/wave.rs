@@ -190,8 +190,9 @@ pub(super) enum AncestorProbe {
 
 impl AncestorProbe {
     pub(super) fn probe_live(anc: &Utf8Path) -> Self {
-        if let Some((fp, has_go_work)) =
-            super::dirfd_scope::cached_dir_go_work_snapshot(anc.as_std_path())
+        if !go_wave_recheck_active()
+            && let Some((fp, has_go_work)) =
+                super::dirfd_scope::cached_dir_go_work_snapshot(anc.as_std_path())
         {
             return Self::Dir { fp, has_go_work };
         }
@@ -386,14 +387,16 @@ struct GoProbeWaveState {
     next_id: u64,
     active_scopes: Vec<GoWaveScope>,
     /// Shared GOROOT/GOMODCACHE roots retained for the duration of a single-shot
-    /// read-only `vci plan` snapshot wave (`clear_all` wipes on drop).
+    /// read-only `vci plan` snapshot or recheck wave (`clear_all` wipes on drop).
     snapshot_shared_roots: Vec<PathBuf>,
     lstats: BTreeMap<PathBuf, GoWaveLstat>,
     ancestors: BTreeMap<Utf8PathBuf, AncestorProbe>,
     user_go_envs: BTreeMap<PathBuf, WaveUserGoEnv>,
     toolchains: BTreeMap<GoToolchainWaveKey, CachedGoToolchainBundle>,
     cached_mod_files: BTreeMap<PathBuf, (StatFingerprint, Arc<Vec<u8>>)>,
+    cached_mod_files_bytes: BTreeMap<PathBuf, Arc<Vec<u8>>>,
     cached_shared_dirs: BTreeMap<Utf8PathBuf, SharedDirSnapshot>,
+    cached_shared_dirs_entries: BTreeMap<Utf8PathBuf, Arc<[(String, super::DirEntryKind)]>>,
     warm_env_stamps: BTreeMap<[u8; 32], (WarmEnvOwner, Option<WarmStampStability>)>,
     warm_ancestors: BTreeMap<[u8; 32], (Utf8PathBuf, Option<WarmStampStability>)>,
 }
@@ -406,24 +409,26 @@ impl GoProbeWaveState {
         self.user_go_envs.clear();
         self.toolchains.clear();
         self.cached_mod_files.clear();
+        self.cached_mod_files_bytes.clear();
         self.cached_shared_dirs.clear();
+        self.cached_shared_dirs_entries.clear();
         self.warm_env_stamps.clear();
         self.warm_ancestors.clear();
     }
 
-    fn owns_shared_readonly_path(&self, path: &Path) -> bool {
+    fn owns_shared_readonly_path(&self, path: &Path, snapshot_active: bool) -> bool {
         self.active_scopes
             .iter()
             .any(|s| s.owns_shared_readonly(path))
-            || (snapshot_wave_active()
+            || (snapshot_active
                 && self
                     .snapshot_shared_roots
                     .iter()
                     .any(|r| path.starts_with(r)))
     }
 
-    fn record_snapshot_shared_root(&mut self, root: &Path) {
-        if snapshot_wave_active()
+    fn record_snapshot_shared_root(&mut self, root: &Path, snapshot_active: bool) {
+        if snapshot_active
             && !self
                 .snapshot_shared_roots
                 .iter()
@@ -436,13 +441,19 @@ impl GoProbeWaveState {
         }
     }
 
-    fn evict_unowned(&mut self) {
-        if snapshot_wave_active() {
-            return;
-        }
-        #[cfg(test)]
-        if crate::cache_util::any_test_plan_snapshot_wave_active() {
-            return;
+    fn evict_unowned(&mut self, is_recheck: bool) {
+        if is_recheck {
+            if crate::cache_util::recheck_plan_wave_active() {
+                return;
+            }
+        } else {
+            if snapshot_wave_active() {
+                return;
+            }
+            #[cfg(test)]
+            if crate::cache_util::any_test_plan_snapshot_wave_active() {
+                return;
+            }
         }
         if self.active_scopes.is_empty() {
             self.clear_all();
@@ -462,7 +473,14 @@ impl GoProbeWaveState {
             .retain(|k, _| scopes.iter().any(|s| s.owns_toolchain_key(k)));
         self.cached_mod_files
             .retain(|p, _| scopes.iter().any(|s| s.owns_shared_readonly(p)));
+        self.cached_mod_files_bytes
+            .retain(|p, _| scopes.iter().any(|s| s.owns_shared_readonly(p)));
         self.cached_shared_dirs.retain(|d, _| {
+            scopes
+                .iter()
+                .any(|s| s.owns_shared_readonly(d.as_std_path()))
+        });
+        self.cached_shared_dirs_entries.retain(|d, _| {
             scopes
                 .iter()
                 .any(|s| s.owns_shared_readonly(d.as_std_path()))
@@ -475,31 +493,50 @@ impl GoProbeWaveState {
 }
 
 struct GoProbeWave {
+    is_recheck: bool,
     active_count: AtomicUsize,
     state: RwLock<GoProbeWaveState>,
 }
 
 impl GoProbeWave {
-    fn new() -> Self {
+    fn new(is_recheck: bool) -> Self {
         Self {
+            is_recheck,
             active_count: AtomicUsize::new(0),
             state: RwLock::new(GoProbeWaveState::default()),
         }
     }
 
+    fn snapshot_active(&self) -> bool {
+        if self.is_recheck {
+            crate::cache_util::recheck_plan_wave_active()
+        } else {
+            snapshot_wave_active()
+        }
+    }
+
     fn has_active_scope(&self) -> bool {
-        !go_wave_recheck_active()
-            && (self.active_count.load(Ordering::Acquire) > 0 || snapshot_wave_active())
+        if self.is_recheck {
+            go_wave_recheck_active()
+                && (self.active_count.load(Ordering::Acquire) > 0 || self.snapshot_active())
+        } else {
+            !go_wave_recheck_active()
+                && (self.active_count.load(Ordering::Acquire) > 0 || self.snapshot_active())
+        }
     }
 
     fn has_concurrent_peers(&self) -> bool {
-        !go_wave_recheck_active()
-            && go_wave_local_active()
-            && self.active_count.load(Ordering::Acquire) > 1
+        if self.is_recheck {
+            false
+        } else {
+            !go_wave_recheck_active()
+                && go_wave_local_active()
+                && self.active_count.load(Ordering::Acquire) > 1
+        }
     }
 
     fn can_share_warm_batch(&self) -> bool {
-        self.has_concurrent_peers() || snapshot_wave_active()
+        !self.is_recheck && (self.has_concurrent_peers() || snapshot_wave_active())
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, GoProbeWaveState> {
@@ -570,13 +607,14 @@ impl GoProbeWave {
             st.active_scopes.swap_remove(pos);
             self.active_count.fetch_sub(1, Ordering::AcqRel);
         }
-        st.evict_unowned();
+        st.evict_unowned(self.is_recheck);
     }
 
     fn register_goroot(&self, project_dir: &Utf8Path, goroot: &Path) {
         if !self.has_active_scope() {
             return;
         }
+        let snap_active = self.snapshot_active();
         {
             let st = self.read();
             let matching_key = st
@@ -592,7 +630,7 @@ impl GoProbeWave {
                         || matching_key.is_some_and(|(gb, pe)| &s.go_bin == gb && &s.path_env == pe)
                 })
                 .all(|s| s.goroot_hints.iter().any(|g| g.as_path() == goroot))
-                && (!snapshot_wave_active()
+                && (!snap_active
                     || st
                         .snapshot_shared_roots
                         .iter()
@@ -602,7 +640,7 @@ impl GoProbeWave {
             }
         }
         let mut st = self.write();
-        st.record_snapshot_shared_root(goroot);
+        st.record_snapshot_shared_root(goroot, snap_active);
         let matching_key = st
             .active_scopes
             .iter()
@@ -623,6 +661,7 @@ impl GoProbeWave {
         if !self.has_active_scope() {
             return;
         }
+        let snap_active = self.snapshot_active();
         {
             let st = self.read();
             let matching_key = st
@@ -638,7 +677,7 @@ impl GoProbeWave {
                         || matching_key.is_some_and(|(gb, pe)| &s.go_bin == gb && &s.path_env == pe)
                 })
                 .all(|s| s.gomodcache_hints.iter().any(|g| g.as_path() == gomodcache))
-                && (!snapshot_wave_active()
+                && (!snap_active
                     || st
                         .snapshot_shared_roots
                         .iter()
@@ -648,7 +687,7 @@ impl GoProbeWave {
             }
         }
         let mut st = self.write();
-        st.record_snapshot_shared_root(gomodcache);
+        st.record_snapshot_shared_root(gomodcache, snap_active);
         let matching_key = st
             .active_scopes
             .iter()
@@ -674,13 +713,14 @@ impl GoProbeWave {
         if !self.has_active_scope() {
             return;
         }
+        let snap_active = self.snapshot_active();
         {
             let st = self.read();
             if st
                 .active_scopes
                 .iter()
                 .all(|s| s.goroot_hints.iter().any(|g| g.as_path() == goroot))
-                && (!snapshot_wave_active()
+                && (!snap_active
                     || st
                         .snapshot_shared_roots
                         .iter()
@@ -690,7 +730,7 @@ impl GoProbeWave {
             }
         }
         let mut st = self.write();
-        st.record_snapshot_shared_root(goroot);
+        st.record_snapshot_shared_root(goroot, snap_active);
         for scope in &mut st.active_scopes {
             if !scope.goroot_hints.iter().any(|g| g.as_path() == goroot) {
                 scope.goroot_hints.push(goroot.to_path_buf());
@@ -702,7 +742,7 @@ impl GoProbeWave {
         if !self.has_active_scope() {
             return false;
         }
-        if snapshot_wave_active() {
+        if self.snapshot_active() {
             return true;
         }
         let st = self.read();
@@ -714,7 +754,7 @@ impl GoProbeWave {
             return None;
         }
         let st = self.read();
-        if !snapshot_wave_active() && !st.active_scopes.iter().any(|s| s.owns_path(path)) {
+        if !self.snapshot_active() && !st.active_scopes.iter().any(|s| s.owns_path(path)) {
             return None;
         }
         st.lstats.get(path).cloned()
@@ -725,7 +765,7 @@ impl GoProbeWave {
             return;
         }
         let mut st = self.write();
-        if !snapshot_wave_active() && !st.active_scopes.iter().any(|s| s.owns_path(path)) {
+        if !self.snapshot_active() && !st.active_scopes.iter().any(|s| s.owns_path(path)) {
             return;
         }
         if st.lstats.len() >= MAX_WAVE_STAT_ENTRIES && !st.lstats.contains_key(path) {
@@ -738,21 +778,30 @@ impl GoProbeWave {
         if !self.has_active_scope() {
             return false;
         }
-        if snapshot_wave_active() {
-            return true;
+        if self.snapshot_active() {
+            let st = self.read();
+            return !st
+                .active_scopes
+                .iter()
+                .any(|s| path.starts_with(s.project_dir.as_std_path()));
         }
         let st = self.read();
         st.active_scopes
             .iter()
             .any(|s| s.owns_shared_readonly(path))
+            && !st
+                .active_scopes
+                .iter()
+                .any(|s| path.starts_with(s.project_dir.as_std_path()))
     }
 
     fn owns_shared_readonly_external(&self, path: &Path) -> bool {
         if !self.has_active_scope() {
             return false;
         }
+        let snap_active = self.snapshot_active();
         let st = self.read();
-        st.owns_shared_readonly_path(path)
+        st.owns_shared_readonly_path(path, snap_active)
             && !st
                 .active_scopes
                 .iter()
@@ -764,23 +813,11 @@ impl GoProbeWave {
             return None;
         }
         let st = self.read();
-        if !snapshot_wave_active()
+        if (!self.snapshot_active()
             && !st
                 .active_scopes
                 .iter()
-                .any(|s| s.owns_shared_readonly(path))
-        {
-            return None;
-        }
-        st.cached_mod_files.get(path).cloned()
-    }
-
-    fn get_shared_readonly_file(&self, path: &Path) -> Option<(StatFingerprint, Arc<Vec<u8>>)> {
-        if !self.has_active_scope() {
-            return None;
-        }
-        let st = self.read();
-        if !st.owns_shared_readonly_path(path)
+                .any(|s| s.owns_shared_readonly(path)))
             || st
                 .active_scopes
                 .iter()
@@ -791,16 +828,80 @@ impl GoProbeWave {
         st.cached_mod_files.get(path).cloned()
     }
 
+    fn get_cached_mod_bytes(&self, path: &Path) -> Option<Arc<Vec<u8>>> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let st = self.read();
+        if (!self.snapshot_active()
+            && !st
+                .active_scopes
+                .iter()
+                .any(|s| s.owns_shared_readonly(path)))
+            || st
+                .active_scopes
+                .iter()
+                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+        {
+            return None;
+        }
+        if let Some((_, bytes)) = st.cached_mod_files.get(path) {
+            return Some(Arc::clone(bytes));
+        }
+        st.cached_mod_files_bytes.get(path).cloned()
+    }
+
+    fn get_shared_readonly_file(&self, path: &Path) -> Option<(StatFingerprint, Arc<Vec<u8>>)> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let snap_active = self.snapshot_active();
+        let st = self.read();
+        if !st.owns_shared_readonly_path(path, snap_active)
+            || st
+                .active_scopes
+                .iter()
+                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+        {
+            return None;
+        }
+        st.cached_mod_files.get(path).cloned()
+    }
+
+    fn get_shared_readonly_file_bytes(&self, path: &Path) -> Option<Arc<Vec<u8>>> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let snap_active = self.snapshot_active();
+        let st = self.read();
+        if !st.owns_shared_readonly_path(path, snap_active)
+            || st
+                .active_scopes
+                .iter()
+                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+        {
+            return None;
+        }
+        if let Some((_, bytes)) = st.cached_mod_files.get(path) {
+            return Some(Arc::clone(bytes));
+        }
+        st.cached_mod_files_bytes.get(path).cloned()
+    }
+
     fn insert_cached_mod(&self, path: &Path, val: &(StatFingerprint, Arc<Vec<u8>>)) {
         if !self.has_active_scope() {
             return;
         }
         let mut st = self.write();
-        if !snapshot_wave_active()
+        if (!self.snapshot_active()
             && !st
                 .active_scopes
                 .iter()
-                .any(|s| s.owns_shared_readonly(path))
+                .any(|s| s.owns_shared_readonly(path)))
+            || st
+                .active_scopes
+                .iter()
+                .any(|s| path.starts_with(s.project_dir.as_std_path()))
         {
             return;
         }
@@ -812,13 +913,40 @@ impl GoProbeWave {
         st.cached_mod_files.insert(path.to_path_buf(), val.clone());
     }
 
+    fn insert_cached_mod_bytes(&self, path: &Path, bytes: &Arc<Vec<u8>>) {
+        if !self.has_active_scope() {
+            return;
+        }
+        let mut st = self.write();
+        if (!self.snapshot_active()
+            && !st
+                .active_scopes
+                .iter()
+                .any(|s| s.owns_shared_readonly(path)))
+            || st
+                .active_scopes
+                .iter()
+                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+        {
+            return;
+        }
+        if st.cached_mod_files_bytes.len() >= MAX_WAVE_MOD_FILE_ENTRIES
+            && !st.cached_mod_files_bytes.contains_key(path)
+        {
+            st.cached_mod_files_bytes.clear();
+        }
+        st.cached_mod_files_bytes
+            .insert(path.to_path_buf(), Arc::clone(bytes));
+    }
+
     fn get_shared_readonly_dir(&self, dir: &Utf8Path) -> Option<SharedDirSnapshot> {
         if !self.has_active_scope() {
             return None;
         }
+        let snap_active = self.snapshot_active();
         let std_dir = dir.as_std_path();
         let st = self.read();
-        if !st.owns_shared_readonly_path(std_dir)
+        if !st.owns_shared_readonly_path(std_dir, snap_active)
             || st
                 .active_scopes
                 .iter()
@@ -829,13 +957,38 @@ impl GoProbeWave {
         st.cached_shared_dirs.get(dir).cloned()
     }
 
+    fn get_shared_readonly_dir_entries(
+        &self,
+        dir: &Utf8Path,
+    ) -> Option<Arc<[(String, super::DirEntryKind)]>> {
+        if !self.has_active_scope() {
+            return None;
+        }
+        let snap_active = self.snapshot_active();
+        let std_dir = dir.as_std_path();
+        let st = self.read();
+        if !st.owns_shared_readonly_path(std_dir, snap_active)
+            || st
+                .active_scopes
+                .iter()
+                .any(|s| std_dir.starts_with(s.project_dir.as_std_path()))
+        {
+            return None;
+        }
+        if let Some((_, entries, _)) = st.cached_shared_dirs.get(dir) {
+            return Some(Arc::clone(entries));
+        }
+        st.cached_shared_dirs_entries.get(dir).cloned()
+    }
+
     fn insert_shared_readonly_dir(&self, dir: &Utf8Path, val: &SharedDirSnapshot) {
         if !self.has_active_scope() {
             return;
         }
+        let snap_active = self.snapshot_active();
         let std_dir = dir.as_std_path();
         let mut st = self.write();
-        if !st.owns_shared_readonly_path(std_dir)
+        if !st.owns_shared_readonly_path(std_dir, snap_active)
             || st
                 .active_scopes
                 .iter()
@@ -851,11 +1004,39 @@ impl GoProbeWave {
         st.cached_shared_dirs.insert(dir.to_owned(), val.clone());
     }
 
+    fn insert_shared_readonly_dir_entries(
+        &self,
+        dir: &Utf8Path,
+        entries: &Arc<[(String, super::DirEntryKind)]>,
+    ) {
+        if !self.has_active_scope() {
+            return;
+        }
+        let snap_active = self.snapshot_active();
+        let std_dir = dir.as_std_path();
+        let mut st = self.write();
+        if !st.owns_shared_readonly_path(std_dir, snap_active)
+            || st
+                .active_scopes
+                .iter()
+                .any(|s| std_dir.starts_with(s.project_dir.as_std_path()))
+        {
+            return;
+        }
+        if st.cached_shared_dirs_entries.len() >= MAX_WAVE_SHARED_DIR_ENTRIES
+            && !st.cached_shared_dirs_entries.contains_key(dir)
+        {
+            st.cached_shared_dirs_entries.clear();
+        }
+        st.cached_shared_dirs_entries
+            .insert(dir.to_owned(), Arc::clone(entries));
+    }
+
     fn owns_ancestor(&self, anc: &Utf8Path) -> bool {
         if !self.has_active_scope() {
             return false;
         }
-        if snapshot_wave_active() {
+        if self.snapshot_active() {
             return true;
         }
         let st = self.read();
@@ -867,7 +1048,7 @@ impl GoProbeWave {
             return None;
         }
         let st = self.read();
-        if !snapshot_wave_active() && !st.active_scopes.iter().any(|s| s.owns_ancestor(anc)) {
+        if !self.snapshot_active() && !st.active_scopes.iter().any(|s| s.owns_ancestor(anc)) {
             return None;
         }
         st.ancestors.get(anc).cloned()
@@ -878,7 +1059,7 @@ impl GoProbeWave {
             return;
         }
         let mut st = self.write();
-        if !snapshot_wave_active() && !st.active_scopes.iter().any(|s| s.owns_ancestor(anc)) {
+        if !self.snapshot_active() && !st.active_scopes.iter().any(|s| s.owns_ancestor(anc)) {
             return;
         }
         if st.ancestors.len() >= MAX_WAVE_ANCESTOR_ENTRIES && !st.ancestors.contains_key(anc) {
@@ -891,7 +1072,7 @@ impl GoProbeWave {
         if !self.has_active_scope() {
             return false;
         }
-        if snapshot_wave_active() {
+        if self.snapshot_active() {
             return true;
         }
         let st = self.read();
@@ -905,7 +1086,7 @@ impl GoProbeWave {
             return None;
         }
         let st = self.read();
-        if !snapshot_wave_active()
+        if !self.snapshot_active()
             && !st
                 .active_scopes
                 .iter()
@@ -921,7 +1102,7 @@ impl GoProbeWave {
             return;
         }
         let mut st = self.write();
-        if !snapshot_wave_active()
+        if !self.snapshot_active()
             && !st
                 .active_scopes
                 .iter()
@@ -940,7 +1121,7 @@ impl GoProbeWave {
         if !self.has_active_scope() {
             return false;
         }
-        if snapshot_wave_active() {
+        if self.snapshot_active() {
             return true;
         }
         let st = self.read();
@@ -952,7 +1133,7 @@ impl GoProbeWave {
             return None;
         }
         let st = self.read();
-        if !snapshot_wave_active() && !st.active_scopes.iter().any(|s| s.owns_toolchain_key(key)) {
+        if !self.snapshot_active() && !st.active_scopes.iter().any(|s| s.owns_toolchain_key(key)) {
             return None;
         }
         st.toolchains.get(key).cloned()
@@ -963,7 +1144,7 @@ impl GoProbeWave {
             return;
         }
         let mut st = self.write();
-        if !snapshot_wave_active() && !st.active_scopes.iter().any(|s| s.owns_toolchain_key(key)) {
+        if !self.snapshot_active() && !st.active_scopes.iter().any(|s| s.owns_toolchain_key(key)) {
             return;
         }
         if st.toolchains.len() >= MAX_WAVE_TOOLCHAIN_ENTRIES && !st.toolchains.contains_key(key) {
@@ -1064,45 +1245,135 @@ impl GoProbeWave {
 
 fn go_probe_wave() -> &'static GoProbeWave {
     static WAVE: OnceLock<GoProbeWave> = OnceLock::new();
-    WAVE.get_or_init(GoProbeWave::new)
+    WAVE.get_or_init(|| GoProbeWave::new(false))
 }
 
-fn lstat_single_flight() -> &'static ValueSingleFlight<PathBuf, GoWaveLstat> {
-    static SF: OnceLock<ValueSingleFlight<PathBuf, GoWaveLstat>> = OnceLock::new();
-    SF.get_or_init(ValueSingleFlight::new)
+/// Disjoint wave state used strictly when `VCI_PLAN_RECHECK=1` /
+/// `VCI_GO_PROBE_CACHE=0` is active on the current thread. Never reads from
+/// `go_probe_wave()` or on-disk caches; deduplicates identical sibling Go
+/// probes inside the same recheck wave and evicts immediately when scopes exit.
+fn go_recheck_wave() -> &'static GoProbeWave {
+    static WAVE: OnceLock<GoProbeWave> = OnceLock::new();
+    WAVE.get_or_init(|| GoProbeWave::new(true))
 }
 
-fn ancestor_single_flight() -> &'static ValueSingleFlight<Utf8PathBuf, AncestorProbe> {
-    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, AncestorProbe>> = OnceLock::new();
-    SF.get_or_init(ValueSingleFlight::new)
+fn active_wave() -> &'static GoProbeWave {
+    if go_wave_recheck_active() {
+        go_recheck_wave()
+    } else {
+        go_probe_wave()
+    }
 }
 
-fn user_go_env_single_flight() -> &'static ValueSingleFlight<PathBuf, WaveUserGoEnv> {
-    static SF: OnceLock<ValueSingleFlight<PathBuf, WaveUserGoEnv>> = OnceLock::new();
-    SF.get_or_init(ValueSingleFlight::new)
+fn lstat_single_flight(is_recheck: bool) -> &'static ValueSingleFlight<PathBuf, GoWaveLstat> {
+    if is_recheck {
+        static RECHECK_SF: OnceLock<ValueSingleFlight<PathBuf, GoWaveLstat>> = OnceLock::new();
+        RECHECK_SF.get_or_init(ValueSingleFlight::new)
+    } else {
+        static SF: OnceLock<ValueSingleFlight<PathBuf, GoWaveLstat>> = OnceLock::new();
+        SF.get_or_init(ValueSingleFlight::new)
+    }
 }
 
-fn toolchain_single_flight()
--> &'static ValueSingleFlight<GoToolchainWaveKey, Result<CachedGoToolchainBundle, &'static str>> {
-    static SF: OnceLock<
-        ValueSingleFlight<GoToolchainWaveKey, Result<CachedGoToolchainBundle, &'static str>>,
-    > = OnceLock::new();
-    SF.get_or_init(ValueSingleFlight::new)
+fn ancestor_single_flight(
+    is_recheck: bool,
+) -> &'static ValueSingleFlight<Utf8PathBuf, AncestorProbe> {
+    if is_recheck {
+        static RECHECK_SF: OnceLock<ValueSingleFlight<Utf8PathBuf, AncestorProbe>> =
+            OnceLock::new();
+        RECHECK_SF.get_or_init(ValueSingleFlight::new)
+    } else {
+        static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, AncestorProbe>> = OnceLock::new();
+        SF.get_or_init(ValueSingleFlight::new)
+    }
+}
+
+fn user_go_env_single_flight(
+    is_recheck: bool,
+) -> &'static ValueSingleFlight<PathBuf, WaveUserGoEnv> {
+    if is_recheck {
+        static RECHECK_SF: OnceLock<ValueSingleFlight<PathBuf, WaveUserGoEnv>> = OnceLock::new();
+        RECHECK_SF.get_or_init(ValueSingleFlight::new)
+    } else {
+        static SF: OnceLock<ValueSingleFlight<PathBuf, WaveUserGoEnv>> = OnceLock::new();
+        SF.get_or_init(ValueSingleFlight::new)
+    }
+}
+
+fn toolchain_single_flight(
+    is_recheck: bool,
+) -> &'static ValueSingleFlight<GoToolchainWaveKey, Result<CachedGoToolchainBundle, &'static str>> {
+    if is_recheck {
+        static RECHECK_SF: OnceLock<
+            ValueSingleFlight<GoToolchainWaveKey, Result<CachedGoToolchainBundle, &'static str>>,
+        > = OnceLock::new();
+        RECHECK_SF.get_or_init(ValueSingleFlight::new)
+    } else {
+        static SF: OnceLock<
+            ValueSingleFlight<GoToolchainWaveKey, Result<CachedGoToolchainBundle, &'static str>>,
+        > = OnceLock::new();
+        SF.get_or_init(ValueSingleFlight::new)
+    }
 }
 
 type CachedModReadResult = Result<(StatFingerprint, Arc<Vec<u8>>), super::RegularReadErr>;
+type CachedModBytesResult = Result<Arc<Vec<u8>>, super::RegularReadErr>;
 
-fn cached_mod_file_single_flight() -> &'static ValueSingleFlight<PathBuf, CachedModReadResult> {
-    static SF: OnceLock<ValueSingleFlight<PathBuf, CachedModReadResult>> = OnceLock::new();
-    SF.get_or_init(ValueSingleFlight::new)
+fn cached_mod_file_single_flight(
+    is_recheck: bool,
+) -> &'static ValueSingleFlight<PathBuf, CachedModReadResult> {
+    if is_recheck {
+        static RECHECK_SF: OnceLock<ValueSingleFlight<PathBuf, CachedModReadResult>> =
+            OnceLock::new();
+        RECHECK_SF.get_or_init(ValueSingleFlight::new)
+    } else {
+        static SF: OnceLock<ValueSingleFlight<PathBuf, CachedModReadResult>> = OnceLock::new();
+        SF.get_or_init(ValueSingleFlight::new)
+    }
+}
+
+fn cached_mod_bytes_single_flight(
+    is_recheck: bool,
+) -> &'static ValueSingleFlight<PathBuf, CachedModBytesResult> {
+    if is_recheck {
+        static RECHECK_SF: OnceLock<ValueSingleFlight<PathBuf, CachedModBytesResult>> =
+            OnceLock::new();
+        RECHECK_SF.get_or_init(ValueSingleFlight::new)
+    } else {
+        static SF: OnceLock<ValueSingleFlight<PathBuf, CachedModBytesResult>> = OnceLock::new();
+        SF.get_or_init(ValueSingleFlight::new)
+    }
 }
 
 type CachedSharedDirResult = Result<SharedDirSnapshot, &'static str>;
+type CachedSharedDirEntriesResult = Result<Arc<[(String, super::DirEntryKind)]>, &'static str>;
 
-fn cached_shared_dir_single_flight()
--> &'static ValueSingleFlight<Utf8PathBuf, CachedSharedDirResult> {
-    static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, CachedSharedDirResult>> = OnceLock::new();
-    SF.get_or_init(ValueSingleFlight::new)
+fn cached_shared_dir_single_flight(
+    is_recheck: bool,
+) -> &'static ValueSingleFlight<Utf8PathBuf, CachedSharedDirResult> {
+    if is_recheck {
+        static RECHECK_SF: OnceLock<ValueSingleFlight<Utf8PathBuf, CachedSharedDirResult>> =
+            OnceLock::new();
+        RECHECK_SF.get_or_init(ValueSingleFlight::new)
+    } else {
+        static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, CachedSharedDirResult>> =
+            OnceLock::new();
+        SF.get_or_init(ValueSingleFlight::new)
+    }
+}
+
+fn cached_shared_dir_entries_single_flight(
+    is_recheck: bool,
+) -> &'static ValueSingleFlight<Utf8PathBuf, CachedSharedDirEntriesResult> {
+    if is_recheck {
+        static RECHECK_SF: OnceLock<ValueSingleFlight<Utf8PathBuf, CachedSharedDirEntriesResult>> =
+            OnceLock::new();
+        RECHECK_SF.get_or_init(ValueSingleFlight::new)
+    } else {
+        static SF: OnceLock<ValueSingleFlight<Utf8PathBuf, CachedSharedDirEntriesResult>> =
+            OnceLock::new();
+        SF.get_or_init(ValueSingleFlight::new)
+    }
 }
 
 fn warm_env_stamps_single_flight()
@@ -1188,8 +1459,9 @@ impl GoWaveGuard {
     pub(super) fn enter(project_dir: &Utf8Path, go_bin: &std::ffi::OsStr, env: &ChildEnv) -> Self {
         if scan_cache::caches_disabled(env) {
             GO_WAVE_RECHECK_DEPTH.with(|c| c.set(c.get() + 1));
+            let id = go_recheck_wave().enter(project_dir, go_bin, env);
             return Self {
-                id: None,
+                id: Some(id),
                 recheck: true,
             };
         }
@@ -1205,7 +1477,11 @@ impl GoWaveGuard {
 impl Drop for GoWaveGuard {
     fn drop(&mut self) {
         if self.recheck {
+            if let Some(id) = self.id.take() {
+                go_recheck_wave().exit(id);
+            }
             GO_WAVE_RECHECK_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+            return;
         }
         if let Some(id) = self.id.take() {
             GO_WAVE_LOCAL_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
@@ -1215,15 +1491,15 @@ impl Drop for GoWaveGuard {
 }
 
 pub(super) fn register_wave_goroot(project_dir: &Utf8Path, goroot: &Path) {
-    go_probe_wave().register_goroot(project_dir, goroot);
+    active_wave().register_goroot(project_dir, goroot);
 }
 
 pub(super) fn register_wave_goroot_all_active(goroot: &Path) {
-    go_probe_wave().register_goroot_all_active(goroot);
+    active_wave().register_goroot_all_active(goroot);
 }
 
 pub(super) fn register_wave_gomodcache(project_dir: &Utf8Path, gomodcache: &Path) {
-    go_probe_wave().register_gomodcache(project_dir, gomodcache);
+    active_wave().register_gomodcache(project_dir, gomodcache);
 }
 
 fn snapshot_wave_active() -> bool {
@@ -1237,7 +1513,7 @@ pub(super) fn snapshot_wave_is_active() -> bool {
 fn snapshot_wave_lstat_fallback(path: &Path) -> Option<GoWaveLstat> {
     #[cfg(target_os = "linux")]
     {
-        if go_wave_recheck_active() {
+        if go_wave_recheck_active() && !crate::cache_util::recheck_plan_wave_active() {
             return None;
         }
         match crate::cache_util::lookup_plan_snapshot_lstat(path) {
@@ -1263,7 +1539,7 @@ fn snapshot_wave_lstat_fallback(path: &Path) -> Option<GoWaveLstat> {
 fn seed_snapshot_wave_lstat(path: &Path, val: &GoWaveLstat) {
     #[cfg(target_os = "linux")]
     {
-        if !snapshot_wave_active() {
+        if !snapshot_wave_active() && !crate::cache_util::recheck_plan_wave_active() {
             return;
         }
         match val {
@@ -1286,7 +1562,7 @@ fn wave_lstat_shared_with<F>(path: &Path, probe: F) -> GoWaveLstat
 where
     F: FnOnce(&Path) -> GoWaveLstat,
 {
-    let wave = go_probe_wave();
+    let wave = active_wave();
     if !wave.has_active_scope() {
         if let Some(hit) = snapshot_wave_lstat_fallback(path) {
             return hit;
@@ -1303,7 +1579,7 @@ where
     if !wave.owns_path(path) {
         return probe(path);
     }
-    lstat_single_flight().run_or_wait(path.to_path_buf(), || {
+    lstat_single_flight(wave.is_recheck).run_or_wait(path.to_path_buf(), || {
         if let Some(hit) = wave.get_lstat(path) {
             return hit;
         }
@@ -1319,31 +1595,50 @@ pub(super) fn wave_lstat_shared(path: &Path) -> GoWaveLstat {
 }
 
 pub(super) fn get_lstat_if_cached(path: &Path) -> Option<GoWaveLstat> {
-    go_probe_wave()
+    active_wave()
         .get_lstat(path)
         .or_else(|| snapshot_wave_lstat_fallback(path))
 }
 
 pub(super) fn get_ancestor_if_cached(anc: &Utf8Path) -> Option<AncestorProbe> {
-    go_probe_wave().get_ancestor(anc)
+    active_wave().get_ancestor(anc)
 }
 
 pub(super) fn record_lstat_if_active(path: &Path, val: &GoWaveLstat) {
     seed_snapshot_wave_lstat(path, val);
-    go_probe_wave().insert_lstat(path, val);
+    active_wave().insert_lstat(path, val);
 }
 
 /// Coalesce reads of immutable `GOMODCACHE/cache/download/.../@v/*.mod` files
 /// across sibling Go projects in the active wave (`multi_4go`), sharing both
 /// `(StatFingerprint, Vec<u8>)` and seeding `GoProbeWave` + `plan_snapshot_wave`
-/// lstats. Strictly bypassed when `VCI_PLAN_RECHECK=1` / `VCI_GO_PROBE_CACHE=0`
-/// or when stat elision is active (so elided zero stamps are never cached).
+/// lstats. When stat elision is active (e.g., `VCI_PLAN_RECHECK=1`), coalesces
+/// bytes strictly in `cached_mod_files_bytes` so `ELIDED_STAT_FINGERPRINT` can
+/// never leak into non-elided callers.
 pub(super) fn probe_cached_mod_file_shared(
     path: &Path,
 ) -> Result<(StatFingerprint, Vec<u8>), super::RegularReadErr> {
-    let wave = go_probe_wave();
-    if !wave.has_active_scope() || go_wave_recheck_active() || super::dirfd_scope::stat_elided() {
+    let wave = active_wave();
+    if !wave.has_active_scope() {
         return super::read_regular_non_symlink_with_stat(path);
+    }
+    if super::dirfd_scope::stat_elided() {
+        if let Some(bytes) = wave.get_cached_mod_bytes(path) {
+            return Ok((super::ELIDED_STAT_FINGERPRINT, (*bytes).clone()));
+        }
+        if !wave.owns_cached_mod(path) {
+            return super::read_regular_non_symlink_with_stat(path);
+        }
+        return cached_mod_bytes_single_flight(wave.is_recheck)
+            .run_or_wait(path.to_path_buf(), || {
+                if let Some(hit) = wave.get_cached_mod_bytes(path) {
+                    return Ok(hit);
+                }
+                let bytes = Arc::new(super::read_regular_non_symlink_bytes_err(path)?);
+                wave.insert_cached_mod_bytes(path, &bytes);
+                Ok(bytes)
+            })
+            .map(|bytes| (super::ELIDED_STAT_FINGERPRINT, (*bytes).clone()));
     }
     if let Some((fp, bytes)) = wave.get_cached_mod(path) {
         return Ok((fp, (*bytes).clone()));
@@ -1351,7 +1646,7 @@ pub(super) fn probe_cached_mod_file_shared(
     if !wave.owns_cached_mod(path) {
         return super::read_regular_non_symlink_with_stat(path);
     }
-    cached_mod_file_single_flight()
+    cached_mod_file_single_flight(wave.is_recheck)
         .run_or_wait(path.to_path_buf(), || {
             if let Some(hit) = wave.get_cached_mod(path) {
                 return Ok(hit);
@@ -1368,14 +1663,19 @@ pub(super) fn probe_cached_mod_file_shared(
 
 /// Coalesce reads of immutable external `GOROOT` / `GOMODCACHE` files across
 /// sibling Go projects in the active wave (`multi_4go`). Strictly excludes
-/// project-private files and bypasses under `VCI_PLAN_RECHECK=1` or stat
-/// elision (so elided zero stamps are never cached).
+/// project-private files and isolates `stat_elided()` callers into bytes-only
+/// storage so elided zero stamps are never cached or returned to non-elided
+/// callers.
 pub(super) fn probe_shared_readonly_file_with_stat(
     path: &Path,
 ) -> Result<(StatFingerprint, Vec<u8>), super::RegularReadErr> {
-    let wave = go_probe_wave();
-    if !wave.has_active_scope() || go_wave_recheck_active() || super::dirfd_scope::stat_elided() {
+    let wave = active_wave();
+    if !wave.has_active_scope() {
         return super::read_regular_non_symlink_with_stat(path);
+    }
+    if super::dirfd_scope::stat_elided() {
+        let bytes = probe_shared_readonly_file_bytes_err(path)?;
+        return Ok((super::ELIDED_STAT_FINGERPRINT, bytes));
     }
     if let Some((fp, bytes)) = wave.get_shared_readonly_file(path) {
         return Ok((fp, (*bytes).clone()));
@@ -1383,7 +1683,7 @@ pub(super) fn probe_shared_readonly_file_with_stat(
     if !wave.owns_shared_readonly_external(path) {
         return super::read_regular_non_symlink_with_stat(path);
     }
-    cached_mod_file_single_flight()
+    cached_mod_file_single_flight(wave.is_recheck)
         .run_or_wait(path.to_path_buf(), || {
             if let Some(hit) = wave.get_shared_readonly_file(path) {
                 return Ok(hit);
@@ -1398,32 +1698,48 @@ pub(super) fn probe_shared_readonly_file_with_stat(
         .map(|(fp, bytes)| (fp, (*bytes).clone()))
 }
 
-/// Bytes-only variant of [`probe_shared_readonly_file_with_stat`]: reuses an
-/// already-cached external `GOROOT` / `GOMODCACHE` file with zero syscalls
-/// even when stat elision is active.
+/// Bytes-only variant of [`probe_shared_readonly_file_with_stat`]: coalesces
+/// and reuses external `GOROOT` / `GOMODCACHE` files (strictly excluding
+/// project-private paths and symlinks) even when stat elision is active.
 pub(super) fn probe_shared_readonly_file_bytes_err(
     path: &Path,
 ) -> Result<Vec<u8>, super::RegularReadErr> {
-    let wave = go_probe_wave();
-    if wave.has_active_scope()
-        && !go_wave_recheck_active()
-        && let Some((_, bytes)) = wave.get_shared_readonly_file(path)
-    {
+    let wave = active_wave();
+    if !wave.has_active_scope() {
+        return super::read_regular_non_symlink_bytes_err(path);
+    }
+    if let Some(bytes) = wave.get_shared_readonly_file_bytes(path) {
         return Ok((*bytes).clone());
     }
-    super::read_regular_non_symlink_bytes_err(path)
+    if !wave.owns_shared_readonly_external(path) {
+        return super::read_regular_non_symlink_bytes_err(path);
+    }
+    cached_mod_bytes_single_flight(wave.is_recheck)
+        .run_or_wait(path.to_path_buf(), || {
+            if let Some(hit) = wave.get_shared_readonly_file_bytes(path) {
+                return Ok(hit);
+            }
+            let bytes = Arc::new(super::read_regular_non_symlink_bytes_err(path)?);
+            wave.insert_cached_mod_bytes(path, &bytes);
+            Ok(bytes)
+        })
+        .map(|bytes| (*bytes).clone())
 }
 
 /// Coalesce `open_dir_entries_fast_linux` directory snapshots strictly under
 /// registered external `GOROOT` / `GOMODCACHE` roots across sibling Go
 /// projects in the active wave (`multi_4go`). Strictly excludes project-private
-/// directories and bypasses under `VCI_PLAN_RECHECK=1` or stat elision.
+/// directories and isolates `stat_elided()` callers into entries-only storage.
 pub(super) fn probe_shared_readonly_dir_with_stat(
     dir: &Utf8Path,
 ) -> Result<super::DirEntriesWithStat, &'static str> {
-    let wave = go_probe_wave();
-    if !wave.has_active_scope() || go_wave_recheck_active() || super::dirfd_scope::stat_elided() {
+    let wave = active_wave();
+    if !wave.has_active_scope() {
         return super::read_dir_entries_fast_with_stat(dir);
+    }
+    if super::dirfd_scope::stat_elided() {
+        let entries = probe_shared_readonly_dir(dir)?;
+        return Ok((super::ELIDED_STAT_FINGERPRINT, entries));
     }
     if let Some((fp, entries, _)) = wave.get_shared_readonly_dir(dir) {
         return Ok((fp, entries.to_vec()));
@@ -1431,7 +1747,7 @@ pub(super) fn probe_shared_readonly_dir_with_stat(
     if !wave.owns_shared_readonly_external(dir.as_std_path()) {
         return super::read_dir_entries_fast_with_stat(dir);
     }
-    cached_shared_dir_single_flight()
+    cached_shared_dir_single_flight(wave.is_recheck)
         .run_or_wait(dir.to_owned(), || {
             if let Some(hit) = wave.get_shared_readonly_dir(dir) {
                 return Ok(hit);
@@ -1445,20 +1761,33 @@ pub(super) fn probe_shared_readonly_dir_with_stat(
         .map(|(fp, entries, _)| (fp, entries.to_vec()))
 }
 
-/// Entries-only variant of [`probe_shared_readonly_dir_with_stat`]: reuses an
-/// already-cached external `GOROOT` / `GOMODCACHE` directory listing with zero
-/// syscalls.
+/// Entries-only variant of [`probe_shared_readonly_dir_with_stat`]: coalesces
+/// and reuses external `GOROOT` / `GOMODCACHE` directory listings (strictly
+/// excluding project-private paths and symlinks).
 pub(super) fn probe_shared_readonly_dir(
     dir: &Utf8Path,
 ) -> Result<Vec<(String, super::DirEntryKind)>, &'static str> {
-    let wave = go_probe_wave();
-    if wave.has_active_scope()
-        && !go_wave_recheck_active()
-        && let Some((_, entries, _)) = wave.get_shared_readonly_dir(dir)
-    {
+    let wave = active_wave();
+    if !wave.has_active_scope() {
+        return super::read_dir_entries_fast(dir);
+    }
+    if let Some(entries) = wave.get_shared_readonly_dir_entries(dir) {
         return Ok(entries.to_vec());
     }
-    super::read_dir_entries_fast(dir)
+    if !wave.owns_shared_readonly_external(dir.as_std_path()) {
+        return super::read_dir_entries_fast(dir);
+    }
+    cached_shared_dir_entries_single_flight(wave.is_recheck)
+        .run_or_wait(dir.to_owned(), || {
+            if let Some(hit) = wave.get_shared_readonly_dir_entries(dir) {
+                return Ok(hit);
+            }
+            let entries: Arc<[(String, super::DirEntryKind)]> =
+                Arc::from(super::read_dir_entries_fast(dir)?.into_boxed_slice());
+            wave.insert_shared_readonly_dir_entries(dir, &entries);
+            Ok(entries)
+        })
+        .map(|entries| entries.to_vec())
 }
 
 /// Fold a completed `open_dir_entries_fast_linux` directory listing into the
@@ -1474,7 +1803,7 @@ pub(super) fn record_ancestor_dir_snapshot(
     if !has_go_work {
         seed_snapshot_wave_lstat(&dir.as_std_path().join("go.work"), &GoWaveLstat::NotFound);
     }
-    let wave = go_probe_wave();
+    let wave = active_wave();
     if !wave.has_active_scope() {
         return;
     }
@@ -1519,11 +1848,12 @@ pub(super) fn lock_wave_test() -> WaveTestLockGuard {
 
 #[cfg(test)]
 pub(super) fn evict_unowned_for_test() {
-    go_probe_wave().write().evict_unowned();
+    go_probe_wave().write().evict_unowned(false);
+    go_recheck_wave().write().evict_unowned(true);
 }
 
 pub(super) fn probe_ancestor_dir_and_go_work_shared(anc: &Utf8Path) -> AncestorProbe {
-    let wave = go_probe_wave();
+    let wave = active_wave();
     if !wave.has_active_scope() {
         return AncestorProbe::probe_live(anc);
     }
@@ -1533,7 +1863,7 @@ pub(super) fn probe_ancestor_dir_and_go_work_shared(anc: &Utf8Path) -> AncestorP
     if !wave.owns_ancestor(anc) {
         return AncestorProbe::probe_live(anc);
     }
-    ancestor_single_flight().run_or_wait(anc.to_owned(), || {
+    ancestor_single_flight(wave.is_recheck).run_or_wait(anc.to_owned(), || {
         if let Some(hit) = wave.get_ancestor(anc) {
             return hit;
         }
@@ -1544,7 +1874,7 @@ pub(super) fn probe_ancestor_dir_and_go_work_shared(anc: &Utf8Path) -> AncestorP
 }
 
 pub(super) fn probe_user_go_env_shared(path: &Path) -> WaveUserGoEnv {
-    let wave = go_probe_wave();
+    let wave = active_wave();
     if !wave.has_active_scope() {
         return WaveUserGoEnv::probe_live(path);
     }
@@ -1554,7 +1884,7 @@ pub(super) fn probe_user_go_env_shared(path: &Path) -> WaveUserGoEnv {
     if !wave.owns_user_go_env(path) {
         return WaveUserGoEnv::probe_live(path);
     }
-    user_go_env_single_flight().run_or_wait(path.to_path_buf(), || {
+    user_go_env_single_flight(wave.is_recheck).run_or_wait(path.to_path_buf(), || {
         if let Some(hit) = wave.get_user_go_env(path) {
             return hit;
         }
@@ -1571,7 +1901,7 @@ pub(super) fn probe_go_toolchain_bundle_shared<F>(
 where
     F: FnOnce() -> Result<CachedGoToolchainBundle, &'static str>,
 {
-    let wave = go_probe_wave();
+    let wave = active_wave();
     if !wave.has_active_scope() {
         return compute();
     }
@@ -1581,7 +1911,7 @@ where
     if !wave.owns_toolchain_key(&key) {
         return compute();
     }
-    toolchain_single_flight().run_or_wait(key.clone(), || {
+    toolchain_single_flight(wave.is_recheck).run_or_wait(key.clone(), || {
         if let Some(hit) = wave.get_toolchain(&key) {
             return Ok(hit);
         }
@@ -2329,6 +2659,299 @@ mod tests {
             let st = go_probe_wave().read();
             assert!(!st.cached_mod_files.contains_key(ver.as_std_path()));
             assert!(!st.cached_shared_dirs.contains_key(&gmc));
+        }
+    }
+
+    #[test]
+    fn go_recheck_wave_coalesces_concurrent_siblings_isolates_from_normal_wave_and_evicts_on_drop()
+    {
+        let _lock = lock_wave_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = utf8_canon(tmp.path());
+        let proj_a = base.join("go-1");
+        let proj_b = base.join("go-2");
+        let goroot = base.join("goroot");
+        let gmc = base.join("gomodcache/example.com/dep@v1.0.0");
+        let path_dir = base.join("bin");
+        let home_dir = base.join("home");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(&goroot).unwrap();
+        std::fs::create_dir_all(&gmc).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let ver = goroot.join("VERSION");
+        let dep_go = gmc.join("dep.go");
+        let proj_file = proj_a.join("main.go");
+        std::fs::write(&ver, b"go1.26.0\n").unwrap();
+        std::fs::write(&dep_go, b"package dep\n").unwrap();
+        std::fs::write(&proj_file, b"package main\n").unwrap();
+        #[cfg(unix)]
+        let sym_file = goroot.join("VERSION.link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&ver, &sym_file).unwrap();
+
+        let normal_env: ChildEnv = Some(vec![
+            ("PATH".into(), path_dir.as_str().into()),
+            ("HOME".into(), home_dir.as_str().into()),
+        ]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("PATH".into(), path_dir.as_str().into()),
+            ("HOME".into(), home_dir.as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+        let tc_key = GoToolchainWaveKey {
+            go_bin: OsString::from("go"),
+            path_env: Some(OsString::from(path_dir.as_str())),
+            gotoolchain_set: false,
+            cgo_override_is_some: false,
+            host_goos: "linux",
+            host_goarch: "amd64",
+        };
+        let dummy_fp = StatFingerprint {
+            dev: 1,
+            ino: 1,
+            size: 1,
+            mtime_sec: 1,
+            mtime_nsec: 0,
+            ctime_sec: 1,
+            ctime_nsec: 0,
+            mode: 0o100755,
+        };
+        let make_bundle = |v: &str| CachedGoToolchainBundle {
+            resolved_bin: path_dir.join("go").into_std_path_buf(),
+            canon_bin: path_dir.join("go").into_std_path_buf(),
+            canon_bin_stat: dummy_fp.clone(),
+            earlier_path_dirs_raw: Vec::new(),
+            goroot_utf8: goroot.clone(),
+            tool_dir_stat: dummy_fp.clone(),
+            version_stat: dummy_fp.clone(),
+            goversion: v.to_owned(),
+            local_ver: (1, 26, Some(0)),
+            zbootstrap_stat: dummy_fp.clone(),
+            gofips140: "off".to_owned(),
+            arch_val: "v1".to_owned(),
+            go_env_stat: None,
+            goroot_go_env_sha256: None,
+            cgo_enabled_default: Some("1"),
+            zdefaultcc_raw: None,
+        };
+
+        // Populate normal `go_probe_wave` first.
+        let _gn = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &normal_env);
+        register_wave_goroot(&proj_a, goroot.as_std_path());
+        register_wave_gomodcache(&proj_a, base.join("gomodcache").as_std_path());
+        let (_, normal_ver) = probe_shared_readonly_file_with_stat(ver.as_std_path()).unwrap();
+        assert_eq!(normal_ver, b"go1.26.0\n");
+        let tc_normal =
+            probe_go_toolchain_bundle_shared(tc_key.clone(), || Ok(make_bundle("go1.26.0")))
+                .unwrap();
+        assert_eq!(tc_normal.goversion, "go1.26.0");
+
+        // Mutate disk before entering concurrent sibling recheck wave.
+        std::fs::write(&ver, b"go1.26.1\n").unwrap();
+        std::fs::write(gmc.join("new.go"), b"package dep\n").unwrap();
+
+        {
+            let _ra = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &recheck_env);
+            let _rb = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &recheck_env);
+            register_wave_goroot(&proj_a, goroot.as_std_path());
+            register_wave_gomodcache(&proj_a, base.join("gomodcache").as_std_path());
+
+            // 1. Disjoint from normal `go_probe_wave`: reads fresh live disk state.
+            let (_, live_ver) = probe_shared_readonly_file_with_stat(ver.as_std_path()).unwrap();
+            assert_eq!(live_ver, b"go1.26.1\n");
+            let (_, live_dir) = probe_shared_readonly_dir_with_stat(&gmc).unwrap();
+            assert!(live_dir.iter().any(|(n, _)| n == "new.go"));
+
+            // 2. Coalesces across sibling scopes inside `go_recheck_wave`.
+            let fresh_goroot_file = goroot.join("go.env");
+            std::fs::write(&fresh_goroot_file, b"GOPROXY=off\n").unwrap();
+            let lstat_calls = AtomicUsize::new(0);
+            let r1 = wave_lstat_shared_with(fresh_goroot_file.as_std_path(), |p| {
+                lstat_calls.fetch_add(1, Ordering::SeqCst);
+                GoWaveLstat::probe_live(p)
+            });
+            let r2 = wave_lstat_shared_with(fresh_goroot_file.as_std_path(), |p| {
+                lstat_calls.fetch_add(1, Ordering::SeqCst);
+                GoWaveLstat::probe_live(p)
+            });
+            assert_eq!(r1, r2);
+            assert_eq!(lstat_calls.load(Ordering::SeqCst), 1);
+
+            let tc_calls = AtomicUsize::new(0);
+            let b1 = probe_go_toolchain_bundle_shared(tc_key.clone(), || {
+                tc_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_bundle("go1.26.1"))
+            })
+            .unwrap();
+            let b2 = probe_go_toolchain_bundle_shared(tc_key.clone(), || {
+                tc_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_bundle("go1.26.9"))
+            })
+            .unwrap();
+            assert_eq!(b1.goversion, "go1.26.1");
+            assert_eq!(b2.goversion, "go1.26.1");
+            assert_eq!(tc_calls.load(Ordering::SeqCst), 1);
+
+            // Ancestor probe and user_go_env also coalesce inside `go_recheck_wave`.
+            let anc1 = probe_ancestor_dir_and_go_work_shared(&base);
+            assert!(matches!(
+                anc1,
+                AncestorProbe::Dir {
+                    has_go_work: false,
+                    ..
+                }
+            ));
+            assert!(go_recheck_wave().contains_ancestor(&base));
+            if let Some(uge) = super::super::user_go_env_path(&recheck_env) {
+                assert_eq!(probe_user_go_env_shared(&uge), WaveUserGoEnv::Absent);
+            }
+
+            // 3. Symlinks fail closed (`O_NOFOLLOW`) and project-private files are never cached.
+            #[cfg(unix)]
+            assert!(probe_shared_readonly_file_with_stat(sym_file.as_std_path()).is_err());
+            register_wave_gomodcache(&proj_a, proj_a.as_std_path());
+            let (_, p1) = probe_shared_readonly_file_with_stat(proj_file.as_std_path()).unwrap();
+            assert_eq!(p1, b"package main\n");
+            std::fs::write(&proj_file, b"package main // live\n").unwrap();
+            let (_, p2) = probe_shared_readonly_file_with_stat(proj_file.as_std_path()).unwrap();
+            assert_eq!(p2, b"package main // live\n");
+        }
+
+        // 4. Dropping all recheck guards immediately evicts our `go_recheck_wave` entries.
+        {
+            let st = go_recheck_wave().read();
+            assert!(!st.lstats.contains_key(ver.as_std_path()));
+            assert!(!st.ancestors.contains_key(&base));
+            assert!(!st.toolchains.contains_key(&tc_key));
+            assert!(!st.cached_mod_files.contains_key(ver.as_std_path()));
+            assert!(!st.cached_mod_files_bytes.contains_key(ver.as_std_path()));
+            assert!(!st.cached_shared_dirs.contains_key(&gmc));
+            assert!(!st.cached_shared_dirs_entries.contains_key(&gmc));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bytes_only_and_stat_elided_shared_readonly_probes_coalesce_without_leaking_elided_stamps() {
+        use std::os::unix::fs::symlink;
+
+        let _lock = lock_wave_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = utf8_canon(tmp.path());
+        let proj_a = base.join("go-1");
+        let proj_b = base.join("go-2");
+        let goroot = base.join("goroot");
+        let mod_dir = base.join("gomodcache/cache/download/example.com/dep/@v");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(&goroot).unwrap();
+        std::fs::create_dir_all(&mod_dir).unwrap();
+
+        let ver = goroot.join("VERSION");
+        let mod_file = mod_dir.join("v1.0.0.mod");
+        let proj_file = proj_a.join("local.go");
+        let sym_ver = goroot.join("VERSION.sym");
+        let sym_dir = base.join("gomodcache/symdir");
+        std::fs::write(&ver, b"go1.26.2\n").unwrap();
+        std::fs::write(&mod_file, b"module example.com/dep\n\ngo 1.24\n").unwrap();
+        std::fs::write(&proj_file, b"package main\n").unwrap();
+        symlink(&ver, &sym_ver).unwrap();
+        symlink(&mod_dir, &sym_dir).unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("PATH".into(), base.as_str().into()),
+            ("HOME".into(), base.as_str().into()),
+        ]);
+
+        {
+            let _ga = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &env);
+            let _gb = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &env);
+            register_wave_goroot(&proj_a, goroot.as_std_path());
+            register_wave_gomodcache(&proj_a, base.join("gomodcache").as_std_path());
+
+            // Populate bytes-only and entries-only caches under `stat_elided()`.
+            {
+                let _elide = super::super::dirfd_scope::GoDirFdScope::enter_stat_elided();
+                let (fp_m, b_m) = probe_cached_mod_file_shared(mod_file.as_std_path()).unwrap();
+                assert_eq!(fp_m, super::super::ELIDED_STAT_FINGERPRINT);
+                assert_eq!(b_m, b"module example.com/dep\n\ngo 1.24\n");
+
+                let (fp_v, b_v) = probe_shared_readonly_file_with_stat(ver.as_std_path()).unwrap();
+                assert_eq!(fp_v, super::super::ELIDED_STAT_FINGERPRINT);
+                assert_eq!(b_v, b"go1.26.2\n");
+
+                let (fp_d, entries_d) = probe_shared_readonly_dir_with_stat(&mod_dir).unwrap();
+                assert_eq!(fp_d, super::super::ELIDED_STAT_FINGERPRINT);
+                assert!(entries_d.iter().any(|(n, _)| n == "v1.0.0.mod"));
+
+                // Symlinks fail closed even under stat elision.
+                assert!(probe_shared_readonly_file_bytes_err(sym_ver.as_std_path()).is_err());
+                assert!(probe_shared_readonly_dir(&sym_dir).is_err());
+
+                // Mutate on disk: elided / bytes-only sibling calls reuse cached bytes/entries.
+                std::fs::write(&ver, b"go1.26.3\n").unwrap();
+                std::fs::write(&mod_file, b"module example.com/dep\n\ngo 1.25\n").unwrap();
+                std::fs::write(mod_dir.join("extra.mod"), b"extra").unwrap();
+
+                assert_eq!(
+                    probe_shared_readonly_file_bytes_err(ver.as_std_path()).unwrap(),
+                    b"go1.26.2\n"
+                );
+                let (fp_m2, b_m2) = probe_cached_mod_file_shared(mod_file.as_std_path()).unwrap();
+                assert_eq!(fp_m2, super::super::ELIDED_STAT_FINGERPRINT);
+                assert_eq!(b_m2, b"module example.com/dep\n\ngo 1.24\n");
+                let entries_d2 = probe_shared_readonly_dir(&mod_dir).unwrap();
+                assert!(!entries_d2.iter().any(|(n, _)| n == "extra.mod"));
+
+                // Project-private file is never cached even under stat elision.
+                register_wave_gomodcache(&proj_a, proj_a.as_std_path());
+                assert_eq!(
+                    probe_shared_readonly_file_bytes_err(proj_file.as_std_path()).unwrap(),
+                    b"package main\n"
+                );
+                std::fs::write(&proj_file, b"package main // changed\n").unwrap();
+                assert_eq!(
+                    probe_shared_readonly_file_bytes_err(proj_file.as_std_path()).unwrap(),
+                    b"package main // changed\n"
+                );
+            }
+
+            // Non-elided caller MUST NEVER receive `ELIDED_STAT_FINGERPRINT`; it reads
+            // real live `StatFingerprint` from disk.
+            let (real_fp_v, real_b_v) =
+                probe_shared_readonly_file_with_stat(ver.as_std_path()).unwrap();
+            assert_ne!(real_fp_v, super::super::ELIDED_STAT_FINGERPRINT);
+            assert_ne!(real_fp_v.ino, 0);
+            assert_eq!(real_b_v, b"go1.26.3\n");
+
+            let (real_fp_m, real_b_m) =
+                probe_cached_mod_file_shared(mod_file.as_std_path()).unwrap();
+            assert_ne!(real_fp_m, super::super::ELIDED_STAT_FINGERPRINT);
+            assert_ne!(real_fp_m.ino, 0);
+            assert_eq!(real_b_m, b"module example.com/dep\n\ngo 1.25\n");
+
+            let (real_fp_d, real_entries_d) =
+                probe_shared_readonly_dir_with_stat(&mod_dir).unwrap();
+            assert_ne!(real_fp_d, super::super::ELIDED_STAT_FINGERPRINT);
+            assert_ne!(real_fp_d.ino, 0);
+            assert!(real_entries_d.iter().any(|(n, _)| n == "extra.mod"));
+        }
+
+        // Our external entries are evicted cleanly on guard drop.
+        {
+            let st = go_probe_wave().read();
+            assert!(!st.cached_mod_files.contains_key(ver.as_std_path()));
+            assert!(!st.cached_mod_files.contains_key(mod_file.as_std_path()));
+            assert!(!st.cached_mod_files_bytes.contains_key(ver.as_std_path()));
+            assert!(
+                !st.cached_mod_files_bytes
+                    .contains_key(mod_file.as_std_path())
+            );
+            assert!(!st.cached_shared_dirs.contains_key(&mod_dir));
+            assert!(!st.cached_shared_dirs_entries.contains_key(&mod_dir));
         }
     }
 }
