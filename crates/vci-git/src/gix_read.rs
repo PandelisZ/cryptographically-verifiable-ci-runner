@@ -3752,6 +3752,217 @@ fn path_lstat_is_file_fast(path: &Path) -> bool {
     matches!(lstat_kind_fast(path), Ok(LstatKind::File))
 }
 
+const VERIFIED_EXISTING_DIRS_MAX: usize = 64;
+
+static VERIFIED_EXISTING_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+static ATOMIC_CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn dir_is_verified_existing(dir: &Path) -> bool {
+    let cache = VERIFIED_EXISTING_DIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.iter().any(|p| p == dir)
+}
+
+fn mark_dir_verified_existing(dir: &Path) {
+    let mut cache = VERIFIED_EXISTING_DIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|p| p == dir) {
+        if pos + 1 < cache.len() {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        }
+        return;
+    }
+    if cache.len() >= VERIFIED_EXISTING_DIRS_MAX {
+        cache.remove(0);
+    }
+    cache.push(dir.to_path_buf());
+}
+
+fn invalidate_verified_existing_dir(dir: &Path) {
+    let mut cache = VERIFIED_EXISTING_DIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.retain(|p| !p.starts_with(dir) && !dir.starts_with(p));
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn mkdir_single_no_statx_linux(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    const AT_FDCWD: std::os::fd::RawFd = -100;
+
+    let bytes = dir.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "empty directory path",
+        ));
+    }
+    match with_stack_name_nul(bytes, |nul| mkdirat_linux(AT_FDCWD, nul, 0o777)) {
+        Some(res) => res,
+        None => {
+            if bytes.contains(&0) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path contains interior NUL",
+                ));
+            }
+            let mut owned = Vec::with_capacity(bytes.len() + 1);
+            owned.extend_from_slice(bytes);
+            owned.push(0);
+            mkdirat_linux(AT_FDCWD, &owned, 0o777)
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn create_dir_all_no_statx_inner_linux(dir: &Path, depth: usize) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if depth > 64 {
+        return std::fs::create_dir_all(dir);
+    }
+    match mkdir_single_no_statx_linux(dir) {
+        Ok(()) => {
+            mark_dir_verified_existing(dir);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if path_is_dir_fast(dir) {
+                mark_dir_verified_existing(dir);
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                return Err(e);
+            };
+            invalidate_verified_existing_dir(parent);
+            create_dir_all_no_statx_inner_linux(parent, depth + 1)?;
+            match mkdir_single_no_statx_linux(dir) {
+                Ok(()) => {
+                    mark_dir_verified_existing(dir);
+                    Ok(())
+                }
+                Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if path_is_dir_fast(dir) {
+                        mark_dir_verified_existing(dir);
+                        Ok(())
+                    } else {
+                        Err(e2)
+                    }
+                }
+                Err(e2) => Err(e2),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Zero-`statx` directory creation (`mkdirat(AT_FDCWD, ...)` + `path_is_dir_fast`
+/// on Linux). Always verifies/creates `dir` live and records it in
+/// `VERIFIED_EXISTING_DIRS`.
+fn create_dir_all_no_statx(dir: &Path) -> std::io::Result<()> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        create_dir_all_no_statx_inner_linux(dir, 0)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        std::fs::create_dir_all(dir)?;
+        mark_dir_verified_existing(dir);
+        Ok(())
+    }
+}
+
+/// Zero-`statx` directory creation guarded by `VERIFIED_EXISTING_DIRS`.
+/// Callers that subsequently create a file in `dir` MUST call
+/// [`invalidate_verified_existing_dir`] and fall back to
+/// [`create_dir_all_no_statx`] if that file open fails with `NotFound`.
+#[allow(dead_code)]
+fn create_dir_all_no_statx_cached(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir_is_verified_existing(dir) {
+        return Ok(());
+    }
+    create_dir_all_no_statx(dir)
+}
+
+/// Atomically persist a best-effort cache file to `path` with zero `getrandom`
+/// (uses `cached_pid()` + an atomic sequence counter instead of `tempfile`'s
+/// RNG), zero `statx`, and zero `mkdir` calls when `path`'s parent directory
+/// already exists. If the parent directory was removed externally, `NotFound`
+/// evicts the directory cache and recreates it transparently.
+fn write_atomic_cache_file_no_statx(path: &Path, bytes: &[u8]) -> bool {
+    use std::io::Write as _;
+
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let seq = ATOMIC_CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("vci-cache"));
+    tmp_name.push(format!(".tmp.{}.{seq}", cached_pid()));
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+
+    let mut file = match opts.open(&tmp_path) {
+        Ok(f) => {
+            mark_dir_verified_existing(parent);
+            f
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            invalidate_verified_existing_dir(parent);
+            if create_dir_all_no_statx(parent).is_err() {
+                return false;
+            }
+            match opts.open(&tmp_path) {
+                Ok(f) => f,
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+
+    if file.write_all(bytes).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    drop(file);
+    if std::fs::rename(&tmp_path, path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
 /// Read symlink target bytes of `name_nul` relative to `dir_fd` via Linux
 /// `SYS_readlinkat` without building a full path.
 #[cfg(all(
@@ -7015,25 +7226,30 @@ fn xdg_pack_mtime_cache_path(
 }
 
 #[cfg(unix)]
-fn encode_pack_mtime_cache(
+fn encode_pack_mtime_cache_into(
     stamp: FileStamp,
     dir_settled: bool,
     sorted_records: &[PackMtimeRecord],
-) -> Option<Vec<u8>> {
+    buf: &mut Vec<u8>,
+) -> bool {
+    buf.clear();
     if sorted_records.is_empty() || sorted_records.len() > MAX_CACHED_PACKS {
-        return None;
+        return false;
     }
-    let (mtime_sec, mtime_nsec) = pack_mtime_stamp_mtime_pair(stamp)?;
+    let Some((mtime_sec, mtime_nsec)) = pack_mtime_stamp_mtime_pair(stamp) else {
+        return false;
+    };
     let flags = if dir_settled {
         PACK_MTIME_FLAG_DIR_SETTLED
     } else {
         0
     };
-    let mut buf = Vec::with_capacity(
-        PACK_MTIME_XDG_HEADER_LEN
-            + sorted_records.len() * PACK_MTIME_XDG_RECORD_LEN
-            + PACK_MTIME_XDG_TRAILER_LEN,
-    );
+    let needed = PACK_MTIME_XDG_HEADER_LEN
+        + sorted_records.len() * PACK_MTIME_XDG_RECORD_LEN
+        + PACK_MTIME_XDG_TRAILER_LEN;
+    if buf.capacity() < needed {
+        buf.reserve(needed - buf.len());
+    }
     buf.extend_from_slice(PACK_MTIME_XDG_MAGIC);
     buf.extend_from_slice(&stamp.dev.to_le_bytes());
     buf.extend_from_slice(&stamp.ino.to_le_bytes());
@@ -7052,9 +7268,20 @@ fn encode_pack_mtime_cache(
         buf.extend_from_slice(&rec.mtime_sec.to_le_bytes());
         buf.extend_from_slice(&rec.mtime_nsec.to_le_bytes());
     }
-    let checksum = fnv1a_64_bytes(&buf);
+    let checksum = fnv1a_64_bytes(buf);
     buf.extend_from_slice(&checksum.to_le_bytes());
-    Some(buf)
+    true
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn encode_pack_mtime_cache(
+    stamp: FileStamp,
+    dir_settled: bool,
+    sorted_records: &[PackMtimeRecord],
+) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    encode_pack_mtime_cache_into(stamp, dir_settled, sorted_records, &mut buf).then_some(buf)
 }
 
 #[cfg(unix)]
@@ -7126,26 +7353,145 @@ fn decode_pack_mtime_cache_any(bytes: &[u8]) -> Option<(FileStamp, bool, Vec<Pac
 }
 
 #[cfg(unix)]
+struct PackOpenScratch {
+    idx_name_arena: Vec<u8>,
+    raw_idx: Vec<(u32, u32, u64, u8)>,
+    pack_name_arena: Vec<u8>,
+    pack_entries: Vec<(u64, u32, u32, u64)>,
+    unknown_packs: Vec<(u32, u32, u32)>,
+    live_keys: Vec<PackMtimeKey>,
+    matched_mtimes: Vec<Option<(i64, i64)>>,
+    sorted_records: Vec<PackMtimeRecord>,
+    encode_buf: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl PackOpenScratch {
+    const fn new() -> Self {
+        Self {
+            idx_name_arena: Vec::new(),
+            raw_idx: Vec::new(),
+            pack_name_arena: Vec::new(),
+            pack_entries: Vec::new(),
+            unknown_packs: Vec::new(),
+            live_keys: Vec::new(),
+            matched_mtimes: Vec::new(),
+            sorted_records: Vec::new(),
+            encode_buf: Vec::new(),
+        }
+    }
+
+    fn reset_scan(&mut self) {
+        self.idx_name_arena.clear();
+        self.raw_idx.clear();
+        self.pack_name_arena.clear();
+        self.pack_entries.clear();
+        self.unknown_packs.clear();
+        self.live_keys.clear();
+        self.matched_mtimes.clear();
+        // Keep steady-state capacities compact (<64 KiB) so buffers are reused
+        // across scans without retaining unusually large allocations.
+        if self.idx_name_arena.capacity() > 64 * 1024 {
+            self.idx_name_arena.shrink_to(32 * 1024);
+        }
+        if self.pack_name_arena.capacity() > 64 * 1024 {
+            self.pack_name_arena.shrink_to(32 * 1024);
+        }
+    }
+
+    fn reset_store(&mut self) {
+        self.sorted_records.clear();
+        self.encode_buf.clear();
+        if self.encode_buf.capacity() > 64 * 1024 {
+            self.encode_buf.shrink_to(32 * 1024);
+        }
+    }
+}
+
+#[cfg(unix)]
+thread_local! {
+    static PACK_OPEN_SCRATCH: std::cell::RefCell<PackOpenScratch> =
+        const { std::cell::RefCell::new(PackOpenScratch::new()) };
+}
+
+type PackOpenFlight = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+static PACK_OPEN_INFLIGHT: std::sync::Mutex<Vec<(std::path::PathBuf, PackOpenFlight)>> =
+    std::sync::Mutex::new(Vec::new());
+
+struct PackOpenFlightGuard {
+    objects_dir: std::path::PathBuf,
+    flight: PackOpenFlight,
+}
+
+impl Drop for PackOpenFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut inflight = PACK_OPEN_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = inflight.iter().position(|(d, f)| {
+                d == &self.objects_dir && std::sync::Arc::ptr_eq(f, &self.flight)
+            }) {
+                inflight.remove(pos);
+            }
+        }
+        let (lock, cvar) = &*self.flight;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
+fn acquire_or_wait_pack_open_flight(objects_dir: &Path) -> Option<PackOpenFlightGuard> {
+    let existing = {
+        let mut inflight = PACK_OPEN_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, flight)) = inflight.iter().find(|(d, _)| d == objects_dir) {
+            Some(std::sync::Arc::clone(flight))
+        } else {
+            let flight =
+                std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            inflight.push((objects_dir.to_path_buf(), std::sync::Arc::clone(&flight)));
+            return Some(PackOpenFlightGuard {
+                objects_dir: objects_dir.to_path_buf(),
+                flight,
+            });
+        }
+    };
+    if let Some(flight) = existing {
+        let (lock, cvar) = &*flight;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = cvar.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
 type IncrementalPackMtimeMatch = (Vec<Option<(i64, i64)>>, usize);
 
 #[cfg(unix)]
-fn match_pack_mtimes_incremental(
+fn match_pack_mtimes_incremental_into(
     cached: &[PackMtimeRecord],
     live_keys: &[PackMtimeKey],
-) -> Option<IncrementalPackMtimeMatch> {
+    out: &mut Vec<Option<(i64, i64)>>,
+) -> Option<usize> {
+    out.clear();
     if cached.len() > MAX_CACHED_PACKS || live_keys.len() > MAX_CACHED_PACKS {
         return None;
     }
     // `MAX_CACHED_PACKS == 512`, so an 8 × u64 stack bitset verifies each
     // cached record matches at most one live `.idx` entry with zero heap allocs.
     let mut seen = [0u64; MAX_CACHED_PACKS.div_ceil(64)];
-    let mut out = Vec::with_capacity(live_keys.len());
+    if out.capacity() < live_keys.len() {
+        out.reserve(live_keys.len() - out.len());
+    }
     let mut matched = 0usize;
     for key in live_keys {
         if let Ok(pos) = cached.binary_search_by_key(&key.idx_ino, |r| r.idx_ino) {
             let word = pos / 64;
             let bit = 1u64 << (pos % 64);
             if (seen[word] & bit) != 0 {
+                out.clear();
                 return None;
             }
             seen[word] |= bit;
@@ -7160,10 +7506,22 @@ fn match_pack_mtimes_incremental(
             out.push(None);
         }
     }
+    Some(matched)
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn match_pack_mtimes_incremental(
+    cached: &[PackMtimeRecord],
+    live_keys: &[PackMtimeKey],
+) -> Option<IncrementalPackMtimeMatch> {
+    let mut out = Vec::with_capacity(live_keys.len());
+    let matched = match_pack_mtimes_incremental_into(cached, live_keys, &mut out)?;
     Some((out, matched))
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 struct PackMtimeLookup {
     mtimes: Vec<Option<(i64, i64)>>,
     exact_settled_hit: bool,
@@ -7174,28 +7532,77 @@ struct PackMtimeLookup {
 }
 
 #[cfg(unix)]
-fn lookup_pack_mtime_cache(
+struct PackMtimeLookupMeta {
+    exact_settled_hit: bool,
+    xdg_basis: Option<(usize, usize)>,
+}
+
+#[cfg(unix)]
+fn upsert_pack_mtime_cache_entry(
+    objects_dir: &Path,
+    live_stamp: FileStamp,
+    dir_settled: bool,
+    records: &[PackMtimeRecord],
+) {
+    let mut cache = PACK_MTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|e| e.objects_dir == objects_dir) {
+        let last = cache.len() - 1;
+        if pos != last {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        }
+        if let Some(entry) = cache.last_mut() {
+            entry.pack_dir_stamp = live_stamp;
+            entry.dir_stamp_settled = dir_settled;
+            entry.records.clear();
+            entry.records.extend_from_slice(records);
+        }
+        return;
+    }
+    if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+        // Reuse the evicted slot's `records` Vec buffer in place instead of
+        // dropping and re-allocating a fresh heap block.
+        let mut recycled = cache.remove(0);
+        recycled.objects_dir.clear();
+        recycled.objects_dir.push(objects_dir);
+        recycled.pack_dir_stamp = live_stamp;
+        recycled.dir_stamp_settled = dir_settled;
+        recycled.records.clear();
+        recycled.records.extend_from_slice(records);
+        cache.push(recycled);
+        return;
+    }
+    cache.push(PackMtimeCacheEntry {
+        objects_dir: objects_dir.to_path_buf(),
+        pack_dir_stamp: live_stamp,
+        dir_stamp_settled: dir_settled,
+        records: records.to_vec(),
+    });
+}
+
+#[cfg(unix)]
+fn lookup_pack_mtime_cache_into(
     objects_dir: &Path,
     pack_dir: &Path,
     common_dir: Option<&Path>,
     live_stamp: FileStamp,
     live_keys: &[PackMtimeKey],
-) -> Option<PackMtimeLookup> {
+    mtimes_out: &mut Vec<Option<(i64, i64)>>,
+) -> Option<PackMtimeLookupMeta> {
     {
         let mut cache = PACK_MTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = cache.iter().position(|e| e.objects_dir == objects_dir) {
             let exact_dir = cache[pos].dir_stamp_settled && cache[pos].pack_dir_stamp == live_stamp;
             if exact_dir || pack_mtime_stamp_not_regressed(cache[pos].pack_dir_stamp, live_stamp) {
-                if let Some((mtimes, matched)) =
-                    match_pack_mtimes_incremental(&cache[pos].records, live_keys)
+                if let Some(matched) =
+                    match_pack_mtimes_incremental_into(&cache[pos].records, live_keys, mtimes_out)
                 {
                     let exact_settled_hit = exact_dir
                         && matched == live_keys.len()
                         && cache[pos].records.len() == live_keys.len();
                     if exact_settled_hit || matched > 0 {
                         let cached_len = cache[pos].records.len();
-                        return Some(PackMtimeLookup {
-                            mtimes,
+                        return Some(PackMtimeLookupMeta {
                             exact_settled_hit,
                             xdg_basis: (cached_len > 8).then_some((cached_len, matched)),
                         });
@@ -7240,7 +7647,7 @@ fn lookup_pack_mtime_cache(
     if !exact_dir && !pack_mtime_stamp_not_regressed(cached_stamp, live_stamp) {
         return None;
     }
-    let (mtimes, matched) = match_pack_mtimes_incremental(&decoded, live_keys)?;
+    let matched = match_pack_mtimes_incremental_into(&decoded, live_keys, mtimes_out)?;
     let exact_settled_hit =
         exact_dir && matched == live_keys.len() && decoded.len() == live_keys.len();
     if !exact_settled_hit && matched == 0 {
@@ -7248,23 +7655,36 @@ fn lookup_pack_mtime_cache(
     }
     let cached_count = decoded.len();
     if exact_settled_hit {
-        let mut cache = PACK_MTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = cache.iter().position(|e| e.objects_dir == objects_dir) {
-            cache.remove(pos);
-        } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
-            cache.remove(0);
-        }
-        cache.push(PackMtimeCacheEntry {
-            objects_dir: objects_dir.to_path_buf(),
-            pack_dir_stamp: live_stamp,
-            dir_stamp_settled: true,
-            records: decoded,
-        });
+        upsert_pack_mtime_cache_entry(objects_dir, live_stamp, true, &decoded);
     }
-    Some(PackMtimeLookup {
-        mtimes,
+    Some(PackMtimeLookupMeta {
         exact_settled_hit,
         xdg_basis: Some((cached_count, matched)),
+    })
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn lookup_pack_mtime_cache(
+    objects_dir: &Path,
+    pack_dir: &Path,
+    common_dir: Option<&Path>,
+    live_stamp: FileStamp,
+    live_keys: &[PackMtimeKey],
+) -> Option<PackMtimeLookup> {
+    let mut mtimes = Vec::with_capacity(live_keys.len());
+    let meta = lookup_pack_mtime_cache_into(
+        objects_dir,
+        pack_dir,
+        common_dir,
+        live_stamp,
+        live_keys,
+        &mut mtimes,
+    )?;
+    Some(PackMtimeLookup {
+        mtimes,
+        exact_settled_hit: meta.exact_settled_hit,
+        xdg_basis: meta.xdg_basis,
     })
 }
 
@@ -7277,87 +7697,77 @@ fn store_pack_mtime_cache(
     packs: &[std::sync::Arc<CachedPackSlot>],
     xdg_basis: Option<(usize, usize)>,
 ) {
-    use std::io::Write as _;
-
     if packs.len() <= 4 || packs.len() > MAX_CACHED_PACKS {
         return;
     }
-    // Persist only settled pack mtimes so racy newly-created packs (< 20 ms
-    // old or future-dated) are never cached and are always re-statted on the
-    // next open until settled.
-    let mut sorted = Vec::with_capacity(packs.len());
-    for slot in packs {
-        let (Some(idx_ino), Some(pack_ino), Some((sec, nsec))) =
-            (slot.idx_ino, slot.pack_ino, slot.idx_mtime)
-        else {
-            continue;
-        };
-        if !mtime_pair_is_settled(sec, nsec) {
-            continue;
+    PACK_OPEN_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.reset_store();
+        // Persist only settled pack mtimes so racy newly-created packs (< 20 ms
+        // old or future-dated) are never cached and are always re-statted on the
+        // next open until settled.
+        if scratch.sorted_records.capacity() < packs.len() {
+            let need = packs.len() - scratch.sorted_records.len();
+            scratch.sorted_records.reserve(need);
         }
-        let Some(name_hash) = pack_idx_name_hash_from_path(&slot.idx_path, None) else {
-            continue;
-        };
-        sorted.push(PackMtimeRecord {
-            idx_ino,
-            pack_ino,
-            name_hash,
-            mtime_sec: sec,
-            mtime_nsec: nsec,
-        });
-    }
-    if sorted.len() <= 4 {
-        return;
-    }
-    sorted.sort_unstable_by_key(|r| r.idx_ino);
-    if sorted.windows(2).any(|w| w[0].idx_ino == w[1].idx_ino) {
-        return;
-    }
-    let dir_settled = stamp_is_settled(live_stamp) && sorted.len() == packs.len();
-    let xdg_unchanged = !dir_settled
-        && xdg_basis.is_some_and(|(cached_count, matched)| {
-            cached_count == sorted.len() && matched == sorted.len()
-        });
-    let encoded = if sorted.len() > 8 && !xdg_unchanged {
-        encode_pack_mtime_cache(live_stamp, dir_settled, &sorted)
-    } else {
-        None
-    };
-    {
-        let mut cache = PACK_MTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = cache.iter().position(|e| e.objects_dir == objects_dir) {
-            cache.remove(pos);
-        } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
-            cache.remove(0);
-        }
-        cache.push(PackMtimeCacheEntry {
-            objects_dir: objects_dir.to_path_buf(),
-            pack_dir_stamp: live_stamp,
-            dir_stamp_settled: dir_settled,
-            records: sorted,
-        });
-    }
-    if let (Some(bytes), Some(xdg_path)) =
-        (encoded, xdg_pack_mtime_cache_path(pack_dir, common_dir))
-        && let Some(parent) = xdg_path.parent()
-    {
-        let tmp = match tempfile::NamedTempFile::new_in(parent) {
-            Ok(t) => Some(t),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if std::fs::create_dir_all(parent).is_ok() {
-                    tempfile::NamedTempFile::new_in(parent).ok()
-                } else {
-                    None
-                }
+        for slot in packs {
+            let (Some(idx_ino), Some(pack_ino), Some((sec, nsec))) =
+                (slot.idx_ino, slot.pack_ino, slot.idx_mtime)
+            else {
+                continue;
+            };
+            if !mtime_pair_is_settled(sec, nsec) {
+                continue;
             }
-            Err(_) => None,
-        };
-        if let Some(mut tmp) = tmp
-            && tmp.write_all(&bytes).is_ok()
-        {
-            let _ = tmp.persist(&xdg_path);
+            let Some(name_hash) = pack_idx_name_hash_from_path(&slot.idx_path, None) else {
+                continue;
+            };
+            scratch.sorted_records.push(PackMtimeRecord {
+                idx_ino,
+                pack_ino,
+                name_hash,
+                mtime_sec: sec,
+                mtime_nsec: nsec,
+            });
         }
-    }
+        if scratch.sorted_records.len() <= 4 {
+            return;
+        }
+        scratch.sorted_records.sort_unstable_by_key(|r| r.idx_ino);
+        if scratch
+            .sorted_records
+            .windows(2)
+            .any(|w| w[0].idx_ino == w[1].idx_ino)
+        {
+            return;
+        }
+        let dir_settled =
+            stamp_is_settled(live_stamp) && scratch.sorted_records.len() == packs.len();
+        let xdg_unchanged = !dir_settled
+            && xdg_basis.is_some_and(|(cached_count, matched)| {
+                cached_count == scratch.sorted_records.len()
+                    && matched == scratch.sorted_records.len()
+            });
+        upsert_pack_mtime_cache_entry(
+            objects_dir,
+            live_stamp,
+            dir_settled,
+            &scratch.sorted_records,
+        );
+        if scratch.sorted_records.len() > 8
+            && !xdg_unchanged
+            && let Some(xdg_path) = xdg_pack_mtime_cache_path(pack_dir, common_dir)
+        {
+            let PackOpenScratch {
+                sorted_records,
+                encode_buf,
+                ..
+            } = &mut *scratch;
+            if encode_pack_mtime_cache_into(live_stamp, dir_settled, sorted_records, encode_buf) {
+                let _ = write_atomic_cache_file_no_statx(&xdg_path, encode_buf);
+            }
+        }
+    });
 }
 
 struct PackDirSigCacheEntry {
@@ -7373,6 +7783,90 @@ static PACK_DIR_SIG_CACHE: std::sync::Mutex<Vec<PackDirSigCacheEntry>> =
 fn clear_pack_dir_sig_cache_for_common_dir(common_dir: &Path) {
     let mut cache = PACK_DIR_SIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|e| e.common_dir != common_dir);
+}
+
+struct ObjectsFanoutCacheEntry {
+    common_dir: std::path::PathBuf,
+    objects_dir_stamp: FileStamp,
+    mask: [u64; 4],
+}
+
+static OBJECTS_FANOUT_MASK_CACHE: std::sync::Mutex<Vec<ObjectsFanoutCacheEntry>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn clear_global_objects_fanout_mask_for_common_dir(common_dir: &Path) {
+    let mut cache = OBJECTS_FANOUT_MASK_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| e.common_dir != common_dir);
+}
+
+fn lookup_global_objects_fanout_mask(common_dir: &Path, objects_dir: &Path) -> Option<[u64; 4]> {
+    let cached = {
+        let cache = OBJECTS_FANOUT_MASK_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .rev()
+            .find(|e| e.common_dir == common_dir)
+            .map(|e| (e.objects_dir_stamp, e.mask))
+    }?;
+    let live_stamp = file_stamp_scoped(objects_dir);
+    if live_stamp == Some(cached.0) && stamp_is_settled(cached.0) {
+        return Some(cached.1);
+    }
+    clear_global_objects_fanout_mask_for_common_dir(common_dir);
+    None
+}
+
+fn store_global_objects_fanout_mask(
+    common_dir: &Path,
+    objects_dir_stamp: FileStamp,
+    mask: [u64; 4],
+) {
+    if !stamp_is_settled(objects_dir_stamp) {
+        return;
+    }
+    let mut cache = OBJECTS_FANOUT_MASK_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|e| e.common_dir == common_dir) {
+        let last = cache.len() - 1;
+        if pos != last {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        }
+        if let Some(entry) = cache.last_mut() {
+            entry.objects_dir_stamp = objects_dir_stamp;
+            entry.mask = mask;
+        }
+        return;
+    }
+    if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+        cache.remove(0);
+    }
+    cache.push(ObjectsFanoutCacheEntry {
+        common_dir: common_dir.to_path_buf(),
+        objects_dir_stamp,
+        mask,
+    });
+}
+
+fn mark_global_objects_fanout_mask_bucket(common_dir: &Path, bucket: u8) {
+    let word = (bucket >> 6) as usize;
+    let bit = 1u64 << (bucket & 63);
+    let mut cache = OBJECTS_FANOUT_MASK_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|e| e.common_dir == common_dir)
+        && (cache[pos].mask[word] & bit) == 0
+    {
+        // Creating a previously absent `objects/<xx>` fanout directory mutates
+        // `objects/`'s directory mtime; drop the stale entry so subsequent
+        // lookups re-verify live state once settled.
+        cache.remove(pos);
+    }
 }
 
 /// Return the already-mmapped `CachedPacks` for `objects_dir` without issuing
@@ -7508,10 +8002,27 @@ fn open_cached_packs_uncached(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     let mut preopened_pack_dir: Option<std::fs::File> = None;
-    let has_cached_entry = !force_rescan && {
+    let mut has_cached_entry = !force_rescan && {
         let cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.iter().any(|e| e.objects_dir == objects_dir)
     };
+    let mut _flight_guard: Option<PackOpenFlightGuard> = None;
+    if !force_rescan && !bypass_scoped_stamp && precomputed_stamp.is_none() && !has_cached_entry {
+        match acquire_or_wait_pack_open_flight(objects_dir) {
+            Some(guard) => {
+                _flight_guard = Some(guard);
+            }
+            None => {
+                // Another thread just finished scanning `objects_dir`; re-check
+                // `PACK_CACHE` so we share its `Arc<CachedPacks>` and mmaps
+                // instead of doing a duplicate directory scan.
+                has_cached_entry = {
+                    let cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.iter().any(|e| e.objects_dir == objects_dir)
+                };
+            }
+        }
+    }
     let stamp = if let Some(s) = precomputed_stamp {
         s
     } else if !force_rescan
@@ -7617,142 +8128,382 @@ fn open_cached_packs_uncached(
         found.map(|e| std::sync::Arc::clone(&e.packs))
     };
     let reuse_source = prev_hint.or(existing_cached.as_ref());
+
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    let mut pack_dir_file: Option<std::fs::File> = None;
+    let linux_fast_arc: Option<Option<std::sync::Arc<CachedPacks>>> = (|| {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        const LINUX_DT_LNK: u8 = 10;
+        const S_IFMT: u32 = 0o170000;
+        const S_IFREG: u32 = 0o100000;
+        const S_IFLNK: u32 = 0o120000;
+
+        let open_res = match preopened_pack_dir.take() {
+            Some(file) => Ok(file),
+            None => match common_dir {
+                Some(cd) => open_dir_nofollow_scoped_linux(cd, "objects/pack"),
+                None => open_dir_nofollow_linux(&pack_dir),
+            },
+        };
+        let file = match open_res {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            Err(_) => return None,
+        };
+        let dir_fd = file.as_raw_fd();
+        let single_shot =
+            stamp.is_some_and(|st| fstatfs_is_single_shot_local_fs_linux(dir_fd, Some(st.dev)));
+
+        let mut need_store_mtime = false;
+        let mut pack_mtime_xdg_basis: Option<(usize, usize)> = None;
+        let built_arc: Option<Option<std::sync::Arc<CachedPacks>>> =
+            PACK_OPEN_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                scratch.reset_scan();
+                let mut arena_overflow = false;
+                let scan_ok = for_each_dirent_linux_buf_opts::<8192>(
+                    dir_fd,
+                    single_shot,
+                    |name, d_ino, d_type| {
+                        if d_type != LINUX_DT_REG
+                            && d_type != LINUX_DT_LNK
+                            && d_type != LINUX_DT_UNKNOWN
+                        {
+                            return true;
+                        }
+                        if name.len() > 4 && name.ends_with(b".idx") {
+                            let Ok(off) = u32::try_from(scratch.idx_name_arena.len()) else {
+                                arena_overflow = true;
+                                return false;
+                            };
+                            let Ok(len) = u32::try_from(name.len()) else {
+                                arena_overflow = true;
+                                return false;
+                            };
+                            scratch.idx_name_arena.extend_from_slice(name);
+                            scratch.raw_idx.push((off, len, d_ino, d_type));
+                        } else if name.len() > 5 && name.ends_with(b".pack") {
+                            let Ok(off) = u32::try_from(scratch.pack_name_arena.len()) else {
+                                arena_overflow = true;
+                                return false;
+                            };
+                            let Ok(len) = u32::try_from(name.len()) else {
+                                arena_overflow = true;
+                                return false;
+                            };
+                            let stem_len = len - 5;
+                            let stem_hash = fnv1a_64_bytes(&name[..stem_len as usize]);
+                            scratch.pack_name_arena.extend_from_slice(name);
+                            let entry_idx = scratch.pack_entries.len();
+                            scratch.pack_entries.push((stem_hash, off, stem_len, d_ino));
+                            if d_type == LINUX_DT_UNKNOWN
+                                && let Ok(eidx) = u32::try_from(entry_idx)
+                            {
+                                scratch.unknown_packs.push((eidx, off, len));
+                            }
+                        }
+                        true
+                    },
+                );
+                if scan_ok.is_none() || arena_overflow {
+                    return None;
+                }
+                if !scratch.unknown_packs.is_empty() {
+                    for i in 0..scratch.unknown_packs.len() {
+                        let (eidx, off, len) = scratch.unknown_packs[i];
+                        let name_bytes =
+                            &scratch.pack_name_arena[off as usize..(off + len) as usize];
+                        let is_valid = with_stack_name_nul(name_bytes, |nul| {
+                            fstatat_nofollow_linux(dir_fd, nul)
+                        })
+                        .and_then(Result::ok)
+                        .is_some_and(|st| {
+                            let kind = st.st_mode & S_IFMT;
+                            kind == S_IFREG || kind == S_IFLNK
+                        });
+                        if !is_valid {
+                            scratch.pack_entries[eidx as usize].2 = u32::MAX;
+                        }
+                    }
+                    scratch.pack_entries.retain(|e| e.2 != u32::MAX);
+                }
+                scratch.pack_entries.sort_unstable_by_key(|e| (e.0, e.2));
+
+                type ReuseByIdxName<'a> =
+                    HashMap<&'a [u8], (usize, &'a std::sync::Arc<CachedPackSlot>)>;
+                let reuse_by_idx_name: Option<ReuseByIdxName<'_>> =
+                    reuse_source.filter(|src| src.packs.len() > 8).map(|src| {
+                        let mut m = fx_map_cap(src.packs.len());
+                        for (i, slot) in src.packs.iter().enumerate() {
+                            if let Some(fname) = slot.idx_path.file_name() {
+                                m.insert(fname.as_bytes(), (i, slot));
+                            }
+                        }
+                        m
+                    });
+
+                struct LinuxNewPackEntry {
+                    off: u32,
+                    len: u32,
+                    idx_ino: u64,
+                    pack_ino: u64,
+                    pre_mtime: Option<(i64, i64)>,
+                }
+                let mut reused: Vec<(usize, std::sync::Arc<CachedPackSlot>)> = Vec::new();
+                let mut new_entries: Vec<LinuxNewPackEntry> = Vec::new();
+
+                for &(off, len, idx_ino, d_type) in &scratch.raw_idx {
+                    let name_bytes = &scratch.idx_name_arena[off as usize..(off + len) as usize];
+                    let stem_bytes = &name_bytes[..name_bytes.len() - 4];
+                    let stem_hash = fnv1a_64_bytes(stem_bytes);
+                    let stem_len = stem_bytes.len() as u32;
+                    let start = scratch
+                        .pack_entries
+                        .partition_point(|e| (e.0, e.2) < (stem_hash, stem_len));
+                    let mut pack_ino_opt = None;
+                    for &(h, poff, plen, pino) in &scratch.pack_entries[start..] {
+                        if h != stem_hash || plen != stem_len {
+                            break;
+                        }
+                        if &scratch.pack_name_arena[poff as usize..(poff + plen) as usize]
+                            == stem_bytes
+                        {
+                            pack_ino_opt = Some(pino);
+                            break;
+                        }
+                    }
+                    let Some(pack_ino) = pack_ino_opt else {
+                        continue;
+                    };
+                    let mut pre_mtime = None;
+                    if d_type == LINUX_DT_UNKNOWN {
+                        let st_opt = with_stack_name_nul(name_bytes, |nul| {
+                            fstatat_nofollow_linux(dir_fd, nul)
+                        })
+                        .and_then(Result::ok);
+                        let Some(st) = st_opt else {
+                            continue;
+                        };
+                        let kind = st.st_mode & S_IFMT;
+                        if kind != S_IFREG && kind != S_IFLNK {
+                            continue;
+                        }
+                        pre_mtime = Some((st.st_mtime, st.st_mtime_nsec));
+                    }
+                    let existing = if let Some(ref map) = reuse_by_idx_name {
+                        map.get(name_bytes).copied().filter(|(_, slot)| {
+                            slot.idx_ino.is_none_or(|ino| ino == idx_ino)
+                                && slot.pack_ino.is_none_or(|ino| ino == pack_ino)
+                        })
+                    } else {
+                        reuse_source.and_then(|src| {
+                            src.packs.iter().enumerate().find(|(_, slot)| {
+                                slot.idx_path
+                                    .file_name()
+                                    .is_some_and(|f| f.as_bytes() == name_bytes)
+                                    && slot.idx_ino.is_none_or(|ino| ino == idx_ino)
+                                    && slot.pack_ino.is_none_or(|ino| ino == pack_ino)
+                            })
+                        })
+                    };
+                    if let Some((src_idx, slot)) = existing {
+                        reused.push((src_idx, std::sync::Arc::clone(slot)));
+                    } else {
+                        new_entries.push(LinuxNewPackEntry {
+                            off,
+                            len,
+                            idx_ino,
+                            pack_ino,
+                            pre_mtime,
+                        });
+                    }
+                    if reused.len() + new_entries.len() > MAX_CACHED_PACKS {
+                        return Some(None);
+                    }
+                }
+
+                if new_entries.is_empty()
+                    && let Some(src) = reuse_source
+                    && reused.len() == src.packs.len()
+                {
+                    return Some(Some(std::sync::Arc::clone(src)));
+                }
+
+                let total_packs = reused.len() + new_entries.len();
+                let need_mtime_stat =
+                    total_packs > 4 && (reuse_source.is_none() || new_entries.len() > 1);
+                let mut pack_mtime_exact_hit = false;
+                let mut have_cached_mtimes = false;
+                if need_mtime_stat
+                    && !new_entries.is_empty()
+                    && let Some(live_stamp) = stamp
+                {
+                    scratch.live_keys.clear();
+                    if scratch.live_keys.capacity() < new_entries.len() {
+                        let need = new_entries.len() - scratch.live_keys.len();
+                        scratch.live_keys.reserve(need);
+                    }
+                    for entry in &new_entries {
+                        let name_hash = fnv1a_64_bytes(
+                            &scratch.idx_name_arena
+                                [entry.off as usize..(entry.off + entry.len) as usize],
+                        );
+                        scratch.live_keys.push(PackMtimeKey {
+                            idx_ino: entry.idx_ino,
+                            pack_ino: entry.pack_ino,
+                            name_hash,
+                        });
+                    }
+                    let PackOpenScratch {
+                        live_keys,
+                        matched_mtimes,
+                        ..
+                    } = &mut *scratch;
+                    if let Some(meta) = lookup_pack_mtime_cache_into(
+                        objects_dir,
+                        &pack_dir,
+                        common_dir,
+                        live_stamp,
+                        live_keys,
+                        matched_mtimes,
+                    ) {
+                        pack_mtime_exact_hit =
+                            !force_rescan && reused.is_empty() && meta.exact_settled_hit;
+                        pack_mtime_xdg_basis =
+                            reused.is_empty().then_some(meta.xdg_basis).flatten();
+                        have_cached_mtimes = true;
+                    }
+                }
+
+                let mut packs = Vec::with_capacity(total_packs);
+                let mut pack_name_buf = Vec::<u8>::with_capacity(64);
+                for (i, entry) in new_entries.into_iter().enumerate() {
+                    let LinuxNewPackEntry {
+                        off,
+                        len,
+                        idx_ino,
+                        pack_ino,
+                        pre_mtime,
+                    } = entry;
+                    let name_bytes = &scratch.idx_name_arena[off as usize..(off + len) as usize];
+                    let idx_path = pack_dir.join(std::ffi::OsStr::from_bytes(name_bytes));
+                    pack_name_buf.clear();
+                    pack_name_buf.extend_from_slice(&name_bytes[..name_bytes.len() - 4]);
+                    pack_name_buf.extend_from_slice(b".pack");
+                    let pack_path = pack_dir.join(std::ffi::OsStr::from_bytes(&pack_name_buf));
+                    let cached_slot_mtime = if have_cached_mtimes {
+                        scratch.matched_mtimes[i]
+                    } else {
+                        None
+                    };
+                    let idx_mtime = if !need_mtime_stat || pre_mtime.is_some() {
+                        pre_mtime
+                    } else if cached_slot_mtime.is_some() {
+                        cached_slot_mtime
+                    } else {
+                        with_stack_name_nul(name_bytes, |nul| fstatat_nofollow_linux(dir_fd, nul))
+                            .and_then(Result::ok)
+                            .map(|st| (st.st_mtime, st.st_mtime_nsec))
+                            .or_else(|| mtime_pair_for_path(&idx_path))
+                    };
+                    packs.push(std::sync::Arc::new(CachedPackSlot {
+                        idx_path,
+                        idx: std::sync::OnceLock::new(),
+                        pack_path,
+                        idx_ino: Some(idx_ino),
+                        pack_ino: Some(pack_ino),
+                        idx_mtime,
+                        pack: std::sync::OnceLock::new(),
+                    }));
+                }
+
+                if packs.len() > 1 {
+                    if need_mtime_stat {
+                        packs.sort_unstable_by_key(|a| {
+                            std::cmp::Reverse((
+                                a.idx_mtime.unwrap_or((i64::MIN, i64::MIN)),
+                                a.idx_ino.unwrap_or(u64::MAX),
+                            ))
+                        });
+                    } else {
+                        packs.sort_unstable_by_key(|a| {
+                            std::cmp::Reverse(a.idx_ino.unwrap_or(u64::MAX))
+                        });
+                    }
+                }
+                if !reused.is_empty() {
+                    reused.sort_unstable_by_key(|(src_idx, _)| *src_idx);
+                    packs.extend(reused.into_iter().map(|(_, slot)| slot));
+                }
+                need_store_mtime = need_mtime_stat && !pack_mtime_exact_hit && stamp.is_some();
+                Some(Some(std::sync::Arc::new(CachedPacks { packs })))
+            });
+        drop(file);
+        if let Some(Some(ref arc)) = built_arc
+            && need_store_mtime
+            && let Some(live_stamp) = stamp
+        {
+            store_pack_mtime_cache(
+                objects_dir,
+                &pack_dir,
+                common_dir,
+                live_stamp,
+                &arc.packs,
+                pack_mtime_xdg_basis,
+            );
+        }
+        built_arc
+    })();
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(res) = linux_fast_arc {
+        let arc = res?;
+        let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|e| e.objects_dir == objects_dir) {
+            cache.remove(pos);
+        } else if cache.len() >= ODB_OBJ_CACHE_MAX_REPOS {
+            cache.remove(0);
+        }
+        cache.push(PackCacheEntry {
+            objects_dir: objects_dir.to_path_buf(),
+            pack_dir_stamp: stamp,
+            packs: std::sync::Arc::clone(&arc),
+        });
+        return Some(arc);
+    }
+
     #[cfg(unix)]
     type UnixPackIdxEntry = (std::path::PathBuf, u64, Option<Vec<u8>>, Option<(i64, i64)>);
     #[cfg(unix)]
     type UnixPackScan = (Vec<UnixPackIdxEntry>, HashMap<std::ffi::OsString, u64>);
     #[cfg(unix)]
     let (idx_entries, pack_inos): UnixPackScan = {
-        let mut scanned: Option<UnixPackScan> = None;
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        {
-            use std::os::fd::AsRawFd as _;
-            use std::os::unix::ffi::OsStrExt as _;
-            const LINUX_DT_LNK: u8 = 10;
-            const S_IFMT: u32 = 0o170000;
-            const S_IFREG: u32 = 0o100000;
-            const S_IFLNK: u32 = 0o120000;
-
-            let open_res = match preopened_pack_dir.take() {
-                Some(file) => Ok(file),
-                None => match common_dir {
-                    Some(cd) => open_dir_nofollow_scoped_linux(cd, "objects/pack"),
-                    None => open_dir_nofollow_linux(&pack_dir),
-                },
-            };
-            match open_res {
-                Ok(file) => {
-                    let dir_fd = file.as_raw_fd();
-                    let single_shot = stamp.is_some_and(|st| {
-                        fstatfs_is_single_shot_local_fs_linux(dir_fd, Some(st.dev))
-                    });
-                    let mut raw_idx_entries: Vec<(Vec<u8>, u64, u8)> = Vec::new();
-                    let mut pack_inos = fx_map();
-                    let mut unknown_pack_names: Vec<(std::ffi::OsString, Vec<u8>)> = Vec::new();
-                    if for_each_dirent_linux_buf_opts::<8192>(
-                        dir_fd,
-                        single_shot,
-                        |name, d_ino, d_type| {
-                            if d_type != LINUX_DT_REG
-                                && d_type != LINUX_DT_LNK
-                                && d_type != LINUX_DT_UNKNOWN
-                            {
-                                return true;
-                            }
-                            if name.len() > 4 && name.ends_with(b".idx") {
-                                raw_idx_entries.push((name.to_vec(), d_ino, d_type));
-                            } else if name.len() > 5 && name.ends_with(b".pack") {
-                                let stem = std::ffi::OsStr::from_bytes(&name[..name.len() - 5])
-                                    .to_os_string();
-                                if d_type == LINUX_DT_UNKNOWN {
-                                    unknown_pack_names.push((stem.clone(), name.to_vec()));
-                                }
-                                pack_inos.insert(stem, d_ino);
-                            }
-                            true
-                        },
-                    )
-                    .is_some()
-                    {
-                        for (stem, name_bytes) in unknown_pack_names {
-                            let is_valid = with_stack_name_nul(&name_bytes, |nul| {
-                                fstatat_nofollow_linux(dir_fd, nul)
-                            })
-                            .and_then(Result::ok)
-                            .is_some_and(|st| {
-                                let kind = st.st_mode & S_IFMT;
-                                kind == S_IFREG || kind == S_IFLNK
-                            });
-                            if !is_valid {
-                                pack_inos.remove(&stem);
-                            }
-                        }
-                        let mut idx_entries = Vec::with_capacity(raw_idx_entries.len());
-                        for (name_bytes, d_ino, d_type) in raw_idx_entries {
-                            let stem =
-                                std::ffi::OsStr::from_bytes(&name_bytes[..name_bytes.len() - 4]);
-                            if !pack_inos.contains_key(stem) {
-                                continue;
-                            }
-                            let mut pre_mtime = None;
-                            if d_type == LINUX_DT_UNKNOWN {
-                                let st_opt = with_stack_name_nul(&name_bytes, |nul| {
-                                    fstatat_nofollow_linux(dir_fd, nul)
-                                })
-                                .and_then(Result::ok);
-                                let Some(st) = st_opt else {
-                                    continue;
-                                };
-                                let kind = st.st_mode & S_IFMT;
-                                if kind != S_IFREG && kind != S_IFLNK {
-                                    continue;
-                                }
-                                pre_mtime = Some((st.st_mtime, st.st_mtime_nsec));
-                            }
-                            let path = pack_dir.join(std::ffi::OsStr::from_bytes(&name_bytes));
-                            idx_entries.push((path, d_ino, Some(name_bytes), pre_mtime));
-                        }
-                        pack_dir_file = Some(file);
-                        scanned = Some((idx_entries, pack_inos));
+        use std::os::unix::fs::DirEntryExt as _;
+        let entries = std::fs::read_dir(&pack_dir).ok()?;
+        let mut idx_entries = Vec::new();
+        let mut pack_inos = fx_map();
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let path = entry.path();
+            match path.extension().and_then(|s| s.to_str()) {
+                Some("idx") => idx_entries.push((path, entry.ino(), None, None)),
+                Some("pack") => {
+                    if let Some(stem) = path.file_stem() {
+                        pack_inos.insert(stem.to_os_string(), entry.ino());
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-                Err(_) => {}
+                _ => {}
             }
         }
-        match scanned {
-            Some(pair) => pair,
-            None => {
-                use std::os::unix::fs::DirEntryExt as _;
-                let entries = std::fs::read_dir(&pack_dir).ok()?;
-                let mut idx_entries = Vec::new();
-                let mut pack_inos = fx_map();
-                for entry in entries.flatten() {
-                    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    match path.extension().and_then(|s| s.to_str()) {
-                        Some("idx") => idx_entries.push((path, entry.ino(), None, None)),
-                        Some("pack") => {
-                            if let Some(stem) = path.file_stem() {
-                                pack_inos.insert(stem.to_os_string(), entry.ino());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                (idx_entries, pack_inos)
-            }
-        }
+        (idx_entries, pack_inos)
     };
     #[cfg(not(unix))]
     let (idx_entries, pack_stems): (Vec<std::path::PathBuf>, HashSet<std::ffi::OsString>) = {
@@ -7882,14 +8633,6 @@ fn open_cached_packs_uncached(
         std::sync::Arc::clone(src)
     } else {
         let total_packs = reused.len() + newly_opened_raw.len();
-        // When `total_packs > 4` and multiple packs are newly discovered (either
-        // on cold open or a multi-pack incremental refresh), stat only those
-        // newly discovered `.idx` entries (via `fstatat` on `pack_dir_file` on
-        // Linux) and sort newest-first by `mtime` descending so `lookup()` and
-        // `lookup_bounded()` probe the newest packs first rather than arbitrary
-        // `getdents64` / recycled-inode order. On single-pack incremental
-        // refreshes (`newly_opened_raw.len() == 1` with `reuse_source`), place
-        // the newly added pack directly at index 0 with 0 extra syscalls.
         let need_mtime_stat =
             total_packs > 4 && (reuse_source.is_none() || newly_opened_raw.len() > 1);
 
@@ -7899,7 +8642,7 @@ fn open_cached_packs_uncached(
         let mut pack_mtime_xdg_basis: Option<(usize, usize)> = None;
 
         #[cfg(unix)]
-        let mut newly_opened_slots: Vec<std::sync::Arc<CachedPackSlot>> = {
+        let mut packs: Vec<std::sync::Arc<CachedPackSlot>> = {
             let lookup = if need_mtime_stat
                 && !newly_opened_raw.is_empty()
                 && let Some(live_stamp) = stamp
@@ -7929,112 +8672,80 @@ fn open_cached_packs_uncached(
                 }
                 None => None,
             };
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            let dir_fd_opt = {
-                use std::os::fd::AsRawFd as _;
-                pack_dir_file.as_ref().map(|f| f.as_raw_fd())
-            };
-            newly_opened_raw
-                .into_iter()
-                .enumerate()
-                .map(|(i, entry)| {
-                    let NewUnixPackEntry {
-                        idx_path: path,
-                        pack_path,
-                        idx_ino,
-                        pack_ino,
-                        name_bytes,
-                        pre_mtime,
-                    } = entry;
-                    let cached_slot_mtime = cached_mtimes.as_ref().and_then(|v| v[i]);
-                    let idx_mtime = if !need_mtime_stat || pre_mtime.is_some() {
-                        pre_mtime
-                    } else if cached_slot_mtime.is_some() {
-                        cached_slot_mtime
-                    } else {
-                        #[cfg(all(
-                            target_os = "linux",
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        ))]
-                        let st_mtime = dir_fd_opt
-                            .zip(name_bytes.as_deref())
-                            .and_then(|(dir_fd, nb)| {
-                                with_stack_name_nul(nb, |nul| fstatat_nofollow_linux(dir_fd, nul))
-                                    .and_then(Result::ok)
-                                    .map(|st| (st.st_mtime, st.st_mtime_nsec))
-                            })
-                            .or_else(|| mtime_pair_for_path(&path));
-                        #[cfg(not(all(
-                            target_os = "linux",
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        )))]
-                        let st_mtime = {
-                            let _ = name_bytes;
-                            mtime_pair_for_path(&path)
-                        };
-                        st_mtime
-                    };
-                    std::sync::Arc::new(CachedPackSlot {
-                        idx_path: path,
-                        idx: std::sync::OnceLock::new(),
-                        pack_path,
-                        idx_ino: Some(idx_ino),
-                        pack_ino: Some(pack_ino),
-                        idx_mtime,
-                        pack: std::sync::OnceLock::new(),
-                    })
-                })
-                .collect()
+            let mut out = Vec::with_capacity(total_packs);
+            for (i, entry) in newly_opened_raw.into_iter().enumerate() {
+                let NewUnixPackEntry {
+                    idx_path: path,
+                    pack_path,
+                    idx_ino,
+                    pack_ino,
+                    name_bytes: _,
+                    pre_mtime,
+                } = entry;
+                let cached_slot_mtime = cached_mtimes.as_ref().and_then(|v| v[i]);
+                let idx_mtime = if !need_mtime_stat || pre_mtime.is_some() {
+                    pre_mtime
+                } else if cached_slot_mtime.is_some() {
+                    cached_slot_mtime
+                } else {
+                    mtime_pair_for_path(&path)
+                };
+                out.push(std::sync::Arc::new(CachedPackSlot {
+                    idx_path: path,
+                    idx: std::sync::OnceLock::new(),
+                    pack_path,
+                    idx_ino: Some(idx_ino),
+                    pack_ino: Some(pack_ino),
+                    idx_mtime,
+                    pack: std::sync::OnceLock::new(),
+                }));
+            }
+            out
         };
 
         #[cfg(not(unix))]
-        let mut newly_opened_slots: Vec<std::sync::Arc<CachedPackSlot>> = newly_opened_raw
-            .into_iter()
-            .map(|(path, pack_path)| {
+        let mut packs: Vec<std::sync::Arc<CachedPackSlot>> = {
+            let mut out = Vec::with_capacity(total_packs);
+            for (path, pack_path) in newly_opened_raw {
                 let idx_mtime = if need_mtime_stat {
                     mtime_pair_for_path(&path)
                 } else {
                     None
                 };
-                std::sync::Arc::new(CachedPackSlot {
+                out.push(std::sync::Arc::new(CachedPackSlot {
                     idx_path: path,
                     idx: std::sync::OnceLock::new(),
                     pack_path,
                     idx_mtime,
                     pack: std::sync::OnceLock::new(),
-                })
-            })
-            .collect();
+                }));
+            }
+            out
+        };
 
-        if newly_opened_slots.len() > 1 {
+        if packs.len() > 1 {
             if need_mtime_stat {
                 #[cfg(unix)]
-                newly_opened_slots.sort_unstable_by_key(|a| {
+                packs.sort_unstable_by_key(|a| {
                     std::cmp::Reverse((
                         a.idx_mtime.unwrap_or((i64::MIN, i64::MIN)),
                         a.idx_ino.unwrap_or(u64::MAX),
                     ))
                 });
                 #[cfg(not(unix))]
-                newly_opened_slots.sort_unstable_by_key(|a| {
+                packs.sort_unstable_by_key(|a| {
                     std::cmp::Reverse(a.idx_mtime.unwrap_or((i64::MIN, i64::MIN)))
                 });
             } else {
                 #[cfg(unix)]
-                newly_opened_slots
-                    .sort_unstable_by_key(|a| std::cmp::Reverse(a.idx_ino.unwrap_or(u64::MAX)));
+                packs.sort_unstable_by_key(|a| std::cmp::Reverse(a.idx_ino.unwrap_or(u64::MAX)));
             }
         }
 
-        // Preserve `reuse_source`'s newest-first order for surviving reused
-        // packs and place newly opened packs ahead of them.
-        reused.sort_unstable_by_key(|(src_idx, _)| *src_idx);
-        let mut packs = Vec::with_capacity(total_packs);
-        packs.extend(newly_opened_slots);
-        packs.extend(reused.into_iter().map(|(_, slot)| slot));
+        if !reused.is_empty() {
+            reused.sort_unstable_by_key(|(src_idx, _)| *src_idx);
+            packs.extend(reused.into_iter().map(|(_, slot)| slot));
+        }
         #[cfg(unix)]
         if need_mtime_stat
             && !pack_mtime_exact_hit
@@ -8127,6 +8838,7 @@ fn try_append_cached_pack(
 
 fn clear_odb_and_packed_caches_for_common_dir(common_dir: &Path) {
     clear_pack_dir_sig_cache_for_common_dir(common_dir);
+    clear_global_objects_fanout_mask_for_common_dir(common_dir);
     {
         let mut cache = ODB_OBJ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|e| e.common_dir != common_dir);
@@ -8776,7 +9488,22 @@ impl Drop for RepoScopeGuard {
 }
 
 pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
-    let root_buf = root.as_std_path().to_path_buf();
+    let root_path = root.as_std_path();
+    let already_open = REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if let Some(entry) = scopes.iter_mut().find(|e| e.root == root_path) {
+            entry.depth += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if already_open {
+        return RepoScopeGuard {
+            root: root_path.to_path_buf(),
+        };
+    }
+    let root_buf = root_path.to_path_buf();
     let known_dirs = lookup_known_git_and_common_dir_for_root(&root_buf).map(|(g, c, _)| (g, c));
     let known_canonical = known_dirs.is_some();
     let dirs = known_dirs.or_else(|| {
@@ -9442,6 +10169,7 @@ fn scoped_objects_fanout_mask_put(common_dir: &Path, mask: [u64; 4]) {
 }
 
 fn scoped_objects_fanout_mask_mark(common_dir: &Path, bucket: u8) {
+    mark_global_objects_fanout_mask_bucket(common_dir, bucket);
     REPO_SCOPE.with(|cell| {
         if let Ok(mut scopes) = cell.try_borrow_mut() {
             for entry in scopes.iter_mut() {
@@ -9640,16 +10368,23 @@ pub(crate) fn refresh_repo_scope_refs(root: &Utf8Path) {
 /// `PACK_CACHE`, and scoped object/commit memos without triggering `madvise` bursts.
 pub(crate) fn refresh_repo_scope_loose_absence(root: &Utf8Path) {
     let target = root.as_std_path();
+    let mut common_dir_to_clear: Option<std::path::PathBuf> = None;
     REPO_SCOPE.with(|cell| {
         if let Ok(mut scopes) = cell.try_borrow_mut()
             && let Some(entry) = scopes.iter_mut().find(|e| e.root == target)
         {
+            common_dir_to_clear = entry.common_dir.clone();
             entry.missing_loose.clear();
             entry.loaded_loose_buckets.clear();
             entry.objects_fanout_mask = None;
             entry.remote_objects_fanout_masks.clear();
         }
     });
+    if let Some(cd) = common_dir_to_clear {
+        clear_global_objects_fanout_mask_for_common_dir(&cd);
+    } else if let Some((cd, _)) = lookup_known_common_dir_for_root(target) {
+        clear_global_objects_fanout_mask_for_common_dir(&cd);
+    }
 }
 
 /// Evict any cached scoped `gix` repository handle for `root` so the next
@@ -9728,7 +10463,9 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
     });
     for d in &dirs_to_invalidate {
         invalidate_git_dir_info(d);
+        clear_global_objects_fanout_mask_for_common_dir(d);
     }
+    clear_repo_canonical_cache_for_root(target);
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         for entry in cache.iter_mut().filter(|e| e.root == target) {
@@ -11264,8 +12001,11 @@ pub(crate) fn evict_isolated_repo(cache_id: u64, root: &Utf8Path) -> (bool, bool
     }
     let active_scope = REPO_SCOPE.with(|cell| cell.borrow().iter().any(|e| e.root == target));
     let clear_global = !remaining_in_shared && !remaining_in_cache && !active_scope;
-    if clear_global && let Some(cd) = evicted_common_dir.as_deref() {
-        clear_odb_and_packed_caches_for_common_dir(cd);
+    if clear_global {
+        clear_repo_canonical_cache_for_root(target);
+        if let Some(cd) = evicted_common_dir.as_deref() {
+            clear_odb_and_packed_caches_for_common_dir(cd);
+        }
     }
     if remaining_in_cache {
         return (false, clear_global);
@@ -11345,11 +12085,29 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
     });
     let (git_dir, common_dir) = match existing_dirs {
         Some(dirs) => dirs,
-        None => (
-            canonicalize_fast(opened.git_dir()).unwrap_or_else(|_| opened.git_dir().to_path_buf()),
-            canonicalize_fast(opened.common_dir())
-                .unwrap_or_else(|_| opened.common_dir().to_path_buf()),
-        ),
+        None => {
+            let from_shared = LIVE_SHARED_REPOS.lock().ok().and_then(|shared| {
+                shared
+                    .iter()
+                    .rev()
+                    .find(|e| e.root == root)
+                    .map(|e| (e.git_dir.clone(), e.common_dir.clone()))
+            });
+            match from_shared {
+                Some(dirs) => dirs,
+                None => {
+                    let raw_gd = opened.git_dir();
+                    let raw_cd = opened.common_dir();
+                    let gd = canonicalize_fast(raw_gd).unwrap_or_else(|_| raw_gd.to_path_buf());
+                    let cd = if raw_cd == raw_gd {
+                        gd.clone()
+                    } else {
+                        canonicalize_fast(raw_cd).unwrap_or_else(|_| raw_cd.to_path_buf())
+                    };
+                    (gd, cd)
+                }
+            }
+        }
     };
     let bare = opened.is_bare();
     let pack_dir = common_dir.join("objects").join("pack");
@@ -12522,6 +13280,87 @@ fn canonicalize_opath_linux(path: &Path) -> std::io::Result<std::path::PathBuf> 
     std::fs::canonicalize(path)
 }
 
+struct RepoCanonicalEntry {
+    repo_root: std::path::PathBuf,
+    path: std::path::PathBuf,
+    target_stamp: FileStamp,
+}
+
+const REPO_CANONICAL_CACHE_MAX: usize = 64;
+
+static REPO_CANONICAL_CACHE: std::sync::Mutex<Vec<RepoCanonicalEntry>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn clear_repo_canonical_cache_for_root(repo_root: &Path) {
+    let mut cache = REPO_CANONICAL_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| e.repo_root != repo_root);
+}
+
+fn remember_repo_canonical_path(repo_root: &Path, path: &Path, target_stamp: FileStamp) {
+    let mut cache = REPO_CANONICAL_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|e| e.path == path) {
+        let last = cache.len() - 1;
+        if pos != last {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        }
+        if let Some(entry) = cache.last_mut() {
+            entry.repo_root.clear();
+            entry.repo_root.push(repo_root);
+            entry.target_stamp = target_stamp;
+        }
+        return;
+    }
+    if cache.len() >= REPO_CANONICAL_CACHE_MAX {
+        cache.remove(0);
+    }
+    cache.push(RepoCanonicalEntry {
+        repo_root: repo_root.to_path_buf(),
+        path: path.to_path_buf(),
+        target_stamp,
+    });
+}
+
+fn lookup_repo_canonical_path(path: &Path) -> Option<std::path::PathBuf> {
+    let cached = {
+        let cache = REPO_CANONICAL_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .rev()
+            .find(|e| e.path == path)
+            .map(|e| (e.repo_root.clone(), e.target_stamp))
+    }?;
+    // Only trust cached canonical identity while the owning repo is still live
+    // in `LIVE_SHARED_REPOS`.
+    let repo_live = {
+        let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+        shared.iter().any(|e| e.root == cached.0)
+    };
+    if !repo_live {
+        clear_repo_canonical_cache_for_root(&cached.0);
+        return None;
+    }
+    // Verify via a single `lstat` (1 `newfstatat` vs 3 syscalls
+    // `openat(O_PATH)` + `readlinkat` + `close`) that `path` still exists as
+    // the exact same non-symlink directory inode/stamp.
+    match lstat_stamp_and_kind_fast(path) {
+        Ok((live_stamp, LstatKind::Dir)) if live_stamp == cached.1 => Some(path.to_path_buf()),
+        _ => {
+            let mut cache = REPO_CANONICAL_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.retain(|e| e.path != path);
+            None
+        }
+    }
+}
+
 fn canonicalize_fast(path: &Path) -> std::io::Result<std::path::PathBuf> {
     if has_any_active_repo_scope() {
         let cached = REPO_SCOPE.with(|cell| {
@@ -12536,6 +13375,22 @@ fn canonicalize_fast(path: &Path) -> std::io::Result<std::path::PathBuf> {
         if let Some(c) = cached {
             return Ok(c);
         }
+    }
+    if let Some(hit) = lookup_repo_canonical_path(path) {
+        if has_any_active_repo_scope() {
+            REPO_SCOPE.with(|cell| {
+                let mut scopes = cell.borrow_mut();
+                if let Some(entry) = scopes.last_mut()
+                    && (entry.canonical_paths.len() < 64
+                        || entry.canonical_paths.contains_key(path))
+                {
+                    entry
+                        .canonical_paths
+                        .insert(path.to_path_buf(), hit.clone());
+                }
+            });
+        }
+        return Ok(hit);
     }
     let resolved = {
         #[cfg(all(
@@ -12553,6 +13408,26 @@ fn canonicalize_fast(path: &Path) -> std::io::Result<std::path::PathBuf> {
             std::fs::canonicalize(path)?
         }
     };
+    if resolved == path {
+        let live_repo_root = {
+            let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+            shared
+                .iter()
+                .rev()
+                .find(|e| {
+                    resolved == e.root
+                        || resolved == e.git_dir
+                        || resolved == e.common_dir
+                        || resolved.starts_with(&e.root)
+                })
+                .map(|e| e.root.clone())
+        };
+        if let Some(repo_root) = live_repo_root
+            && let Ok((st, LstatKind::Dir)) = lstat_stamp_and_kind_fast(&resolved)
+        {
+            remember_repo_canonical_path(&repo_root, &resolved, st);
+        }
+    }
     if has_any_active_repo_scope() {
         REPO_SCOPE.with(|cell| {
             let mut scopes = cell.borrow_mut();
@@ -12574,6 +13449,11 @@ fn canonicalize_fast(path: &Path) -> std::io::Result<std::path::PathBuf> {
         });
     }
     Ok(resolved)
+}
+
+pub(crate) fn canonicalize_fast_utf8(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    let resolved = canonicalize_fast(path.as_std_path()).ok()?;
+    Utf8PathBuf::from_path_buf(resolved).ok()
 }
 
 pub(crate) fn git_dirs_in_repo(repo: &gix::Repository) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
@@ -12987,26 +13867,75 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         );
     }
 
-    // Fast exact-root hit in `LIVE_SHARED_REPOS` before `canonicalize_fast`
-    // (eliminates `readlink` chains when worker threads call `Repo::discover`
-    // with an already-canonical repository root).
+    // Fast exact-root or verified non-symlink subdirectory hit in
+    // `LIVE_SHARED_REPOS` before `canonicalize_fast` (eliminates
+    // `openat(O_PATH)` + `readlinkat` + `close` when worker threads call
+    // `Repo::discover` on an already-canonical repo root or subdirectory).
     let shared_exact_hit = {
-        let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
-        let pos = shared.iter().rposition(|e| e.root == dir_path);
-        if let Some(pos) = pos {
-            let entry = &shared[pos];
-            let exists = scoped_file_stamp_get(&entry.git_dir)
-                .map_or_else(|| file_stamp(&entry.git_dir).is_some(), |st| st.is_some());
-            if !exists {
-                shared.remove(pos);
-                None
-            } else {
-                Some((
+        type SharedRepoDirs = (
+            std::path::PathBuf,
+            std::path::PathBuf,
+            std::path::PathBuf,
+            bool,
+        );
+        let exact_or_candidates: Result<SharedRepoDirs, Vec<SharedRepoDirs>> = {
+            let shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = shared.iter().rev().find(|e| e.root == dir_path) {
+                Ok((
                     entry.root.clone(),
                     entry.git_dir.clone(),
                     entry.common_dir.clone(),
                     entry.bare,
                 ))
+            } else {
+                Err(shared
+                    .iter()
+                    .rev()
+                    .filter(|e| {
+                        !e.bare
+                            && dir_path.starts_with(&e.root)
+                            && !dir_path.starts_with(&e.git_dir)
+                    })
+                    .map(|e| {
+                        (
+                            e.root.clone(),
+                            e.git_dir.clone(),
+                            e.common_dir.clone(),
+                            e.bare,
+                        )
+                    })
+                    .collect())
+            }
+        };
+        let matched = match exact_or_candidates {
+            Ok(hit) => Some(hit),
+            Err(candidates) => candidates.into_iter().find(|(root, _, _, _)| {
+                dir_path.strip_prefix(root).is_ok_and(|rel| {
+                    let mut cur = root.clone();
+                    for comp in rel.components() {
+                        match comp {
+                            std::path::Component::Normal(c) => {
+                                cur.push(c);
+                                if !matches!(lstat_kind_fast(&cur), Ok(LstatKind::Dir)) {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    no_nested_git(root, dir_path)
+                })
+            }),
+        };
+        if let Some((root_p, git_dir_p, common_dir_p, bare)) = matched {
+            let exists = scoped_file_stamp_get(&git_dir_p)
+                .map_or_else(|| file_stamp(&git_dir_p).is_some(), |st| st.is_some());
+            if !exists {
+                let mut shared = LIVE_SHARED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+                shared.retain(|e| e.git_dir != git_dir_p);
+                None
+            } else {
+                Some((root_p, git_dir_p, common_dir_p, bare))
             }
         } else {
             None
@@ -16117,7 +17046,8 @@ fn pack_dir_signature_with_stamps_for_common_dir(
             cache.iter().any(|e| e.common_dir == common_dir)
         };
         if has_cached {
-            let st = file_stamp_scoped(&pack_dir);
+            let st = scoped_pack_dir_stamp_for_common_dir(common_dir)
+                .unwrap_or_else(|| file_stamp_scoped(&pack_dir));
             live_stamp = Some(st);
             if st.is_some_and(stamp_is_settled) {
                 let cache = PACK_DIR_SIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -18269,12 +19199,8 @@ fn write_repo_id_cache_bounded(
     max_entries: usize,
 ) {
     use std::fmt::Write as _;
-    use std::io::Write as _;
 
-    let Some(dir) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(dir).is_err() {
+    if path.parent().is_none() {
         return;
     }
     let cap = (existing.len().min(max_entries) + 1) * 82 + 4;
@@ -18292,13 +19218,7 @@ fn write_repo_id_cache_bounded(
         let _ = writeln!(out, "{} {}", k.to_hex(), v.to_hex());
         count += 1;
     }
-    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else {
-        return;
-    };
-    if tmp.write_all(out.as_bytes()).is_err() {
-        return;
-    }
-    let _ = tmp.persist(path);
+    let _ = write_atomic_cache_file_no_statx(path, out.as_bytes());
 }
 
 /// Atomically write `<common-dir>/vci/repo-id` with `(head_id, root_id)` first,
@@ -21949,7 +22869,7 @@ fn bytes_have_non_comment_lines(bytes: &[u8]) -> bool {
 }
 
 fn has_non_comment_lines(path: &Path) -> Option<bool> {
-    match std::fs::read(path) {
+    match read_small_bytes_file_fast(path) {
         Ok(bytes) => Some(bytes_have_non_comment_lines(&bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
@@ -23670,9 +24590,13 @@ fn write_clean_blob_sidecar_atomic(path: &Path, sidecar: &CleanBlobSidecar) -> b
         opts.mode(0o600);
     }
     let mut f = match opts.open(&tmp_path) {
-        Ok(f) => f,
+        Ok(f) => {
+            mark_dir_verified_existing(parent);
+            f
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if std::fs::create_dir_all(parent).is_err() {
+            invalidate_verified_existing_dir(parent);
+            if create_dir_all_no_statx(parent).is_err() {
                 return false;
             }
             match opts.open(&tmp_path) {
@@ -27590,7 +28514,7 @@ pub(crate) fn config_set_entries(
             local_val.is_some_and(|v| v.as_bytes() == val.as_bytes())
         })
     } else {
-        let existing_bytes = std::fs::read(&config_path).ok()?;
+        let existing_bytes = read_small_bytes_file_fast(&config_path).ok()?;
         let existing_cfg = gix::config::File::from_bytes_no_includes(
             &existing_bytes,
             gix::config::file::Metadata::api(),
@@ -27761,7 +28685,7 @@ fn is_default_reflog_prefix(refname: &str) -> bool {
 }
 
 fn read_packed_refs_live_bytes(packed_path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(packed_path) {
+    match read_small_bytes_file_fast(packed_path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -27953,7 +28877,7 @@ fn try_update_existing_loose_ref(
                 None
             };
             let parent = loose_path.parent()?;
-            if std::fs::create_dir_all(parent).is_err() {
+            if create_dir_all_no_statx(parent).is_err() {
                 return None;
             }
             let mut lock = match DotLockFile::acquire(&loose_path) {
@@ -29689,7 +30613,7 @@ fn write_pack_v2(
         .and_then(scoped_pack_dir_stamp_for_common_dir)
         .unwrap_or_else(|| file_stamp_scoped(&pack_dir));
     if pre_stamp.is_none() {
-        std::fs::create_dir_all(&pack_dir).ok()?;
+        create_dir_all_no_statx(&pack_dir).ok()?;
     }
     let hex = pack_checksum.to_hex().to_string();
     let pack_path = pack_dir.join(format!("pack-{hex}.pack"));
@@ -30119,16 +31043,29 @@ fn scan_objects_fanout_mask_std(objects_dir: &Path) -> Option<[u64; 4]> {
 fn scan_objects_fanout_mask_with_fd(
     objects_dir: &Path,
 ) -> Option<([u64; 4], Option<std::fs::File>)> {
+    let common_dir = objects_dir.parent();
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
         use std::os::fd::AsRawFd as _;
-        match open_dir_nofollow_linux(objects_dir) {
+        let open_res = match common_dir {
+            Some(cd) => open_dir_nofollow_scoped_linux(cd, "objects"),
+            None => open_dir_nofollow_linux(objects_dir),
+        };
+        match open_res {
             Ok(file) => {
+                let fd = file.as_raw_fd();
+                let dir_stamp = if common_dir.is_some() {
+                    fstat_dir_stamp_linux(fd).ok()
+                } else {
+                    None
+                };
+                let single_shot =
+                    fstatfs_is_single_shot_local_fs_linux(fd, dir_stamp.map(|st| st.dev));
                 let mut mask = [0u64; 4];
-                if for_each_dirent_linux_16k(file.as_raw_fd(), |name, _| {
+                if for_each_dirent_linux_buf_opts::<8192>(fd, single_shot, |name, _, _| {
                     if let Some(b) = decode_hex_u8_bytes(name) {
                         mask[(b >> 6) as usize] |= 1u64 << (b & 63);
                     }
@@ -30136,6 +31073,15 @@ fn scan_objects_fanout_mask_with_fd(
                 })
                 .is_some()
                 {
+                    if let Some(cd) = common_dir
+                        && let Some(st) = dir_stamp
+                    {
+                        if has_any_active_repo_scope() {
+                            scoped_file_stamp_put(objects_dir, Some(st));
+                            scoped_real_dir_stamp_put(objects_dir, ScopedRealDirStamp::Dir(st));
+                        }
+                        store_global_objects_fanout_mask(cd, st, mask);
+                    }
                     return Some((mask, Some(file)));
                 }
             }
@@ -30143,7 +31089,13 @@ fn scan_objects_fanout_mask_with_fd(
             Err(_) => {}
         }
     }
-    scan_objects_fanout_mask_std(objects_dir).map(|m| (m, None))
+    let mask = scan_objects_fanout_mask_std(objects_dir)?;
+    if let Some(cd) = common_dir
+        && let Some(st) = file_stamp_scoped(objects_dir)
+    {
+        store_global_objects_fanout_mask(cd, st, mask);
+    }
+    Some((mask, None))
 }
 
 fn scan_objects_fanout_mask(objects_dir: &Path) -> Option<[u64; 4]> {
@@ -30227,6 +31179,11 @@ impl FastObjectLookup {
         let (mask, initial_fd) = if let Some(cd) = common_dir
             && let Some(cached) = scoped_objects_fanout_mask_get(cd)
         {
+            (cached, None)
+        } else if let Some(cd) = common_dir
+            && let Some(cached) = lookup_global_objects_fanout_mask(cd, objects_dir)
+        {
+            scoped_objects_fanout_mask_put(cd, cached);
             (cached, None)
         } else {
             let (scanned, fd) = scan_objects_fanout_mask_with_fd(objects_dir)?;
@@ -31681,6 +32638,45 @@ fn remote_has_active_receive_hooks_cfg(
             }
         }
     };
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::fd::AsRawFd as _;
+        match open_dir_linux(&hooks_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(dir_file) => {
+                let dir_fd = dir_file.as_raw_fd();
+                let dev = fstat_dir_stamp_linux(dir_fd).ok().map(|st| st.dev);
+                let single_shot = fstatfs_is_single_shot_local_fs_linux(dir_fd, dev);
+                let mut found_active = false;
+                let ok = for_each_dirent_linux_buf_opts::<8192>(
+                    dir_fd,
+                    single_shot,
+                    |name_bytes, _, _| {
+                        if let Ok(s) = std::str::from_utf8(name_bytes)
+                            && HOOK_NAMES.contains(&s)
+                            && check_hook_path(&hooks_dir.join(s))
+                        {
+                            found_active = true;
+                            return false;
+                        }
+                        true
+                    },
+                )
+                .is_some();
+                found_active || !ok
+            }
+            Err(_) => HOOK_NAMES
+                .iter()
+                .any(|name| check_hook_path(&hooks_dir.join(name))),
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     match std::fs::read_dir(&hooks_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Ok(entries) => {
@@ -32051,7 +33047,7 @@ pub(crate) fn direct_local_push_pack(
         }
         let pack_dir = remote_common.join("objects").join("pack");
         if !path_is_dir_fast(&pack_dir) {
-            std::fs::create_dir_all(&pack_dir).ok()?;
+            create_dir_all_no_statx(&pack_dir).ok()?;
         }
         let hex = recent.pack_checksum.to_hex().to_string();
         persist_pack_file(
@@ -32771,7 +33767,7 @@ fn direct_local_push_update_ref(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         )
         && let Some(parent) = loose_path.parent()
-        && std::fs::create_dir_all(parent).is_ok()
+        && create_dir_all_no_statx(parent).is_ok()
     {
         let mut lock = match DotLockFile::acquire(&loose_path) {
             Ok(l) => l,
@@ -32874,7 +33870,7 @@ fn direct_local_push_update_ref(
             file_stamp(&packed_path)
         };
         if let Some(parent) = loose_path.parent()
-            && std::fs::create_dir_all(parent).is_ok()
+            && create_dir_all_no_statx(parent).is_ok()
         {
             let mut lock = match DotLockFile::acquire(&loose_path) {
                 Ok(l) => l,
@@ -33044,7 +34040,7 @@ fn persist_preindexed_pack_in_common_dir_opts(
     let idx = build_pack_idx_v2(idx_entries, pack_checksum)?;
     let pack_dir = common_dir.join("objects").join("pack");
     if !pack_dir_exists && !path_is_dir_fast(&pack_dir) {
-        std::fs::create_dir_all(&pack_dir).ok()?;
+        create_dir_all_no_statx(&pack_dir).ok()?;
     }
     let hex = pack_checksum.to_hex().to_string();
     // Write `.pack` (durably synced when `sync`), then `.promisor`, then `.idx`
@@ -33593,7 +34589,13 @@ fn write_loose_objects_fast_opts_inner(
     let mut scratch = vec![0u8; 32 * 1024];
     let mut compressed = Vec::with_capacity(8192);
     let common_dir = objects_dir.parent();
-    let mut fanout_mask = common_dir.and_then(scoped_objects_fanout_mask_get);
+    let mut fanout_mask = common_dir.and_then(|cd| {
+        scoped_objects_fanout_mask_get(cd).or_else(|| {
+            let m = lookup_global_objects_fanout_mask(cd, objects_dir)?;
+            scoped_objects_fanout_mask_put(cd, m);
+            Some(m)
+        })
+    });
     if fanout_mask.is_none()
         && objects.len() >= 6
         && let Some(mask) = scan_objects_fanout_mask(objects_dir)
@@ -47253,5 +48255,424 @@ mod tests {
                 "symlink nested .gitignore must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn pack_mtime_scratch_reuse_and_atomic_cache_file_dir_recreation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "T"]);
+        run_git(&repo, &["config", "user.email", "t@e.test"]);
+
+        // Create 6 distinct packs (> 4 so store_pack_mtime_cache activates).
+        let pack_prefix = repo.join(".git/objects/pack/pack");
+        for i in 0..6u32 {
+            let payload = format!("pack-scratch-obj-{i}\n");
+            let mut child = std::process::Command::new("git")
+                .args(["hash-object", "-w", "--stdin"])
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let mut pack = std::process::Command::new("git")
+                .args(["pack-objects", pack_prefix.to_str().unwrap()])
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            pack.stdin.as_mut().unwrap().write_all(&out.stdout).unwrap();
+            assert!(pack.wait_with_output().unwrap().status.success());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let objects_dir = repo.join(".git/objects");
+        let first = open_cached_packs(&objects_dir).expect("initial pack open");
+        assert_eq!(first.packs.len(), 6);
+        let second = open_cached_packs(&objects_dir).expect("cached pack open");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+        // Add a 7th pack and verify PACK_OPEN_SCRATCH + PACK_MTIME_CACHE rescan & invalidate soundly.
+        let mut child = std::process::Command::new("git")
+            .args(["hash-object", "-w", "--stdin"])
+            .current_dir(&repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"pack-7\n")
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let mut pack = std::process::Command::new("git")
+            .args(["pack-objects", pack_prefix.to_str().unwrap()])
+            .current_dir(&repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            pack.stdin.as_mut().unwrap().write_all(&out.stdout).unwrap();
+        }
+        assert!(pack.wait_with_output().unwrap().status.success());
+
+        let third = open_cached_packs(&objects_dir).expect("rescanned pack open");
+        assert_eq!(third.packs.len(), 7);
+        assert!(!std::sync::Arc::ptr_eq(&first, &third));
+
+        // Verify write_atomic_cache_file_no_statx creates missing dirs, hits cached dirs,
+        // and recovers transparently if the cached directory is deleted externally.
+        let cache_dir = tmp.path().join("deep/a/b/pack-mtimes");
+        let cache_file = cache_dir.join("entry.bin");
+        assert!(write_atomic_cache_file_no_statx(&cache_file, b"v1"));
+        assert_eq!(std::fs::read(&cache_file).unwrap(), b"v1");
+        assert!(write_atomic_cache_file_no_statx(&cache_file, b"v2-updated"));
+        assert_eq!(std::fs::read(&cache_file).unwrap(), b"v2-updated");
+
+        std::fs::remove_dir_all(tmp.path().join("deep")).unwrap();
+        assert!(!cache_dir.exists());
+        assert!(write_atomic_cache_file_no_statx(
+            &cache_file,
+            b"v3-recreated"
+        ));
+        assert_eq!(std::fs::read(&cache_file).unwrap(), b"v3-recreated");
+    }
+
+    #[test]
+    fn pack_open_singleflight_shares_arc_across_threads_and_invalidates_on_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        let pack_prefix = repo.join(".git/objects/pack/pack");
+        for i in 0..4u32 {
+            let mut child = std::process::Command::new("git")
+                .args(["hash-object", "-w", "--stdin"])
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write as _;
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(format!("sf-{i}\n").as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            let mut pack = std::process::Command::new("git")
+                .args(["pack-objects", pack_prefix.to_str().unwrap()])
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write as _;
+                pack.stdin.as_mut().unwrap().write_all(&out.stdout).unwrap();
+            }
+            assert!(pack.wait_with_output().unwrap().status.success());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let objects_dir = repo.join(".git/objects");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let results: Vec<std::sync::Arc<CachedPacks>> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let od = objects_dir.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                handles.push(s.spawn(move || {
+                    b.wait();
+                    open_cached_packs(&od).expect("concurrent open_cached_packs")
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results[0].packs.len(), 4);
+        for other in &results[1..] {
+            assert!(
+                std::sync::Arc::ptr_eq(&results[0], other),
+                "concurrent cold opens of identical pack dir should share one Arc<CachedPacks>"
+            );
+        }
+    }
+
+    #[test]
+    fn objects_fanout_mask_cache_shares_across_scopes_and_invalidates_on_new_loose_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        let common_dir = canonicalize_fast(&repo.join(".git")).unwrap();
+        let objects_dir = common_dir.join("objects");
+
+        // Write one loose object, then wait past the settle window so the fanout mask caches.
+        let oid1_hex = {
+            let mut child = std::process::Command::new("git")
+                .args(["hash-object", "-w", "--stdin"])
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write as _;
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(b"fanout-obj-1\n")
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let b1 = u8::from_str_radix(&oid1_hex[..2], 16).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // First scan populates OBJECTS_FANOUT_MASK_CACHE.
+        let (mask1, _fd) = scan_objects_fanout_mask_with_fd(&objects_dir).expect("scan 1");
+        assert_ne!(mask1[(b1 >> 6) as usize] & (1u64 << (b1 & 63)), 0);
+
+        // Second lookup from a fresh thread hits the shared settled mask.
+        let cached = std::thread::scope(|s| {
+            s.spawn(|| lookup_global_objects_fanout_mask(&common_dir, &objects_dir))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(cached, Some(mask1));
+
+        // Now write a brand-new loose object in a DIFFERENT fanout bucket.
+        let mut oid2_hex = String::new();
+        let mut b2 = b1;
+        for n in 0..64u32 {
+            let payload = format!("fanout-new-bucket-{n}\n");
+            let mut child = std::process::Command::new("git")
+                .args(["hash-object", "-w", "--stdin"])
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write as _;
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(payload.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let hex = String::from_utf8(out.stdout).unwrap().trim().to_string();
+            let b = u8::from_str_radix(&hex[..2], 16).unwrap();
+            if b != b1 {
+                oid2_hex = hex;
+                b2 = b;
+                break;
+            }
+        }
+        assert_ne!(b1, b2);
+
+        // Cached lookup MUST invalidate because `objects/` dir mtime/stamp changed!
+        assert_eq!(
+            lookup_global_objects_fanout_mask(&common_dir, &objects_dir),
+            None,
+            "new fanout dir creation must immediately invalidate OBJECTS_FANOUT_MASK_CACHE"
+        );
+        // And FastObjectLookup must find the brand-new loose object immediately!
+        let oid2 = gix::ObjectId::from_hex(oid2_hex.as_bytes()).unwrap();
+        let lookup =
+            FastObjectLookup::for_objects_dir_checked(&objects_dir, false).expect("fast lookup");
+        assert!(
+            lookup.contains(&oid2),
+            "FastObjectLookup must observe newly written loose object immediately"
+        );
+
+        // Also verify explicit cache clear removes the entry.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let _ = scan_objects_fanout_mask_with_fd(&objects_dir).expect("scan 2");
+        assert!(lookup_global_objects_fanout_mask(&common_dir, &objects_dir).is_some());
+        clear_odb_and_packed_caches_for_common_dir(&common_dir);
+        assert_eq!(
+            lookup_global_objects_fanout_mask(&common_dir, &objects_dir),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_canonical_cache_handles_symlinks_swaps_and_deleted_dirs_soundly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonicalize_fast(tmp.path()).unwrap();
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        run_git(&repo_a, &["init", "-b", "main"]);
+        run_git(&repo_b, &["init", "-b", "main"]);
+
+        // Prime LIVE_SHARED_REPOS & REPO_CANONICAL_CACHE for repo_a.
+        let r_a = open_isolated_sync(&repo_a).unwrap();
+        drop(r_a);
+        assert_eq!(canonicalize_fast(&repo_a).unwrap(), repo_a);
+        assert_eq!(
+            canonicalize_fast(&repo_a.join(".git")).unwrap(),
+            repo_a.join(".git")
+        );
+
+        // A symlink to repo_a must resolve to repo_a (never cached as identity of link path).
+        let link = base.join("link_to_repo");
+        std::os::unix::fs::symlink(&repo_a, &link).unwrap();
+        assert_eq!(canonicalize_fast(&link).unwrap(), repo_a);
+
+        // Swap the symlink target to repo_b -> must resolve to repo_b immediately!
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&repo_b, &link).unwrap();
+        assert_eq!(canonicalize_fast(&link).unwrap(), repo_b);
+
+        // Dangling symlink -> must fail closed (Err).
+        let dangling = base.join("dangling_link");
+        std::os::unix::fs::symlink(base.join("does_not_exist"), &dangling).unwrap();
+        assert!(canonicalize_fast(&dangling).is_err());
+
+        // Replace a previously memoized identity directory with a symlink to repo_b:
+        // lstat_stamp_and_kind_fast must detect LstatKind::Symlink and resolve to repo_b!
+        let swapped = base.join("swapped_repo");
+        std::fs::create_dir_all(&swapped).unwrap();
+        run_git(&swapped, &["init", "-b", "main"]);
+        let _ = open_isolated_sync(&swapped).unwrap();
+        assert_eq!(canonicalize_fast(&swapped).unwrap(), swapped);
+
+        std::fs::remove_dir_all(&swapped).unwrap();
+        assert!(
+            canonicalize_fast(&swapped).is_err(),
+            "deleted memoized directory must fail closed"
+        );
+        std::os::unix::fs::symlink(&repo_b, &swapped).unwrap();
+        assert_eq!(
+            canonicalize_fast(&swapped).unwrap(),
+            repo_b,
+            "directory replaced by symlink must resolve to new symlink target"
+        );
+    }
+
+    #[test]
+    fn no_statx_packed_refs_local_config_and_repo_id_cache_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "T"]);
+        run_git(&repo, &["config", "user.email", "t@e.test"]);
+        std::fs::write(repo.join("a.txt"), b"hi\n").unwrap();
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["pack-refs", "--all"]);
+
+        let common_dir = canonicalize_fast(&repo.join(".git")).unwrap();
+        let pr_bytes = read_packed_refs_live_bytes(&common_dir.join("packed-refs"))
+            .unwrap()
+            .expect("packed-refs bytes");
+        assert!(
+            std::str::from_utf8(&pr_bytes)
+                .unwrap()
+                .contains("refs/heads/main")
+        );
+
+        // Local ref update via no-statx path (`read_packed_refs_live_bytes` + `create_dir_all_no_statx`).
+        let head_hex = run_git(&repo, &["rev-parse", "HEAD"]);
+        let head_oid = gix::ObjectId::from_hex(head_hex.trim().as_bytes()).unwrap();
+        let repo_utf8 = camino::Utf8Path::from_path(&repo).unwrap();
+        assert_eq!(
+            try_update_existing_loose_ref(
+                repo_utf8,
+                &common_dir,
+                "refs/meta/test/one",
+                head_hex.trim(),
+                None
+            ),
+            Some(Ok(()))
+        );
+        let ref_bytes = read_small_bytes_file_fast(&common_dir.join("refs/meta/test/one")).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&ref_bytes).unwrap().trim(),
+            head_hex.trim()
+        );
+
+        // Repo-id cache write via write_atomic_cache_file_no_statx.
+        let cache_path = tmp.path().join("nested/repo-ids/cache.tsv");
+        let root_oid =
+            gix::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
+        write_repo_id_cache_bounded(&cache_path, head_oid, root_oid, &[], 16);
+        let round_trip = read_repo_id_cache(&cache_path);
+        assert_eq!(round_trip, vec![(head_oid, root_oid)]);
+    }
+
+    #[test]
+    fn remote_has_active_receive_hooks_linux_single_shot_matches_hook_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("bare.git");
+        run_git(tmp.path(), &["init", "--bare", bare.to_str().unwrap()]);
+        let cfg = gix::config::File::from_path_no_includes(
+            bare.join("config"),
+            gix::config::Source::Local,
+        )
+        .unwrap();
+        // Default bare repo has only *.sample hooks -> false.
+        assert!(!remote_has_active_receive_hooks_cfg(
+            &bare, &bare, None, &cfg
+        ));
+
+        // Non-executable pre-receive -> false on Unix.
+        let hook = bare.join("hooks/pre-receive");
+        std::fs::write(&hook, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!remote_has_active_receive_hooks_cfg(
+                &bare, &bare, None, &cfg
+            ));
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(remote_has_active_receive_hooks_cfg(
+                &bare, &bare, None, &cfg
+            ));
+        }
+
+        // Removing hooks dir entirely -> false.
+        std::fs::remove_dir_all(bare.join("hooks")).unwrap();
+        assert!(!remote_has_active_receive_hooks_cfg(
+            &bare, &bare, None, &cfg
+        ));
     }
 }

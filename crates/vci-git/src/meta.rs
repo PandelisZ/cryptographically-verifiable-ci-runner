@@ -8889,6 +8889,51 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
+fn parse_blob_ref_cache_fx(data: &[u8]) -> HashMap<String, String> {
+    if data.len() < 20 || &data[..8] != BLOB_REF_MAGIC {
+        return fx_map();
+    }
+    let body_end = data.len() - 8;
+    let stored_hash = u64::from_le_bytes(data[body_end..].try_into().unwrap_or([0; 8]));
+    if fnv1a_64(&data[..body_end]) != stored_hash {
+        return fx_map();
+    }
+    let count = u32::from_le_bytes(data[8..12].try_into().unwrap_or([0; 4])) as usize;
+    if count > MAX_BLOB_REF_ENTRIES {
+        return fx_map();
+    }
+    let mut out = fx_map_cap(count);
+    let mut pos = 12;
+    for _ in 0..count {
+        if pos + 2 > body_end {
+            return fx_map();
+        }
+        let oid_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if pos + oid_len + 4 > body_end {
+            return fx_map();
+        }
+        let Ok(oid) = std::str::from_utf8(&data[pos..pos + oid_len]) else {
+            return fx_map();
+        };
+        pos += oid_len;
+        let val_len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+        pos += 4;
+        if pos + val_len > body_end {
+            return fx_map();
+        }
+        let Ok(val) = std::str::from_utf8(&data[pos..pos + val_len]) else {
+            return fx_map();
+        };
+        pos += val_len;
+        out.insert(oid.to_owned(), val.to_owned());
+    }
+    if pos != body_end {
+        return fx_map();
+    }
+    out
+}
+
 fn parse_blob_ref_cache(data: &[u8]) -> std::collections::HashMap<String, String> {
     if data.len() < 20 || &data[..8] != BLOB_REF_MAGIC {
         return std::collections::HashMap::new();
@@ -9380,10 +9425,10 @@ impl<'a> AttestStore<'a> {
     /// every earlier attestation of the unit, 33 s in all).
     pub fn batch(&self) -> Result<BatchGuard, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "batch");
-        let root = self.repo.root().to_owned();
+        let root_ref = self.repo.root();
         let open = BATCH.with(|b| {
             b.borrow_mut().as_mut().map(|c| {
-                if c.root == root {
+                if c.root.as_path() == root_ref {
                     c.depth += 1;
                     true
                 } else {
@@ -9394,7 +9439,7 @@ impl<'a> AttestStore<'a> {
         match open {
             Some(true) => {
                 return Ok(BatchGuard {
-                    root: Some(root),
+                    root: Some(root_ref.to_owned()),
                     _not_send: std::marker::PhantomData,
                 });
             }
@@ -9406,6 +9451,7 @@ impl<'a> AttestStore<'a> {
             }
             None => {}
         }
+        let root = root_ref.to_owned();
         let _ = Self::take_pending_gc_clean(&root);
         let email = self.config_email();
         // Defer taking/opening the RW SQLite connection until the first write
@@ -16221,6 +16267,71 @@ impl<'a> AttestStore<'a> {
         }
     }
 
+    fn blob_ref_map_fx(&self, kind: &str) -> HashMap<String, String> {
+        let Some(path) = self.blob_ref_cache_path(kind) else {
+            return fx_map();
+        };
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            use std::mem::MaybeUninit;
+            use std::os::fd::AsRawFd as _;
+
+            let Ok(f) = crate::gix_read::open_file_nonblock_linux(path.as_std_path()) else {
+                return fx_map();
+            };
+            let fd = f.as_raw_fd();
+            let mut stack_buf = [MaybeUninit::<u8>::uninit(); 32_768];
+            let Ok(n) = crate::gix_read::pread64_uninit_linux(fd, &mut stack_buf, 0) else {
+                return fx_map();
+            };
+            if n < stack_buf.len() {
+                // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n) };
+                return parse_blob_ref_cache_fx(bytes);
+            }
+            let Ok(st) = crate::gix_read::fstat_regular_file_meta_linux(fd) else {
+                return fx_map();
+            };
+            let cap = (st.size.min(16 * 1024 * 1024) as usize)
+                .max(n)
+                .saturating_add(1);
+            let mut data = Vec::with_capacity(cap);
+            // SAFETY: `pread64_uninit_linux` initialized the first `n` bytes.
+            data.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), n)
+            });
+            let mut off = n as u64;
+            loop {
+                match crate::gix_read::pread64_uninit_linux(fd, &mut stack_buf, off) {
+                    Ok(0) => break,
+                    Ok(m) => {
+                        // SAFETY: `pread64_uninit_linux` initialized the first `m` bytes.
+                        data.extend_from_slice(unsafe {
+                            std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), m)
+                        });
+                        off += m as u64;
+                    }
+                    Err(_) => return fx_map(),
+                }
+            }
+            parse_blob_ref_cache_fx(&data)
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let Ok(data) = std::fs::read(&path) else {
+                return fx_map();
+            };
+            parse_blob_ref_cache_fx(&data)
+        }
+    }
+
     /// What blobs name, remembered by blob id (2.7.19): `kind` "manifest"
     /// maps an attestation's blob to its input manifest's root, "base" a
     /// manifest's blob to its base manifest's root ("" for none). A blob
@@ -16231,7 +16342,7 @@ impl<'a> AttestStore<'a> {
         if oids.is_empty() {
             return out;
         }
-        let cached = self.blob_ref_map(kind);
+        let cached = self.blob_ref_map_fx(kind);
         for oid in oids {
             if let Some(r) = cached.get(oid) {
                 out.insert(oid.clone(), r.clone());
@@ -16244,8 +16355,75 @@ impl<'a> AttestStore<'a> {
         if refs.is_empty() {
             return;
         }
-        let merged = self.blob_ref_map(kind);
-        self.put_blob_refs_with_base(kind, merged, refs);
+        let merged = self.blob_ref_map_fx(kind);
+        self.put_blob_refs_with_base_fx(kind, merged, refs);
+    }
+
+    fn put_blob_refs_with_base_fx(
+        &self,
+        kind: &str,
+        mut merged: HashMap<String, String>,
+        refs: &BTreeMap<String, String>,
+    ) {
+        if refs.is_empty() {
+            return;
+        }
+        let Some(path) = self.blob_ref_cache_path(kind) else {
+            return;
+        };
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let mut changed = false;
+        for (o, r) in refs {
+            if merged.get(o) != Some(r) {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if merged.len() + refs.len() > MAX_BLOB_REF_ENTRIES {
+            let keep_old = MAX_BLOB_REF_ENTRIES.saturating_sub(refs.len());
+            let mut bounded = fx_map_cap(refs.len().min(MAX_BLOB_REF_ENTRIES) + keep_old);
+            for (o, r) in merged.into_iter().take(keep_old) {
+                bounded.insert(o, r);
+            }
+            merged = bounded;
+        }
+        for (o, r) in refs {
+            if merged.len() >= MAX_BLOB_REF_ENTRIES && !merged.contains_key(o) {
+                break;
+            }
+            if o.len() <= u16::MAX as usize && r.len() <= u32::MAX as usize {
+                merged.insert(o.clone(), r.clone());
+            }
+        }
+        let est_bytes: usize = 20
+            + merged
+                .iter()
+                .map(|(o, r)| 6 + o.len() + r.len())
+                .sum::<usize>();
+        let mut buf = Vec::with_capacity(est_bytes);
+        buf.extend_from_slice(BLOB_REF_MAGIC);
+        buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
+        for (o, r) in &merged {
+            buf.extend_from_slice(&(o.len() as u16).to_le_bytes());
+            buf.extend_from_slice(o.as_bytes());
+            buf.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            buf.extend_from_slice(r.as_bytes());
+        }
+        let hash = fnv1a_64(&buf);
+        buf.extend_from_slice(&hash.to_le_bytes());
+        let seq = BLOB_REF_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".vci-blob-ref-{kind}.tmp.{}.{seq}",
+            crate::gix_read::cached_pid()
+        ));
+        if std::fs::write(&tmp, &buf).is_err() || std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     pub(crate) fn put_blob_refs_with_base(
@@ -31069,14 +31247,23 @@ pub fn read_setup_url(path: &Utf8Path) -> Result<Option<String>, GitError> {
     )))
 }
 
-/// Sleep a random duration in `[base, base + min(base * 2^attempt, cap))` ms,
+/// Sleep a jittered duration in `[base, base + min(base * 2^attempt, cap))` ms,
 /// so contending writers spread out instead of retrying in lockstep.
 fn backoff(attempt: u32, base_ms: u64, cap_ms: u64) {
-    use std::hash::{BuildHasher, Hasher};
-    // RandomState is seeded randomly per instance: a dependency-free RNG.
-    let random = std::collections::hash_map::RandomState::new()
-        .build_hasher()
-        .finish();
+    static JITTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = JITTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut z = nanos
+        ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (u64::from(crate::gix_read::cached_pid()) << 32)
+        ^ u64::from(attempt);
+    // SplitMix64 finalizer (zero `getrandom` syscalls).
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let random = z ^ (z >> 31);
     let window = (base_ms << attempt.min(10)).min(cap_ms).max(1);
     std::thread::sleep(Duration::from_millis(base_ms + random % window));
 }
