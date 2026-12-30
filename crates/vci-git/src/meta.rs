@@ -7217,7 +7217,7 @@ impl ScratchGitDir {
         object_format: Option<&str>,
         refs: &BTreeMap<String, String>,
     ) -> Result<Self, GitError> {
-        let dir = store_dir.join(format!("{SCRATCH_PREFIX}{}", std::process::id()));
+        let dir = store_dir.join(format!("{SCRATCH_PREFIX}{}", crate::gix_read::cached_pid()));
         Self::remove(&dir);
         let scratch = ScratchGitDir { dir };
         let err = |what: &str, e: std::io::Error| {
@@ -10044,7 +10044,7 @@ impl<'a> AttestStore<'a> {
         let exe = args_iter.next().unwrap_or_else(|| "vci".to_owned());
         let mut line_buf = LockLineBuf::new();
         format_lock_holder_line(
-            std::process::id(),
+            crate::gix_read::cached_pid(),
             &exe,
             args_iter.take(3),
             now_ms() / 1000,
@@ -15899,7 +15899,10 @@ impl<'a> AttestStore<'a> {
         let hash = fnv1a_64(&buf);
         buf.extend_from_slice(&hash.to_le_bytes());
         let seq = MEMO_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = dir.join(format!(".vci-memo.tmp.{}.{seq}", std::process::id()));
+        let tmp = dir.join(format!(
+            ".vci-memo.tmp.{}.{seq}",
+            crate::gix_read::cached_pid()
+        ));
         let write_tmp = || -> std::io::Result<Option<(u64, u64)>> {
             use std::io::Write as _;
             let mut f = std::fs::File::create(&tmp)?;
@@ -16307,7 +16310,7 @@ impl<'a> AttestStore<'a> {
         let seq = BLOB_REF_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!(
             ".vci-blob-ref-{kind}.tmp.{}.{seq}",
-            std::process::id()
+            crate::gix_read::cached_pid()
         ));
         if std::fs::write(&tmp, &buf).is_err() || std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -22451,7 +22454,7 @@ impl<'a> AttestStore<'a> {
             q.push('"');
             q
         }
-        let tmp_ref = format!("refs/vci/serialize-{}", std::process::id());
+        let tmp_ref = format!("refs/vci/serialize-{}", crate::gix_read::cached_pid());
         let (name, email) = {
             let get = |k: &str| IDENTITY.iter().find(|(key, _)| *key == k).map(|(_, v)| *v);
             (

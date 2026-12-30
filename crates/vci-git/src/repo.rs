@@ -155,7 +155,7 @@ impl Repo {
         if let Some(repo) = Self::discover_in_process(start) {
             return Ok(repo);
         }
-        let dir = if start.is_file() {
+        let dir = if gix_read::file_exists_live_fast(start.as_std_path()) {
             let parent = start.parent().unwrap_or(start);
             if parent != start
                 && let Some(repo) = Self::discover_in_process(parent)
