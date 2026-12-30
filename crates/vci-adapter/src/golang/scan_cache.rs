@@ -868,6 +868,30 @@ fn verify_zdefaultcc_stamp_live(
         }
     }
     if let Some((cc_path, cc_stat)) = &stamp.found_cc {
+        #[cfg(target_os = "linux")]
+        let cur = match super::wave::get_lstat_if_cached(Path::new(cc_path)) {
+            Some(super::wave::GoWaveLstat::RegularFile { fp, exec }) => {
+                if !exec {
+                    return false;
+                }
+                fp
+            }
+            Some(
+                super::wave::GoWaveLstat::NotFound
+                | super::wave::GoWaveLstat::Dir(_)
+                | super::wave::GoWaveLstat::Other,
+            ) => return false,
+            Some(super::wave::GoWaveLstat::Symlink) | None => {
+                let Some(fp) = crate::cache_util::stat_fingerprint(Path::new(cc_path)) else {
+                    return false;
+                };
+                if (fp.mode & libc::S_IFMT) != libc::S_IFREG || (fp.mode & 0o111) == 0 {
+                    return false;
+                }
+                fp
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let cur = match super::wave::wave_lstat_shared(Path::new(cc_path)) {
             super::wave::GoWaveLstat::RegularFile { fp, exec } => {
                 #[cfg(unix)]
@@ -879,33 +903,20 @@ fn verify_zdefaultcc_stamp_live(
                 fp
             }
             super::wave::GoWaveLstat::Symlink => {
-                #[cfg(target_os = "linux")]
-                {
-                    let Some(fp) = crate::cache_util::stat_fingerprint(Path::new(cc_path)) else {
-                        return false;
-                    };
-                    if (fp.mode & libc::S_IFMT) != libc::S_IFREG || (fp.mode & 0o111) == 0 {
-                        return false;
-                    }
-                    fp
+                let Ok(meta) = std::fs::metadata(cc_path) else {
+                    return false;
+                };
+                if !meta.is_file() {
+                    return false;
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(unix)]
                 {
-                    let Ok(meta) = std::fs::metadata(cc_path) else {
-                        return false;
-                    };
-                    if !meta.is_file() {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if (meta.permissions().mode() & 0o111) == 0 {
                         return false;
                     }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        if (meta.permissions().mode() & 0o111) == 0 {
-                            return false;
-                        }
-                    }
-                    stat_fingerprint_from_meta(&meta)
                 }
+                stat_fingerprint_from_meta(&meta)
             }
             _ => return false,
         };
@@ -3436,5 +3447,65 @@ mod tests {
             Err(()),
             "appearing go.work in shared ancestor must fail closed"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_zdefaultcc_stamp_live_follows_symlink_single_stat_and_detects_target_swap() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_dir(&tmp);
+        let goroot = root.join("goroot");
+        let zcc_dir = goroot.join("src/cmd/go/internal/cfg");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&zcc_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let zcc_file = zcc_dir.join("zdefaultcc.go");
+        std::fs::write(
+            &zcc_file,
+            b"package cfg\nfunc DefaultCC(string, string) string { return \"gcc\" }\n",
+        )
+        .unwrap();
+
+        let gcc_13 = bin_dir.join("gcc-13");
+        let gcc_14 = bin_dir.join("gcc-14");
+        let gcc_link = bin_dir.join("gcc");
+        std::fs::write(&gcc_13, b"#!/bin/sh\n# gcc 13\n").unwrap();
+        std::fs::write(&gcc_14, b"#!/bin/sh\n# gcc 14 with longer payload\n").unwrap();
+        std::fs::set_permissions(&gcc_13, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&gcc_14, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&gcc_13, &gcc_link).unwrap();
+
+        let zcc_fp = super::super::stat_fingerprint_no_follow(zcc_file.as_std_path()).unwrap();
+        let gcc_target_fp = crate::cache_util::stat_fingerprint(gcc_link.as_std_path()).unwrap();
+        let stamp = ZDefaultCcStamp {
+            zdefaultcc_stat: zcc_fp,
+            cc_name: "gcc".into(),
+            checked_path_dirs: Vec::new(),
+            found_cc: Some((gcc_link.as_str().to_owned(), gcc_target_fp)),
+        };
+        let now = (i64::MAX / 2, 0);
+
+        // Live symlink `gcc -> gcc-13` matches via single follow-stat.
+        let mut stab = super::super::wave::WarmStampStability::default();
+        assert!(verify_zdefaultcc_stamp_live(
+            goroot.as_std_path(),
+            &stamp,
+            now,
+            &mut stab,
+        ));
+
+        // Swapping `gcc -> gcc-14` must invalidate immediately fail-closed.
+        std::fs::remove_file(&gcc_link).unwrap();
+        symlink(&gcc_14, &gcc_link).unwrap();
+        let mut stab2 = super::super::wave::WarmStampStability::default();
+        assert!(!verify_zdefaultcc_stamp_live(
+            goroot.as_std_path(),
+            &stamp,
+            now,
+            &mut stab2,
+        ));
     }
 }

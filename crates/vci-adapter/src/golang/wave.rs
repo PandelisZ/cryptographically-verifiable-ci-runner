@@ -389,6 +389,10 @@ struct GoProbeWaveState {
     /// Shared GOROOT/GOMODCACHE roots retained for the duration of a single-shot
     /// read-only `vci plan` snapshot or recheck wave (`clear_all` wipes on drop).
     snapshot_shared_roots: Vec<PathBuf>,
+    /// Workspace project directories observed during the active snapshot/recheck
+    /// wave; kept until `clear_all` so even after a sibling scope exits, its
+    /// workspace paths are never treated as shared readonly external paths.
+    snapshot_project_dirs: Vec<Utf8PathBuf>,
     lstats: BTreeMap<PathBuf, GoWaveLstat>,
     ancestors: BTreeMap<Utf8PathBuf, AncestorProbe>,
     user_go_envs: BTreeMap<PathBuf, WaveUserGoEnv>,
@@ -404,6 +408,7 @@ struct GoProbeWaveState {
 impl GoProbeWaveState {
     fn clear_all(&mut self) {
         self.snapshot_shared_roots.clear();
+        self.snapshot_project_dirs.clear();
         self.lstats.clear();
         self.ancestors.clear();
         self.user_go_envs.clear();
@@ -416,7 +421,35 @@ impl GoProbeWaveState {
         self.warm_ancestors.clear();
     }
 
+    fn path_in_any_project_dir(&self, path: &Path, snapshot_active: bool) -> bool {
+        self.active_scopes
+            .iter()
+            .any(|s| path.starts_with(s.project_dir.as_std_path()))
+            || (snapshot_active
+                && self
+                    .snapshot_project_dirs
+                    .iter()
+                    .any(|p| path.starts_with(p.as_std_path())))
+    }
+
+    fn record_snapshot_project_dir(&mut self, project_dir: &Utf8Path, snapshot_active: bool) {
+        if snapshot_active
+            && !self
+                .snapshot_project_dirs
+                .iter()
+                .any(|p| p.as_path() == project_dir)
+        {
+            if self.snapshot_project_dirs.len() >= MAX_WAVE_TOOLCHAIN_ENTRIES {
+                self.snapshot_project_dirs.clear();
+            }
+            self.snapshot_project_dirs.push(project_dir.to_owned());
+        }
+    }
+
     fn owns_shared_readonly_path(&self, path: &Path, snapshot_active: bool) -> bool {
+        if self.path_in_any_project_dir(path, snapshot_active) {
+            return false;
+        }
         self.active_scopes
             .iter()
             .any(|s| s.owns_shared_readonly(path))
@@ -429,6 +462,7 @@ impl GoProbeWaveState {
 
     fn record_snapshot_shared_root(&mut self, root: &Path, snapshot_active: bool) {
         if snapshot_active
+            && !self.path_in_any_project_dir(root, true)
             && !self
                 .snapshot_shared_roots
                 .iter()
@@ -587,6 +621,7 @@ impl GoProbeWave {
         };
         st.next_id = st.next_id.wrapping_add(1);
         let id = st.next_id;
+        st.record_snapshot_project_dir(project_dir, self.snapshot_active());
         st.active_scopes.push(GoWaveScope {
             id,
             project_dir: project_dir.to_owned(),
@@ -802,26 +837,17 @@ impl GoProbeWave {
         let snap_active = self.snapshot_active();
         let st = self.read();
         st.owns_shared_readonly_path(path, snap_active)
-            && !st
-                .active_scopes
-                .iter()
-                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+            && !st.path_in_any_project_dir(path, snap_active)
     }
 
     fn get_cached_mod(&self, path: &Path) -> Option<(StatFingerprint, Arc<Vec<u8>>)> {
         if !self.has_active_scope() {
             return None;
         }
+        let snap_active = self.snapshot_active();
         let st = self.read();
-        if (!self.snapshot_active()
-            && !st
-                .active_scopes
-                .iter()
-                .any(|s| s.owns_shared_readonly(path)))
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+        if !st.owns_shared_readonly_path(path, snap_active)
+            || st.path_in_any_project_dir(path, snap_active)
         {
             return None;
         }
@@ -832,16 +858,10 @@ impl GoProbeWave {
         if !self.has_active_scope() {
             return None;
         }
+        let snap_active = self.snapshot_active();
         let st = self.read();
-        if (!self.snapshot_active()
-            && !st
-                .active_scopes
-                .iter()
-                .any(|s| s.owns_shared_readonly(path)))
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+        if !st.owns_shared_readonly_path(path, snap_active)
+            || st.path_in_any_project_dir(path, snap_active)
         {
             return None;
         }
@@ -858,10 +878,7 @@ impl GoProbeWave {
         let snap_active = self.snapshot_active();
         let st = self.read();
         if !st.owns_shared_readonly_path(path, snap_active)
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+            || st.path_in_any_project_dir(path, snap_active)
         {
             return None;
         }
@@ -875,10 +892,7 @@ impl GoProbeWave {
         let snap_active = self.snapshot_active();
         let st = self.read();
         if !st.owns_shared_readonly_path(path, snap_active)
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+            || st.path_in_any_project_dir(path, snap_active)
         {
             return None;
         }
@@ -892,16 +906,10 @@ impl GoProbeWave {
         if !self.has_active_scope() {
             return;
         }
+        let snap_active = self.snapshot_active();
         let mut st = self.write();
-        if (!self.snapshot_active()
-            && !st
-                .active_scopes
-                .iter()
-                .any(|s| s.owns_shared_readonly(path)))
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+        if !st.owns_shared_readonly_path(path, snap_active)
+            || st.path_in_any_project_dir(path, snap_active)
         {
             return;
         }
@@ -917,16 +925,10 @@ impl GoProbeWave {
         if !self.has_active_scope() {
             return;
         }
+        let snap_active = self.snapshot_active();
         let mut st = self.write();
-        if (!self.snapshot_active()
-            && !st
-                .active_scopes
-                .iter()
-                .any(|s| s.owns_shared_readonly(path)))
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| path.starts_with(s.project_dir.as_std_path()))
+        if !st.owns_shared_readonly_path(path, snap_active)
+            || st.path_in_any_project_dir(path, snap_active)
         {
             return;
         }
@@ -947,10 +949,7 @@ impl GoProbeWave {
         let std_dir = dir.as_std_path();
         let st = self.read();
         if !st.owns_shared_readonly_path(std_dir, snap_active)
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| std_dir.starts_with(s.project_dir.as_std_path()))
+            || st.path_in_any_project_dir(std_dir, snap_active)
         {
             return None;
         }
@@ -968,10 +967,7 @@ impl GoProbeWave {
         let std_dir = dir.as_std_path();
         let st = self.read();
         if !st.owns_shared_readonly_path(std_dir, snap_active)
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| std_dir.starts_with(s.project_dir.as_std_path()))
+            || st.path_in_any_project_dir(std_dir, snap_active)
         {
             return None;
         }
@@ -989,10 +985,7 @@ impl GoProbeWave {
         let std_dir = dir.as_std_path();
         let mut st = self.write();
         if !st.owns_shared_readonly_path(std_dir, snap_active)
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| std_dir.starts_with(s.project_dir.as_std_path()))
+            || st.path_in_any_project_dir(std_dir, snap_active)
         {
             return;
         }
@@ -1016,10 +1009,7 @@ impl GoProbeWave {
         let std_dir = dir.as_std_path();
         let mut st = self.write();
         if !st.owns_shared_readonly_path(std_dir, snap_active)
-            || st
-                .active_scopes
-                .iter()
-                .any(|s| std_dir.starts_with(s.project_dir.as_std_path()))
+            || st.path_in_any_project_dir(std_dir, snap_active)
         {
             return;
         }
@@ -2952,6 +2942,100 @@ mod tests {
             );
             assert!(!st.cached_shared_dirs.contains_key(&mod_dir));
             assert!(!st.cached_shared_dirs_entries.contains_key(&mod_dir));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_wave_shares_goroot_gomodcache_across_siblings_and_fails_closed_on_exited_workspace()
+    {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let goroot = root.join("goroot");
+        let gomodcache = root.join("gomodcache");
+        let proj_a = root.join("proj_a");
+        let proj_b = root.join("proj_b");
+
+        let std_dir = goroot.join("src/fmt");
+        let mod_dir = gomodcache.join("example.com/dep@v1.0.0");
+        std::fs::create_dir_all(&std_dir).unwrap();
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let std_file = std_dir.join("print.go");
+        let mod_file = mod_dir.join("go.mod");
+        let sym_file = mod_dir.join("link.go");
+        let proj_a_file = proj_a.join("a.go");
+        std::fs::write(&std_file, b"package fmt\n").unwrap();
+        std::fs::write(&mod_file, b"module example.com/dep\n\ngo 1.25\n").unwrap();
+        symlink(&std_file, &sym_file).unwrap();
+        std::fs::write(&proj_a_file, b"package a\n").unwrap();
+
+        let _test_lock = lock_wave_test();
+        let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+        let env: ChildEnv = Some(vec![
+            ("PATH".into(), root.as_str().into()),
+            ("HOME".into(), root.as_str().into()),
+        ]);
+
+        // Scope A probes immutable GOROOT + GOMODCACHE dirs & files.
+        let (std_fp_a, std_entries_a, mod_fp_a, mod_bytes_a) = {
+            let _a = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &env);
+            register_wave_goroot(&proj_a, goroot.as_std_path());
+            register_wave_gomodcache(&proj_a, gomodcache.as_std_path());
+            {
+                let st = go_probe_wave().read();
+                assert!(st.owns_shared_readonly_path(std_file.as_std_path(), true));
+                assert!(st.owns_shared_readonly_path(mod_file.as_std_path(), true));
+                assert!(!st.owns_shared_readonly_path(proj_a_file.as_std_path(), true));
+            }
+
+            let (d_fp, d_entries) = probe_shared_readonly_dir_with_stat(&std_dir).unwrap();
+            let (m_fp, m_bytes) = probe_cached_mod_file_shared(mod_file.as_std_path()).unwrap();
+            let (s_fp, s_bytes) =
+                probe_shared_readonly_file_with_stat(std_file.as_std_path()).unwrap();
+            assert_eq!(s_bytes, b"package fmt\n");
+            assert_ne!(s_fp.ino, 0);
+
+            // Symlinks inside GOMODCACHE must fail closed.
+            assert!(probe_shared_readonly_file_with_stat(sym_file.as_std_path()).is_err());
+
+            (d_fp, d_entries, m_fp, m_bytes)
+        };
+
+        // Scope A has exited while the snapshot wave stays active; sibling Scope B must:
+        // 1) reuse the shared GOROOT/GOMODCACHE dir & file entries, AND
+        // 2) STILL fail closed on Scope A's workspace path (`snapshot_project_dirs`).
+        {
+            let _b = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &env);
+            register_wave_goroot(&proj_b, goroot.as_std_path());
+            register_wave_gomodcache(&proj_b, gomodcache.as_std_path());
+
+            // Even if a caller mistakenly tried to register `proj_a` as an external root,
+            // `snapshot_project_dirs` rejects it fail-closed.
+            register_wave_gomodcache(&proj_b, proj_a.as_std_path());
+            {
+                let st = go_probe_wave().read();
+                assert!(!st.owns_shared_readonly_path(proj_a_file.as_std_path(), true));
+                assert!(!st.owns_shared_readonly_path(proj_a.as_std_path(), true));
+            }
+
+            let (d_fp_b, d_entries_b) = probe_shared_readonly_dir_with_stat(&std_dir).unwrap();
+            assert_eq!(d_fp_b, std_fp_a);
+            assert_eq!(d_entries_b, std_entries_a);
+
+            let (m_fp_b, m_bytes_b) = probe_cached_mod_file_shared(mod_file.as_std_path()).unwrap();
+            assert_eq!(m_fp_b, mod_fp_a);
+            assert_eq!(m_bytes_b, mod_bytes_a);
+
+            // Mutating `proj_a_file` is always observed live (never cached).
+            std::fs::write(&proj_a_file, b"package a // edited\n").unwrap();
+            let (_fp, live_bytes) =
+                probe_shared_readonly_file_with_stat(proj_a_file.as_std_path()).unwrap();
+            assert_eq!(live_bytes, b"package a // edited\n");
         }
     }
 }

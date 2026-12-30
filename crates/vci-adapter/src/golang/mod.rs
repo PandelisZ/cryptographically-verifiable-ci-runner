@@ -2132,7 +2132,8 @@ mod dirfd_scope {
         }
         // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
         let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let fp = if !super::wave::go_wave_recheck_active()
+        let fp = if (!super::wave::go_wave_recheck_active()
+            || crate::cache_util::recheck_plan_wave_active())
             && let Some(super::wave::GoWaveLstat::Dir(cached_fp)) =
                 super::wave::get_lstat_if_cached(dir)
         {
@@ -6228,13 +6229,25 @@ impl GoAdapter {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                if let Some(res) = {
+                if let Some((had_pre_stat, res)) = {
+                    let go_mod_path = self.project_dir.join("go.mod");
                     let pre_stat =
                         dirfd_scope::get_pre_stat_child(self.project_dir.as_std_path(), "go.mod")
                             .filter(|fp| {
                                 (fp.mode & libc::S_IFMT) == libc::S_IFREG
                                     && fp.size < SMALL_STACK_CAP as u64
+                            })
+                            .or_else(|| {
+                                match wave::get_lstat_if_cached(go_mod_path.as_std_path()) {
+                                    Some(wave::GoWaveLstat::RegularFile { fp, .. })
+                                        if fp.size < SMALL_STACK_CAP as u64 =>
+                                    {
+                                        Some(fp)
+                                    }
+                                    _ => None,
+                                }
                             });
+                    let had_pre_stat = pre_stat.is_some();
                     dirfd_scope::with_parent_fd(self.project_dir.as_std_path(), |fd_opt| {
                         fd_opt.map(|dir_fd| {
                             read_regular_non_symlink_at_fd_linux(
@@ -6246,9 +6259,21 @@ impl GoAdapter {
                             .map(|(st, bytes)| (st.unwrap_or(ELIDED_STAT_FINGERPRINT), bytes))
                         })
                     })
+                    .map(|res| (had_pre_stat, res))
                 } {
                     return match res {
                         Ok((st, bytes)) => {
+                            if !had_pre_stat && !dirfd_scope::stat_elided() {
+                                let go_mod_path = self.project_dir.join("go.mod");
+                                dirfd_scope::record_pre_stat(go_mod_path.as_std_path(), st.clone());
+                                wave::record_lstat_if_active(
+                                    go_mod_path.as_std_path(),
+                                    &wave::GoWaveLstat::RegularFile {
+                                        fp: st.clone(),
+                                        exec: (st.mode & 0o111) != 0,
+                                    },
+                                );
+                            }
                             let arc = Arc::new(bytes);
                             let _ = self.direct_go_mod_bytes.set(Some(arc.clone()));
                             Some((st, arc))
@@ -12447,6 +12472,67 @@ replace ( example.com/inline => ./inline )
             assert!(dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some());
             dirfd_scope::record_pre_stat(go_mod.as_std_path(), expected_fp);
             assert!(adapter.direct_go_mod_with_stat().is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_go_mod_with_stat_forwards_wave_lstat_pre_stat_and_invalidates_on_live_edit() {
+        let _wave_lock = wave::lock_wave_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let go_mod = root.join("go.mod");
+        let content_v1 = b"module example.com/waveprestat\n\ngo 1.24.0\n";
+        std::fs::write(&go_mod, content_v1).unwrap();
+        let fp_v1 = stat_fingerprint_no_follow(go_mod.as_std_path()).unwrap();
+
+        // Seed only `wave` (not `dirfd_scope`) and confirm `direct_go_mod_with_stat`
+        // forwards the `wave::get_lstat_if_cached` pre_stat and backfills `dirfd_scope`.
+        {
+            let _wave = wave::GoWaveGuard::enter(&root, std::ffi::OsStr::new("go"), &None);
+            wave::record_lstat_if_active(
+                go_mod.as_std_path(),
+                &wave::GoWaveLstat::RegularFile {
+                    fp: fp_v1.clone(),
+                    exec: false,
+                },
+            );
+            let _scope = dirfd_scope::GoDirFdScope::enter();
+            assert!(dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some());
+            assert!(dirfd_scope::get_pre_stat_child(root.as_std_path(), "go.mod").is_none());
+
+            let adapter = GoAdapter::new(&root);
+            let (fp, bytes) = adapter.direct_go_mod_with_stat().unwrap();
+            assert_eq!(fp, fp_v1);
+            assert_eq!(&*bytes, content_v1);
+            assert_eq!(
+                dirfd_scope::get_pre_stat_child(root.as_std_path(), "go.mod"),
+                Some(fp_v1.clone())
+            );
+        }
+
+        // Live edit of `go.mod` (size change) in a new wave must observe the new bytes
+        // and fresh `StatFingerprint` even if a stale `pre_stat` was present.
+        let content_v2 = b"module example.com/waveprestat\n\ngo 1.25.0\n// edited\n";
+        std::fs::write(&go_mod, content_v2).unwrap();
+        let fp_v2 = stat_fingerprint_no_follow(go_mod.as_std_path()).unwrap();
+        assert_ne!(fp_v2.size, fp_v1.size);
+        {
+            let _wave = wave::GoWaveGuard::enter(&root, std::ffi::OsStr::new("go"), &None);
+            wave::record_lstat_if_active(
+                go_mod.as_std_path(),
+                &wave::GoWaveLstat::RegularFile {
+                    fp: fp_v1,
+                    exec: false,
+                },
+            );
+            let _scope = dirfd_scope::GoDirFdScope::enter();
+            assert!(dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some());
+
+            let adapter = GoAdapter::new(&root);
+            let (fp, bytes) = adapter.direct_go_mod_with_stat().unwrap();
+            assert_eq!(fp, fp_v2);
+            assert_eq!(&*bytes, content_v2);
         }
     }
 }

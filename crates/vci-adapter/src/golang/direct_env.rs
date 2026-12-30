@@ -222,35 +222,32 @@ fn find_cc_on_path_with_raw_stamps(
             continue;
         }
         let cand = dir.join(cc);
+        #[cfg(target_os = "linux")]
+        let found_fp = match super::wave::get_lstat_if_cached(&cand) {
+            Some(GoWaveLstat::RegularFile { fp, exec }) => exec.then_some(fp),
+            Some(GoWaveLstat::NotFound | GoWaveLstat::Dir(_) | GoWaveLstat::Other) => None,
+            Some(GoWaveLstat::Symlink) | None => crate::cache_util::stat_fingerprint(&cand)
+                .filter(|fp| (fp.mode & libc::S_IFMT) == libc::S_IFREG && (fp.mode & 0o111) != 0),
+        };
+        #[cfg(not(target_os = "linux"))]
         let found_fp = match wave_lstat_shared(&cand) {
             GoWaveLstat::RegularFile { fp, exec } if exec => Some(fp),
-            GoWaveLstat::Symlink => {
-                #[cfg(target_os = "linux")]
-                {
-                    crate::cache_util::stat_fingerprint(&cand).filter(|fp| {
-                        (fp.mode & libc::S_IFMT) == libc::S_IFREG && (fp.mode & 0o111) != 0
-                    })
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    std::fs::metadata(&cand)
-                        .ok()
-                        .filter(|meta| {
-                            meta.is_file() && {
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::PermissionsExt as _;
-                                    meta.permissions().mode() & 0o111 != 0
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    false
-                                }
-                            }
-                        })
-                        .map(|meta| stat_fingerprint_from_meta(&meta))
-                }
-            }
+            GoWaveLstat::Symlink => std::fs::metadata(&cand)
+                .ok()
+                .filter(|meta| {
+                    meta.is_file() && {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            meta.permissions().mode() & 0o111 != 0
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            false
+                        }
+                    }
+                })
+                .map(|meta| stat_fingerprint_from_meta(&meta)),
             _ => None,
         };
         if let Some(fp) = found_fp {
