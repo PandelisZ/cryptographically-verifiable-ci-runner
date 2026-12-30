@@ -382,8 +382,9 @@ impl GoAdapter {
             Ok(canon) => (canon, true),
             Err(_) => (project_dir.to_owned(), false),
         };
-        let go = std::env::var_os(GO_BIN_ENV)
+        let go = env_var_ref(&None, GO_BIN_ENV)
             .filter(|v| !v.is_empty())
+            .map(std::borrow::Cow::into_owned)
             .unwrap_or_else(|| "go".into());
         Self {
             raw_project_dir,
@@ -447,7 +448,27 @@ impl GoAdapter {
             .get_or_init(|| {
                 if let Some(entries_opt) = self.root_entries.get() {
                     let entries = entries_opt.as_ref()?.clone();
-                    let st = stat_fingerprint_no_follow(self.project_dir.as_std_path())?;
+                    let std_dir = self.project_dir.as_std_path();
+                    let st = dirfd_scope::get_pre_stat(std_dir)
+                        .filter(|fp| {
+                            #[cfg(unix)]
+                            {
+                                #[allow(clippy::unnecessary_cast)]
+                                {
+                                    (fp.mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+                                }
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = fp;
+                                true
+                            }
+                        })
+                        .or_else(|| match wave::get_lstat_if_cached(std_dir) {
+                            Some(wave::GoWaveLstat::Dir(fp)) => Some(fp),
+                            _ => None,
+                        })
+                        .or_else(|| stat_fingerprint_no_follow(std_dir))?;
                     return Some((st, entries));
                 }
                 match read_dir_entries_fast_with_stat(&self.project_dir) {
@@ -1976,6 +1997,25 @@ mod dirfd_scope {
         });
     }
 
+    pub(super) fn get_pre_stat_child(parent: &Path, child: &str) -> Option<StatFingerprint> {
+        if super::wave::go_wave_recheck_active() {
+            return None;
+        }
+        STATE.with(|cell| {
+            let st = cell.borrow();
+            if st.depth == 0 || st.pre_stats.is_empty() {
+                return None;
+            }
+            let child_os = std::ffi::OsStr::new(child);
+            for (p, fp) in &st.pre_stats {
+                if p.parent() == Some(parent) && p.file_name() == Some(child_os) {
+                    return Some(fp.clone());
+                }
+            }
+            None
+        })
+    }
+
     pub(super) fn get_pre_stat(path: &Path) -> Option<StatFingerprint> {
         if super::wave::go_wave_recheck_active() {
             return None;
@@ -2907,23 +2947,17 @@ fn user_go_env_path(env: &ChildEnv) -> Option<PathBuf> {
     }
     if cfg!(target_os = "macos") {
         let home = env_var_ref(env, "HOME")?;
-        return Some(
-            Path::new(&*home)
-                .join("Library")
-                .join("Application Support")
-                .join("go")
-                .join("env"),
-        );
+        return Some(Path::new(&*home).join("Library/Application Support/go/env"));
     }
     if cfg!(windows) {
         let appdata = env_var_ref(env, "APPDATA")?;
-        return Some(Path::new(&*appdata).join("go").join("env"));
+        return Some(Path::new(&*appdata).join("go\\env"));
     }
     if let Some(xdg) = env_var_ref(env, "XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(Path::new(&*xdg).join("go").join("env"));
+        return Some(Path::new(&*xdg).join("go/env"));
     }
     let home = env_var_ref(env, "HOME")?;
-    Some(Path::new(&*home).join(".config").join("go").join("env"))
+    Some(Path::new(&*home).join(".config/go/env"))
 }
 
 fn hash_str(h: &mut Sha256, tag: &str, val: &str) {
@@ -3436,11 +3470,11 @@ fn go_module_tree_digest_inner(root: &Utf8Path, need_stamps: bool) -> Option<Tre
         hash_str(&mut h, "dir", &rel);
 
         let raw_entries = if need_stamps {
-            let (dir_stat, entries) = read_dir_entries_fast_with_stat(&dir).ok()?;
+            let (dir_stat, entries) = wave::probe_shared_readonly_dir_with_stat(&dir).ok()?;
             dir_stamps.push((rel.clone(), dir_stat));
             entries
         } else {
-            read_dir_entries_fast(&dir).ok()?
+            wave::probe_shared_readonly_dir(&dir).ok()?
         };
 
         let mut entries: Vec<(String, Utf8PathBuf, u8)> = Vec::with_capacity(raw_entries.len());
@@ -3473,7 +3507,7 @@ fn go_module_tree_digest_inner(root: &Utf8Path, need_stamps: bool) -> Option<Tre
                 }
                 let bytes = if need_stamps {
                     let (file_stat, bytes) =
-                        read_regular_non_symlink_with_stat(path.as_std_path()).ok()?;
+                        wave::probe_shared_readonly_file_with_stat(path.as_std_path()).ok()?;
                     let file_rel = if rel.is_empty() {
                         name.clone()
                     } else {
@@ -3488,7 +3522,7 @@ fn go_module_tree_digest_inner(root: &Utf8Path, need_stamps: bool) -> Option<Tre
                     if name.contains('\\') || rel.contains('\\') {
                         return None;
                     }
-                    read_regular_non_symlink_bytes_err(path.as_std_path()).ok()?
+                    wave::probe_shared_readonly_file_bytes_err(path.as_std_path()).ok()?
                 };
 
                 go_bytes = go_bytes.saturating_add(bytes.len() as u64);
@@ -3550,11 +3584,11 @@ fn go_deps_tree_digest_inner(root: &Utf8Path, need_stamps: bool) -> Option<TreeD
         hash_str(&mut h, "dir", &rel);
 
         let raw_entries = if need_stamps {
-            let (dir_stat, entries) = read_dir_entries_fast_with_stat(&dir).ok()?;
+            let (dir_stat, entries) = wave::probe_shared_readonly_dir_with_stat(&dir).ok()?;
             dir_stamps.push((rel.clone(), dir_stat));
             entries
         } else {
-            read_dir_entries_fast(&dir).ok()?
+            wave::probe_shared_readonly_dir(&dir).ok()?
         };
 
         let mut entries: Vec<(String, Utf8PathBuf, u8)> = Vec::with_capacity(raw_entries.len());
@@ -3587,7 +3621,7 @@ fn go_deps_tree_digest_inner(root: &Utf8Path, need_stamps: bool) -> Option<TreeD
                 }
                 let bytes = if need_stamps {
                     let (file_stat, bytes) =
-                        read_regular_non_symlink_with_stat(path.as_std_path()).ok()?;
+                        wave::probe_shared_readonly_file_with_stat(path.as_std_path()).ok()?;
                     let file_rel = if rel.is_empty() {
                         name.clone()
                     } else {
@@ -3602,7 +3636,7 @@ fn go_deps_tree_digest_inner(root: &Utf8Path, need_stamps: bool) -> Option<TreeD
                     if name.contains('\\') || rel.contains('\\') {
                         return None;
                     }
-                    read_regular_non_symlink_bytes_err(path.as_std_path()).ok()?
+                    wave::probe_shared_readonly_file_bytes_err(path.as_std_path()).ok()?
                 };
 
                 go_bytes = go_bytes.saturating_add(bytes.len() as u64);
@@ -6162,6 +6196,16 @@ impl GoAdapter {
             let bytes = self
                 .direct_go_mod_bytes
                 .get_or_init(|| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(res) =
+                        dirfd_scope::with_parent_fd(self.project_dir.as_std_path(), |fd_opt| {
+                            fd_opt.map(|dir_fd| {
+                                read_regular_non_symlink_bytes_at_fd_linux(dir_fd, c"go.mod")
+                            })
+                        })
+                    {
+                        return res.ok().map(Arc::new);
+                    }
                     let go_mod_path = self.project_dir.join("go.mod");
                     read_regular_non_symlink_bytes_err(go_mod_path.as_std_path())
                         .ok()
@@ -6174,15 +6218,48 @@ impl GoAdapter {
         let (st, bytes) = self
             .direct_go_mod_full
             .get_or_init(|| {
-                let go_mod_path = self.project_dir.join("go.mod");
                 if let Some(bytes_opt) = self.direct_go_mod_bytes.get() {
                     let bytes = bytes_opt.as_ref()?.clone();
+                    let go_mod_path = self.project_dir.join("go.mod");
                     if let Some(st) = stat_fingerprint_no_follow(go_mod_path.as_std_path())
                         && st.size == bytes.len() as u64
                     {
                         return Some((st, bytes));
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(res) = {
+                    let pre_stat =
+                        dirfd_scope::get_pre_stat_child(self.project_dir.as_std_path(), "go.mod")
+                            .filter(|fp| {
+                                (fp.mode & libc::S_IFMT) == libc::S_IFREG
+                                    && fp.size < SMALL_STACK_CAP as u64
+                            });
+                    dirfd_scope::with_parent_fd(self.project_dir.as_std_path(), |fd_opt| {
+                        fd_opt.map(|dir_fd| {
+                            read_regular_non_symlink_at_fd_linux(
+                                dir_fd,
+                                c"go.mod",
+                                true,
+                                pre_stat.as_ref(),
+                            )
+                            .map(|(st, bytes)| (st.unwrap_or(ELIDED_STAT_FINGERPRINT), bytes))
+                        })
+                    })
+                } {
+                    return match res {
+                        Ok((st, bytes)) => {
+                            let arc = Arc::new(bytes);
+                            let _ = self.direct_go_mod_bytes.set(Some(arc.clone()));
+                            Some((st, arc))
+                        }
+                        Err(_) => {
+                            let _ = self.direct_go_mod_bytes.set(None);
+                            None
+                        }
+                    };
+                }
+                let go_mod_path = self.project_dir.join("go.mod");
                 match read_regular_non_symlink_with_stat(go_mod_path.as_std_path()) {
                     Ok((st, bytes)) => {
                         let arc = Arc::new(bytes);
@@ -12320,6 +12397,56 @@ replace ( example.com/inline => ./inline )
                 read_regular_non_symlink_with_stat(go_mod.as_std_path()),
                 Err(RegularReadErr::NotRegular)
             ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_go_mod_with_stat_uses_dirfd_and_pre_stat_and_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let go_mod = root.join("go.mod");
+        let content = b"module example.com/dirfd\n\ngo 1.24.0\n";
+        std::fs::write(&go_mod, content).unwrap();
+        let expected_fp = stat_fingerprint_no_follow(go_mod.as_std_path()).unwrap();
+
+        // Non-elided read via `dirfd_scope` root_fd + `get_pre_stat_child`.
+        {
+            let adapter = GoAdapter::new(&root);
+            let _scope = dirfd_scope::GoDirFdScope::enter();
+            assert!(dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some());
+            dirfd_scope::record_pre_stat(go_mod.as_std_path(), expected_fp.clone());
+            assert_eq!(
+                dirfd_scope::get_pre_stat_child(root.as_std_path(), "go.mod"),
+                Some(expected_fp.clone())
+            );
+            let (fp, bytes) = adapter.direct_go_mod_with_stat().unwrap();
+            assert_eq!(fp, expected_fp);
+            assert_eq!(&*bytes, content);
+        }
+
+        // Stat-elided read via `dirfd_scope` root_fd returns bytes with elided fp.
+        {
+            let adapter = GoAdapter::new(&root);
+            let _scope = dirfd_scope::GoDirFdScope::enter_stat_elided();
+            assert!(dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some());
+            let (fp, bytes) = adapter.direct_go_mod_with_stat().unwrap();
+            assert_eq!(fp, ELIDED_STAT_FINGERPRINT);
+            assert_eq!(&*bytes, content);
+        }
+
+        // Symlinked `go.mod` must be rejected fail-closed even with root_fd + pre_stat.
+        let real_mod = root.join("real.mod");
+        std::fs::rename(&go_mod, &real_mod).unwrap();
+        symlink(&real_mod, &go_mod).unwrap();
+        {
+            let adapter = GoAdapter::new(&root);
+            let _scope = dirfd_scope::GoDirFdScope::enter();
+            assert!(dirfd_scope::open_and_store_root_dir(root.as_std_path()).is_some());
+            dirfd_scope::record_pre_stat(go_mod.as_std_path(), expected_fp);
+            assert!(adapter.direct_go_mod_with_stat().is_none());
         }
     }
 }

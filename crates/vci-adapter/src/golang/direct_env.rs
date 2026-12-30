@@ -339,6 +339,15 @@ fn try_open_exec_file_linux(
     use std::os::fd::FromRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
 
+    if !super::wave::go_wave_recheck_active()
+        && (matches!(
+            super::wave::get_lstat_if_cached(path),
+            Some(super::wave::GoWaveLstat::NotFound)
+        ) || crate::cache_util::lookup_plan_snapshot_follow_absent(path))
+    {
+        return None;
+    }
+
     let fd = super::with_stack_cstr(path.as_os_str().as_bytes(), |c_path| {
         // SAFETY: `c_path` is NUL-terminated; symlinks are intentionally followed
         // to match `$PATH` execution semantics, and `/proc/self/fd` recovers the
@@ -351,6 +360,12 @@ fn try_open_exec_file_linux(
         }
     })?;
     if fd < 0 {
+        if matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTDIR)
+        ) {
+            crate::cache_util::record_plan_snapshot_follow_enoent(path);
+        }
         return None;
     }
     // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes on drop.
@@ -418,6 +433,16 @@ fn resolve_and_verify_go_binary_linux(
             if !seen_dirs.insert(dir_str.clone()) {
                 continue;
             }
+            if !super::wave::go_wave_recheck_active()
+                && matches!(
+                    super::wave::get_lstat_if_cached(&dir),
+                    Some(super::wave::GoWaveLstat::NotFound)
+                )
+            {
+                missing_dirs.insert(dir_str.clone());
+                earlier_dirs.push((dir_str, None));
+                continue;
+            }
             let cand = dir.join(p);
             if let Some((file, fd, stat)) = try_open_exec_file_linux(&cand) {
                 found = Some((cand, file, fd, stat));
@@ -467,7 +492,7 @@ fn resolve_and_verify_go_binary_linux(
 fn read_regular_non_symlink_with_stat(
     path: &Path,
 ) -> Result<(StatFingerprint, Vec<u8>), &'static str> {
-    super::read_regular_non_symlink_with_stat(path).map_err(|e| match e {
+    super::wave::probe_shared_readonly_file_with_stat(path).map_err(|e| match e {
         super::RegularReadErr::NotFound => "stat failed",
         super::RegularReadErr::NotRegular => "not a regular non-symlink file",
         super::RegularReadErr::Io => "read failed",
@@ -1045,7 +1070,7 @@ fn resolve_go_toolchain_bundle_live(
     // Read & validate <goroot>/go.env (and keep its SHA-256 for GoRootCheck).
     let go_env_path = goroot_std.join("go.env");
     let (go_env_stat, goroot_go_env_sha256) =
-        match super::read_regular_non_symlink_with_stat(&go_env_path) {
+        match super::wave::probe_shared_readonly_file_with_stat(&go_env_path) {
             Err(super::RegularReadErr::NotFound) => (None, None),
             Ok((st, bytes)) => {
                 validate_goroot_go_env(&bytes, key.gotoolchain_set)?;
@@ -1064,13 +1089,7 @@ fn resolve_go_toolchain_bundle_live(
             Some("0") => "0",
             None | Some("") => {
                 let (zcc_stat, zcc_bytes) = read_regular_non_symlink_with_stat(
-                    &goroot_std
-                        .join("src")
-                        .join("cmd")
-                        .join("go")
-                        .join("internal")
-                        .join("cfg")
-                        .join("zdefaultcc.go"),
+                    &goroot_std.join("src/cmd/go/internal/cfg/zdefaultcc.go"),
                 )?;
                 let zcc_text =
                     std::str::from_utf8(&zcc_bytes).map_err(|_| "non-utf8 zdefaultcc.go")?;
@@ -1624,6 +1643,33 @@ func DefaultCC(goos, goarch string) string {
             );
             let (_, _, sym_fp) = try_open_exec_file_linux(sym_bin.as_std_path()).unwrap();
             assert_eq!(sym_fp, real_fp);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn try_open_exec_file_linux_records_and_skips_snapshot_follow_enoent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let missing = root.join("go");
+
+        // First call observes ENOENT and records follow-absent in snapshot wave.
+        assert!(try_open_exec_file_linux(missing.as_std_path()).is_none());
+        assert!(crate::cache_util::lookup_plan_snapshot_follow_absent(
+            missing.as_std_path()
+        ));
+
+        // Even if created mid-snapshot, snapshot short-circuits while active;
+        // `recheck_bypass()` bypasses the snapshot and opens live.
+        std::fs::write(&missing, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&missing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(try_open_exec_file_linux(missing.as_std_path()).is_none());
+        {
+            let _bypass = crate::cache_util::CanonWaveGuard::recheck_bypass();
+            assert!(try_open_exec_file_linux(missing.as_std_path()).is_some());
         }
     }
 }

@@ -50,17 +50,10 @@ const RACY_COARSE_SECS: i64 = 2;
 /// Returns `true` when `VCI_PLAN_RECHECK` is set to any non-empty value other
 /// than `"0"` in either `env` or the parent process environment.
 pub(crate) fn plan_recheck_enabled(env: &ChildEnv) -> bool {
-    let check = |v: &OsStr| !v.is_empty() && v != OsStr::new("0");
-    if let Some(vars) = env
-        && vars
-            .iter()
-            .rev()
-            .find(|(k, _)| k == PLAN_RECHECK_ENV)
-            .is_some_and(|(_, v)| check(v.as_os_str()))
-    {
+    if env.is_some() && crate::cache_util::env_var_is_on(env, PLAN_RECHECK_ENV) {
         return true;
     }
-    std::env::var_os(PLAN_RECHECK_ENV).is_some_and(|v| check(&v))
+    crate::cache_util::env_var_is_on(&None, PLAN_RECHECK_ENV)
 }
 
 pub(crate) fn caches_disabled(env: &ChildEnv) -> bool {
