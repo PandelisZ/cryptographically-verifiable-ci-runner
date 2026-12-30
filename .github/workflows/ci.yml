@@ -3072,7 +3072,12 @@ jobs:
             prep_out=$(scripts/ci-otel-build.sh prepare-cache)
             tc_id=$(rustc -vV | sha256sum | cut -c1-16)
           fi
-          printf '%s\n' "$prep_out" | grep -E '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
+          deps_legacy_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_key=//p' | head -n1)
+          deps_legacy_restore_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_restore_key=//p' | head -n1)
+          printf 'deps_key=otel-toolchain-deps-v2-%s\n' "${deps_legacy_key#otel-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_restore_key=otel-toolchain-deps-v2-%s\n' "${deps_legacy_restore_key#otel-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_key=%s\n' "$deps_legacy_key" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_restore_key=%s\n' "$deps_legacy_restore_key" >> "$GITHUB_OUTPUT"
           bin_suffix="${bin_key#otel-bin-v10-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-}"
           ws_restore_key="otel-ws-v16-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
           ws_fallback_restore_key="otel-ws-bin-v15-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${tc_id}-${ws_lock_hash}-"
@@ -3087,9 +3092,52 @@ jobs:
         with:
           path: target/release/vci
           key: ${{ steps.otel-key.outputs.bin_key }}
+      # Packed 3-stream deps cache (rustup + target zstd -9 --long=29, cargo zstd -3):
+      # shrinks the 445 MB download by deduplicating third-party .rmeta/.rlib pairs
+      # and unpacks all 3 streams in parallel in the background while otel-ws-cache
+      # restores concurrently; read-only fallback to otel-toolchain-deps-v1 on miss.
       - uses: actions/cache/restore@v4
         id: otel-deps-cache
         if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
+        with:
+          path: ${{ runner.temp }}/otel-deps-pack
+          key: ${{ steps.otel-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.otel-key.outputs.deps_restore_key }}
+      - name: Start unpacking OpenTelemetry deps cache
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/otel-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.otel-key.outputs.rustup_home }}
+        run: |
+          set -euo pipefail
+          scripts/ci-bg.sh start otel-deps-unpack -- bash -euo pipefail -c '
+            pack=$1
+            rustup_home=$2
+            cargo_home=${CARGO_HOME:-$HOME/.cargo}
+            ws=$GITHUB_WORKSPACE
+            mkdir -p "$rustup_home" "$cargo_home"
+            pids=()
+            if [ -f "$pack/rustup.tar.zst" ]; then
+              ( set -euo pipefail; zstd -d --long=29 -q -c "$pack/rustup.tar.zst" | tar -xf - -C "$rustup_home" ) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/cargo.tar.zst" ]; then
+              ( set -euo pipefail; zstd -d -q -c "$pack/cargo.tar.zst" | tar -xf - -C "$cargo_home" ) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/target.tar.zst" ]; then
+              ( set -euo pipefail; zstd -d --long=29 -q -c "$pack/target.tar.zst" | tar -xf - -C "$ws" ) &
+              pids+=($!)
+            fi
+            for pid in "${pids[@]}"; do
+              wait "$pid"
+            done
+            rm -rf "$pack"
+          ' _ "$VCI_DEPS_PACK_DIR" "$VCI_DEPS_RUSTUP_HOME"
+      - uses: actions/cache/restore@v4
+        id: otel-deps-fallback-cache
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.otel-key.outputs.rustup_home }}/toolchains/${{ steps.otel-key.outputs.triple }}
@@ -3100,21 +3148,21 @@ jobs:
             target/release/build
             target/release/deps
             target/release/.fingerprint
-          key: ${{ steps.otel-key.outputs.deps_key }}
+          key: ${{ steps.otel-key.outputs.deps_legacy_key }}
           restore-keys: |
-            ${{ steps.otel-key.outputs.deps_restore_key }}
+            ${{ steps.otel-key.outputs.deps_legacy_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != ''
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-deps-fallback-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.otel-key.outputs.rustup_home }}/toolchains/${{ steps.otel-key.outputs.triple }}
             ${{ steps.otel-key.outputs.rustup_home }}/update-hashes/${{ steps.otel-key.outputs.triple }}
           key: ${{ steps.otel-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-deps-fallback-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-matched-key == '' && steps.otel-deps-fallback-cache.outputs.cache-matched-key == '' && steps.otel-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3123,8 +3171,15 @@ jobs:
             ${{ steps.otel-key.outputs.rustup_home }}/update-hashes/${{ steps.otel-key.outputs.triple }}
           key: ${{ steps.otel-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-otel-build.sh clean-ws
+        if: steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-deps-fallback-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.otel-deps-cache.outputs.cache-matched-key != '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "$VCI_WAIT_DEPS_UNPACK" = "1" ]; then
+            scripts/ci-bg.sh wait otel-deps-unpack
+          fi
+          scripts/ci-otel-build.sh clean-ws
       - uses: actions/cache/restore@v4
         id: otel-ws-cache
         if: steps.otel-bin-cache.outputs.cache-hit != 'true'
@@ -3149,18 +3204,68 @@ jobs:
       - name: Start the OpenTelemetry release build
         if: steps.otel-bin-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.otel-deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_ACTIVATE_RUSTUP: ${{ (steps.otel-deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.otel-deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.otel-deps-cache.outputs.cache-hit == 'true' || steps.otel-deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.otel-deps-cache.outputs.cache-matched-key != '' || steps.otel-deps-fallback-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.otel-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.otel-key.outputs.rustup_home, steps.otel-key.outputs.triple) || '' }}
-        run: scripts/ci-ws-cache.sh otel-start
+        run: |
+          set -euo pipefail
+          if [ "$VCI_WAIT_DEPS_UNPACK" = "1" ]; then
+            scripts/ci-bg.sh wait otel-deps-unpack
+          fi
+          scripts/ci-ws-cache.sh otel-start
 
       # Coalesce the pinned standalone minimal otelcol 0.116.1 binary (OTLP gRPC
-      # receiver + file exporter) and the pruned demo-setup-v1 runtime toolchains
-      # into one overlapped restore while cargo compiles; fall back read-only to
-      # otel-runtime-v3..v1 / demo-setup-v1 on miss so PR runs still avoid any
-      # uv sync / toolchain download with 0 PR cache saves.
+      # receiver + file exporter) and the pruned + hardlink-deduped demo runtime
+      # toolchains into a 3-stream zstd --long=28 pack (otel-runtime-v5):
+      # unpacks in parallel at nice 19 / ionice 3 behind cargo on code-change
+      # runs (zero contention with cargo build) and at full 3-core speed on
+      # otel-bin-v11 exact hits; falls back read-only to otel-runtime-v4..v1 /
+      # demo-setup-v1 on miss so PR runs still avoid uv sync with 0 PR saves.
       - uses: actions/cache/restore@v4
         id: otel-runtime-cache
+        with:
+          path: ${{ runner.temp }}/otel-runtime-pack
+          key: otel-runtime-v5-0.116.1-${{ steps.otel-key.outputs.demo_key }}
+      - name: Unpack OpenTelemetry runtime cache
+        if: steps.otel-runtime-cache.outputs.cache-hit == 'true'
+        env:
+          VCI_RUNTIME_PACK_DIR: ${{ runner.temp }}/otel-runtime-pack
+          VCI_RUNTIME_TOOL_CACHE: ${{ runner.tool_cache }}
+          VCI_RUNTIME_BG: ${{ steps.otel-bin-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          unpack_script='
+            pack=$1
+            tool_cache=$2
+            ws=$GITHUB_WORKSPACE
+            mkdir -p "$HOME" "$tool_cache"
+            pids=()
+            if [ -f "$pack/home.tar.zst" ]; then
+              ( set -euo pipefail; zstd -d --long=28 -q -c "$pack/home.tar.zst" | tar -xf - -C "$HOME" ) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/toolcache.tar.zst" ]; then
+              ( set -euo pipefail; zstd -d --long=28 -q -c "$pack/toolcache.tar.zst" | tar -xf - -C "$tool_cache" ) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/demo.tar.zst" ]; then
+              ( set -euo pipefail; zstd -d --long=28 -q -c "$pack/demo.tar.zst" | tar -xf - -C "$ws" ) &
+              pids+=($!)
+            fi
+            for pid in "${pids[@]}"; do
+              wait "$pid"
+            done
+            rm -rf "$pack"
+          '
+          if [ "$VCI_RUNTIME_BG" = "1" ]; then
+            scripts/ci-bg.sh start otel-runtime-unpack -- nice -n 19 ionice -c 3 bash -euo pipefail -c "$unpack_script" _ "$VCI_RUNTIME_PACK_DIR" "$VCI_RUNTIME_TOOL_CACHE"
+          else
+            bash -euo pipefail -c "$unpack_script" _ "$VCI_RUNTIME_PACK_DIR" "$VCI_RUNTIME_TOOL_CACHE"
+          fi
+      - uses: actions/cache/restore@v4
+        id: otel-runtime-fallback-cache
+        if: steps.otel-runtime-cache.outputs.cache-hit != 'true'
         with:
           path: |
             ${{ runner.tool_cache }}/otelcol/0.116.1/x64
@@ -3180,13 +3285,13 @@ jobs:
             otel-runtime-v2-0.116.1-${{ steps.otel-key.outputs.demo_key }}
             otel-runtime-v1-0.116.1-${{ steps.otel-key.outputs.demo_key }}
       - name: Start installing OpenTelemetry Collector 0.116.1
-        if: steps.otel-runtime-cache.outputs.cache-hit != 'true'
+        if: steps.otel-runtime-cache.outputs.cache-hit != 'true' && steps.otel-runtime-fallback-cache.outputs.cache-hit != 'true'
         run: >-
           scripts/ci-bg.sh start otelcol-install --
           scripts/ci-otel-build.sh install-otelcol "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
       - uses: actions/cache/restore@v4
         id: demo-cache
-        if: steps.otel-runtime-cache.outputs.cache-matched-key == ''
+        if: steps.otel-runtime-cache.outputs.cache-hit != 'true' && steps.otel-runtime-fallback-cache.outputs.cache-matched-key == ''
         with:
           path: |
             ${{ runner.tool_cache }}/uv/0.11.7/x86_64
@@ -3202,7 +3307,7 @@ jobs:
             ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
           key: ${{ steps.otel-key.outputs.demo_key }}
       - uses: ./.github/actions/demo-setup
-        if: steps.otel-runtime-cache.outputs.cache-matched-key == '' && steps.demo-cache.outputs.cache-hit != 'true'
+        if: steps.otel-runtime-cache.outputs.cache-hit != 'true' && steps.otel-runtime-fallback-cache.outputs.cache-matched-key == '' && steps.demo-cache.outputs.cache-hit != 'true'
         with:
           install-rust: "false"
           fetch-cargo: "false"
@@ -3218,9 +3323,9 @@ jobs:
           # runs clippy/rustfmt/go-vet). Keep rustc, cargo, librustc_driver,
           # libLLVM, rustlib manifests + empty lib/rustlib/x86_64-unknown-linux-gnu/lib
           # dir, Go bin/go + VERSION + go.env + zbootstrap.go + zdefaultcc.go +
-          # empty pkg/tool/linux_amd64 dir, Python bin/python +
-          # include/python*/patchlevel.h + stdlib + lib-dynload, uv, Ruby +
-          # bundled gems, and minimal otelcol completely intact.
+          # overlay-checked stdlib files + empty pkg/tool/linux_amd64 dir, Python
+          # bin/python + include/python*/patchlevel.h + stdlib + lib-dynload, uv,
+          # Ruby + hardlink-deduped bundled gems, and minimal otelcol intact.
           rm -rf \
             "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64" \
             "$tc_go/doc" \
@@ -3288,7 +3393,77 @@ jobs:
             find "$tc_go/pkg/tool/linux_amd64" -mindepth 1 -delete 2>/dev/null || true
           fi
           if [ -d "$tc_go/src" ]; then
-            find "$tc_go/src" \( -type d -name 'testdata' -prune -o -type f -name '*_test.go' \) -exec rm -rf {} + 2>/dev/null || true
+            python3 - "$tc_go/src" <<'PY'
+          import os, shutil, sys
+          src = sys.argv[1]
+          keep = {
+              "internal/buildcfg/zbootstrap.go",
+              "cmd/go/internal/cfg/zdefaultcc.go",
+              "os/env.go",
+              "os/file.go",
+              "os/file_posix.go",
+              "os/file_unix.go",
+              "os/root.go",
+              "time/zoneinfo_unix.go",
+          }
+          keep_dirs = set()
+          for rel in keep:
+              d = os.path.dirname(rel)
+              while d:
+                  keep_dirs.add(d)
+                  d = os.path.dirname(d)
+          for root, dirs, files in os.walk(src, topdown=True):
+              rel_root = os.path.relpath(root, src)
+              rel_root = "" if rel_root == "." else rel_root.replace(os.sep, "/")
+              for fn in files:
+                  rel = f"{rel_root}/{fn}" if rel_root else fn
+                  if rel not in keep:
+                      try:
+                          os.unlink(os.path.join(root, fn))
+                      except OSError:
+                          pass
+              next_dirs = []
+              for d in dirs:
+                  rel = f"{rel_root}/{d}" if rel_root else d
+                  if rel in keep_dirs:
+                      next_dirs.append(d)
+                  else:
+                      shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+              dirs[:] = next_dirs
+          PY
+          fi
+          if [ -d demo/rails-app/vendor/bundle ] && [ -d demo/rspec-app/vendor/bundle ]; then
+            python3 - <<'PY'
+          import filecmp, os
+          rails = "demo/rails-app/vendor/bundle"
+          rspec = "demo/rspec-app/vendor/bundle"
+          linked = 0
+          saved = 0
+          for root, _, files in os.walk(rspec):
+              rel_root = os.path.relpath(root, rspec)
+              for fn in files:
+                  dst = os.path.join(root, fn)
+                  src = os.path.join(rails, rel_root, fn)
+                  if not os.path.exists(src):
+                      continue
+                  try:
+                      st_d = os.lstat(dst)
+                      st_s = os.lstat(src)
+                  except OSError:
+                      continue
+                  if (st_d.st_mode & 0o170000) != 0o100000 or (st_s.st_mode & 0o170000) != 0o100000:
+                      continue
+                  if st_d.st_ino == st_s.st_ino and st_d.st_dev == st_s.st_dev:
+                      continue
+                  if st_d.st_size != st_s.st_size or (st_d.st_mode & 0o7777) != (st_s.st_mode & 0o7777):
+                      continue
+                  if filecmp.cmp(src, dst, shallow=False):
+                      os.unlink(dst)
+                      os.link(src, dst)
+                      linked += 1
+                      saved += st_s.st_size
+          print(f"otel-runtime: hardlinked {linked} identical bundle files ({saved / 1048576:.1f} MiB deduplicated)")
+          PY
           fi
           find demo/pytest-app/.venv ~/.local/share/uv/python -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
           scripts/ci-bg.sh wait otelcol-install 2>/dev/null || true
@@ -3300,9 +3475,14 @@ jobs:
             "$tc_rust" 2>/dev/null || true
       - name: Pre-activate demo bundles and pre-fetch refs/meta/main
         if: steps.otel-bin-cache.outputs.cache-hit != 'true'
-        run: >-
-          scripts/ci-otel-build.sh pre-smoke
-          "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
+        env:
+          VCI_WAIT_RUNTIME_UNPACK: ${{ steps.otel-runtime-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "$VCI_WAIT_RUNTIME_UNPACK" = "1" ]; then
+            scripts/ci-bg.sh wait otel-runtime-unpack
+          fi
+          scripts/ci-otel-build.sh pre-smoke "${{ runner.tool_cache }}/otelcol/0.116.1/x64"
       - name: Wait for the OpenTelemetry release build
         if: steps.otel-bin-cache.outputs.cache-hit != 'true'
         env:
@@ -3367,45 +3547,107 @@ jobs:
             ${{ runner.temp }}/otel/vci-plan.txt
           if-no-files-found: ignore
           retention-days: 14
-      - name: Prune workspace artifacts before saving OpenTelemetry deps cache
+      - name: Prune workspace artifacts and pack OpenTelemetry deps cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
-        run: scripts/ci-otel-build.sh prune-deps
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/otel-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.otel-key.outputs.rustup_home }}
+          VCI_DEPS_TRIPLE: ${{ steps.otel-key.outputs.triple }}
+        run: |
+          set -euo pipefail
+          scripts/ci-otel-build.sh prune-deps
+          pack="$VCI_DEPS_PACK_DIR"
+          rm -rf "$pack"
+          mkdir -p "$pack"
+          rustup_paths=()
+          for rel in "toolchains/$VCI_DEPS_TRIPLE" "update-hashes/$VCI_DEPS_TRIPLE"; do
+            [ -e "$VCI_DEPS_RUSTUP_HOME/$rel" ] && rustup_paths+=("$rel")
+          done
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          cargo_paths=()
+          for rel in registry/index registry/cache git/db; do
+            [ -e "$cargo_home/$rel" ] && cargo_paths+=("$rel")
+          done
+          target_paths=()
+          for rel in target/release/build target/release/deps target/release/.fingerprint; do
+            [ -e "$rel" ] && target_paths+=("$rel")
+          done
+          pids=()
+          if [ "${#rustup_paths[@]}" -gt 0 ]; then
+            ( set -euo pipefail; tar -cf - -C "$VCI_DEPS_RUSTUP_HOME" "${rustup_paths[@]}" | zstd -9 --long=29 -T2 -q -o "$pack/rustup.tar.zst" ) &
+            pids+=($!)
+          fi
+          if [ "${#target_paths[@]}" -gt 0 ]; then
+            ( set -euo pipefail; tar -cf - -C "$GITHUB_WORKSPACE" "${target_paths[@]}" | zstd -9 --long=29 -T2 -q -o "$pack/target.tar.zst" ) &
+            pids+=($!)
+          fi
+          if [ "${#cargo_paths[@]}" -gt 0 ]; then
+            ( set -euo pipefail; tar -cf - -C "$cargo_home" "${cargo_paths[@]}" | zstd -3 -T2 -q -o "$pack/cargo.tar.zst" ) &
+            pids+=($!)
+          fi
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
+          du -sh "$pack" "$pack"/* 2>/dev/null || true
       - uses: actions/cache/save@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-bin-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true' && steps.otel-key.outputs.triple != ''
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 3
+        env:
+          ZSTD_CLEVEL: "1"
+          ZSTD_NBTHREADS: "4"
         with:
-          path: |
-            ${{ steps.otel-key.outputs.rustup_home }}/toolchains/${{ steps.otel-key.outputs.triple }}
-            ${{ steps.otel-key.outputs.rustup_home }}/update-hashes/${{ steps.otel-key.outputs.triple }}
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/build
-            target/release/deps
-            target/release/.fingerprint
+          path: ${{ runner.temp }}/otel-deps-pack
           key: ${{ steps.otel-key.outputs.deps_key }}
+      - name: Pack OpenTelemetry runtime cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-runtime-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_RUNTIME_PACK_DIR: ${{ runner.temp }}/otel-runtime-pack
+          VCI_RUNTIME_TOOL_CACHE: ${{ runner.tool_cache }}
+        run: |
+          set -euo pipefail
+          pack="$VCI_RUNTIME_PACK_DIR"
+          rm -rf "$pack"
+          mkdir -p "$pack"
+          home_paths=()
+          for rel in .rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu .local/share/uv/python go/pkg/mod; do
+            [ -e "$HOME/$rel" ] && home_paths+=("$rel")
+          done
+          tc_paths=()
+          for rel in otelcol/0.116.1/x64 uv/0.11.7/x86_64 go/1.26.2/x64 go/1.26.2/x64.complete Ruby/3.4.9/x64; do
+            [ -e "$VCI_RUNTIME_TOOL_CACHE/$rel" ] && tc_paths+=("$rel")
+          done
+          demo_paths=()
+          for rel in demo/pytest-app/.venv demo/rails-app/vendor/bundle demo/rspec-app/vendor/bundle; do
+            [ -e "$rel" ] && demo_paths+=("$rel")
+          done
+          pids=()
+          if [ "${#home_paths[@]}" -gt 0 ]; then
+            ( set -euo pipefail; tar -cf - -C "$HOME" "${home_paths[@]}" | zstd -9 --long=28 -T2 -q -o "$pack/home.tar.zst" ) &
+            pids+=($!)
+          fi
+          if [ "${#tc_paths[@]}" -gt 0 ]; then
+            ( set -euo pipefail; tar -cf - -C "$VCI_RUNTIME_TOOL_CACHE" "${tc_paths[@]}" | zstd -9 --long=28 -T2 -q -o "$pack/toolcache.tar.zst" ) &
+            pids+=($!)
+          fi
+          if [ "${#demo_paths[@]}" -gt 0 ]; then
+            ( set -euo pipefail; tar -cf - -C "$GITHUB_WORKSPACE" "${demo_paths[@]}" | zstd -9 --long=28 -T2 -q -o "$pack/demo.tar.zst" ) &
+            pids+=($!)
+          fi
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
+          du -sh "$pack" "$pack"/* 2>/dev/null || true
       - uses: actions/cache/save@v4
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.otel-runtime-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 3
         env:
-          ZSTD_CLEVEL: "9"
+          ZSTD_CLEVEL: "1"
           ZSTD_NBTHREADS: "4"
         with:
-          path: |
-            ${{ runner.tool_cache }}/otelcol/0.116.1/x64
-            ${{ runner.tool_cache }}/uv/0.11.7/x86_64
-            ~/.local/share/uv/python
-            demo/pytest-app/.venv
-            ${{ runner.tool_cache }}/go/1.26.2/x64
-            ${{ runner.tool_cache }}/go/1.26.2/x64.complete
-            ~/go/pkg/mod
-            ${{ runner.tool_cache }}/Ruby/3.4.9/x64
-            demo/rails-app/vendor/bundle
-            demo/rspec-app/vendor/bundle
-            ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
-          key: otel-runtime-v4-0.116.1-${{ steps.otel-key.outputs.demo_key }}
+          path: ${{ runner.temp }}/otel-runtime-pack
+          key: otel-runtime-v5-0.116.1-${{ steps.otel-key.outputs.demo_key }}
 
   # The command line on each store, end to end (crates/vci-cli/tests/
   # store_select.rs, store_backends.rs and store_credential.rs): selection,
