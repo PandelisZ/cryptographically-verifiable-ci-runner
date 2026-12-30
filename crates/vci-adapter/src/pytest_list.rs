@@ -438,6 +438,31 @@ fn canonical_lmeta_under(
 /// Returns `true` when `path` is inside canonical `project_dir` and every
 /// component from `project_dir` down to `path` is a non-symlink.
 fn is_canonical_under(project_dir: &Utf8Path, path: &Utf8Path) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(rel) = path.strip_prefix(project_dir) {
+        let mut cur = project_dir.to_owned();
+        let mut all_proven = true;
+        for comp in rel.components() {
+            let camino::Utf8Component::Normal(name) = comp else {
+                return false;
+            };
+            match crate::pytest::lookup_shared_dir_entry_kind_linux(cur.as_std_path(), name) {
+                Some(
+                    crate::pytest::ConfigEntryPresence::Dir
+                    | crate::pytest::ConfigEntryPresence::RegularFile,
+                ) => {
+                    cur.push(name);
+                }
+                _ => {
+                    all_proven = false;
+                    break;
+                }
+            }
+        }
+        if all_proven {
+            return true;
+        }
+    }
     canonical_lmeta_under(project_dir, path, None, None).0
 }
 
