@@ -189,19 +189,21 @@ impl ReadDirCache {
     fn scan_entries_linux(dir: &Utf8Path) -> Option<Vec<CachedDirEntry>> {
         use std::os::fd::AsRawFd as _;
 
-        // Follow symlinks on `dir` itself (matching `Utf8Path::read_dir_utf8`)
-        // via wave parent-fd `openat` while avoiding glibc `opendir`'s extra
-        // `fstat`, heap `CString`, and 32 KiB allocation.
-        let Ok(file) = crate::pytest::open_via_wave_parent_fd_linux(
-            dir.as_std_path(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        ) else {
+        // Prefer non-symlink `O_NOFOLLOW` open via wave parent-fd (falling back
+        // to symlink-following on `ELOOP` to match `Utf8Path::read_dir_utf8`)
+        // so non-symlink scans populate `process_dir_entry_scans` and share
+        // their `StatFingerprint` across `pytest_list` and `pytest`.
+        let Ok((file, dir_stat)) =
+            crate::pytest::open_and_stat_dir_for_list_linux(dir.as_std_path())
+        else {
             return None;
         };
         let mut aligned_buf = std::mem::MaybeUninit::<[u64; 8192]>::uninit();
         let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
         let buf_len = 8192 * std::mem::size_of::<u64>();
         let mut entries = Vec::new();
+        let mut shared_entries: Vec<(String, ConfigEntryPresence)> = Vec::new();
+        let mut saw_non_utf8 = false;
 
         loop {
             // SAFETY: `file` holds a valid open directory fd and `aligned_buf`
@@ -245,6 +247,7 @@ impl ReadDirCache {
                     continue;
                 }
                 let Ok(name) = std::str::from_utf8(name_bytes) else {
+                    saw_non_utf8 = true;
                     continue;
                 };
                 let kind = match d_type {
@@ -259,11 +262,22 @@ impl ReadDirCache {
                     },
                     _ => DirEntryKind::SymlinkOrUnknown,
                 };
+                if dir_stat.is_some() {
+                    let presence = match kind {
+                        DirEntryKind::Dir => ConfigEntryPresence::Dir,
+                        DirEntryKind::File => ConfigEntryPresence::RegularFile,
+                        DirEntryKind::SymlinkOrUnknown => ConfigEntryPresence::SymlinkOrOther,
+                    };
+                    shared_entries.push((name.to_owned(), presence));
+                }
                 entries.push(CachedDirEntry {
                     name: name.to_owned(),
                     kind,
                 });
             }
+        }
+        if !saw_non_utf8 && let Some(st) = dir_stat {
+            crate::pytest::record_shared_dir_entries_linux(dir.as_std_path(), st, &shared_entries);
         }
         Some(entries)
     }
@@ -296,6 +310,11 @@ impl ReadDirCache {
     fn try_entries(&mut self, dir: &Utf8Path) -> Option<Arc<[CachedDirEntry]>> {
         if let Some(cached) = self.dirs.get(dir) {
             return cached.readable.then(|| Arc::clone(&cached.entries));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = crate::pytest::try_get_shared_dir_entries_linux(dir.as_std_path()) {
+            self.seed_from_config_entries(dir, &shared);
+            return self.dirs.get(dir).map(|c| Arc::clone(&c.entries));
         }
         #[cfg(target_os = "linux")]
         let scanned = Self::scan_entries_linux(dir);
@@ -2533,5 +2552,58 @@ mod tests {
         assert_eq!(actual_trace.scanned_dirs, expected_trace.scanned_dirs);
         assert_eq!(actual_trace.read_files, expected_trace.read_files);
         assert_eq!(actual_trace.absent_paths, expected_trace.absent_paths);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_list_handles_symlinked_tests_dir_and_detects_new_test_file_after_mutation() {
+        let (_t, d) = project(&[
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\ntestpaths = [\"tests\", \"tests_link\"]\n",
+            ),
+            ("tests/test_alpha.py", T),
+            ("real_extra/test_sym.py", T),
+        ]);
+        std::os::unix::fs::symlink(d.join("real_extra"), d.join("tests_link")).unwrap();
+
+        let (found1, _) = list_with_loaders_traced(&d, None, None, None).unwrap();
+        let rel1: Vec<String> = found1
+            .into_iter()
+            .map(|p| p.strip_prefix(&d).unwrap().to_string())
+            .collect();
+        assert_eq!(rel1, vec!["real_extra/test_sym.py", "tests/test_alpha.py"]);
+
+        // Mutate `tests/` (backdating first so mtime advances cleanly) and confirm no stale snapshot.
+        let c = std::ffi::CString::new(d.join("tests").as_str().as_bytes()).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 1_700_000_000,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: 1_700_000_000,
+                tv_nsec: 0,
+            },
+        ];
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+        std::fs::write(d.join("tests/test_beta.py"), T).unwrap();
+
+        let (found2, _) = list_with_loaders_traced(&d, None, None, None).unwrap();
+        let rel2: Vec<String> = found2
+            .into_iter()
+            .map(|p| p.strip_prefix(&d).unwrap().to_string())
+            .collect();
+        assert_eq!(
+            rel2,
+            vec![
+                "real_extra/test_sym.py",
+                "tests/test_alpha.py",
+                "tests/test_beta.py",
+            ]
+        );
     }
 }
