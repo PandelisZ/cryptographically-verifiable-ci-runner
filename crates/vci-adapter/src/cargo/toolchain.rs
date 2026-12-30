@@ -4052,7 +4052,7 @@ mod linux_x86_64 {
             llvm_stat,
             rustlib_host_lib_stat,
         };
-        if super::super::cargo_wave_active() || super::super::cargo_plan_snapshot_wave_active() {
+        if super::super::cargo_wave_active() || super::super::cargo_snapshot_wave_active() {
             let mut batch: Vec<(std::path::PathBuf, super::super::WaveStampLstat)> =
                 Vec::with_capacity(10);
             batch.push((
