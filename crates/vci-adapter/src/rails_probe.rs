@@ -701,6 +701,11 @@ mod rails_async_flusher_linux {
         let rc = unsafe { libc::mkdir(buf.as_ptr().cast::<libc::c_char>(), 0o777) };
         if rc == 0 || unsafe { last_errno() } == libc::EEXIST {
             verified.insert(&buf[..dir_len]);
+            if let Some(parent_len) = buf[..dir_len].iter().rposition(|&b| b == b'/')
+                && parent_len > 0
+            {
+                verified.insert(&buf[..parent_len]);
+            }
             return true;
         }
         if unsafe { last_errno() } != libc::ENOENT {
@@ -755,6 +760,11 @@ mod rails_async_flusher_linux {
         let r = unsafe { libc::mkdir(buf.as_ptr().cast::<libc::c_char>(), 0o777) };
         if r == 0 || unsafe { last_errno() } == libc::EEXIST {
             verified.insert(&buf[..dir_len]);
+            if let Some(parent_len) = buf[..dir_len].iter().rposition(|&b| b == b'/')
+                && parent_len > 0
+            {
+                verified.insert(&buf[..parent_len]);
+            }
             true
         } else {
             false
@@ -2542,9 +2552,107 @@ fn parse_probe_collector_version(text: &str) -> Option<String> {
     None
 }
 
-/// Stack buffer size for stat-free single-syscall small-file `pread64` reads.
+/// Stack/pool buffer size for stat-free single-syscall small-file `pread64` reads.
 #[cfg(target_os = "linux")]
 const SMALL_FILE_PREAD_STACK_CAP: usize = 32 * 1024;
+
+#[cfg(target_os = "linux")]
+const SMALL_FILE_PREAD_POOL_SLOTS: usize = 4;
+
+#[cfg(target_os = "linux")]
+const SMALL_FILE_PREAD_BUF_LEN: usize = SMALL_FILE_PREAD_STACK_CAP + 1;
+
+#[cfg(target_os = "linux")]
+struct StaticSmallFilePreadSlot {
+    in_use: AtomicBool,
+    buf: std::cell::UnsafeCell<[u8; SMALL_FILE_PREAD_BUF_LEN]>,
+}
+
+// SAFETY: `buf` is exclusively accessed by the single `SmallFilePreadScratchGuard`
+// that atomically transitioned `in_use` from `false` to `true` (`Acquire`) and
+// releases it (`Release`) in `Drop`.
+#[cfg(target_os = "linux")]
+unsafe impl Sync for StaticSmallFilePreadSlot {}
+
+#[cfg(target_os = "linux")]
+static SMALL_FILE_PREAD_POOL: [StaticSmallFilePreadSlot; SMALL_FILE_PREAD_POOL_SLOTS] = [const {
+    StaticSmallFilePreadSlot {
+        in_use: AtomicBool::new(false),
+        buf: std::cell::UnsafeCell::new([0u8; SMALL_FILE_PREAD_BUF_LEN]),
+    }
+};
+    SMALL_FILE_PREAD_POOL_SLOTS];
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static SMALL_FILE_PREAD_FALLBACK_SCRATCH: std::cell::Cell<Vec<u8>> =
+        const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Panic-safe, re-entrancy-safe RAII lease of a `32 KiB + 1` scratch buffer
+/// backed by a 4-slot `.bss` pool (zero `mimalloc` heap allocations and zero
+/// `madvise(MADV_DONTNEED)` medium-page purges), falling back to a TLS `Vec`
+/// only when more than 4 threads simultaneously issue small-file `pread64`s.
+#[cfg(target_os = "linux")]
+enum SmallFilePreadScratchGuard {
+    Static(&'static StaticSmallFilePreadSlot),
+    Heap(Vec<u8>),
+}
+
+#[cfg(target_os = "linux")]
+impl SmallFilePreadScratchGuard {
+    fn acquire() -> Self {
+        for slot in &SMALL_FILE_PREAD_POOL {
+            if slot
+                .in_use
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Self::Static(slot);
+            }
+        }
+        let mut buf = SMALL_FILE_PREAD_FALLBACK_SCRATCH.with(std::cell::Cell::take);
+        if buf.capacity() < SMALL_FILE_PREAD_BUF_LEN {
+            buf = Vec::with_capacity(SMALL_FILE_PREAD_BUF_LEN);
+        }
+        buf.clear();
+        Self::Heap(buf)
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::Static(slot) => slot.buf.get().cast::<u8>(),
+            Self::Heap(buf) => buf.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_static(&self) -> bool {
+        matches!(self, Self::Static(_))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SmallFilePreadScratchGuard {
+    fn drop(&mut self) {
+        match self {
+            Self::Static(slot) => {
+                slot.in_use.store(false, Ordering::Release);
+            }
+            Self::Heap(buf) => {
+                let taken = std::mem::take(buf);
+                if taken.capacity() >= SMALL_FILE_PREAD_BUF_LEN {
+                    SMALL_FILE_PREAD_FALLBACK_SCRATCH.with(|cell| {
+                        let prev = cell.replace(taken);
+                        if prev.capacity() >= SMALL_FILE_PREAD_BUF_LEN {
+                            cell.set(prev);
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
 
 /// Read a regular file and its [`StatFingerprint`] in a single `open`, `fstat`,
 /// and direct `read(2)` loop sized to `meta.len() + 1` (avoiding `File::read_to_end`'s
@@ -2599,12 +2707,10 @@ fn read_regular_file_bytes_sized(
                 break;
             }
         } else {
-            let mut buf: Vec<u8> = Vec::with_capacity(req);
+            let mut scratch = SmallFilePreadScratchGuard::acquire();
+            let ptr = scratch.as_mut_ptr();
             loop {
-                let spare = &mut buf.spare_capacity_mut()[..req];
-                let n = unsafe {
-                    libc::pread(raw_fd, spare.as_mut_ptr().cast::<libc::c_void>(), req, 0)
-                };
+                let n = unsafe { libc::pread(raw_fd, ptr.cast::<libc::c_void>(), req, 0) };
                 if n < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::Interrupted {
@@ -2627,10 +2733,8 @@ fn read_regular_file_bytes_sized(
                     {
                         return Ok(None);
                     }
-                    unsafe {
-                        buf.set_len(nread);
-                    }
-                    return Ok(Some(buf));
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, nread) };
+                    return Ok(Some(slice.to_vec()));
                 }
                 // File grew concurrently past `len`; fall back to the general loop
                 // from offset 0 (`pread` did not advance the file cursor).
@@ -2869,6 +2973,143 @@ pub(crate) fn read_regular_file_with_stat(path: &Path) -> Option<(StatFingerprin
     read_regular_file_with_stat_max(path, None)
 }
 
+/// Like [`read_regular_file_with_pre_stat_max`], passing a borrowed `&[u8]`
+/// from the `.bss` [`SmallFilePreadScratchGuard`] pool directly to `visit` on
+/// Linux for regular files `<= 32 KiB` so transient parsers/hashers (e.g.
+/// `vci_probe.rb`, `rbconfig.rb`, checked cache JSON envelopes) avoid
+/// allocating and dropping `13–31 KiB` mimalloc medium-page `Vec<u8>`s.
+fn with_regular_file_with_pre_stat_max<R>(
+    path: &Path,
+    max_bytes: Option<u64>,
+    pre_stat: Option<&StatFingerprint>,
+    visit: impl FnOnce(StatFingerprint, &[u8]) -> Option<R>,
+) -> Option<R> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+        let (mut f, is_non_symlink) = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(f) => (f, true),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                (std::fs::File::open(path).ok()?, false)
+            }
+            Err(_) => return None,
+        };
+        let raw_fd = f.as_raw_fd();
+        if is_non_symlink {
+            let cached_st = match pre_stat {
+                Some(st)
+                    if !warm_wave_recheck_bypassed_on_thread()
+                        && st.ino != 0
+                        && fstat_is_regular_file(st)
+                        && !is_stat_racy(st, current_unix_secs()) =>
+                {
+                    Some(st.clone())
+                }
+                _ => active_rails_warm_stat_wave()
+                    .and_then(|w| w.get_verified_regular_file_fp(path))
+                    .or_else(|| {
+                        match lookup_plan_snapshot_lstat_for_warm_wave(path, current_unix_secs()) {
+                            Some(WarmLstatResult::RegularFile(fp)) => Some(fp),
+                            _ => None,
+                        }
+                    }),
+            };
+            if let Some(st) = cached_st
+                && st.size <= SMALL_FILE_PREAD_STACK_CAP as u64
+                && max_bytes.is_none_or(|limit| st.size <= limit)
+            {
+                let expected_len = st.size as usize;
+                let req = expected_len + 1;
+                let mut scratch = SmallFilePreadScratchGuard::acquire();
+                let ptr = scratch.as_mut_ptr();
+                loop {
+                    let n = unsafe { libc::pread(raw_fd, ptr.cast::<libc::c_void>(), req, 0) };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::ESPIPE | libc::EISDIR | libc::EAGAIN | libc::ENXIO)
+                        ) {
+                            break;
+                        }
+                        return None;
+                    }
+                    if usize::try_from(n).ok() == Some(expected_len) {
+                        let slice = unsafe { std::slice::from_raw_parts(ptr, expected_len) };
+                        return visit(st, slice);
+                    }
+                    break;
+                }
+            }
+        }
+        let st = fstat_fingerprint_fd(raw_fd).ok()?;
+        if !fstat_is_regular_file(&st) {
+            return None;
+        }
+        let len = st.size;
+        if let Some(limit) = max_bytes
+            && len > limit
+        {
+            return None;
+        }
+        if len <= SMALL_FILE_PREAD_STACK_CAP as u64 {
+            let len_usize = len as usize;
+            let req = len_usize + 1;
+            let mut scratch = SmallFilePreadScratchGuard::acquire();
+            let ptr = scratch.as_mut_ptr();
+            let mut fast_done = None;
+            loop {
+                let n = unsafe { libc::pread(raw_fd, ptr.cast::<libc::c_void>(), req, 0) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.raw_os_error() == Some(libc::ESPIPE) {
+                        break;
+                    }
+                    return None;
+                }
+                let nread = usize::try_from(n).ok()?;
+                if nread < req {
+                    if let Some(limit) = max_bytes
+                        && (nread as u64) > limit
+                    {
+                        return None;
+                    }
+                    fast_done = Some(nread);
+                }
+                break;
+            }
+            if let Some(nread) = fast_done {
+                if is_non_symlink {
+                    seed_warm_lstat_if_plan_wave(path, WarmLstatResult::RegularFile(st.clone()));
+                }
+                let slice = unsafe { std::slice::from_raw_parts(ptr, nread) };
+                return visit(st, slice);
+            }
+        }
+        let buf = read_regular_file_bytes_sized(&mut f, len, max_bytes).ok()??;
+        if is_non_symlink {
+            seed_warm_lstat_if_plan_wave(path, WarmLstatResult::RegularFile(st.clone()));
+        }
+        visit(st, &buf)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (st, buf) = read_regular_file_with_pre_stat_max(path, max_bytes, pre_stat)?;
+        visit(st, &buf)
+    }
+}
+
 /// Maximum regular-file byte length eligible for `fstat(2)`-free wave-stat
 /// reuse via a single `pread64(fd, buf, st.size + 1, 0)` EOF proof.
 #[cfg(target_os = "linux")]
@@ -2956,6 +3197,35 @@ fn try_read_open_fd_reusing_pre_stat_linux(
             if n == 0 {
                 return Ok(Some((cached_st, Vec::new())));
             }
+            return Ok(None);
+        }
+    }
+    if expected_len <= SMALL_FILE_PREAD_STACK_CAP {
+        let mut scratch = SmallFilePreadScratchGuard::acquire();
+        let ptr = scratch.as_mut_ptr();
+        loop {
+            let n = unsafe { libc::pread(raw_fd, ptr.cast::<libc::c_void>(), req, 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ESPIPE | libc::EISDIR | libc::EAGAIN | libc::ENXIO)
+                ) {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+            let Ok(nread) = usize::try_from(n) else {
+                return Ok(None);
+            };
+            if nread == expected_len {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, nread) };
+                return Ok(Some((cached_st, slice.to_vec())));
+            }
+            // Length changed concurrently; fall back fail-closed to live `fstat`.
             return Ok(None);
         }
     }
@@ -3063,18 +3333,41 @@ pub(crate) fn read_regular_file_with_stat_or_missing(
 #[cfg(target_os = "linux")]
 pub(crate) fn readlink_proc_self_fd_linux(raw_fd: libc::c_int) -> Option<PathBuf> {
     use std::io::Write as _;
+    use std::os::unix::ffi::OsStringExt as _;
+
     let mut proc_path = [0u8; 32];
-    let proc_str = {
-        let mut cursor = std::io::Cursor::new(&mut proc_path[..]);
+    let proc_len = {
+        let mut cursor = std::io::Cursor::new(&mut proc_path[..31]);
         write!(cursor, "/proc/self/fd/{raw_fd}").ok()?;
-        let n = usize::try_from(cursor.position()).ok()?;
-        std::str::from_utf8(&proc_path[..n]).ok()?
+        usize::try_from(cursor.position()).ok()?
     };
-    let resolved = std::fs::read_link(proc_str).ok()?;
-    let bytes = resolved.as_os_str().as_encoded_bytes();
-    if !bytes.starts_with(b"/") || bytes.ends_with(b" (deleted)") {
+    proc_path[proc_len] = 0;
+
+    let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); 512];
+    let n = unsafe {
+        libc::readlink(
+            proc_path.as_ptr().cast::<libc::c_char>(),
+            stack.as_mut_ptr().cast::<libc::c_char>(),
+            stack.len(),
+        )
+    };
+    let resolved = if n > 0 && (n as usize) < stack.len() {
+        let bytes = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n as usize) };
+        if !bytes.starts_with(b"/") || bytes.ends_with(b" (deleted)") {
+            return None;
+        }
+        PathBuf::from(OsString::from_vec(bytes.to_vec()))
+    } else if n < 0 {
         return None;
-    }
+    } else {
+        let proc_str = std::str::from_utf8(&proc_path[..proc_len]).ok()?;
+        let r = std::fs::read_link(proc_str).ok()?;
+        let bytes = r.as_os_str().as_encoded_bytes();
+        if !bytes.starts_with(b"/") || bytes.ends_with(b" (deleted)") {
+            return None;
+        }
+        r
+    };
     Some(resolved)
 }
 
@@ -3383,77 +3676,53 @@ pub(crate) fn read_regular_file_at_fd_with_stat_or_missing_nonsymlink(
 /// Non-seekable fds (FIFOs, pipes, sockets, directories) fail closed
 /// immediately on `ESPIPE` / `EISDIR` / `EAGAIN` / `ENXIO`.
 #[cfg(target_os = "linux")]
-fn read_open_regular_fd_bytes_no_stat_linux(
+fn with_open_regular_fd_bytes_no_stat_linux<R>(
     f: &std::fs::File,
     max_bytes: Option<u64>,
-) -> std::io::Result<Option<Vec<u8>>> {
+    visit: impl FnOnce(&[u8]) -> R,
+) -> std::io::Result<Option<R>> {
     use std::os::unix::io::AsRawFd as _;
-    const PROBE_CAP: usize = SMALL_FILE_PREAD_STACK_CAP + 1;
+    const PROBE_CAP: usize = SMALL_FILE_PREAD_BUF_LEN;
     const SINGLE_READ_CAP: usize = 64 * 1024 * 1024;
-    thread_local! {
-        static SMALL_FILE_PREAD_SCRATCH: std::cell::RefCell<Vec<u8>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
     let raw_fd = f.as_raw_fd();
-    let probe_res: std::io::Result<Option<Result<Vec<u8>, Vec<u8>>>> = SMALL_FILE_PREAD_SCRATCH
-        .with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            scratch.clear();
-            if scratch.capacity() < PROBE_CAP {
-                let extra = PROBE_CAP - scratch.capacity();
-                scratch.reserve_exact(extra);
-            }
-            let spare = &mut scratch.spare_capacity_mut()[..PROBE_CAP];
-            let first_n = loop {
-                let n = unsafe {
-                    libc::pread(
-                        raw_fd,
-                        spare.as_mut_ptr().cast::<libc::c_void>(),
-                        PROBE_CAP,
-                        0,
-                    )
-                };
-                if n < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::ESPIPE | libc::EISDIR | libc::EAGAIN | libc::ENXIO)
-                    ) {
-                        return Ok(None);
-                    }
-                    return Err(err);
+    let prefix = {
+        let mut scratch = SmallFilePreadScratchGuard::acquire();
+        let ptr = scratch.as_mut_ptr();
+        let first_n = loop {
+            let n = unsafe { libc::pread(raw_fd, ptr.cast::<libc::c_void>(), PROBE_CAP, 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
                 }
-                let Ok(nread) = usize::try_from(n) else {
-                    return Ok(None);
-                };
-                break nread;
-            };
-            if first_n > 0 && first_n < PROBE_CAP {
-                if let Some(limit) = max_bytes
-                    && (first_n as u64) > limit
-                {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ESPIPE | libc::EISDIR | libc::EAGAIN | libc::ENXIO)
+                ) {
                     return Ok(None);
                 }
-                let slice =
-                    unsafe { std::slice::from_raw_parts(spare.as_ptr().cast::<u8>(), first_n) };
-                return Ok(Some(Ok(slice.to_vec())));
+                return Err(err);
             }
-            let prefix = if first_n > 0 {
-                let slice =
-                    unsafe { std::slice::from_raw_parts(spare.as_ptr().cast::<u8>(), first_n) };
-                slice.to_vec()
-            } else {
-                Vec::new()
+            let Ok(nread) = usize::try_from(n) else {
+                return Ok(None);
             };
-            Ok(Some(Err(prefix)))
-        });
-    let prefix = match probe_res? {
-        None => return Ok(None),
-        Some(Ok(small)) => return Ok(Some(small)),
-        Some(Err(prefix)) => prefix,
+            break nread;
+        };
+        if first_n > 0 && first_n < PROBE_CAP {
+            if let Some(limit) = max_bytes
+                && (first_n as u64) > limit
+            {
+                return Ok(None);
+            }
+            let slice = unsafe { std::slice::from_raw_parts(ptr, first_n) };
+            return Ok(Some(visit(slice)));
+        }
+        if first_n > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr, first_n) };
+            slice.to_vec()
+        } else {
+            Vec::new()
+        }
     };
     let first_n = prefix.len();
 
@@ -3471,7 +3740,7 @@ fn read_open_regular_fd_bytes_no_stat_linux(
         return Ok(None);
     }
     if first_n == 0 && st.size == 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(visit(&[])));
     }
     if let Some(limit) = max_bytes
         && (first_n as u64) > limit
@@ -3558,7 +3827,15 @@ fn read_open_regular_fd_bytes_no_stat_linux(
             break;
         }
     }
-    Ok(Some(out))
+    Ok(Some(visit(&out)))
+}
+
+#[cfg(target_os = "linux")]
+fn read_open_regular_fd_bytes_no_stat_linux(
+    f: &std::fs::File,
+    max_bytes: Option<u64>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    with_open_regular_fd_bytes_no_stat_linux(f, max_bytes, |slice| slice.to_vec())
 }
 
 /// Read a non-symlink regular file relative to `dir_fd` without issuing
@@ -3639,9 +3916,13 @@ pub(crate) fn read_regular_file_at_fd_bytes_follow_or_missing_no_stat(
     }
 }
 
-/// Stat-free 32 KiB stack `pread64` reader for callers that follow symlinks
-/// and discard the `StatFingerprint`.
-pub(crate) fn read_regular_file_bytes_follow_no_stat(path: &Path) -> Option<Vec<u8>> {
+/// Stat-free 32 KiB `.bss`-pool `pread64` reader for callers that follow
+/// symlinks and discard the `StatFingerprint`, passing `&[u8]` directly to
+/// `visit` with zero `Vec<u8>` allocation for files `<= 32 KiB`.
+fn with_regular_file_bytes_follow_no_stat<R>(
+    path: &Path,
+    visit: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -3650,12 +3931,19 @@ pub(crate) fn read_regular_file_bytes_follow_no_stat(path: &Path) -> Option<Vec<
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
             .ok()?;
-        read_open_regular_fd_bytes_no_stat_linux(&f, None).ok()?
+        with_open_regular_fd_bytes_no_stat_linux(&f, None, visit).ok()?
     }
     #[cfg(not(target_os = "linux"))]
     {
-        read_regular_file_with_stat(path).map(|(_, b)| b)
+        let (_, b) = read_regular_file_with_stat(path)?;
+        Some(visit(&b))
     }
+}
+
+/// Stat-free 32 KiB stack `pread64` reader for callers that follow symlinks
+/// and discard the `StatFingerprint`.
+pub(crate) fn read_regular_file_bytes_follow_no_stat(path: &Path) -> Option<Vec<u8>> {
+    with_regular_file_bytes_follow_no_stat(path, |b| b.to_vec())
 }
 
 /// Like [`read_regular_file_bytes_follow_no_stat`], distinguishing `NotFound`
@@ -4074,15 +4362,14 @@ fn read_probe_script_meta_cached_with_roots_at(
         !existing_xdg_dirs.is_empty()
     };
 
-    let read_from_disk =
-        |now: i64| -> Option<(
-            StatFingerprint,
-            ProbeScriptMeta,
-            Option<PendingProbeScriptCache>,
-        )> {
-            let (st, bytes) = read_regular_file_with_stat(path)?;
-            let blake3 = vci_core::blake3_hex(&bytes);
-            let collector_version = std::str::from_utf8(&bytes)
+    let read_from_disk = |now: i64| -> Option<(
+        StatFingerprint,
+        ProbeScriptMeta,
+        Option<PendingProbeScriptCache>,
+    )> {
+        with_regular_file_with_pre_stat_max(path, None, None, |st, bytes| {
+            let blake3 = vci_core::blake3_hex(bytes);
+            let collector_version = std::str::from_utf8(bytes)
                 .ok()
                 .and_then(parse_probe_collector_version);
             let meta = ProbeScriptMeta {
@@ -4100,7 +4387,8 @@ fn read_probe_script_meta_cached_with_roots_at(
                     collector_version,
                 });
             Some((st, meta, pending))
-        };
+        })
+    };
 
     let (slot, is_owner, inflight_result, cached_ready) = {
         let mut map = probe_script_meta_cache_map()
@@ -5631,52 +5919,103 @@ fn open_dir_getdents64_calls() -> usize {
 const OPEN_DIR_GETDENTS64_WORDS: usize = 8192; // 64 KiB, 8-byte aligned for linux_dirent64
 
 #[cfg(target_os = "linux")]
+const OPEN_DIR_GETDENTS64_POOL_SLOTS: usize = 4;
+
+#[cfg(target_os = "linux")]
+#[repr(align(8))]
+struct StaticGetdents64Slot {
+    in_use: AtomicBool,
+    buf: std::cell::UnsafeCell<[u64; OPEN_DIR_GETDENTS64_WORDS]>,
+}
+
+// SAFETY: `buf` is exclusively accessed by the single `Getdents64ScratchGuard`
+// that atomically transitioned `in_use` from `false` to `true` (`Acquire`) and
+// releases it (`Release`) in `Drop`.
+#[cfg(target_os = "linux")]
+unsafe impl Sync for StaticGetdents64Slot {}
+
+#[cfg(target_os = "linux")]
+static OPEN_DIR_GETDENTS64_POOL: [StaticGetdents64Slot; OPEN_DIR_GETDENTS64_POOL_SLOTS] = [const {
+    StaticGetdents64Slot {
+        in_use: AtomicBool::new(false),
+        buf: std::cell::UnsafeCell::new([0u64; OPEN_DIR_GETDENTS64_WORDS]),
+    }
+};
+    OPEN_DIR_GETDENTS64_POOL_SLOTS];
+
+#[cfg(target_os = "linux")]
 thread_local! {
     static OPEN_DIR_GETDENTS64_SCRATCH: std::cell::Cell<Vec<u64>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
-/// Panic-safe, re-entrancy-safe RAII lease of a 64 KiB uninitialized 8-byte-aligned
-/// TLS scratch buffer for `SYS_getdents64`. Keeps `open_dir_and_read_at` (and
-/// `RailsOpenDirWave::run_live_at` into which it inlines) free of 16–64 KiB
-/// stack-frame bloat while avoiding per-dir heap allocations and `memset`.
+/// Panic-safe, re-entrancy-safe RAII lease of a 64 KiB 8-byte-aligned scratch
+/// buffer for `SYS_getdents64`, backed by a 4-slot `.bss` pool (zero `mimalloc`
+/// 512 KiB medium-page commits/purges, zero `madvise(MADV_DONTNEED)`, zero
+/// stack-frame bloat, demand-paged per 4 KiB page) with TLS heap fallback only
+/// when > 4 threads concurrently scan directories.
 #[cfg(target_os = "linux")]
-struct Getdents64ScratchGuard {
-    buf: Vec<u64>,
+enum Getdents64ScratchGuard {
+    Static(&'static StaticGetdents64Slot),
+    Heap(Vec<u64>),
 }
 
 #[cfg(target_os = "linux")]
 impl Getdents64ScratchGuard {
     fn acquire() -> Self {
+        for slot in &OPEN_DIR_GETDENTS64_POOL {
+            if slot
+                .in_use
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Self::Static(slot);
+            }
+        }
         let mut buf = OPEN_DIR_GETDENTS64_SCRATCH.with(|cell| cell.take());
         if buf.capacity() < OPEN_DIR_GETDENTS64_WORDS {
             buf = Vec::with_capacity(OPEN_DIR_GETDENTS64_WORDS);
         }
         buf.clear();
-        Self { buf }
+        Self::Heap(buf)
     }
 
     fn as_mut_ptr(&mut self) -> *mut u64 {
-        self.buf.spare_capacity_mut().as_mut_ptr().cast::<u64>()
+        match self {
+            Self::Static(slot) => slot.buf.get().cast::<u64>(),
+            Self::Heap(buf) => buf.spare_capacity_mut().as_mut_ptr().cast::<u64>(),
+        }
     }
 
     fn byte_len(&self) -> usize {
         OPEN_DIR_GETDENTS64_WORDS * std::mem::size_of::<u64>()
+    }
+
+    #[cfg(test)]
+    fn is_static(&self) -> bool {
+        matches!(self, Self::Static(_))
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for Getdents64ScratchGuard {
     fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.buf);
-        if buf.capacity() >= OPEN_DIR_GETDENTS64_WORDS {
-            OPEN_DIR_GETDENTS64_SCRATCH.with(|cell| {
-                let prev = cell.replace(buf);
-                if prev.capacity() >= OPEN_DIR_GETDENTS64_WORDS {
-                    // Re-entrant call finished while an outer buffer was already
-                    // returned; keep the existing cached buffer without leak.
-                    cell.set(prev);
+        match self {
+            Self::Static(slot) => {
+                slot.in_use.store(false, Ordering::Release);
+            }
+            Self::Heap(buf) => {
+                let buf = std::mem::take(buf);
+                if buf.capacity() >= OPEN_DIR_GETDENTS64_WORDS {
+                    OPEN_DIR_GETDENTS64_SCRATCH.with(|cell| {
+                        let prev = cell.replace(buf);
+                        if prev.capacity() >= OPEN_DIR_GETDENTS64_WORDS {
+                            // Re-entrant call finished while an outer buffer was already
+                            // returned; keep the existing cached buffer without leak.
+                            cell.set(prev);
+                        }
+                    });
                 }
-            });
+            }
         }
     }
 }
@@ -6052,24 +6391,91 @@ pub(crate) fn open_dir_and_read(path: &Path, nofollow: bool) -> OpenedDir {
 }
 
 #[cfg(unix)]
-fn dirent_entries_to_kinds(entries: &[(OsString, DirentKind)]) -> DirKindsMap {
-    let mut map = BTreeMap::new();
-    for (name, dk) in entries {
-        let ek = match dk {
-            DirentKind::File => DirEntryKind::RegularFile,
-            DirentKind::Dir => DirEntryKind::Directory,
-            DirentKind::Symlink | DirentKind::Unknown | DirentKind::Other => DirEntryKind::Other,
-        };
-        map.insert(name.clone(), ek);
+#[derive(Clone, Debug)]
+pub(crate) struct DirKindsMap {
+    entries: Arc<Vec<(OsString, DirentKind)>>,
+    /// Indices into `entries`, sorted lexicographically by entry name
+    /// (`OsStr::as_encoded_bytes()`). Zero `OsString::clone()`, zero `BTreeMap`
+    /// node allocations, zero `getrandom` seeding, and zero `madvise` purges
+    /// on 1,200+ gem directories.
+    sorted_idx: Vec<u32>,
+}
+
+#[cfg(unix)]
+impl DirKindsMap {
+    const KIND_FILE: DirEntryKind = DirEntryKind::RegularFile;
+    const KIND_DIR: DirEntryKind = DirEntryKind::Directory;
+    const KIND_OTHER: DirEntryKind = DirEntryKind::Other;
+
+    fn from_shared_entries(entries: Arc<Vec<(OsString, DirentKind)>>) -> Self {
+        let len = entries.len().min(u32::MAX as usize);
+        let mut sorted_idx: Vec<u32> = (0..len as u32).collect();
+        sorted_idx.sort_unstable_by(|&a, &b| {
+            entries[a as usize]
+                .0
+                .as_encoded_bytes()
+                .cmp(entries[b as usize].0.as_encoded_bytes())
+                .then_with(|| b.cmp(&a))
+        });
+        sorted_idx.dedup_by(|b, a| {
+            entries[*a as usize].0.as_encoded_bytes() == entries[*b as usize].0.as_encoded_bytes()
+        });
+        Self {
+            entries,
+            sorted_idx,
+        }
     }
-    map
+
+    fn from_entries(entries: Vec<(OsString, DirentKind)>) -> Self {
+        Self::from_shared_entries(Arc::new(entries))
+    }
+
+    pub(crate) fn get(&self, key: &OsStr) -> Option<&'static DirEntryKind> {
+        let target = key.as_encoded_bytes();
+        let pos = self
+            .sorted_idx
+            .binary_search_by(|&idx| self.entries[idx as usize].0.as_encoded_bytes().cmp(target))
+            .ok()?;
+        let dk = self.entries[self.sorted_idx[pos] as usize].1;
+        Some(match dk {
+            DirentKind::File => &Self::KIND_FILE,
+            DirentKind::Dir => &Self::KIND_DIR,
+            DirentKind::Symlink | DirentKind::Unknown | DirentKind::Other => &Self::KIND_OTHER,
+        })
+    }
+
+    pub(crate) fn contains_key(&self, key: &OsStr) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.sorted_idx.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &OsString> {
+        self.sorted_idx
+            .iter()
+            .map(|&idx| &self.entries[idx as usize].0)
+    }
+
+    #[cfg(test)]
+    fn shares_entries_with(&self, other: &Arc<Vec<(OsString, DirentKind)>>) -> bool {
+        Arc::ptr_eq(&self.entries, other)
+    }
+}
+
+#[cfg(unix)]
+fn dirent_entries_to_kinds(entries: Vec<(OsString, DirentKind)>) -> DirKindsMap {
+    DirKindsMap::from_entries(entries)
 }
 
 #[cfg(unix)]
 #[cfg_attr(not(test), allow(dead_code))]
-fn read_dir_kinds(dir: &Path) -> Option<BTreeMap<OsString, DirEntryKind>> {
+fn read_dir_kinds(dir: &Path) -> Option<DirKindsMap> {
     match open_dir_and_read_at(None, dir, false, OpenDirStatMode::KindsOnly, false).0 {
-        OpenedDir::Ok { entries, .. } => Some(dirent_entries_to_kinds(&entries)),
+        OpenedDir::Ok { entries, .. } => Some(dirent_entries_to_kinds(entries)),
         _ => None,
     }
 }
@@ -6077,15 +6483,12 @@ fn read_dir_kinds(dir: &Path) -> Option<BTreeMap<OsString, DirEntryKind>> {
 /// Unified lossless wave-scoped singleflight cache around [`open_dir_and_read`]
 /// so concurrent and sequential `rails` + `rspec` waves sharing read-only
 /// project, walk, cache, `vendor/bundle`, `GEM_HOME`, or Ruby stdlib/RPATH dirs
-/// perform at most one `openat + fstat + 16 KiB getdents64 + close` per
-/// directory, storing `(StatFingerprint, Vec<(OsString, DirentKind)>)` in a
-/// `BTreeMap` (zero `HashMap` `getrandom` seeding).
+/// perform at most one `openat + fstat + 64 KiB getdents64 + close` per
+/// directory, indexing `(StatFingerprint, Vec<(OsString, DirentKind)>)` via a
+/// zero-clone sorted index (`DirKindsMap`, zero `HashMap` `getrandom` seeding).
 ///
 /// Strictly bypassed when `bypass == true` (`VCI_PLAN_RECHECK=1`), and never
 /// retains racy-mtime, symlink, or error outcomes.
-#[cfg(unix)]
-pub(crate) type DirKindsMap = BTreeMap<OsString, DirEntryKind>;
-
 #[cfg(unix)]
 #[derive(Clone)]
 enum CachedOpenedDir {
@@ -6112,9 +6515,11 @@ impl CachedOpenedDir {
 
     fn kinds_arc(&self) -> Option<Arc<DirKindsMap>> {
         match self {
-            Self::Ok { entries, kinds, .. } => Some(Arc::clone(
-                kinds.get_or_init(|| Arc::new(dirent_entries_to_kinds(entries))),
-            )),
+            Self::Ok { entries, kinds, .. } => {
+                Some(Arc::clone(kinds.get_or_init(|| {
+                    Arc::new(DirKindsMap::from_shared_entries(Arc::clone(entries)))
+                })))
+            }
             _ => None,
         }
     }
@@ -6501,7 +6906,7 @@ impl RailsOpenDirWave {
     ) -> Option<Arc<DirKindsMap>> {
         match self.open_cached_at(None, path, nofollow, stat_mode, false) {
             (Some(OpenedDir::Ok { entries, .. }), _, _) => {
-                Some(Arc::new(dirent_entries_to_kinds(&entries)))
+                Some(Arc::new(dirent_entries_to_kinds(entries)))
             }
             (Some(_), _, _) => None,
             (None, Some(hit), _) => hit.kinds_arc(),
@@ -6857,7 +7262,7 @@ fn read_dir_kinds_inflight_mode(
 ) -> Option<Arc<DirKindsMap>> {
     if warm_wave_recheck_bypassed_on_thread() {
         return match open_dir_and_read_at(None, dir, nofollow, stat_mode, false).0 {
-            OpenedDir::Ok { entries, .. } => Some(Arc::new(dirent_entries_to_kinds(&entries))),
+            OpenedDir::Ok { entries, .. } => Some(Arc::new(dirent_entries_to_kinds(entries))),
             _ => None,
         };
     }
@@ -14176,7 +14581,12 @@ impl RailsExternalCacheRoots {
             true,
             bucket,
         )?;
-        exists.then_some(dir)
+        if exists {
+            mark_rails_cache_dir_known_existing(&dir);
+            Some(dir)
+        } else {
+            None
+        }
     }
 
     /// Lazily probe `<git-common>/vci/<bucket>` as a repo-local read fallback.
@@ -14196,7 +14606,12 @@ impl RailsExternalCacheRoots {
         let state = self.git_common_state()?;
         let (dir, exists) =
             self.check_bucket_under(d, state.exists, state.entries.as_ref(), false, bucket)?;
-        exists.then_some(dir)
+        if exists {
+            mark_rails_cache_dir_known_existing(&dir);
+            Some(dir)
+        } else {
+            None
+        }
     }
 
     /// Read from `primary_user/<bucket>` first, touching `<git-common>/vci`
@@ -14242,6 +14657,7 @@ impl RailsExternalCacheRoots {
                 bucket,
             ) {
                 if exists {
+                    mark_rails_cache_dir_known_existing(&checked_dir);
                     existing.push(checked_dir.clone());
                 }
                 all.push(checked_dir);
@@ -16901,21 +17317,19 @@ pub(crate) fn read_rails_checked_cache_no_stat<T: for<'de> Deserialize<'de>>(
     let fname = format!("{key}.json");
     for dir in dirs {
         let path = dir.join(&fname);
-        let Some(bytes) = read_regular_file_bytes_follow_no_stat(path.as_std_path()) else {
-            continue;
-        };
-        mark_rails_cache_dir_known_existing(dir);
-        let Ok(env) = serde_json::from_slice::<LocalCheckedCacheEnvelope>(&bytes) else {
-            continue;
-        };
-        if env.version != PROBE_CACHE_ENVELOPE_VERSION {
-            continue;
-        }
-        let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
-        if actual != env.sha256 {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<T>(&env.payload) {
+        let parsed = with_regular_file_bytes_follow_no_stat(path.as_std_path(), |bytes| {
+            mark_rails_cache_dir_known_existing(dir);
+            let env = serde_json::from_slice::<LocalCheckedCacheEnvelope>(bytes).ok()?;
+            if env.version != PROBE_CACHE_ENVELOPE_VERSION {
+                return None;
+            }
+            let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
+            if actual != env.sha256 {
+                return None;
+            }
+            serde_json::from_str::<T>(&env.payload).ok()
+        });
+        if let Some(Some(entry)) = parsed {
             return Some(entry);
         }
     }
@@ -16929,23 +17343,25 @@ pub(crate) fn read_checked_cache_with_path_and_stat<T: for<'de> Deserialize<'de>
     let fname = format!("{key}.json");
     for dir in dirs {
         let path = dir.join(&fname);
-        let Some((file_stat, bytes, _is_non_symlink)) =
-            read_regular_file_with_stat_nonsymlink_pub(path.as_std_path())
-        else {
-            continue;
-        };
-        mark_rails_cache_dir_known_existing(dir);
-        let Ok(env) = serde_json::from_slice::<LocalCheckedCacheEnvelope>(&bytes) else {
-            continue;
-        };
-        if env.version != PROBE_CACHE_ENVELOPE_VERSION {
-            continue;
-        }
-        let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
-        if actual != env.sha256 {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<T>(&env.payload) {
+        let parsed = with_regular_file_with_pre_stat_max(
+            path.as_std_path(),
+            None,
+            None,
+            |file_stat, bytes| {
+                mark_rails_cache_dir_known_existing(dir);
+                let env = serde_json::from_slice::<LocalCheckedCacheEnvelope>(bytes).ok()?;
+                if env.version != PROBE_CACHE_ENVELOPE_VERSION {
+                    return None;
+                }
+                let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
+                if actual != env.sha256 {
+                    return None;
+                }
+                let entry = serde_json::from_str::<T>(&env.payload).ok()?;
+                Some((entry, file_stat))
+            },
+        );
+        if let Some((entry, file_stat)) = parsed {
             return Some((entry, path, file_stat));
         }
     }
@@ -20106,6 +20522,8 @@ mod native_ruby_elf {
                     let need_name = target.len() + 1;
                     let mut sym_buf = [std::mem::MaybeUninit::<u8>::uninit(); 24];
                     let mut name_buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+                    let mut page_buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+                    let mut loaded_page: Option<(usize, usize)> = None;
                     for sym_idx in (start_idx..).take(4096) {
                         let chain_pos = gh
                             .chains_off
@@ -20115,11 +20533,59 @@ mod native_ruby_elf {
                             let sym_file_off =
                                 sym_off.checked_add(sym_idx.checked_mul(self.dynsym_entsize)?)?;
                             if sym_file_off.checked_add(self.dynsym_entsize)? <= *sym_end_off {
-                                let sym_slice = read_exact_at_uninit(
-                                    &self.file,
-                                    sym_file_off as u64,
-                                    &mut sym_buf,
-                                )?;
+                                let sym_page = sym_file_off >> 12;
+                                let sym_end = sym_file_off + 24;
+                                // When `.dynsym` entry and the start of `.dynstr`
+                                // share a 4 KiB boundary page, read that single
+                                // page once (0 extra faulted pages!) so both the
+                                // 24-byte symbol and any same-page `.dynstr` name
+                                // are served from one `pread64`.
+                                let shares_dynstr_page = ((sym_end - 1) >> 12) == (*str_off >> 12)
+                                    && sym_page == ((sym_end - 1) >> 12);
+                                let sym_slice: &[u8] = if let Some((p_off, p_len)) = loaded_page
+                                    && sym_file_off >= p_off
+                                    && sym_end <= p_off + p_len
+                                {
+                                    let rel = sym_file_off - p_off;
+                                    unsafe {
+                                        std::slice::from_raw_parts(
+                                            page_buf.as_ptr().cast::<u8>().add(rel),
+                                            24,
+                                        )
+                                    }
+                                } else if shares_dynstr_page {
+                                    let p_off = sym_page << 12;
+                                    let p_len = self.file_len.saturating_sub(p_off).min(4096);
+                                    if sym_end <= p_off + p_len
+                                        && read_exact_at_uninit(
+                                            &self.file,
+                                            p_off as u64,
+                                            &mut page_buf[..p_len],
+                                        )
+                                        .is_some()
+                                    {
+                                        loaded_page = Some((p_off, p_len));
+                                        let rel = sym_file_off - p_off;
+                                        unsafe {
+                                            std::slice::from_raw_parts(
+                                                page_buf.as_ptr().cast::<u8>().add(rel),
+                                                24,
+                                            )
+                                        }
+                                    } else {
+                                        read_exact_at_uninit(
+                                            &self.file,
+                                            sym_file_off as u64,
+                                            &mut sym_buf,
+                                        )?
+                                    }
+                                } else {
+                                    read_exact_at_uninit(
+                                        &self.file,
+                                        sym_file_off as u64,
+                                        &mut sym_buf,
+                                    )?
+                                };
                                 let st_name = usize::try_from(read_u32_le(sym_slice, 0)?).ok()?;
                                 let st_info = sym_slice[4];
                                 let st_shndx = read_u16_le(sym_slice, 6)?;
@@ -20131,11 +20597,26 @@ mod native_ruby_elf {
                                     && st_name.checked_add(need_name).is_some_and(|e| e <= *str_sz)
                                 {
                                     let name_off = str_off.checked_add(st_name)?;
-                                    let name_slice = read_exact_at_uninit(
-                                        &self.file,
-                                        name_off as u64,
-                                        &mut name_buf[..need_name],
-                                    )?;
+                                    let name_end = name_off.checked_add(need_name)?;
+                                    let name_slice: &[u8] = if let Some((p_off, p_len)) =
+                                        loaded_page
+                                        && name_off >= p_off
+                                        && name_end <= p_off + p_len
+                                    {
+                                        let rel = name_off - p_off;
+                                        unsafe {
+                                            std::slice::from_raw_parts(
+                                                page_buf.as_ptr().cast::<u8>().add(rel),
+                                                need_name,
+                                            )
+                                        }
+                                    } else {
+                                        read_exact_at_uninit(
+                                            &self.file,
+                                            name_off as u64,
+                                            &mut name_buf[..need_name],
+                                        )?
+                                    };
                                     if &name_slice[..target.len()] == target.as_bytes()
                                         && name_slice[target.len()] == 0
                                     {
@@ -21210,7 +21691,8 @@ mod native_ruby_elf {
             let mut guard = LdPrewarmGuard { cell, done: false };
             #[cfg(test)]
             record_ld_so_cache_disk_read(path);
-            let Some((read_st, bytes)) = read_regular_file_with_stat(path) else {
+            let Some((read_st, bytes)) = read_regular_file_with_pre_stat_max(path, None, Some(st))
+            else {
                 return;
             };
             if &read_st != st {
@@ -23065,42 +23547,49 @@ mod native_ruby_elf {
 
         #[cfg(test)]
         record_rbconfig_disk_read(rbconfig_path);
-        let Some((rbconfig_stat, rbconfig_bytes)) =
-            read_regular_file_with_pre_stat_max(rbconfig_path, None, pre_stat.as_ref())
-        else {
+        let Some((rbconfig_stat, extracted_res)) = with_regular_file_with_pre_stat_max(
+            rbconfig_path,
+            None,
+            pre_stat.as_ref(),
+            |st, bytes| {
+                let res: Result<RbConfigExtracted, &'static str> = (|| {
+                    let rbcfg = ParsedRbConfig::parse_bytes(rbconfig_path, bytes)
+                        .ok_or("rbconfig_parse")?;
+                    Ok(RbConfigExtracted {
+                        major: rbcfg.get_expanded("MAJOR").ok_or("rbconfig_major")?,
+                        minor: rbcfg.get_expanded("MINOR").ok_or("rbconfig_minor")?,
+                        teeny: rbcfg.get_expanded("TEENY").ok_or("rbconfig_teeny")?,
+                        patchlevel: rbcfg
+                            .get_expanded("PATCHLEVEL")
+                            .ok_or("rbconfig_patchlevel")?,
+                        arch: rbcfg.get_expanded("arch").ok_or("rbconfig_arch")?,
+                        host_cpu: rbcfg.get_expanded("host_cpu").ok_or("rbconfig_host_cpu")?,
+                        host_os: rbcfg.get_expanded("host_os").ok_or("rbconfig_host_os")?,
+                        ruby_version: rbcfg
+                            .get_expanded("ruby_version")
+                            .ok_or("rbconfig_api_ver")?,
+                        rubylibprefix: rbcfg
+                            .get_expanded("rubylibprefix")
+                            .ok_or("rbconfig_rubylibprefix")?,
+                        rubyarchdir: rbcfg
+                            .get_expanded("rubyarchdir")
+                            .ok_or("rbconfig_rubyarchdir")?,
+                        libdir: rbcfg.get_expanded("libdir").ok_or("rbconfig_libdir")?,
+                        libruby: rbcfg.get_expanded("LIBRUBY").ok_or("rbconfig_libruby")?,
+                        enable_shared: rbcfg
+                            .get_expanded("ENABLE_SHARED")
+                            .ok_or("rbconfig_enable_shared")?,
+                        ruby_search_path: rbcfg
+                            .get_expanded("RUBY_SEARCH_PATH")
+                            .ok_or("rbconfig_search_path")?,
+                    })
+                })();
+                Some((st, res))
+            },
+        ) else {
             return Err("rbconfig_missing");
         };
-        let Some(rbcfg) = ParsedRbConfig::parse_bytes(rbconfig_path, &rbconfig_bytes) else {
-            return Err("rbconfig_parse");
-        };
-        let extracted = RbConfigExtracted {
-            major: rbcfg.get_expanded("MAJOR").ok_or("rbconfig_major")?,
-            minor: rbcfg.get_expanded("MINOR").ok_or("rbconfig_minor")?,
-            teeny: rbcfg.get_expanded("TEENY").ok_or("rbconfig_teeny")?,
-            patchlevel: rbcfg
-                .get_expanded("PATCHLEVEL")
-                .ok_or("rbconfig_patchlevel")?,
-            arch: rbcfg.get_expanded("arch").ok_or("rbconfig_arch")?,
-            host_cpu: rbcfg.get_expanded("host_cpu").ok_or("rbconfig_host_cpu")?,
-            host_os: rbcfg.get_expanded("host_os").ok_or("rbconfig_host_os")?,
-            ruby_version: rbcfg
-                .get_expanded("ruby_version")
-                .ok_or("rbconfig_api_ver")?,
-            rubylibprefix: rbcfg
-                .get_expanded("rubylibprefix")
-                .ok_or("rbconfig_rubylibprefix")?,
-            rubyarchdir: rbcfg
-                .get_expanded("rubyarchdir")
-                .ok_or("rbconfig_rubyarchdir")?,
-            libdir: rbcfg.get_expanded("libdir").ok_or("rbconfig_libdir")?,
-            libruby: rbcfg.get_expanded("LIBRUBY").ok_or("rbconfig_libruby")?,
-            enable_shared: rbcfg
-                .get_expanded("ENABLE_SHARED")
-                .ok_or("rbconfig_enable_shared")?,
-            ruby_search_path: rbcfg
-                .get_expanded("RUBY_SEARCH_PATH")
-                .ok_or("rbconfig_search_path")?,
-        };
+        let extracted = extracted_res?;
 
         let pending = if !cache_disabled
             && rbconfig_stat.ino != 0
@@ -43567,5 +44056,234 @@ end
             canonicalize_open_file_with_nofollow_proof(&sym_ruby, &f_sym, false),
             Some(real_ruby)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_kinds_map_zero_clone_index_parity_and_duplicate_last_wins() {
+        let mut raw: Vec<(OsString, DirentKind)> = Vec::with_capacity(1252);
+        let mut expected: BTreeMap<OsString, DirEntryKind> = BTreeMap::new();
+        for i in 0..1250usize {
+            let name = OsString::from(format!("gem-{:04}-1.0.0", (i * 37) % 1250));
+            let dk = match i % 5 {
+                0 => DirentKind::File,
+                1 => DirentKind::Dir,
+                2 => DirentKind::Symlink,
+                3 => DirentKind::Unknown,
+                _ => DirentKind::Other,
+            };
+            let ek = match dk {
+                DirentKind::File => DirEntryKind::RegularFile,
+                DirentKind::Dir => DirEntryKind::Directory,
+                DirentKind::Symlink | DirentKind::Unknown | DirentKind::Other => {
+                    DirEntryKind::Other
+                }
+            };
+            raw.push((name.clone(), dk));
+            expected.insert(name, ek);
+        }
+        // Duplicate entry must preserve BTreeMap::insert last-wins semantics.
+        raw.push((OsString::from("dup-entry"), DirentKind::File));
+        raw.push((OsString::from("dup-entry"), DirentKind::Dir));
+        expected.insert(OsString::from("dup-entry"), DirEntryKind::Directory);
+
+        let shared = Arc::new(raw);
+        let map = DirKindsMap::from_shared_entries(Arc::clone(&shared));
+        assert!(
+            map.shares_entries_with(&shared),
+            "DirKindsMap must share the Arc<Vec> without cloning OsStrings"
+        );
+        assert_eq!(map.len(), expected.len());
+        for (k, v) in &expected {
+            assert_eq!(map.get(k.as_os_str()), Some(v));
+            assert!(map.contains_key(k.as_os_str()));
+        }
+        assert_eq!(map.get(OsStr::new("does-not-exist")), None);
+        assert!(!map.contains_key(OsStr::new("does-not-exist")));
+        let got_keys: Vec<&OsString> = map.keys().collect();
+        let exp_keys: Vec<&OsString> = expected.keys().collect();
+        assert_eq!(got_keys, exp_keys);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn static_bss_scratch_pools_overflow_fallback_and_boundary_reads() {
+        {
+            let mut gd_guards: Vec<Getdents64ScratchGuard> = (0..OPEN_DIR_GETDENTS64_POOL_SLOTS
+                + 2)
+                .map(|_| Getdents64ScratchGuard::acquire())
+                .collect();
+            let static_count = gd_guards.iter().filter(|g| g.is_static()).count();
+            assert!(static_count <= OPEN_DIR_GETDENTS64_POOL_SLOTS);
+            assert!(
+                !gd_guards.last().unwrap().is_static(),
+                "overflow guard beyond pool slots must use heap fallback"
+            );
+            for g in &mut gd_guards {
+                assert_eq!(g.byte_len(), OPEN_DIR_GETDENTS64_WORDS * 8);
+                assert_eq!(g.as_mut_ptr() as usize % 8, 0);
+            }
+        }
+        {
+            let mut pf_guards: Vec<SmallFilePreadScratchGuard> = (0..SMALL_FILE_PREAD_POOL_SLOTS
+                + 2)
+                .map(|_| SmallFilePreadScratchGuard::acquire())
+                .collect();
+            let static_count = pf_guards.iter().filter(|g| g.is_static()).count();
+            assert!(static_count <= SMALL_FILE_PREAD_POOL_SLOTS);
+            assert!(
+                !pf_guards.last().unwrap().is_static(),
+                "overflow small-file pread guard must use heap fallback"
+            );
+            for g in &mut pf_guards {
+                assert!(!g.as_mut_ptr().is_null());
+            }
+        }
+
+        let td = tempfile::tempdir().unwrap();
+        for &sz in &[0usize, 1, 4096, 8192, 8193, 32_768, 32_769, 40_000] {
+            let p = td.path().join(format!("f-{sz}.bin"));
+            let payload: Vec<u8> = (0..sz).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+            std::fs::write(&p, &payload).unwrap();
+
+            let f = std::fs::File::open(&p).unwrap();
+            let visited = with_open_regular_fd_bytes_no_stat_linux(&f, None, |b| b.to_vec())
+                .unwrap()
+                .expect("with_open_regular_fd_bytes_no_stat_linux");
+            assert_eq!(visited, payload, "no-stat parity for {sz}B");
+
+            let pre = with_regular_file_with_pre_stat_max(&p, None, None, |st, b| {
+                Some((st.size, b.to_vec()))
+            })
+            .expect("with_regular_file_with_pre_stat_max");
+            assert_eq!(pre.0, sz as u64);
+            assert_eq!(pre.1, payload, "with_pre_stat parity for {sz}B");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readlink_proc_self_fd_stack_buffer_and_deleted_fail_closed() {
+        use std::os::unix::io::AsRawFd as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().canonicalize().unwrap();
+        let real = root.join("target.rb");
+        let link = root.join("link.rb");
+        std::fs::write(&real, b"puts 1\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let f_real = std::fs::File::open(&real).unwrap();
+        assert_eq!(
+            readlink_proc_self_fd_linux(f_real.as_raw_fd()),
+            Some(real.clone())
+        );
+
+        let f_link = std::fs::File::open(&link).unwrap();
+        assert_eq!(
+            readlink_proc_self_fd_linux(f_link.as_raw_fd()),
+            Some(real.clone())
+        );
+
+        let doomed = root.join("doomed.rb");
+        std::fs::write(&doomed, b"bye\n").unwrap();
+        let f_doomed = std::fs::File::open(&doomed).unwrap();
+        std::fs::remove_file(&doomed).unwrap();
+        assert_eq!(
+            readlink_proc_self_fd_linux(f_doomed.as_raw_fd()),
+            None,
+            "unlinked open fd must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn primary_existing_dir_seeds_created_dirs_and_recovers_on_removal() {
+        let td = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("app");
+        let xdg = root.join("xdg");
+        let bucket = xdg.join("vci/rails-walk-v1");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bucket).unwrap();
+        {
+            let mut g = rails_cache_created_dirs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.remove(&bucket);
+        }
+
+        let env: ChildEnv = Some(vec![(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from(xdg.as_str()),
+        )]);
+        let roots = RailsExternalCacheRoots::resolve(&proj, &proj, Some(&repo), None, true, &env);
+        assert_eq!(
+            roots.primary_existing_dir("rails-walk-v1"),
+            Some(bucket.clone())
+        );
+        assert!(
+            rails_cache_created_dirs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&bucket),
+            "primary_existing_dir must seed CREATED_DIRS for existing bucket"
+        );
+
+        // Concurrent bucket removal before write must recover cleanly via ENOENT retry.
+        std::fs::remove_dir_all(&bucket).unwrap();
+        let dirs = vec![bucket.clone()];
+        let val = "recovered-after-removal".to_owned();
+        write_rails_checked_cache(&dirs, "k-recover", &val);
+        let got: String =
+            read_rails_checked_cache_no_stat(&dirs, "k-recover").expect("recovered cache hit");
+        assert_eq!(got, val);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_regular_file_pre_stat_elides_fstat_and_fails_closed_on_size_mismatch() {
+        use std::os::unix::io::AsRawFd as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let file = td.path().join("rbconfig.rb");
+        let body = b"CONFIG[\"MAJOR\"] = \"3\"\n";
+        std::fs::write(&file, body).unwrap();
+        let fp0 = stat_fingerprint(&file).expect("stat_fingerprint");
+        while is_stat_racy(&fp0, current_unix_secs()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let f0 = std::fs::File::open(&file).unwrap();
+        let st = fstat_fingerprint_fd(f0.as_raw_fd()).unwrap();
+        drop(f0);
+
+        let before = fstat_fd_calls();
+        let (got_st, got_len) =
+            with_regular_file_with_pre_stat_max(&file, None, Some(&st), |s, b| Some((s, b.len())))
+                .expect("pre_stat reuse hit");
+        let after = fstat_fd_calls();
+        assert_eq!(got_st, st);
+        assert_eq!(got_len, body.len());
+        assert_eq!(
+            after - before,
+            0,
+            "valid non-racy pre_stat must elide fstat_fingerprint_fd"
+        );
+
+        // Growing the file invalidates pre_stat and falls back fail-closed to live fstat.
+        let grown = b"CONFIG[\"MAJOR\"] = \"3\"\nCONFIG[\"MINOR\"] = \"4\"\n";
+        std::fs::write(&file, grown).unwrap();
+        let before2 = fstat_fd_calls();
+        let (got_st2, got_bytes2) =
+            with_regular_file_with_pre_stat_max(&file, None, Some(&st), |s, b| {
+                Some((s, b.to_vec()))
+            })
+            .expect("grown file must fall back to live fstat");
+        let after2 = fstat_fd_calls();
+        assert!(after2 > before2, "size mismatch must trigger live fstat");
+        assert_eq!(got_st2.size, grown.len() as u64);
+        assert_eq!(got_bytes2, grown);
     }
 }
