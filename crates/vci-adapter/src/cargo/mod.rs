@@ -74,9 +74,10 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::cache_util::{
-    CanonWaveGuard, FxHashMap, GitRepo, PROBE_CACHE_ENVELOPE_VERSION, canonicalize_path_cached,
-    canonicalize_utf8_cached, find_git_repo, find_git_repo_from_canonical, find_git_root_fast,
-    looks_like_shim_path, stat_fingerprint_from_meta, write_checked_cache_returning_path,
+    CanonWaveGuard, FxHashMap, FxHashSet, GitRepo, PROBE_CACHE_ENVELOPE_VERSION,
+    canonicalize_path_cached, canonicalize_utf8_cached, find_git_repo,
+    find_git_repo_from_canonical, find_git_root_fast, looks_like_shim_path,
+    stat_fingerprint_from_meta, write_checked_cache_returning_path,
 };
 use crate::golang::normalise;
 #[cfg(test)]
@@ -4958,8 +4959,24 @@ pub(super) fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) ->
 }
 
 fn lstat_fingerprint(path: &Path) -> Option<StatFingerprint> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    Some(stat_fingerprint_from_meta(&meta))
+    #[cfg(target_os = "linux")]
+    {
+        match WaveStampLstat::probe_live_kind_reuse_open_fd(path) {
+            WaveLstatKind::RegularFile(fp)
+            | WaveLstatKind::Dir(fp)
+            | WaveLstatKind::Symlink(fp) => Some(fp),
+            WaveLstatKind::NotFound => None,
+            WaveLstatKind::Other => {
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                Some(stat_fingerprint_from_meta(&meta))
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(stat_fingerprint_from_meta(&meta))
+    }
 }
 
 fn is_native_binary_magic(head: &[u8]) -> bool {
@@ -5127,7 +5144,7 @@ fn native_binary_identity_from_canonical(
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CargoBinCacheKey {
     program: OsString,
     path_env: Option<String>,
@@ -5223,7 +5240,11 @@ impl CargoBinCache {
         {
             return false;
         }
-        stat_fingerprint(&entry.resolved).as_ref() == Some(&entry.target_stat)
+        #[cfg(target_os = "linux")]
+        let live_target = Self::stat_follow_fp_linux(&entry.resolved).map(|(fp, _)| fp);
+        #[cfg(not(target_os = "linux"))]
+        let live_target = stat_fingerprint(&entry.resolved);
+        live_target.as_ref() == Some(&entry.target_stat)
     }
 
     fn key_compatible_for_entry(req: &CargoBinCacheKey, cached: &CachedCargoBin) -> bool {
@@ -8056,6 +8077,7 @@ struct WaveStampScope {
     workspace_roots: Vec<PathBuf>,
     cargo_home: Option<PathBuf>,
     rustup_home: Option<PathBuf>,
+    bin_key: Option<WaveBinKey>,
     sysroots: Vec<PathBuf>,
     bin_dirs: Vec<PathBuf>,
     cache_roots: Vec<PathBuf>,
@@ -8250,44 +8272,44 @@ enum WaveStampKindLookup {
 struct CargoProbeWaveState {
     next_id: u64,
     active_scopes: Vec<WaveScope>,
-    dot_cargo: BTreeMap<Utf8PathBuf, DotCargoDirProbe>,
-    dot_cargo_configs: BTreeMap<Utf8PathBuf, WaveDotCargoDirConfigs>,
-    dot_git: BTreeMap<Utf8PathBuf, DotGitEntryProbe>,
-    plain_commondir_absent: BTreeMap<Utf8PathBuf, bool>,
-    toolchain_dir_files: BTreeMap<Utf8PathBuf, Option<SharedToolchainDirFiles>>,
-    enclosing_cargo_toml_absent: BTreeMap<Utf8PathBuf, bool>,
-    cargo_home_configs: BTreeMap<PathBuf, CargoHomeProbeList>,
-    cargo_home_canon: BTreeMap<PathBuf, Option<PathBuf>>,
-    rustup_settings: BTreeMap<PathBuf, Option<RawRustupSettings>>,
-    direct_toolchain_core: BTreeMap<DirectToolchainCacheKey, Option<ResolvedDirectToolchainCore>>,
-    bin_info: BTreeMap<WaveBinKey, SharedBinInfo>,
+    dot_cargo: FxHashMap<Utf8PathBuf, DotCargoDirProbe>,
+    dot_cargo_configs: FxHashMap<Utf8PathBuf, WaveDotCargoDirConfigs>,
+    dot_git: FxHashMap<Utf8PathBuf, DotGitEntryProbe>,
+    plain_commondir_absent: FxHashMap<Utf8PathBuf, bool>,
+    toolchain_dir_files: FxHashMap<Utf8PathBuf, Option<SharedToolchainDirFiles>>,
+    enclosing_cargo_toml_absent: FxHashMap<Utf8PathBuf, bool>,
+    cargo_home_configs: FxHashMap<PathBuf, CargoHomeProbeList>,
+    cargo_home_canon: FxHashMap<PathBuf, Option<PathBuf>>,
+    rustup_settings: FxHashMap<PathBuf, Option<RawRustupSettings>>,
+    direct_toolchain_core: FxHashMap<DirectToolchainCacheKey, Option<ResolvedDirectToolchainCore>>,
+    bin_info: FxHashMap<WaveBinKey, SharedBinInfo>,
     /// Per-wave `$PATH` / explicit-path binary lookup memo storing both
     /// resolved entries and `None` (`ENOENT`) misses so multi-workspace and
     /// multi-unit waves do not re-walk `$PATH` or re-`statx` missing binaries.
-    bin_path_memo: BTreeMap<CargoBinCacheKey, Option<ResolvedCargoBin>>,
-    vci_cache_dir_canon: BTreeMap<Utf8PathBuf, WaveCanonVciDir>,
-    cache_bucket: BTreeMap<(Utf8PathBuf, &'static str), WaveBucketProbe>,
-    cache_root_exists: BTreeMap<Utf8PathBuf, bool>,
-    direct_versions_read: BTreeMap<WaveDirectVersionsKey, WaveDirectVersionsEntry>,
-    direct_versions_written: BTreeSet<(Utf8PathBuf, String)>,
+    bin_path_memo: FxHashMap<CargoBinCacheKey, Option<ResolvedCargoBin>>,
+    vci_cache_dir_canon: FxHashMap<Utf8PathBuf, WaveCanonVciDir>,
+    cache_bucket: FxHashMap<(Utf8PathBuf, &'static str), WaveBucketProbe>,
+    cache_root_exists: FxHashMap<Utf8PathBuf, bool>,
+    direct_versions_read: FxHashMap<WaveDirectVersionsKey, WaveDirectVersionsEntry>,
+    direct_versions_written: FxHashSet<(Utf8PathBuf, String)>,
     /// Wave-shared verified native binary identities keyed by canonical ELF
     /// path (`native_binary_identity_from_canonical`).
-    native_binary_ids: BTreeMap<PathBuf, WaveNativeBinaryEntry>,
+    native_binary_ids: FxHashMap<PathBuf, WaveNativeBinaryEntry>,
     /// Wave-shared immutable toolchain probe outputs (`cargo -vV`,
     /// `rustc -vV`, `rustc --print sysroot --print cfg`, etc.).
-    tool_probe_outputs: BTreeMap<WaveToolProbeKey, WaveToolProbeEntry>,
+    tool_probe_outputs: FxHashMap<WaveToolProbeKey, WaveToolProbeEntry>,
     /// Wave-shared `sysroot` directory stat fingerprints.
-    sysroot_stats: BTreeMap<Utf8PathBuf, WaveSysrootStatEntry>,
+    sysroot_stats: FxHashMap<Utf8PathBuf, WaveSysrootStatEntry>,
     /// Wave-shared `<sysroot>/lib/rustlib` verification and canonical sysroot.
-    sysroot_rustlib_canon: BTreeMap<Utf8PathBuf, WaveSysrootRustlibEntry>,
+    sysroot_rustlib_canon: FxHashMap<Utf8PathBuf, WaveSysrootRustlibEntry>,
     /// Cache bucket directories already verified/created for writing in this wave.
-    created_cache_buckets: BTreeSet<Utf8PathBuf>,
+    created_cache_buckets: FxHashSet<Utf8PathBuf>,
     /// Wave-shared `cargo-probe-v2` cache reads keyed by `(bucket_dir, key)`.
-    probe_cache_reads: BTreeMap<(Utf8PathBuf, String), Option<Probe>>,
+    probe_cache_reads: FxHashMap<(Utf8PathBuf, String), Option<Probe>>,
     /// Portable `cargo-probe-v2` cache keys already claimed or written in this
     /// wave, optionally linked to the owning adapter's background-write scope so
     /// peer adapters that skip duplicate writes still flush deterministically.
-    probe_cache_written: BTreeMap<(Utf8PathBuf, String), Option<Arc<CargoBgScopeState>>>,
+    probe_cache_written: FxHashMap<(Utf8PathBuf, String), Option<Arc<CargoBgScopeState>>>,
 }
 
 #[derive(Debug)]
@@ -8548,6 +8570,7 @@ impl CargoProbeWave {
             .iter()
             .map(|r| r.as_std_path().to_path_buf())
             .collect();
+        let stamp_bin_key = bin_key.clone();
         let mut st = self.write();
         st.next_id = st.next_id.wrapping_add(1);
         let id = st.next_id;
@@ -8570,6 +8593,7 @@ impl CargoProbeWave {
                 workspace_roots: Vec::new(),
                 cargo_home: stamp_ch,
                 rustup_home: stamp_rh,
+                bin_key: Some(stamp_bin_key),
                 sysroots: Vec::new(),
                 bin_dirs: stamp_bin_dirs,
                 cache_roots: stamp_cache_roots,
@@ -8676,18 +8700,43 @@ impl CargoProbeWave {
         }
         let proj = project_dir.as_std_path();
         let mut sst = self.stamp_write();
-        let owner_rh = sst
+        let (owner_rh, owner_bin_key) = sst
             .scopes
             .iter()
             .find(|s| s.project_dir.as_path() == proj)
-            .and_then(|s| s.rustup_home.clone());
+            .map(|s| (s.rustup_home.clone(), s.bin_key.clone()))
+            .unwrap_or((None, None));
         for scope in &mut sst.scopes {
             let matches = scope.project_dir.as_path() == proj
                 || owner_rh
                     .as_deref()
-                    .is_some_and(|rh| scope.rustup_home.as_deref() == Some(rh));
+                    .is_some_and(|rh| scope.rustup_home.as_deref() == Some(rh))
+                || owner_bin_key
+                    .as_ref()
+                    .is_some_and(|bk| scope.bin_key.as_ref() == Some(bk));
             if matches && !scope.sysroots.iter().any(|sr| sr.as_path() == sysroot) {
                 scope.sysroots.push(sysroot.to_path_buf());
+            }
+        }
+    }
+
+    fn register_bin_dir_for_bin_key(&self, bin_key: &WaveBinKey, bin_dir: &Path) {
+        if cargo_wave_recheck_active()
+            || !self.has_active_scope_fast()
+            || !bin_dir.is_absolute()
+            || bin_dir == Path::new("/")
+            || bin_dir == Path::new("/usr")
+            || bin_dir == Path::new("/usr/bin")
+            || bin_dir == Path::new("/bin")
+        {
+            return;
+        }
+        let mut sst = self.stamp_write();
+        for scope in &mut sst.scopes {
+            if scope.bin_key.as_ref() == Some(bin_key)
+                && !scope.bin_dirs.iter().any(|bd| bd.as_path() == bin_dir)
+            {
+                scope.bin_dirs.push(bin_dir.to_path_buf());
             }
         }
     }
@@ -11103,6 +11152,7 @@ fn write_direct_versions_cache_shared(
 /// Plain `.git` directories stop immediately (`GitRootEntry::PlainDir`);
 /// worktree `.git` files, symlinked `.git` entries, and unexpected I/O errors
 /// delegate to [`find_git_repo_from_canonical`].
+#[cfg(test)]
 fn find_git_root_entry_with_root_hint(
     canonical_start: &Utf8Path,
     root_dot_git_hint: u8,
@@ -11173,6 +11223,7 @@ struct AncestorProbeCache {
     git_repo: OnceLock<Option<GitRepo>>,
     raw_git_repo: OnceLock<Option<GitRepo>>,
     repo_root: OnceLock<Utf8PathBuf>,
+    dot_git_local: Mutex<FxHashMap<Utf8PathBuf, DotGitEntryProbe>>,
     dot_cargo: OnceLock<AncestorDotCargoScan>,
     toolchain_scan: Mutex<ToolchainFileScan>,
 }
@@ -11188,9 +11239,19 @@ impl AncestorProbeCache {
             git_repo: OnceLock::new(),
             raw_git_repo: OnceLock::new(),
             repo_root: OnceLock::new(),
+            dot_git_local: Mutex::new(FxHashMap::default()),
             dot_cargo: OnceLock::new(),
             toolchain_scan: Mutex::new(ToolchainFileScan::default()),
         }
+    }
+
+    fn probe_dot_git_cached(&self, dir: &Utf8Path) -> DotGitEntryProbe {
+        if let Some(&hit) = lock(&self.dot_git_local).get(dir) {
+            return hit;
+        }
+        let probe = probe_dot_git_entry_shared(dir);
+        lock(&self.dot_git_local).insert(dir.to_owned(), probe);
+        probe
     }
 
     fn seed_root_dot_cargo_absent(&self, publish_to_wave: bool) {
@@ -11260,10 +11321,29 @@ impl AncestorProbeCache {
     fn git_root_entry(&self) -> Option<&GitRootEntry> {
         self.git_root_entry
             .get_or_init(|| {
-                find_git_root_entry_with_root_hint(
-                    &self.project_dir,
-                    self.root_dot_git_hint.load(Ordering::Acquire),
-                )
+                let root_hint = self.root_dot_git_hint.load(Ordering::Acquire);
+                for (depth, dir) in self.project_dir.ancestors().enumerate() {
+                    let probe = if depth == 0 {
+                        match root_hint {
+                            1 => DotGitEntryProbe::Absent,
+                            2 => DotGitEntryProbe::PlainDir,
+                            _ => self.probe_dot_git_cached(dir),
+                        }
+                    } else {
+                        self.probe_dot_git_cached(dir)
+                    };
+                    match probe {
+                        DotGitEntryProbe::Absent => continue,
+                        DotGitEntryProbe::PlainDir => {
+                            return Some(GitRootEntry::PlainDir(dir.to_owned()));
+                        }
+                        DotGitEntryProbe::Complex => {
+                            return find_git_repo_from_canonical(&self.project_dir)
+                                .map(GitRootEntry::Complex);
+                        }
+                    }
+                }
+                None
             })
             .as_ref()
     }
@@ -11376,24 +11456,35 @@ impl AncestorProbeCache {
                 inner_dirs.push(dir);
             }
             if inner_dirs.iter().any(|dir| {
-                matches!(
+                if matches!(
                     cargo_probe_wave().get_dot_git(dir),
                     Some(DotGitEntryProbe::PlainDir)
+                ) {
+                    return true;
+                }
+                let dot_git = dir.as_std_path().join(".git");
+                matches!(
+                    lookup_plan_snapshot_lstat_kind(&dot_git),
+                    Some(WaveLstatKind::Dir(_))
+                ) || matches!(
+                    cargo_probe_wave().lookup_stamp_lstat_kind(&dot_git),
+                    WaveStampKindLookup::Hit(WaveLstatKind::Dir(_))
                 )
             }) {
                 return false;
             }
             let lca_depth = lca.ancestors().count();
-            // Keep strictly `< lca_depth` so linked worktrees (`<wt>/.git` file ->
-            // `DotGitEntryProbe::Complex`) do not eagerly trigger `repo_root()` /
-            // `commondir` expansion when `inner_dirs.len() == lca_depth`.
-            if !inner_dirs.is_empty() && inner_dirs.len() < lca_depth {
+            // Probe outermost-first when `inner_dirs.len() <= lca_depth`: a
+            // plain `.git` dir strictly below `lca` proves `canon` is outside
+            // `repo_root` in one wave-shared stat (avoiding `lca_depth` ENOENTs
+            // up to `/.git`). On `DotGitEntryProbe::Complex` when
+            // `inner_dirs.len() == lca_depth`, fall through to `lca.ancestors()`
+            // rather than eagerly calling `repo_root()` / `commondir` so linked
+            // worktrees do not expand `commondir` when no `.git` exists at/above `lca`.
+            if !inner_dirs.is_empty() && inner_dirs.len() <= lca_depth {
                 let mut hit_complex = false;
-                // Probe outermost-first (closest to `lca`, typically the shared
-                // repository root) so multi-workspace waves resolve in a single
-                // wave-shared `.git` stat without per-workspace `<ws>/.git` ENOENTs.
                 for dir in inner_dirs.iter().rev() {
-                    match probe_dot_git_entry_shared(dir) {
+                    match self.probe_dot_git_cached(dir) {
                         DotGitEntryProbe::PlainDir => return false,
                         DotGitEntryProbe::Complex => {
                             hit_complex = true;
@@ -11402,7 +11493,7 @@ impl AncestorProbeCache {
                         DotGitEntryProbe::Absent => {}
                     }
                 }
-                if hit_complex {
+                if hit_complex && inner_dirs.len() < lca_depth {
                     return is_canon_inside_clone(
                         canon,
                         &self.project_dir,
@@ -11413,7 +11504,7 @@ impl AncestorProbeCache {
             }
             let mut any_dot_git_at_or_above_lca = false;
             for anc in lca.ancestors() {
-                if !matches!(probe_dot_git_entry_shared(anc), DotGitEntryProbe::Absent) {
+                if !matches!(self.probe_dot_git_cached(anc), DotGitEntryProbe::Absent) {
                     any_dot_git_at_or_above_lca = true;
                     break;
                 }
@@ -11951,6 +12042,20 @@ impl SharedEnvCtx {
                 } else {
                     cargo_bin_cache().resolve_with_path(cargo, path_env.as_deref(), false)
                 };
+                if let Some(entry) = cargo_cached.as_ref() {
+                    if let Some(parent) = entry.resolved.parent() {
+                        cargo_probe_wave().register_bin_dir_for_bin_key(&wave_key, parent);
+                    }
+                    if let Some(canon) = entry.canonical.as_deref() {
+                        if let Some(parent) = canon.parent() {
+                            cargo_probe_wave().register_bin_dir_for_bin_key(&wave_key, parent);
+                        }
+                        seed_wave_stamp_lstat(
+                            canon,
+                            WaveStampLstat::RegularFile(entry.target_stat.clone()),
+                        );
+                    }
+                }
                 let (cargo_path_for_sibling, cargo_exec_checked) =
                     if let Some(entry) = cargo_cached.as_ref() {
                         let exec_ok = entry.resolved.is_absolute() && entry.is_executable;
@@ -12111,6 +12216,13 @@ impl SharedEnvCtx {
                         canonicalize_path_cached(p).ok()
                     })
                 };
+
+                if let Some(parent) = rustc_path.as_deref().and_then(Path::parent) {
+                    cargo_probe_wave().register_bin_dir_for_bin_key(&wave_key, parent);
+                }
+                if let Some(parent) = rustc_canon.as_deref().and_then(Path::parent) {
+                    cargo_probe_wave().register_bin_dir_for_bin_key(&wave_key, parent);
+                }
 
                 let info = SharedBinInfo {
                     cargo_path,
@@ -22941,5 +23053,151 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             );
             evict_cargo_process_wave_lstats();
         }
+    }
+
+    #[test]
+    fn wave_register_bin_dir_and_sysroot_share_lstats_across_sibling_workspaces() {
+        let td = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        let ws1 = root.join("ws1");
+        let ws2 = root.join("ws2");
+        let custom_bin = root.join("custom-bin");
+        let sysroot = root.join("custom-sysroot");
+        let sysroot_bin = sysroot.join("bin");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        std::fs::create_dir_all(&sysroot_bin).unwrap();
+
+        let cargo_exe = custom_bin.join("cargo");
+        let rustc_exe = sysroot_bin.join("rustc");
+        std::fs::write(&cargo_exe, b"cargo-bin").unwrap();
+        std::fs::write(&rustc_exe, b"rustc-bin").unwrap();
+
+        // Both workspaces share the same `bin_key` (relative `"cargo"` + custom `$PATH`)
+        // with NO `RUSTUP_HOME` / `CARGO_HOME` pointing at `custom_bin` or `sysroot`.
+        let env: ChildEnv = Some(vec![("PATH".into(), custom_bin.as_str().into())]);
+        let bin_key = WaveBinKey::new(OsStr::new("cargo"), &env);
+        let cargo_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&cargo_exe).unwrap());
+        let rustc_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&rustc_exe).unwrap());
+
+        let wg1 = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env);
+        let wg2 = CargoWaveGuard::enter(&ws2, OsStr::new("cargo"), &env);
+
+        cargo_probe_wave().register_bin_dir_for_bin_key(&bin_key, custom_bin.as_std_path());
+        cargo_probe_wave().register_sysroot_for(&ws1, sysroot.as_std_path());
+
+        seed_wave_stamp_lstat(
+            cargo_exe.as_std_path(),
+            WaveStampLstat::RegularFile(cargo_fp.clone()),
+        );
+        seed_wave_stamp_lstat(
+            rustc_exe.as_std_path(),
+            WaveStampLstat::RegularFile(rustc_fp.clone()),
+        );
+
+        // Exiting `ws1` must keep both entries alive because sibling `ws2`
+        // shares ownership via matching `bin_key`.
+        drop(wg1);
+        assert!(matches!(
+            cargo_probe_wave().lookup_stamp_lstat_kind(cargo_exe.as_std_path()),
+            WaveStampKindLookup::Hit(WaveLstatKind::RegularFile(ref fp)) if fp == &cargo_fp
+        ));
+        assert!(matches!(
+            cargo_probe_wave().lookup_stamp_lstat_kind(rustc_exe.as_std_path()),
+            WaveStampKindLookup::Hit(WaveLstatKind::RegularFile(ref fp)) if fp == &rustc_fp
+        ));
+
+        // Dropping the last sibling scope evicts both entries.
+        drop(wg2);
+        assert!(matches!(
+            cargo_probe_wave().lookup_stamp_lstat_kind(cargo_exe.as_std_path()),
+            WaveStampKindLookup::Unowned
+        ));
+        assert!(matches!(
+            cargo_probe_wave().lookup_stamp_lstat_kind(rustc_exe.as_std_path()),
+            WaveStampKindLookup::Unowned
+        ));
+    }
+
+    #[test]
+    fn ancestor_probe_cache_equal_depth_plain_repo_linked_worktree_and_recheck_dedup() {
+        let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+        let td = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        // `base` has depth `lca_depth = base.ancestors().count()`. Build a
+        // project directory with `inner_dirs.len() == lca_depth` strictly below `base`.
+        let lca_depth = base.ancestors().count();
+        let mut plain_proj = base.join("plain-repo");
+        std::fs::create_dir_all(plain_proj.join(".git")).unwrap();
+        for i in 1..lca_depth {
+            plain_proj = plain_proj.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&plain_proj).unwrap();
+
+        let ext_cache = base.join("xdg").join("vci");
+        std::fs::create_dir_all(&ext_cache).unwrap();
+
+        let plain_anc = AncestorProbeCache::new(&plain_proj, &plain_proj);
+        assert!(
+            !plain_anc.is_canon_inside_clone_lazy(ext_cache.as_std_path()),
+            "equal-depth plain repo must resolve external cache outside clone"
+        );
+        // Probing outermost inner dir (`plain-repo/.git`) recorded `PlainDir` in
+        // `dot_git_local` without ever needing `lca.ancestors()` (`/.git`).
+        {
+            let local = lock(&plain_anc.dot_git_local);
+            assert_eq!(
+                local.get(&base.join("plain-repo")),
+                Some(&DotGitEntryProbe::PlainDir)
+            );
+            assert!(
+                !local.contains_key(Utf8Path::new("/")),
+                "plain repo at inner_dirs.len() == lca_depth must not walk up to /.git"
+            );
+        }
+
+        // Linked worktree at equal depth: `<wt>/.git` file is `Complex`, and
+        // `is_canon_inside_clone_lazy` must resolve `false` via `lca.ancestors()`
+        // WITHOUT eagerly populating `self.repo_root` (`commondir` expansion).
+        let mut wt_proj = base.join("wt-repo");
+        let real_git = base.join("real-git");
+        std::fs::create_dir_all(real_git.join("worktrees/wt")).unwrap();
+        std::fs::write(real_git.join("worktrees/wt/commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(&wt_proj).unwrap();
+        std::fs::write(
+            wt_proj.join(".git"),
+            format!("gitdir: {}\n", real_git.join("worktrees/wt")),
+        )
+        .unwrap();
+        for i in 1..lca_depth {
+            wt_proj = wt_proj.join(format!("w{i}"));
+        }
+        std::fs::create_dir_all(&wt_proj).unwrap();
+
+        let wt_anc = AncestorProbeCache::new(&wt_proj, &wt_proj);
+        assert!(
+            !wt_anc.is_canon_inside_clone_lazy(ext_cache.as_std_path()),
+            "equal-depth linked worktree must resolve external cache outside clone"
+        );
+        assert!(
+            wt_anc.repo_root.get().is_none(),
+            "equal-depth linked worktree must not eagerly expand repo_root / commondir"
+        );
+
+        // Under `VCI_PLAN_RECHECK=1`, repeated calls on the same `AncestorProbeCache`
+        // hit `dot_git_local` without re-probing.
+        let recheck_env: ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
+        let _rg = CargoWaveGuard::enter(&plain_proj, OsStr::new("cargo"), &recheck_env);
+        let recheck_anc = AncestorProbeCache::new(&plain_proj, &plain_proj);
+        assert!(!recheck_anc.is_canon_inside_clone_lazy(ext_cache.as_std_path()));
+        // Remove `.git` after first probe: second call on the same adapter cache
+        // returns `false` from `dot_git_local` and `git_root_entry` reuses it.
+        std::fs::remove_dir(base.join("plain-repo").join(".git")).unwrap();
+        assert!(!recheck_anc.is_canon_inside_clone_lazy(ext_cache.as_std_path()));
+        assert!(matches!(
+            recheck_anc.git_root_entry(),
+            Some(GitRootEntry::PlainDir(p)) if p == &base.join("plain-repo")
+        ));
     }
 }
