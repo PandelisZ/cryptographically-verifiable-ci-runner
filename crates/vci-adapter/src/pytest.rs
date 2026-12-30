@@ -8547,7 +8547,7 @@ fn deepest_verified_ancestor_linux(path: &Path) -> Option<(PathBuf, bool, usize)
     if wave.any_recheck.load(Ordering::Relaxed) || !path.is_absolute() {
         return None;
     }
-    let local_hit = LOCAL_VERIFIED_DIRS.with(|c| {
+    let mut best: Option<(PathBuf, bool, usize)> = LOCAL_VERIFIED_DIRS.with(|c| {
         let borrow = c.borrow();
         let map = borrow.as_ref()?;
         let mut cur = path;
@@ -8564,8 +8564,9 @@ fn deepest_verified_ancestor_linux(path: &Path) -> Option<(PathBuf, bool, usize)
         }
         None
     });
-    if local_hit.is_some() {
-        return local_hit;
+    let mut limit = best.as_ref().map_or(usize::MAX, |(_, _, d)| *d);
+    if limit == 1 {
+        return best;
     }
     let g = wave
         .verified_created_dirs
@@ -8579,13 +8580,21 @@ fn deepest_verified_ancestor_linux(path: &Path) -> Option<(PathBuf, bool, usize)
                 break;
             }
             depth += 1;
+            if depth >= limit {
+                break;
+            }
             if let Some(&freshly_empty) = g.get(parent) {
-                return Some((parent.to_path_buf(), freshly_empty, depth));
+                best = Some((parent.to_path_buf(), freshly_empty, depth));
+                limit = depth;
+                break;
             }
             cur = parent;
         }
     }
     drop(g);
+    if limit == 1 {
+        return best;
+    }
     let mut cur = path;
     let mut depth = 0usize;
     while let Some(parent) = cur.parent() {
@@ -8593,6 +8602,9 @@ fn deepest_verified_ancestor_linux(path: &Path) -> Option<(PathBuf, bool, usize)
             break;
         }
         depth += 1;
+        if depth >= limit {
+            break;
+        }
         if matches!(
             lookup_any_lstat_memo_linux(parent),
             Some(WaveLstatEntry::Stat(st)) if libc_stat_is_dir(&st)
@@ -8601,7 +8613,7 @@ fn deepest_verified_ancestor_linux(path: &Path) -> Option<(PathBuf, bool, usize)
         }
         cur = parent;
     }
-    None
+    best
 }
 
 #[cfg(target_os = "linux")]
@@ -8619,6 +8631,12 @@ fn record_verified_created_dir_linux(path: &Path, freshly_empty: bool) {
             let mut anc = path.parent();
             while let Some(p) = anc {
                 if p.as_os_str().is_empty() || p == Path::new("/") {
+                    break;
+                }
+                if matches!(
+                    lookup_any_lstat_memo_linux(p),
+                    Some(WaveLstatEntry::Stat(st)) if libc_stat_is_symlink(&st)
+                ) {
                     break;
                 }
                 if map.contains_key(p) {
@@ -8644,6 +8662,12 @@ fn record_verified_created_dir_linux(path: &Path, freshly_empty: bool) {
     let mut anc = path.parent();
     while let Some(p) = anc {
         if p.as_os_str().is_empty() || p == Path::new("/") {
+            break;
+        }
+        if matches!(
+            lookup_any_lstat_memo_linux(p),
+            Some(WaveLstatEntry::Stat(st)) if libc_stat_is_symlink(&st)
+        ) {
             break;
         }
         if g.contains_key(p) {
@@ -52115,6 +52139,18 @@ os.utime(os.path.dirname(dst), (1700000000, 1700000000))
         drop(f2);
         assert!(bucket.is_dir());
         assert!(p2.exists());
+
+        // Regression: even when a shallow ancestor (`root`) is in `verified_created_dirs`,
+        // `deepest_verified_ancestor_linux` must pick a deeper non-symlink dir from lstat memo.
+        let deep_sibling = root.join("other/deeper");
+        std::fs::create_dir_all(&deep_sibling).unwrap();
+        let _ = lstat_via_wave_parent_fd_linux(deep_sibling.as_std_path()).unwrap();
+        assert_eq!(
+            deepest_verified_ancestor_linux(deep_sibling.join("sub/leaf").as_std_path())
+                .map(|(p, _, _)| p),
+            Some(deep_sibling.as_std_path().to_path_buf()),
+            "deepest_verified_ancestor_linux must prefer deeper lstat-memo dir over shallow verified_created_dirs ancestor"
+        );
     }
 
     #[cfg(target_os = "linux")]
