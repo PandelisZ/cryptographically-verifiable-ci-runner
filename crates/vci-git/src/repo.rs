@@ -360,21 +360,26 @@ impl Repo {
     /// [`Repo::git_dir`], spelled as that returns it. vci's git-meta store
     /// lives here (2.7.33: one per repository, not one per worktree).
     pub fn common_git_dir(&self) -> Result<Utf8PathBuf, GitError> {
-        match self
-            .linked_common
+        self.common_git_dir_ref().map(Utf8Path::to_owned)
+    }
+
+    pub(crate) fn common_git_dir_ref(&self) -> Result<&Utf8Path, GitError> {
+        match self.linked_common_ref() {
+            Some(common) => Ok(common),
+            None => self.git_dir_ref(),
+        }
+    }
+
+    /// [`Repo::linked_worktree_common_dir`], asked of git once, borrowed.
+    pub(crate) fn linked_common_ref(&self) -> Option<&Utf8Path> {
+        self.linked_common
             .get_or_init(|| self.resolve_linked_worktree_common_dir())
             .as_deref()
-        {
-            Some(common) => Ok(common.to_owned()),
-            None => self.git_dir(),
-        }
     }
 
     /// [`Repo::linked_worktree_common_dir`], asked of git once.
     pub(crate) fn linked_common(&self) -> Option<Utf8PathBuf> {
-        self.linked_common
-            .get_or_init(|| self.resolve_linked_worktree_common_dir())
-            .clone()
+        self.linked_common_ref().map(Utf8Path::to_owned)
     }
 
     /// For a linked worktree (`git worktree add`), the repository's common
@@ -818,8 +823,8 @@ impl Repo {
     /// untracked (non-ignored) files. Does not write the index.
     pub fn is_dirty(&self) -> Result<bool, GitError> {
         let _scope = gix_read::repo_scope(&self.root);
-        if let (Ok(git_dir), Ok(common_dir)) = (self.git_dir(), self.common_git_dir())
-            && let Some(dirty) = gix_read::is_dirty_direct(
+        if let (Ok(git_dir), Ok(common_dir)) = (self.git_dir_ref(), self.common_git_dir_ref())
+            && let Some((dirty, resolved_head_tree)) = gix_read::is_dirty_direct_with_head_tree(
                 &self.root,
                 git_dir.as_std_path(),
                 common_dir.as_std_path(),
@@ -827,6 +832,9 @@ impl Repo {
                 Some(&self.repo_id_cache),
             )
         {
+            if let Some(ht) = resolved_head_tree {
+                let _ = self.head_tree.set(ht);
+            }
             return Ok(dirty);
         }
         if let Some(dirty) = gix_read::is_dirty(&self.root) {

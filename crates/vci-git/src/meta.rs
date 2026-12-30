@@ -260,10 +260,15 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
 fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
     // Prefer `Repo`'s OnceLock-cached git dir paths over reopening a fresh
     // `gix` repository handle on every cache probe.
-    let (git_dir, common) = match (repo.git_dir().ok(), repo.common_git_dir().ok()) {
-        (Some(g), Some(c)) => (g, c),
-        _ => crate::gix_read::git_dirs(repo.root())?,
-    };
+    let fallback_dirs;
+    let (git_dir, common): (&Utf8Path, &Utf8Path) =
+        match (repo.git_dir_ref().ok(), repo.common_git_dir_ref().ok()) {
+            (Some(g), Some(c)) => (g, c),
+            _ => {
+                fallback_dirs = crate::gix_read::git_dirs(repo.root())?;
+                (fallback_dirs.0.as_path(), fallback_dirs.1.as_path())
+            }
+        };
     let mut paths = vec![common.join("config")];
     if git_dir != common {
         paths.push(git_dir.join("config"));
@@ -370,8 +375,8 @@ fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
                     if config_has_include(bytes.as_slice()) {
                         CONFIG_STAMP_CACHE.with(|cell| {
                             *cell.borrow_mut() = Some(CachedConfigStamp {
-                                git_dir,
-                                common,
+                                git_dir: git_dir.to_owned(),
+                                common: common.to_owned(),
                                 has_worktree_config: false,
                                 files,
                                 env_suffix,
@@ -400,8 +405,8 @@ fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
                     if config_has_include(&bytes) {
                         CONFIG_STAMP_CACHE.with(|cell| {
                             *cell.borrow_mut() = Some(CachedConfigStamp {
-                                git_dir,
-                                common,
+                                git_dir: git_dir.to_owned(),
+                                common: common.to_owned(),
                                 has_worktree_config: false,
                                 files,
                                 env_suffix,
@@ -435,8 +440,8 @@ fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
                         files.push(wt_fm);
                         CONFIG_STAMP_CACHE.with(|cell| {
                             *cell.borrow_mut() = Some(CachedConfigStamp {
-                                git_dir,
-                                common,
+                                git_dir: git_dir.to_owned(),
+                                common: common.to_owned(),
                                 has_worktree_config: true,
                                 files,
                                 env_suffix,
@@ -461,8 +466,8 @@ fn config_stamp_uncached(repo: &Repo) -> Option<Vec<u8>> {
     stamp.extend_from_slice(&env_suffix);
     CONFIG_STAMP_CACHE.with(|cell| {
         *cell.borrow_mut() = Some(CachedConfigStamp {
-            git_dir,
-            common,
+            git_dir: git_dir.to_owned(),
+            common: common.to_owned(),
             has_worktree_config,
             files,
             env_suffix,
@@ -3354,10 +3359,10 @@ pub(crate) fn borrow_shared_ro(path: &Utf8Path) -> Result<Option<PooledRo>, GitE
 /// [`BatchGuard::finish`] commits it. Dropping it commits too, ignoring a
 /// failure.
 pub struct BatchGuard {
-    /// The root of the repository whose batch this is; `None` when another
-    /// repository's batch was open on this thread (this one's writes then
-    /// commit one by one).
-    root: Option<Utf8PathBuf>,
+    /// True when this guard owns a depth count on this thread's `BATCH`;
+    /// `false` when another repository's batch was already open (this one's
+    /// writes then commit one by one) or after `finish()`/`drop()`.
+    active: bool,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -3418,18 +3423,19 @@ impl BatchGuard {
     /// callers like `vci prune` avoid opening a second RW connection and
     /// paying a second WAL close-checkpoint.
     pub fn finish_and_compact(mut self) -> Result<(Vec<String>, BatchCompactOutcome), GitError> {
-        let Some(root) = self.root.take() else {
+        if !self.active {
             return Ok((Vec::new(), BatchCompactOutcome::NeedsStoreCompact(None)));
-        };
+        }
+        self.active = false;
         let conns = BATCH.with(|b| {
             let mut b = b.borrow_mut();
             match b.as_mut() {
-                Some(c) if c.root == root && c.depth > 1 => {
+                Some(c) if c.depth > 1 => {
                     c.depth -= 1;
                     None
                 }
-                Some(c) if c.root == root => b.take(),
-                _ => None,
+                Some(_) => b.take(),
+                None => None,
             }
         });
         let Some(BatchConns {
@@ -3716,21 +3722,23 @@ impl BatchGuard {
     }
 
     fn end(&mut self, checkpoint: bool) -> Result<Vec<String>, GitError> {
-        let Some(root) = self.root.take() else {
+        if !self.active {
             return Ok(Vec::new());
-        };
+        }
+        self.active = false;
         let conns = BATCH.with(|b| {
             let mut b = b.borrow_mut();
             match b.as_mut() {
-                Some(c) if c.root == root && c.depth > 1 => {
+                Some(c) if c.depth > 1 => {
                     c.depth -= 1;
                     None
                 }
-                Some(c) if c.root == root => b.take(),
-                _ => None,
+                Some(_) => b.take(),
+                None => None,
             }
         });
         let Some(BatchConns {
+            root,
             email,
             db,
             session_lock: _session_lock,
@@ -9439,13 +9447,13 @@ impl<'a> AttestStore<'a> {
         match open {
             Some(true) => {
                 return Ok(BatchGuard {
-                    root: Some(root_ref.to_owned()),
+                    active: true,
                     _not_send: std::marker::PhantomData,
                 });
             }
             Some(false) => {
                 return Ok(BatchGuard {
-                    root: None,
+                    active: false,
                     _not_send: std::marker::PhantomData,
                 });
             }
@@ -9462,7 +9470,7 @@ impl<'a> AttestStore<'a> {
         // zero SQLite work.
         BATCH.with(|b| {
             *b.borrow_mut() = Some(BatchConns {
-                root: root.clone(),
+                root,
                 email,
                 session: None,
                 db: None,
@@ -9486,7 +9494,7 @@ impl<'a> AttestStore<'a> {
             })
         });
         Ok(BatchGuard {
-            root: Some(root),
+            active: true,
             _not_send: std::marker::PhantomData,
         })
     }
@@ -9867,11 +9875,11 @@ impl<'a> AttestStore<'a> {
     /// The directory of the store and of vci's files beside it (its lock
     /// files and materialization markers): the common git directory.
     fn store_dir(&self) -> Result<Utf8PathBuf, GitError> {
-        let Some(common) = self.repo.linked_common() else {
+        let Some(common) = self.repo.linked_common_ref() else {
             return self.repo.git_dir();
         };
-        self.leave_worktree_store(&common);
-        Ok(common)
+        self.leave_worktree_store(common);
+        Ok(common.to_owned())
     }
 
     /// In a linked worktree, what to do with its own store left by a vci
@@ -9881,10 +9889,10 @@ impl<'a> AttestStore<'a> {
         if self.repo.worktree_store_checked().get().is_some() {
             return;
         }
-        let Ok(own) = self.repo.git_dir() else {
+        let Ok(own) = self.repo.git_dir_ref() else {
             return;
         };
-        self.leave_worktree_store_with(&own, common);
+        self.leave_worktree_store_with(own, common);
         let _ = self.repo.worktree_store_checked().set(());
     }
 
@@ -10134,11 +10142,11 @@ impl<'a> AttestStore<'a> {
         // it opens: a linked worktree's session is opened on the common one
         // (2.7.33), so its store and git-meta's own files are the shared
         // ones. The objects and refs it reads and writes are shared anyway.
-        let at = match self.repo.linked_common() {
-            Some(common) => common,
-            None => self.repo.root().to_owned(),
-        };
-        self.session_at(&at)
+        let at = self
+            .repo
+            .linked_common_ref()
+            .unwrap_or_else(|| self.repo.root());
+        self.session_at(at)
     }
 
     /// A git-meta session on the repository at `at` (this one's, or a
