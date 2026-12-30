@@ -23057,7 +23057,6 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
     #[test]
     fn wave_register_bin_dir_and_sysroot_share_lstats_across_sibling_workspaces() {
-        let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
         let td = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
         let ws1 = root.join("ws1");
@@ -23111,7 +23110,6 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
         // Dropping the last sibling scope evicts both entries.
         drop(wg2);
-        evict_cargo_process_wave_lstats();
         assert!(matches!(
             cargo_probe_wave().lookup_stamp_lstat_kind(cargo_exe.as_std_path()),
             WaveStampKindLookup::Unowned
