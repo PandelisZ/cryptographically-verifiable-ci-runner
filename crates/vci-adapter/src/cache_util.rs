@@ -1104,17 +1104,17 @@ mod fs_cache {
         }
     }
 
-    /// Stack-allocated suffix of up to 2 path segments, eliminating `Vec<OsString>`
+    /// Stack-allocated suffix of up to 3 path segments, eliminating `Vec<OsString>`
     /// heap allocations on `CanonWave` / `RunCanonWave` prefix lookups.
     struct SmallSuffix {
-        segs: [OsString; 2],
+        segs: [OsString; 3],
         len: u8,
     }
 
     impl SmallSuffix {
         fn empty() -> Self {
             Self {
-                segs: [OsString::new(), OsString::new()],
+                segs: [OsString::new(), OsString::new(), OsString::new()],
                 len: 0,
             }
         }
@@ -1123,12 +1123,24 @@ mod fs_cache {
             match src.len() {
                 0 => Some(Self::empty()),
                 1 => Some(Self {
-                    segs: [src[0].to_os_string(), OsString::new()],
+                    segs: [src[0].to_os_string(), OsString::new(), OsString::new()],
                     len: 1,
                 }),
                 2 => Some(Self {
-                    segs: [src[0].to_os_string(), src[1].to_os_string()],
+                    segs: [
+                        src[0].to_os_string(),
+                        src[1].to_os_string(),
+                        OsString::new(),
+                    ],
                     len: 2,
+                }),
+                3 => Some(Self {
+                    segs: [
+                        src[0].to_os_string(),
+                        src[1].to_os_string(),
+                        src[2].to_os_string(),
+                    ],
+                    len: 3,
                 }),
                 _ => None,
             }
@@ -1740,6 +1752,23 @@ mod fs_cache {
         if bytes.is_empty() || bytes.contains(&0) {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
+        // When the parent is already proven `ENOENT` in the active snapshot
+        // wave, create the parent first to skip a doomed `mkdir(dir) -> ENOENT`.
+        if plan_snapshot_wave_active()
+            && let Some(parent) = dir.parent()
+            && parent != dir
+            && !parent.as_os_str().is_empty()
+            && matches!(
+                lookup_snapshot_wave_lstat(parent),
+                super::PlanSnapshotLstat::Enoent
+            )
+        {
+            let parent_created = ensure_dir_all_no_statx_linux(parent)?;
+            evict_wave_enoent_ancestors(parent);
+            if parent_created {
+                record_wave_fresh_bucket_parent(parent);
+            }
+        }
         let rc = with_stack_cstr(bytes, |c_path| {
             // SAFETY: `c_path` is NUL-terminated.
             unsafe { libc::mkdir(c_path.as_ptr(), 0o777) }
@@ -1766,7 +1795,11 @@ mod fs_cache {
                 if parent == dir || parent.as_os_str().is_empty() {
                     return Err(err);
                 }
-                ensure_dir_all_no_statx_linux(parent)?;
+                let parent_created = ensure_dir_all_no_statx_linux(parent)?;
+                evict_wave_enoent_ancestors(parent);
+                if parent_created {
+                    record_wave_fresh_bucket_parent(parent);
+                }
                 let rc2 = with_stack_cstr(bytes, |c_path| {
                     // SAFETY: `c_path` is NUL-terminated.
                     unsafe { libc::mkdir(c_path.as_ptr(), 0o777) }
@@ -1811,6 +1844,18 @@ mod fs_cache {
             evict_wave_enoent_ancestors(dir);
             if created && let Some(parent) = dir.parent() {
                 record_wave_fresh_bucket_parent(parent);
+                // `mkdir(dir) == 0` just proved `dir` is a brand-new real
+                // non-symlink directory; if `parent` is already verified
+                // canonical-to-self in `CanonWave`, `dir` is too (0 syscalls).
+                if wave_potentially_active()
+                    && is_clean_abs_path(dir)
+                    && !has_trailing_slash(dir)
+                    && let Ok(mut st) = canon_wave().write()
+                    && st.path_owned_by_active_scope(dir)
+                    && st.prefixes.get(parent).map(PathBuf::as_path) == Some(parent)
+                {
+                    st.record_canonical_chain(Some(dir), dir);
+                }
             }
             open_bucket_dir_fd_linux(dir, false)
         };
@@ -1837,7 +1882,9 @@ mod fs_cache {
                 }
                 if plan_snapshot_wave_active() {
                     if st.enoent.contains(dir)
-                        || dir.parent().is_some_and(|p| st.enoent.contains(p))
+                        || dir.parent().is_some_and(|p| {
+                            st.enoent.contains(p) || st.fresh_bucket_parents.contains(p)
+                        })
                     {
                         return false;
                     }
@@ -4466,27 +4513,48 @@ mod fs_cache {
             }
         }
 
-        #[cfg(target_os = "linux")]
-        let res = resolve_canonical_via_proc_self_fd(path);
-        #[cfg(not(target_os = "linux"))]
-        let res = resolve_canonical_componentwise(path, wave_gen.is_some());
+        let resolve_and_record = || {
+            #[cfg(target_os = "linux")]
+            let res = resolve_canonical_via_proc_self_fd(path);
+            #[cfg(not(target_os = "linux"))]
+            let res = resolve_canonical_componentwise(path, wave_gen.is_some());
 
-        match res {
-            Ok(canon) => {
-                if wave_gen.is_some() {
-                    record_wave_canonical_prefixes(clean.then_some(path), &canon, wave_gen);
-                } else if run_canon_wave_active() {
-                    record_run_canon_prefixes(&canon, None);
+            match res {
+                Ok(canon) => {
+                    if wave_gen.is_some() {
+                        record_wave_canonical_prefixes(clean.then_some(path), &canon, wave_gen);
+                    } else if run_canon_wave_active() {
+                        record_run_canon_prefixes(&canon, None);
+                    }
+                    Ok(canon)
                 }
-                Ok(canon)
-            }
-            Err(err) => {
-                if clean && wave_gen.is_some() && err.raw_os_error() == Some(libc::ENOENT) {
-                    record_wave_enoent(path, wave_gen);
+                Err(err) => {
+                    if clean && wave_gen.is_some() && err.raw_os_error() == Some(libc::ENOENT) {
+                        record_wave_enoent(path, wave_gen);
+                    }
+                    Err(err)
                 }
-                Err(err)
             }
+        };
+
+        #[cfg(target_os = "linux")]
+        if clean && wave_gen.is_some() {
+            static CANON_OPATH_SF: OnceLock<SingleFlight<PathBuf>> = OnceLock::new();
+            let sf = CANON_OPATH_SF.get_or_init(SingleFlight::new);
+            return sf.run_or_wait(
+                path.to_path_buf(),
+                || {
+                    let st = canon_wave().read().ok()?;
+                    if st.enoent.contains(path) {
+                        return Some(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+                    }
+                    st.prefixes.get(path).cloned().map(Ok)
+                },
+                resolve_and_record,
+            );
         }
+
+        resolve_and_record()
     }
 
     pub(super) fn canonicalize_utf8_at(
@@ -4539,9 +4607,60 @@ mod fs_cache {
 
         let mut existing = path.to_owned();
         let mut tail: Vec<String> = Vec::new();
-        let canon_existing = loop {
-            match canonicalize_utf8_at(&existing, now_sec) {
-                Ok(c) => break c,
+        #[cfg(target_os = "linux")]
+        let mut skipped_via_fresh_parent = false;
+        let (canon_existing, resolved_existing_fp) = loop {
+            #[cfg(target_os = "linux")]
+            if clean && plan_snapshot_wave_active() {
+                let skip_kind = canon_wave().read().ok().and_then(|st| {
+                    let p = existing.as_std_path();
+                    if st.bucket_dir_fds.contains_key(p) {
+                        return None;
+                    }
+                    if st.enoent.contains(p)
+                        || p.parent().is_some_and(|parent| st.enoent.contains(parent))
+                    {
+                        return Some(false);
+                    }
+                    if p.parent()
+                        .is_some_and(|parent| st.fresh_bucket_parents.contains(parent))
+                    {
+                        return Some(true);
+                    }
+                    None
+                });
+                if let Some(from_fresh_parent) = skip_kind {
+                    if from_fresh_parent {
+                        skipped_via_fresh_parent = true;
+                    }
+                    let name = existing.file_name()?.to_owned();
+                    tail.push(name);
+                    existing = existing.parent()?.to_owned();
+                    continue;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            let step_res: std::io::Result<(Utf8PathBuf, Option<StatFingerprint>)> = if clean
+                && !tail.is_empty()
+            {
+                stat_fp_and_canonicalize_path_linux(existing.as_std_path()).and_then(|(fp, c)| {
+                    Utf8PathBuf::from_path_buf(c)
+                        .map(|u| (u, Some(fp)))
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "canonicalized path is not valid UTF-8",
+                            )
+                        })
+                })
+            } else {
+                canonicalize_utf8_at(&existing, now_sec).map(|u| (u, None))
+            };
+            #[cfg(not(target_os = "linux"))]
+            let step_res: std::io::Result<(Utf8PathBuf, Option<()>)> =
+                canonicalize_utf8_at(&existing, now_sec).map(|u| (u, None));
+            match step_res {
+                Ok((c, fp_opt)) => break (c, fp_opt),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -4555,6 +4674,8 @@ mod fs_cache {
                 Err(_) => return None,
             }
         };
+        #[cfg(not(target_os = "linux"))]
+        let _ = resolved_existing_fp;
         let mut out = canon_existing.clone();
         for seg in tail.iter().rev() {
             match seg.as_str() {
@@ -4566,25 +4687,35 @@ mod fs_cache {
             }
         }
         let mut missing_under = None;
-        if clean
-            && !tail.is_empty()
-            && canon_existing == existing
-            && let Some(existing_fp) = non_racy_dir_fp(existing.as_std_path(), now_sec)
-        {
-            if let Ok(mut g) = missing_containment_cache().write() {
-                if g.len() >= MAX_ENTRIES && !g.contains_key(path) {
-                    g.clear();
+        #[cfg(target_os = "linux")]
+        let can_record_missing = !skipped_via_fresh_parent;
+        #[cfg(not(target_os = "linux"))]
+        let can_record_missing = true;
+        if clean && can_record_missing && !tail.is_empty() && canon_existing == existing {
+            #[cfg(target_os = "linux")]
+            let existing_fp_opt = resolved_existing_fp
+                .filter(|sfp| (sfp.mode & libc::S_IFMT) == libc::S_IFDIR)
+                .map(|sfp| EntryStatFp::from_stat_fp(&sfp))
+                .filter(|fp| !fp.is_racy(now_sec))
+                .or_else(|| non_racy_dir_fp(existing.as_std_path(), now_sec));
+            #[cfg(not(target_os = "linux"))]
+            let existing_fp_opt = non_racy_dir_fp(existing.as_std_path(), now_sec);
+            if let Some(existing_fp) = existing_fp_opt {
+                if let Ok(mut g) = missing_containment_cache().write() {
+                    if g.len() >= MAX_ENTRIES && !g.contains_key(path) {
+                        g.clear();
+                    }
+                    g.insert(
+                        path.to_owned(),
+                        MissingContainment {
+                            existing_dir: existing.clone(),
+                            existing_fp,
+                            resolved: out.clone(),
+                        },
+                    );
                 }
-                g.insert(
-                    path.to_owned(),
-                    MissingContainment {
-                        existing_dir: existing.clone(),
-                        existing_fp,
-                        resolved: out.clone(),
-                    },
-                );
+                missing_under = Some((existing, existing_fp));
             }
-            missing_under = Some((existing, existing_fp));
         }
         Some(ContainmentResolution {
             resolved: out,
@@ -5278,15 +5409,19 @@ pub(crate) fn find_git_root_fast(start: &Utf8Path) -> Option<Utf8PathBuf> {
     }
 }
 
-pub(crate) fn env_var(env: &ChildEnv, key: &str) -> Option<OsString> {
+pub(crate) fn env_var_ref<'a>(env: &'a ChildEnv, key: &str) -> Option<std::borrow::Cow<'a, OsStr>> {
     match env {
         Some(vars) => vars
             .iter()
             .rev()
             .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone()),
-        None => std::env::var_os(key),
+            .map(|(_, v)| std::borrow::Cow::Borrowed(v.as_os_str())),
+        None => std::env::var_os(key).map(std::borrow::Cow::Owned),
     }
+}
+
+pub(crate) fn env_var(env: &ChildEnv, key: &str) -> Option<OsString> {
+    env_var_ref(env, key).map(std::borrow::Cow::into_owned)
 }
 
 pub(crate) fn env_var_pub(env: &ChildEnv, key: &str) -> Option<OsString> {
@@ -5393,11 +5528,20 @@ struct CheckedCacheEnvelope {
 }
 
 pub(crate) fn probe_cache_disabled(env: &ChildEnv, adapter_var: &str) -> bool {
-    let is_zero = |v: Option<OsString>| v.as_deref() == Some(OsStr::new("0"));
-    is_zero(env_var(env, adapter_var))
-        || is_zero(std::env::var_os(adapter_var))
-        || is_zero(env_var(env, "VCI_PROBE_CACHE"))
-        || is_zero(std::env::var_os("VCI_PROBE_CACHE"))
+    let is_zero = |v: Option<&OsStr>| v == Some(OsStr::new("0"));
+    let check_var = |key: &str| {
+        if let Some(vars) = env {
+            is_zero(
+                vars.iter()
+                    .rev()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_os_str()),
+            ) || is_zero(std::env::var_os(key).as_deref())
+        } else {
+            is_zero(std::env::var_os(key).as_deref())
+        }
+    };
+    check_var(adapter_var) || check_var("VCI_PROBE_CACHE")
 }
 
 pub(crate) fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
@@ -5710,13 +5854,13 @@ pub(crate) fn resolve_executable_path(program: &OsStr, env: &ChildEnv) -> Option
         }
         return Some(p.to_path_buf());
     }
-    let path_env = env_var(env, "PATH")?;
+    let path_env = env_var_ref(env, "PATH")?;
     #[cfg(unix)]
     if let Some(hit) = fs_cache::lookup_snapshot_wave_exec(program, &path_env) {
         return hit;
     }
     let mut found = None;
-    for dir in std::env::split_paths(&path_env) {
+    for dir in std::env::split_paths(&*path_env) {
         if dir.as_os_str().is_empty() {
             continue;
         }
@@ -5967,21 +6111,21 @@ pub(crate) fn os_bytes(v: &OsStr) -> Vec<u8> {
 }
 
 fn explicit_xdg_cache_root(env: &ChildEnv) -> Option<Utf8PathBuf> {
-    let v = env_var(env, "XDG_CACHE_HOME")?;
-    let p = Utf8PathBuf::from_path_buf(v.into()).ok()?;
-    p.is_absolute().then_some(p)
+    let v = env_var_ref(env, "XDG_CACHE_HOME")?;
+    let p = Utf8Path::from_path(Path::new(&*v))?;
+    p.is_absolute().then(|| p.to_owned())
 }
 
 fn default_user_cache_root(env: &ChildEnv) -> Option<Utf8PathBuf> {
     #[cfg(windows)]
-    if let Some(v) = env_var(env, "LOCALAPPDATA")
-        && let Ok(p) = Utf8PathBuf::from_path_buf(v.into())
+    if let Some(v) = env_var_ref(env, "LOCALAPPDATA")
+        && let Some(p) = Utf8Path::from_path(Path::new(&*v))
         && p.is_absolute()
     {
-        return Some(p);
+        return Some(p.to_owned());
     }
-    let v = env_var(env, "HOME")?;
-    let p = Utf8PathBuf::from_path_buf(v.into()).ok()?;
+    let v = env_var_ref(env, "HOME")?;
+    let p = Utf8Path::from_path(Path::new(&*v))?;
     p.is_absolute().then(|| p.join(".cache"))
 }
 
@@ -9271,5 +9415,154 @@ mod tests {
         assert!(!fs_cache::is_wave_fresh_bucket_parent(
             cache_parent.as_std_path()
         ));
+    }
+
+    #[test]
+    fn env_var_ref_matches_env_var_pub_parity() {
+        let env: ChildEnv = Some(vec![
+            ("VCI_TEST_DUP_KEY".into(), "first".into()),
+            ("VCI_TEST_DUP_KEY".into(), "second".into()),
+            ("VCI_TEST_EMPTY_KEY".into(), "".into()),
+        ]);
+
+        let dup = env_var_ref(&env, "VCI_TEST_DUP_KEY");
+        assert!(matches!(dup, Some(std::borrow::Cow::Borrowed(_))));
+        assert_eq!(dup.as_deref(), Some(OsStr::new("second")));
+        assert_eq!(
+            dup.map(std::borrow::Cow::into_owned),
+            env_var_pub(&env, "VCI_TEST_DUP_KEY")
+        );
+        assert_eq!(
+            env_var(&env, "VCI_TEST_DUP_KEY"),
+            env_var_pub(&env, "VCI_TEST_DUP_KEY")
+        );
+
+        let empty = env_var_ref(&env, "VCI_TEST_EMPTY_KEY");
+        assert!(matches!(empty, Some(std::borrow::Cow::Borrowed(_))));
+        assert_eq!(empty.as_deref(), Some(OsStr::new("")));
+        assert_eq!(
+            empty.map(std::borrow::Cow::into_owned),
+            env_var_pub(&env, "VCI_TEST_EMPTY_KEY")
+        );
+
+        let missing_key = "VCI_DEFINITELY_UNSET_ENV_KEY_5E7E";
+        assert_eq!(env_var_ref(&env, missing_key), None);
+        assert_eq!(env_var(&env, missing_key), None);
+        assert_eq!(env_var_pub(&env, missing_key), None);
+
+        // Ambient process env fallback parity (e.g. PATH) when `env` is `None`.
+        let ambient: ChildEnv = None;
+        assert_eq!(
+            env_var_ref(&ambient, "PATH").map(std::borrow::Cow::into_owned),
+            env_var_pub(&ambient, "PATH")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canon_wave_three_segment_suffix_prefix_reuse_and_symlink_escape_soundness() {
+        use std::os::unix::fs::symlink;
+
+        let _wave_lock = lock_plan_snapshot_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let real_dir = root.join("seg1").join("seg2").join("seg3");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_file = real_dir.join("leaf.txt");
+        std::fs::write(&real_file, b"ok").unwrap();
+
+        let outside_tmp = tempfile::tempdir().unwrap();
+        let outside_root = outside_tmp.path().canonicalize().unwrap();
+        let outside_dir = outside_root.join("escaped");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        {
+            let _snap = TestPlanSnapshotWaveGuard::enter();
+            let _wave = CanonWaveGuard::enter(vec![root.clone()]);
+
+            // Seed `root` in `CanonWave`, then resolve 3-segment suffix `seg1/seg2/seg3`.
+            assert_eq!(canonicalize_path_cached(&root).unwrap(), root);
+            assert_eq!(canonicalize_path_cached(&real_dir).unwrap(), real_dir);
+            // `seg1/seg2/seg3` is now canonical in the wave; `leaf.txt` under it resolves cleanly.
+            assert_eq!(canonicalize_path_cached(&real_file).unwrap(), real_file);
+
+            // Symlink at segment 2 escaping outside `root` MUST resolve to the real target
+            // (never returning the spoofed uncanonicalized path under `root`).
+            let sym_mid_parent = root.join("mid_a");
+            std::fs::create_dir_all(&sym_mid_parent).unwrap();
+            let sym_mid = sym_mid_parent.join("mid_b");
+            symlink(&outside_root, &sym_mid).unwrap();
+            let escaped_3seg = sym_mid.join("escaped");
+            assert_eq!(
+                canonicalize_path_cached(&escaped_3seg).unwrap(),
+                outside_dir
+            );
+
+            // Symlink at segment 3 escaping outside `root` MUST also resolve to `outside_dir`.
+            let sym_leaf_parent = root.join("leaf_a").join("leaf_b");
+            std::fs::create_dir_all(&sym_leaf_parent).unwrap();
+            let sym_leaf = sym_leaf_parent.join("leaf_c");
+            symlink(&outside_dir, &sym_leaf).unwrap();
+            assert_eq!(canonicalize_path_cached(&sym_leaf).unwrap(), outside_dir);
+        }
+
+        // After wave exit, swapping `seg1/seg2/seg3` to a symlink in a fresh wave must be observed.
+        std::fs::remove_dir_all(&real_dir).unwrap();
+        symlink(&outside_dir, &real_dir).unwrap();
+        {
+            let _snap = TestPlanSnapshotWaveGuard::enter();
+            let _wave = CanonWaveGuard::enter(vec![root.clone()]);
+            assert_eq!(canonicalize_path_cached(&root).unwrap(), root);
+            assert_eq!(canonicalize_path_cached(&real_dir).unwrap(), outside_dir);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bucket_dir_fd_stale_recovery_and_fresh_parent_probe_soundness() {
+        use std::os::unix::fs::symlink;
+
+        let _wave_lock = lock_plan_snapshot_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache_parent =
+            camino::Utf8PathBuf::from_path_buf(root.join("xdg").join("vci")).unwrap();
+        let bucket = cache_parent.join("recover-bucket-v1");
+        let outside_tmp = tempfile::tempdir().unwrap();
+        let outside_dir = outside_tmp.path().canonicalize().unwrap();
+
+        {
+            let _snap = TestPlanSnapshotWaveGuard::enter();
+            let _wave = CanonWaveGuard::enter(vec![root.clone()]);
+
+            // Seed `cache_parent` canonical prefix via cold bucket creation.
+            assert_eq!(canonicalize_path_cached(&root).unwrap(), root);
+            let p1 = write_checked_cache_returning_path(
+                std::slice::from_ref(&bucket),
+                "k1",
+                &"v1".to_owned(),
+            )
+            .expect("initial cold bucket write must succeed");
+            assert!(p1.is_file());
+            assert!(fs_cache::lookup_wave_bucket_dir_fd(bucket.as_std_path()).is_some());
+
+            // Remove and recreate the bucket directory mid-wave so the cached dir-fd
+            // points to an unlinked directory; `write_atomic_temp_file_in` must evict
+            // the stale fd, re-open the recreated bucket, and persist cleanly.
+            std::fs::remove_dir_all(&bucket).unwrap();
+            std::fs::create_dir_all(&bucket).unwrap();
+            let dest = bucket.join("recovered.json");
+            write_atomic_temp_file_in(&bucket, "tmp-rec", b"{\"ok\":true}", &dest)
+                .expect("stale bucket dir-fd must recover on recreated directory");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"{\"ok\":true}");
+
+            // A pre-existing symlinked bucket outside `fresh_bucket_parents` must still
+            // be detected by `probe_bucket_dir_is_symlink_linux` fail-closed.
+            let outside_parent = root.join("other-cache");
+            std::fs::create_dir_all(&outside_parent).unwrap();
+            let sym_bucket = outside_parent.join("sym-bucket");
+            symlink(&outside_dir, &sym_bucket).unwrap();
+            assert!(fs_cache::probe_bucket_dir_is_symlink_linux(&sym_bucket));
+        }
     }
 }
