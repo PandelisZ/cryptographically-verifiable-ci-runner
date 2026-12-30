@@ -509,20 +509,35 @@ impl GoProbeWave {
         }
         {
             let st = self.read();
+            let matching_key = st
+                .active_scopes
+                .iter()
+                .find(|s| s.project_dir == project_dir)
+                .map(|s| (&s.go_bin, &s.path_env));
             let already = st
                 .active_scopes
                 .iter()
-                .filter(|s| s.project_dir == project_dir)
+                .filter(|s| {
+                    s.project_dir == project_dir
+                        || matching_key.is_some_and(|(gb, pe)| &s.go_bin == gb && &s.path_env == pe)
+                })
                 .all(|s| s.goroot_hints.iter().any(|g| g.as_path() == goroot));
             if already {
                 return;
             }
         }
         let mut st = self.write();
+        let matching_key = st
+            .active_scopes
+            .iter()
+            .find(|s| s.project_dir == project_dir)
+            .map(|s| (s.go_bin.clone(), s.path_env.clone()));
         for scope in &mut st.active_scopes {
-            if scope.project_dir == project_dir
-                && !scope.goroot_hints.iter().any(|g| g.as_path() == goroot)
-            {
+            let matches = scope.project_dir == project_dir
+                || matching_key
+                    .as_ref()
+                    .is_some_and(|(gb, pe)| scope.go_bin == *gb && scope.path_env == *pe);
+            if matches && !scope.goroot_hints.iter().any(|g| g.as_path() == goroot) {
                 scope.goroot_hints.push(goroot.to_path_buf());
             }
         }
@@ -534,18 +549,35 @@ impl GoProbeWave {
         }
         {
             let st = self.read();
+            let matching_key = st
+                .active_scopes
+                .iter()
+                .find(|s| s.project_dir == project_dir)
+                .map(|s| (&s.go_bin, &s.path_env));
             let already = st
                 .active_scopes
                 .iter()
-                .filter(|s| s.project_dir == project_dir)
+                .filter(|s| {
+                    s.project_dir == project_dir
+                        || matching_key.is_some_and(|(gb, pe)| &s.go_bin == gb && &s.path_env == pe)
+                })
                 .all(|s| s.gomodcache_hints.iter().any(|g| g.as_path() == gomodcache));
             if already {
                 return;
             }
         }
         let mut st = self.write();
+        let matching_key = st
+            .active_scopes
+            .iter()
+            .find(|s| s.project_dir == project_dir)
+            .map(|s| (s.go_bin.clone(), s.path_env.clone()));
         for scope in &mut st.active_scopes {
-            if scope.project_dir == project_dir
+            let matches = scope.project_dir == project_dir
+                || matching_key
+                    .as_ref()
+                    .is_some_and(|(gb, pe)| scope.go_bin == *gb && scope.path_env == *pe);
+            if matches
                 && !scope
                     .gomodcache_hints
                     .iter()
@@ -1033,6 +1065,10 @@ pub(super) fn register_wave_gomodcache(project_dir: &Utf8Path, gomodcache: &Path
 
 fn snapshot_wave_active() -> bool {
     !go_wave_recheck_active() && crate::cache_util::plan_snapshot_wave_active()
+}
+
+pub(super) fn snapshot_wave_is_active() -> bool {
+    snapshot_wave_active()
 }
 
 fn snapshot_wave_lstat_fallback(path: &Path) -> Option<GoWaveLstat> {
@@ -1840,5 +1876,84 @@ mod tests {
             assert_eq!(bytes2.as_slice(), original);
         }
         evict_unowned_for_test();
+    }
+
+    #[test]
+    fn sibling_go_wave_retains_shared_goroot_and_gomodcache_when_first_sibling_exits_and_bypasses_recheck()
+     {
+        let _wave_test_lock = lock_wave_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = utf8_canon(tmp.path());
+        let proj_a = base.join("go-1");
+        let proj_b = base.join("go-2");
+        let goroot = base.join("goroot");
+        let gomodcache = base.join("gomodcache");
+        let path_dir = base.join("bin");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(&goroot).unwrap();
+        std::fs::create_dir_all(&gomodcache).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let version_file = goroot.join("VERSION");
+        std::fs::write(&version_file, "go1.26.2\n").unwrap();
+        let mod_file = gomodcache.join("v1.0.0.mod");
+        std::fs::write(&mod_file, b"module example.com/dep\n\ngo 1.24\n").unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("PATH".into(), path_dir.as_str().into()),
+            ("HOME".into(), base.join("home").as_str().into()),
+        ]);
+        let recheck_env: ChildEnv = Some(vec![
+            ("PATH".into(), path_dir.as_str().into()),
+            ("HOME".into(), base.join("home").as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+
+        // Both siblings enter concurrently with the same `(go_bin, path_env)`.
+        // `proj_a` registers `goroot` and `gomodcache`, populates shared lstats
+        // and cached `.mod`, and exits BEFORE `proj_b` registers them.
+        {
+            let _gb = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &env);
+            {
+                let _ga = GoWaveGuard::enter(&proj_a, OsStr::new("go"), &env);
+                register_wave_goroot(&proj_a, goroot.as_std_path());
+                register_wave_gomodcache(&proj_a, gomodcache.as_std_path());
+                assert!(matches!(
+                    wave_lstat_shared(version_file.as_std_path()),
+                    GoWaveLstat::RegularFile { .. }
+                ));
+                assert!(probe_cached_mod_file_shared(mod_file.as_std_path()).is_ok());
+            }
+
+            // `proj_a` dropped, but `proj_b` shares `(go_bin, path_env)` so both
+            // `GOROOT/VERSION` lstat and `GOMODCACHE` `.mod` must remain cached.
+            assert!(
+                go_probe_wave().contains_lstat(version_file.as_std_path()),
+                "shared GOROOT lstat must survive first sibling exiting"
+            );
+            let live_probes = AtomicUsize::new(0);
+            let hit = wave_lstat_shared_with(version_file.as_std_path(), |p| {
+                live_probes.fetch_add(1, Ordering::SeqCst);
+                GoWaveLstat::probe_live(p)
+            });
+            assert!(matches!(hit, GoWaveLstat::RegularFile { .. }));
+            assert_eq!(live_probes.load(Ordering::SeqCst), 0);
+
+            // `VCI_PLAN_RECHECK=1` still bypasses the shared cache cleanly.
+            let _gr = GoWaveGuard::enter(&proj_b, OsStr::new("go"), &recheck_env);
+            let recheck_probes = AtomicUsize::new(0);
+            let live = wave_lstat_shared_with(version_file.as_std_path(), |p| {
+                recheck_probes.fetch_add(1, Ordering::SeqCst);
+                GoWaveLstat::probe_live(p)
+            });
+            assert!(matches!(live, GoWaveLstat::RegularFile { .. }));
+            assert_eq!(recheck_probes.load(Ordering::SeqCst), 1);
+        }
+
+        // Once the last sibling exits, every shared entry is evicted immediately.
+        assert!(
+            !go_probe_wave().contains_lstat(version_file.as_std_path()),
+            "shared GOROOT lstat must evict once last sibling drops"
+        );
     }
 }
