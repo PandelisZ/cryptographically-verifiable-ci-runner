@@ -1588,7 +1588,8 @@ impl RailsAdapter {
         };
 
         if let Some((cached_st, names, cached_fd)) = cached_ready {
-            if rails_readonly_plan_snapshot_mode() {
+            if rails_readonly_plan_snapshot_mode() || crate::cache_util::recheck_plan_wave_active()
+            {
                 return (Some(names), cached_fd);
             }
             let Some(dir_stat) = stat_fingerprint(self.project_dir.as_std_path()) else {
@@ -1671,18 +1672,23 @@ impl RailsAdapter {
         };
         #[cfg(unix)]
         let (dir_stat, names, dir_fd) = {
+            let stat_mode = if crate::cache_util::recheck_plan_wave_active() {
+                OpenDirStatMode::KindsOnly
+            } else {
+                OpenDirStatMode::NeedStat
+            };
             let (opened, fd) = match open_dir_and_read_at_shared_arc(
                 None,
                 self.project_dir.as_std_path(),
                 true,
-                OpenDirStatMode::NeedStat,
+                stat_mode,
                 true,
             ) {
                 (OpenedDirShared::Symlink, _) => open_dir_and_read_at_shared_arc(
                     None,
                     self.project_dir.as_std_path(),
                     false,
-                    OpenDirStatMode::NeedStat,
+                    stat_mode,
                     true,
                 ),
                 other => other,
@@ -1713,7 +1719,9 @@ impl RailsAdapter {
             (dir_stat, names, None)
         };
         let arc = Arc::new(names);
-        let stored_fd = if rails_readonly_plan_snapshot_mode() {
+        let stored_fd = if rails_readonly_plan_snapshot_mode()
+            || crate::cache_util::recheck_plan_wave_active()
+        {
             dir_fd.clone()
         } else {
             None
@@ -1725,7 +1733,9 @@ impl RailsAdapter {
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !is_stat_racy(&dir_stat, now) {
+            if (dir_stat.ino != 0 && !is_stat_racy(&dir_stat, now))
+                || crate::cache_util::recheck_plan_wave_active()
+            {
                 *st = ProjectDirEntriesFlight::Ready(dir_stat, Arc::clone(&arc), stored_fd);
             } else {
                 *st = ProjectDirEntriesFlight::Empty;
@@ -1771,7 +1781,7 @@ impl RailsAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match &*st {
-            ProjectDirEntriesFlight::Ready(dir_stat, names, _) => {
+            ProjectDirEntriesFlight::Ready(dir_stat, names, _) if dir_stat.ino != 0 => {
                 Some((dir_stat.clone(), Arc::clone(names)))
             }
             _ => None,
@@ -6436,9 +6446,48 @@ where
     counts
 }
 
+fn collect_known_existing_dirs<'a, P>(
+    checks: &'a [WarmStatCheck],
+    extra_existing_path: Option<&'a Path>,
+    already_watched_dirs: &'a BTreeMap<PathBuf, StatFingerprint>,
+    is_allowed_parent: &P,
+) -> BTreeSet<&'a Path>
+where
+    P: Fn(&Path) -> bool,
+{
+    let mut dirs: BTreeSet<&'a Path> = BTreeSet::new();
+    let mut mark_ancestors = |p: &'a Path, include_self: bool| {
+        for anc in p.ancestors().skip(usize::from(!include_self)) {
+            if !is_allowed_parent(anc) {
+                break;
+            }
+            if !dirs.insert(anc) {
+                break;
+            }
+        }
+    };
+    if let Some(p) = extra_existing_path {
+        mark_ancestors(p, true);
+    }
+    for watched in already_watched_dirs.keys() {
+        mark_ancestors(watched.as_path(), true);
+    }
+    for chk in checks {
+        match chk {
+            WarmStatCheck::Dir(p, _) => mark_ancestors(Path::new(p), true),
+            WarmStatCheck::RegularFile(p, _) | WarmStatCheck::ExistsNonSymlink(p) => {
+                mark_ancestors(Path::new(p), false);
+            }
+            WarmStatCheck::Absent(_) => {}
+        }
+    }
+    dirs
+}
+
 fn absent_has_foldable_ancestor<P>(
     path: &Path,
     already_watched_dirs: &BTreeMap<PathBuf, StatFingerprint>,
+    known_existing_dirs: &BTreeSet<&Path>,
     ancestor_counts: &FxHashMap<&Path, usize>,
     is_allowed_parent: &P,
 ) -> bool
@@ -6453,6 +6502,11 @@ where
             || ancestor_counts.get(anc).copied().unwrap_or(0) >= 2
         {
             return true;
+        }
+        // Once we reach a directory already known to exist, `shallowest_absent_parent_dir`
+        // cannot climb past it; checking higher ancestors would only trigger a dead `lstat`.
+        if known_existing_dirs.contains(anc) {
+            break;
         }
     }
     false
@@ -6483,6 +6537,12 @@ where
 
     let is_allowed_parent = |parent: &Path| parent.starts_with(project_dir);
     let ancestor_counts = count_foldable_ancestors(&checks, &is_allowed_parent);
+    let known_existing_dirs = collect_known_existing_dirs(
+        &checks,
+        Some(project_dir),
+        &already_watched_dirs,
+        &is_allowed_parent,
+    );
 
     let mut by_parent: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     for (idx, chk) in checks.iter().enumerate() {
@@ -6493,6 +6553,7 @@ where
                 if absent_has_foldable_ancestor(
                     path,
                     &already_watched_dirs,
+                    &known_existing_dirs,
                     &ancestor_counts,
                     &is_allowed_parent,
                 ) {
@@ -6603,8 +6664,20 @@ where
     (remaining, folded_toolchain)
 }
 
+#[cfg(test)]
 fn fold_shared_checks_into_dirs<F>(
     checks: Vec<WarmStatCheck>,
+    check_stat: &F,
+) -> (Vec<WarmStatCheck>, Vec<FoldedSharedDir>)
+where
+    F: Fn(&StatFingerprint) -> bool,
+{
+    fold_shared_checks_into_dirs_with_known_existing(checks, None, check_stat)
+}
+
+fn fold_shared_checks_into_dirs_with_known_existing<F>(
+    checks: Vec<WarmStatCheck>,
+    known_existing_anchor: Option<&Path>,
     check_stat: &F,
 ) -> (Vec<WarmStatCheck>, Vec<FoldedSharedDir>)
 where
@@ -6623,6 +6696,12 @@ where
         parent != Path::new("/") && parent != Path::new("/tmp") && parent != temp_dir
     };
     let ancestor_counts = count_foldable_ancestors(&checks, &is_allowed_parent);
+    let known_existing_dirs = collect_known_existing_dirs(
+        &checks,
+        known_existing_anchor,
+        &already_watched_dirs,
+        &is_allowed_parent,
+    );
     let mut by_parent: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     for (idx, chk) in checks.iter().enumerate() {
         let parent = match chk {
@@ -6632,6 +6711,7 @@ where
                 if absent_has_foldable_ancestor(
                     path,
                     &already_watched_dirs,
+                    &known_existing_dirs,
                     &ancestor_counts,
                     &is_allowed_parent,
                 ) {
@@ -7638,8 +7718,11 @@ fn build_rails_light_warm_envelope_at(
         &check_stat,
         &lstat_readonly_external_dir_live,
     );
-    let (shared_checks, folded_shared_dirs) =
-        fold_shared_checks_into_dirs(shared_checks, &check_stat);
+    let (shared_checks, folded_shared_dirs) = fold_shared_checks_into_dirs_with_known_existing(
+        shared_checks,
+        Some(ctx.project_dir.as_std_path()),
+        &check_stat,
+    );
     let ruby_folded_under_ext_dir = can_fold_ruby_under_ext_dirs(
         &ctx.ruby_witness,
         &folded_external_dirs,
@@ -16682,5 +16765,54 @@ end
             assert!(active_rails_warm_stat_wave().is_none());
             assert!(verify_rails_light_warm_envelope(&reg_env, &proj, future_now).is_some());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fold_shared_checks_skips_dead_lstat_on_known_existing_project_ancestor() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().canonicalize().unwrap();
+        let demo = repo.join("demo");
+        let app = demo.join("rails-app");
+        std::fs::create_dir_all(&app).unwrap();
+
+        // Single absent `demo/.git` alongside 2 absent checks under `repo`:
+        // `repo` has ancestor_count >= 2, but `demo` is a known-existing ancestor
+        // of `app`, so `fold_shared_checks_into_dirs_with_known_existing` must
+        // not waste a live `lstat` probing `demo`.
+        let checks = vec![
+            WarmStatCheck::Absent(demo.join(".git").to_string_lossy().into_owned()),
+            WarmStatCheck::Absent(repo.join(".bundle/config").to_string_lossy().into_owned()),
+            WarmStatCheck::Absent(repo.join(".gemrc").to_string_lossy().into_owned()),
+        ];
+        {
+            let _wg = enter_rails_warm_stat_wave(&None);
+            let before = rails_warm_wave_thread_lstat_live_calls();
+            let (rem, folded) =
+                fold_shared_checks_into_dirs_with_known_existing(checks, Some(&app), &|_| true);
+            let calls = rails_warm_wave_thread_lstat_live_calls() - before;
+            // Only `repo/.bundle` + `repo` are probed for the 2 foldable repo checks;
+            // `demo` must never be lstat'd.
+            let wave = active_rails_warm_stat_wave().unwrap();
+            assert!(
+                wave.get_verified_dir_fp(&demo).is_none(),
+                "known-existing ancestor `demo` with only 1 absent child must not be lstat'd (calls={calls})"
+            );
+            assert_eq!(rem.len(), 1);
+            assert_eq!(rem[0].path(), demo.join(".git").to_string_lossy());
+            assert_eq!(folded.len(), 1);
+            assert_eq!(folded[0].d, repo.to_string_lossy());
+        }
+
+        // When >= 2 absent checks share `demo`, they still fold into `demo`.
+        let checks_pair = vec![
+            WarmStatCheck::Absent(demo.join(".git").to_string_lossy().into_owned()),
+            WarmStatCheck::Absent(demo.join(".bundle/config").to_string_lossy().into_owned()),
+        ];
+        let (rem_pair, folded_pair) =
+            fold_shared_checks_into_dirs_with_known_existing(checks_pair, Some(&app), &|_| true);
+        assert!(rem_pair.is_empty());
+        assert_eq!(folded_pair.len(), 1);
+        assert_eq!(folded_pair[0].d, demo.to_string_lossy());
     }
 }
