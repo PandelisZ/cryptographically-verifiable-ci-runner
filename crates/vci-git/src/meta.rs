@@ -30415,11 +30415,10 @@ impl<'a> AttestStore<'a> {
     ) -> Result<usize, GitError> {
         let mut total = 0;
         for _ in 0..4 {
-            let missing: Vec<String> = if let Some(t) = tip
-                && let Some(m) =
-                    crate::gix_read::missing_objects_direct_child(self.repo.root(), t, pushed)
+            let missing: Vec<String> = if let Some(m) =
+                crate::gix_read::missing_objects_for_push(self.repo.root(), pushed, tip)
             {
-                m
+                m.into_iter().collect()
             } else {
                 let mut git = self.repo.git().args([
                     "rev-list",
