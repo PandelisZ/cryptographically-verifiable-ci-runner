@@ -747,6 +747,34 @@ fn verify_dir_without_child_live(
     now: (i64, u32),
     stab: &mut super::wave::WarmStampStability,
 ) -> Result<bool, ()> {
+    let utf8_go_work_dir = (child_name == "go.work")
+        .then(|| Utf8Path::from_path(dir))
+        .flatten();
+    if let Some(utf8_dir) = utf8_go_work_dir
+        && let Some(cached) = super::wave::get_ancestor_if_cached(utf8_dir)
+    {
+        return match cached {
+            super::wave::AncestorProbe::Dir {
+                fp,
+                has_go_work: false,
+            } => {
+                if let Some(exp) = expected_dir_fp
+                    && fp == *exp
+                    && stat_is_stable_for_cache(&fp, now)
+                {
+                    stab.observe(&fp);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            super::wave::AncestorProbe::Dir {
+                has_go_work: true, ..
+            }
+            | super::wave::AncestorProbe::Invalid => Err(()),
+        };
+    }
+
     let super::wave::GoWaveLstat::Dir(cur) = super::wave::wave_lstat_shared(dir) else {
         return Err(());
     };
@@ -755,9 +783,20 @@ fn verify_dir_without_child_live(
         && stat_is_stable_for_cache(&cur, now)
     {
         stab.observe(&cur);
+        if let Some(utf8_dir) = utf8_go_work_dir {
+            super::wave::record_ancestor_dir_snapshot(utf8_dir, &cur, false);
+        } else {
+            super::wave::record_lstat_if_active(
+                &dir.join(child_name),
+                &super::wave::GoWaveLstat::NotFound,
+            );
+        }
         return Ok(true);
     }
     if verify_absent_non_symlink(&dir.join(child_name)) {
+        if let Some(utf8_dir) = utf8_go_work_dir {
+            super::wave::record_ancestor_dir_snapshot(utf8_dir, &cur, false);
+        }
         Ok(false)
     } else {
         Err(())
@@ -788,6 +827,10 @@ fn verify_path_dir_without_binary_live(
                 && stat_is_stable_for_cache(&cur, now)
             {
                 stab.observe(&cur);
+                super::wave::record_lstat_if_active(
+                    &dir.join(bin_name),
+                    &super::wave::GoWaveLstat::NotFound,
+                );
                 return true;
             }
             verify_absent_non_symlink(&dir.join(bin_name))
@@ -3157,6 +3200,95 @@ mod tests {
         assert_eq!(
             super::super::dirfd_scope::get_pre_stat(mod_stale.as_std_path()),
             None
+        );
+    }
+
+    #[test]
+    fn multi_4go_warm_ancestor_validation_shares_go_work_absence_across_differing_racy_stamps() {
+        let _lock = super::super::wave::lock_wave_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let demo = repo.join("demo");
+        let mod_a = demo.join("go-app-1");
+        let mod_b = demo.join("go-app-2");
+        std::fs::create_dir_all(&mod_a).unwrap();
+        std::fs::create_dir_all(&mod_b).unwrap();
+
+        let demo_fp =
+            super::super::stat_fingerprint_from_meta(&std::fs::symlink_metadata(&demo).unwrap());
+        let future_now = (demo_fp.mtime_sec.saturating_add(10), 0);
+        let env = ChildEnv::default();
+
+        {
+            let _w1 = super::super::wave::GoWaveGuard::enter(&mod_a, OsStr::new("go"), &env);
+            let _w2 = super::super::wave::GoWaveGuard::enter(&mod_b, OsStr::new("go"), &env);
+
+            // Sibling A validates `demo` with a stable cached stamp (`Some(demo_fp)`),
+            // proving `demo/go.work` is absent and seeding `AncestorProbe` + lstat.
+            let mut stab_a = super::super::wave::WarmStampStability::default();
+            assert_eq!(
+                verify_dir_without_child_live(
+                    demo.as_std_path(),
+                    Some(&demo_fp),
+                    "go.work",
+                    future_now,
+                    &mut stab_a
+                ),
+                Ok(true)
+            );
+            assert!(matches!(
+                super::super::wave::get_ancestor_if_cached(&demo),
+                Some(super::super::wave::AncestorProbe::Dir {
+                    has_go_work: false,
+                    ..
+                })
+            ));
+            assert_eq!(
+                super::super::wave::get_lstat_if_cached(&demo.as_std_path().join("go.work")),
+                Some(super::super::wave::GoWaveLstat::NotFound)
+            );
+
+            // Sibling B has `None` (transiently racy stamp at write time) and hits
+            // the shared `AncestorProbe` cleanly without re-probing `demo/go.work`.
+            let mut stab_b = super::super::wave::WarmStampStability::default();
+            assert_eq!(
+                verify_dir_without_child_live(
+                    demo.as_std_path(),
+                    None,
+                    "go.work",
+                    future_now,
+                    &mut stab_b
+                ),
+                Ok(false)
+            );
+        }
+
+        // After wave drop, an appearing `demo/go.work` MUST fail closed immediately
+        // for both `Some(fp)` (via real-time racy-mtime guard / dir mtime bump)
+        // and `None` callers.
+        assert!(super::super::wave::get_ancestor_if_cached(&demo).is_none());
+        std::fs::write(demo.join("go.work"), b"go 1.22\n").unwrap();
+        let live_now = now_unix_timespec().unwrap();
+        let mut stab_after = super::super::wave::WarmStampStability::default();
+        assert_eq!(
+            verify_dir_without_child_live(
+                demo.as_std_path(),
+                Some(&demo_fp),
+                "go.work",
+                live_now,
+                &mut stab_after
+            ),
+            Err(())
+        );
+        assert_eq!(
+            verify_dir_without_child_live(
+                demo.as_std_path(),
+                None,
+                "go.work",
+                live_now,
+                &mut stab_after
+            ),
+            Err(())
         );
     }
 }
