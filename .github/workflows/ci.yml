@@ -380,7 +380,8 @@ jobs:
       # shared across all four store-stock-git* jobs, with read-only transition
       # fallback to store-stock-git-ws-bin-v8). Exact bins hits skip deps-cache,
       # ws-cache, rustup, and cargo compilation; misses coalesce rustup +
-      # third-party deps into store-stock-git-toolchain-deps-v1.
+      # third-party deps into store-stock-git-toolchain-deps-v2 (3-stream zstd
+      # pack unpacked in parallel beside ws-cache, with read-only fallback to v1).
       - name: Prepare prebuilt vci-git main binary cache key
         id: bins-key
         run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v9 --vci-git-main >> "$GITHUB_OUTPUT"
@@ -410,18 +411,67 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --fallback-prefix store-stock-git-ws-bin-v8 \
-              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+              --toolchain-target "$target")
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-bin-v8 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-stock-git-ws-bin-v8)
           fi
+          printf '%s\n' "$prep_out" | grep -vE '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
+          deps_legacy_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_key=//p' | head -n1)
+          deps_legacy_restore_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_restore_key=//p' | head -n1)
+          printf 'deps_key=store-stock-git-toolchain-deps-v2-%s\n' "${deps_legacy_key#store-stock-git-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_restore_key=store-stock-git-toolchain-deps-v2-%s\n' "${deps_legacy_restore_key#store-stock-git-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_key=%s\n' "$deps_legacy_key" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_restore_key=%s\n' "$deps_legacy_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        with:
+          path: ${{ runner.temp }}/store-stock-git-deps-pack
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - name: Start unpacking store-stock-git deps cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/store-stock-git-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.ws-key.outputs.rustup_home }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug/build target/debug/deps target/debug/.fingerprint
+          scripts/ci-bg.sh start stock-git-deps-unpack -- bash -euo pipefail -c '
+            pack=$1
+            rustup_home=$2
+            cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+            pids=()
+            if [ -f "$pack/rustup.tar.zst" ]; then
+              mkdir -p "$rustup_home"
+              (zstd -q -d --long=29 -c "$pack/rustup.tar.zst" | tar -C "$rustup_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/cargo.tar.zst" ]; then
+              mkdir -p "$cargo_home"
+              (zstd -q -d -c "$pack/cargo.tar.zst" | tar -C "$cargo_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/target.tar.zst" ]; then
+              (zstd -q -d --long=29 -c "$pack/target.tar.zst" | tar -xf -) &
+              pids+=($!)
+            fi
+            rc=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || rc=1
+            done
+            rm -rf "$pack"
+            [ "$rc" -eq 0 ]
+          ' _ "$VCI_DEPS_PACK_DIR" "$VCI_DEPS_RUSTUP_HOME"
+      - uses: actions/cache/restore@v4
+        id: deps-fallback-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
@@ -432,21 +482,21 @@ jobs:
             target/debug/build
             target/debug/deps
             target/debug/.fingerprint
-          key: ${{ steps.ws-key.outputs.deps_key }}
+          key: ${{ steps.ws-key.outputs.deps_legacy_key }}
           restore-keys: |
-            ${{ steps.ws-key.outputs.deps_restore_key }}
+            ${{ steps.ws-key.outputs.deps_legacy_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -455,8 +505,15 @@ jobs:
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh clean-ws --vci-git
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.deps-fallback-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-matched-key != '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-deps-unpack.pid" ]; then
+            scripts/ci-bg.sh wait stock-git-deps-unpack
+          fi
+          scripts/ci-ws-cache.sh clean-ws --vci-git
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -497,8 +554,9 @@ jobs:
       - name: Start compiling git store tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.deps-fallback-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
@@ -513,6 +571,9 @@ jobs:
           scripts/ci-bg.sh start stock-git-main-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-deps-unpack.pid" ]; then
+              scripts/ci-bg.sh wait stock-git-deps-unpack
+            fi
             rm -rf target/debug/.vci-ci-git-main
             rustup_pid=""
             if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
@@ -679,12 +740,30 @@ jobs:
             fi
             exec scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-main
           '
-      # Save the slim library workspace overlay (store-stock-git-ws-v9) and
-      # zstd prefix-dictionary delta-packed main binaries
-      # (store-stock-git-main-bins-v9) on main while the test suite runs in the
-      # background (0 PR cache saves).
+      # Overlap zstd prefix-dictionary delta-packing of main binaries
+      # (store-stock-git-main-bins-v9) with running the test suite in the
+      # background, then save ws-v9, main-bins-v9, and packed deps-v2 on main
+      # only after tests succeed and the pack finishes (0 PR cache saves).
+      - name: Start packing git store main binaries for cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_PACK_BINS_BASE_LEVEL: "1"
+          VCI_PACK_BINS_WORKERS: "2"
+        run: >-
+          scripts/ci-bg.sh start stock-git-main-bins-pack --
+          nice -n 5 ionice -c 2 -n 4
+          scripts/ci-ws-cache.sh pack-bins target/debug/.vci-ci-git-main target/debug/.vci-ci-git-main-pack
+      - name: Wait for git store tests
+        run: scripts/ci-bg.sh wait stock-git-main-tests
+      - name: Wait for git store main binary cache pack
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-main-bins-pack.pid" ]; then
+            scripts/ci-bg.sh wait stock-git-main-bins-pack
+          fi
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -703,11 +782,8 @@ jobs:
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
-      - name: Pack git store main binaries for cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
-        run: nice -n 5 ionice -c 2 -n 4 scripts/ci-ws-cache.sh pack-bins target/debug/.vci-ci-git-main target/debug/.vci-ci-git-main-pack
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -716,25 +792,59 @@ jobs:
         with:
           path: target/debug/.vci-ci-git-main-pack
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Wait for git store tests
-        run: scripts/ci-bg.sh wait stock-git-main-tests
-      - name: Prune workspace artifacts before saving store-stock-git deps cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
-        run: scripts/ci-ws-cache.sh prune-deps --vci-git
+      - name: Prune workspace artifacts and pack store-stock-git deps cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/store-stock-git-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.ws-key.outputs.rustup_home }}
+          VCI_DEPS_TRIPLE: ${{ steps.ws-key.outputs.triple }}
+        run: |
+          set -euo pipefail
+          scripts/ci-ws-cache.sh prune-deps --vci-git
+          pack="$VCI_DEPS_PACK_DIR"
+          rm -rf "$pack"
+          mkdir -p "$pack"
+          rustup_paths=()
+          for rel in "toolchains/$VCI_DEPS_TRIPLE" "update-hashes/$VCI_DEPS_TRIPLE"; do
+            [ -e "$VCI_DEPS_RUSTUP_HOME/$rel" ] && rustup_paths+=("$rel")
+          done
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          cargo_paths=()
+          for rel in registry/index registry/cache git/db; do
+            [ -e "$cargo_home/$rel" ] && cargo_paths+=("$rel")
+          done
+          target_paths=()
+          for rel in target/debug/build target/debug/deps target/debug/.fingerprint; do
+            [ -e "$rel" ] && target_paths+=("$rel")
+          done
+          pids=()
+          if [ "${#rustup_paths[@]}" -gt 0 ]; then
+            (tar -C "$VCI_DEPS_RUSTUP_HOME" -cf - "${rustup_paths[@]}" | zstd -q -9 --long=29 -T2 -o "$pack/rustup.tar.zst") &
+            pids+=($!)
+          fi
+          if [ "${#target_paths[@]}" -gt 0 ]; then
+            (tar -cf - "${target_paths[@]}" | zstd -q -9 --long=29 -T2 -o "$pack/target.tar.zst") &
+            pids+=($!)
+          fi
+          if [ "${#cargo_paths[@]}" -gt 0 ]; then
+            (tar -C "$cargo_home" -cf - "${cargo_paths[@]}" | zstd -q -3 -T2 -o "$pack/cargo.tar.zst") &
+            pids+=($!)
+          fi
+          rc=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || rc=1
+          done
+          [ "$rc" -eq 0 ]
+          ls -lh "$pack"
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 3
+        env:
+          ZSTD_CLEVEL: "1"
+          ZSTD_NBTHREADS: "4"
         with:
-          path: |
-            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
-            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/debug/build
-            target/debug/deps
-            target/debug/.fingerprint
+          path: ${{ runner.temp }}/store-stock-git-deps-pack
           key: ${{ steps.ws-key.outputs.deps_key }}
 
   # The vci-git conformance suite (44 tests) on stock Ubuntu 24.04 git 2.43,
@@ -791,18 +901,67 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --fallback-prefix store-stock-git-ws-bin-v8 \
-              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+              --toolchain-target "$target")
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-bin-v8 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-stock-git-ws-bin-v8)
           fi
+          printf '%s\n' "$prep_out" | grep -vE '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
+          deps_legacy_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_key=//p' | head -n1)
+          deps_legacy_restore_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_restore_key=//p' | head -n1)
+          printf 'deps_key=store-stock-git-toolchain-deps-v2-%s\n' "${deps_legacy_key#store-stock-git-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_restore_key=store-stock-git-toolchain-deps-v2-%s\n' "${deps_legacy_restore_key#store-stock-git-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_key=%s\n' "$deps_legacy_key" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_restore_key=%s\n' "$deps_legacy_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        with:
+          path: ${{ runner.temp }}/store-stock-git-deps-pack
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - name: Start unpacking store-stock-git deps cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/store-stock-git-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.ws-key.outputs.rustup_home }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug/build target/debug/deps target/debug/.fingerprint
+          scripts/ci-bg.sh start stock-git-deps-unpack -- bash -euo pipefail -c '
+            pack=$1
+            rustup_home=$2
+            cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+            pids=()
+            if [ -f "$pack/rustup.tar.zst" ]; then
+              mkdir -p "$rustup_home"
+              (zstd -q -d --long=29 -c "$pack/rustup.tar.zst" | tar -C "$rustup_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/cargo.tar.zst" ]; then
+              mkdir -p "$cargo_home"
+              (zstd -q -d -c "$pack/cargo.tar.zst" | tar -C "$cargo_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/target.tar.zst" ]; then
+              (zstd -q -d --long=29 -c "$pack/target.tar.zst" | tar -xf -) &
+              pids+=($!)
+            fi
+            rc=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || rc=1
+            done
+            rm -rf "$pack"
+            [ "$rc" -eq 0 ]
+          ' _ "$VCI_DEPS_PACK_DIR" "$VCI_DEPS_RUSTUP_HOME"
+      - uses: actions/cache/restore@v4
+        id: deps-fallback-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
@@ -813,21 +972,21 @@ jobs:
             target/debug/build
             target/debug/deps
             target/debug/.fingerprint
-          key: ${{ steps.ws-key.outputs.deps_key }}
+          key: ${{ steps.ws-key.outputs.deps_legacy_key }}
           restore-keys: |
-            ${{ steps.ws-key.outputs.deps_restore_key }}
+            ${{ steps.ws-key.outputs.deps_legacy_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -836,8 +995,15 @@ jobs:
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh clean-ws --vci-git
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.deps-fallback-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-matched-key != '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-deps-unpack.pid" ]; then
+            scripts/ci-bg.sh wait stock-git-deps-unpack
+          fi
+          scripts/ci-ws-cache.sh clean-ws --vci-git
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -878,14 +1044,18 @@ jobs:
       - name: Start compiling git store conformance tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.deps-fallback-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh start stock-git-conf-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-deps-unpack.pid" ]; then
+              scripts/ci-bg.sh wait stock-git-deps-unpack
+            fi
             rustup_pid=""
             if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
               export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
@@ -1038,11 +1208,26 @@ jobs:
             fi
             exec scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-conformance
           '
-      - name: Pack git store conformance binaries for cache
+      - name: Start packing git store conformance binaries for cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
-        run: nice -n 5 ionice -c 2 -n 4 scripts/ci-ws-cache.sh pack-bins target/debug/.vci-ci-git-conformance target/debug/.vci-ci-git-conformance-pack
+        env:
+          VCI_PACK_BINS_BASE_LEVEL: "1"
+          VCI_PACK_BINS_WORKERS: "2"
+        run: >-
+          scripts/ci-bg.sh start stock-git-conf-bins-pack --
+          nice -n 5 ionice -c 2 -n 4
+          scripts/ci-ws-cache.sh pack-bins target/debug/.vci-ci-git-conformance target/debug/.vci-ci-git-conformance-pack
+      - name: Wait for git store conformance tests
+        run: scripts/ci-bg.sh wait stock-git-conf-tests
+      - name: Wait for git store conformance binary cache pack
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-conf-bins-pack.pid" ]; then
+            scripts/ci-bg.sh wait stock-git-conf-bins-pack
+          fi
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1051,8 +1236,6 @@ jobs:
         with:
           path: target/debug/.vci-ci-git-conformance-pack
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Wait for git store conformance tests
-        run: scripts/ci-bg.sh wait stock-git-conf-tests
 
   # The history-rewrite and ref-damage suites of vci-git on stock Ubuntu 24.04
   # git 2.43, in their own job beside store-stock-git. Both
@@ -1111,18 +1294,67 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --fallback-prefix store-stock-git-ws-bin-v8 \
-              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+              --toolchain-target "$target")
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-bin-v8 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-stock-git-ws-bin-v8)
           fi
+          printf '%s\n' "$prep_out" | grep -vE '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
+          deps_legacy_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_key=//p' | head -n1)
+          deps_legacy_restore_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_restore_key=//p' | head -n1)
+          printf 'deps_key=store-stock-git-toolchain-deps-v2-%s\n' "${deps_legacy_key#store-stock-git-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_restore_key=store-stock-git-toolchain-deps-v2-%s\n' "${deps_legacy_restore_key#store-stock-git-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_key=%s\n' "$deps_legacy_key" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_restore_key=%s\n' "$deps_legacy_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        with:
+          path: ${{ runner.temp }}/store-stock-git-deps-pack
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - name: Start unpacking store-stock-git deps cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/store-stock-git-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.ws-key.outputs.rustup_home }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug/build target/debug/deps target/debug/.fingerprint
+          scripts/ci-bg.sh start stock-git-deps-unpack -- bash -euo pipefail -c '
+            pack=$1
+            rustup_home=$2
+            cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+            pids=()
+            if [ -f "$pack/rustup.tar.zst" ]; then
+              mkdir -p "$rustup_home"
+              (zstd -q -d --long=29 -c "$pack/rustup.tar.zst" | tar -C "$rustup_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/cargo.tar.zst" ]; then
+              mkdir -p "$cargo_home"
+              (zstd -q -d -c "$pack/cargo.tar.zst" | tar -C "$cargo_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/target.tar.zst" ]; then
+              (zstd -q -d --long=29 -c "$pack/target.tar.zst" | tar -xf -) &
+              pids+=($!)
+            fi
+            rc=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || rc=1
+            done
+            rm -rf "$pack"
+            [ "$rc" -eq 0 ]
+          ' _ "$VCI_DEPS_PACK_DIR" "$VCI_DEPS_RUSTUP_HOME"
+      - uses: actions/cache/restore@v4
+        id: deps-fallback-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
@@ -1133,21 +1365,21 @@ jobs:
             target/debug/build
             target/debug/deps
             target/debug/.fingerprint
-          key: ${{ steps.ws-key.outputs.deps_key }}
+          key: ${{ steps.ws-key.outputs.deps_legacy_key }}
           restore-keys: |
-            ${{ steps.ws-key.outputs.deps_restore_key }}
+            ${{ steps.ws-key.outputs.deps_legacy_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1156,8 +1388,15 @@ jobs:
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh clean-ws --vci-git
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.deps-fallback-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-matched-key != '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-deps-unpack.pid" ]; then
+            scripts/ci-bg.sh wait stock-git-deps-unpack
+          fi
+          scripts/ci-ws-cache.sh clean-ws --vci-git
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -1198,14 +1437,18 @@ jobs:
       - name: Start compiling rewrite git store tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.deps-fallback-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh start stock-git-rewrite-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-deps-unpack.pid" ]; then
+              scripts/ci-bg.sh wait stock-git-deps-unpack
+            fi
             rustup_pid=""
             if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
               export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
@@ -1397,11 +1640,26 @@ jobs:
               "hydrate_null_lm_prune_opt" \
               | xargs -0 -n1 -P 4 bash -euo pipefail -c '\''run_item "$1"'\'' _
           '
-      - name: Pack rewrite git store binaries for cache
+      - name: Start packing rewrite git store binaries for cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
-        run: nice -n 5 ionice -c 2 -n 4 scripts/ci-ws-cache.sh pack-bins target/debug/.vci-ci-git-rewrite target/debug/.vci-ci-git-rewrite-pack
+        env:
+          VCI_PACK_BINS_BASE_LEVEL: "1"
+          VCI_PACK_BINS_WORKERS: "2"
+        run: >-
+          scripts/ci-bg.sh start stock-git-rewrite-bins-pack --
+          nice -n 5 ionice -c 2 -n 4
+          scripts/ci-ws-cache.sh pack-bins target/debug/.vci-ci-git-rewrite target/debug/.vci-ci-git-rewrite-pack
+      - name: Wait for rewrite git store tests
+        run: scripts/ci-bg.sh wait stock-git-rewrite-tests
+      - name: Wait for rewrite git store binary cache pack
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-rewrite-bins-pack.pid" ]; then
+            scripts/ci-bg.sh wait stock-git-rewrite-bins-pack
+          fi
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1410,8 +1668,6 @@ jobs:
         with:
           path: target/debug/.vci-ci-git-rewrite-pack
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Wait for rewrite git store tests
-        run: scripts/ci-bg.sh wait stock-git-rewrite-tests
 
   # The heaviest git-meta integration suites (store_lazy and store_drop_cost)
   # on stock Ubuntu 24.04 git 2.43, in their own job beside store-stock-git.
@@ -1472,18 +1728,67 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --fallback-prefix store-stock-git-ws-bin-v8 \
-              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+              --toolchain-target "$target")
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v9 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
-              --fallback-prefix store-stock-git-ws-bin-v8 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-stock-git-ws-bin-v8)
           fi
+          printf '%s\n' "$prep_out" | grep -vE '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
+          deps_legacy_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_key=//p' | head -n1)
+          deps_legacy_restore_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_restore_key=//p' | head -n1)
+          printf 'deps_key=store-stock-git-toolchain-deps-v2-%s\n' "${deps_legacy_key#store-stock-git-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_restore_key=store-stock-git-toolchain-deps-v2-%s\n' "${deps_legacy_restore_key#store-stock-git-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_key=%s\n' "$deps_legacy_key" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_restore_key=%s\n' "$deps_legacy_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        with:
+          path: ${{ runner.temp }}/store-stock-git-deps-pack
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - name: Start unpacking store-stock-git deps cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/store-stock-git-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.ws-key.outputs.rustup_home }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug/build target/debug/deps target/debug/.fingerprint
+          scripts/ci-bg.sh start stock-git-deps-unpack -- bash -euo pipefail -c '
+            pack=$1
+            rustup_home=$2
+            cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+            pids=()
+            if [ -f "$pack/rustup.tar.zst" ]; then
+              mkdir -p "$rustup_home"
+              (zstd -q -d --long=29 -c "$pack/rustup.tar.zst" | tar -C "$rustup_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/cargo.tar.zst" ]; then
+              mkdir -p "$cargo_home"
+              (zstd -q -d -c "$pack/cargo.tar.zst" | tar -C "$cargo_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/target.tar.zst" ]; then
+              (zstd -q -d --long=29 -c "$pack/target.tar.zst" | tar -xf -) &
+              pids+=($!)
+            fi
+            rc=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || rc=1
+            done
+            rm -rf "$pack"
+            [ "$rc" -eq 0 ]
+          ' _ "$VCI_DEPS_PACK_DIR" "$VCI_DEPS_RUSTUP_HOME"
+      - uses: actions/cache/restore@v4
+        id: deps-fallback-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
@@ -1494,21 +1799,21 @@ jobs:
             target/debug/build
             target/debug/deps
             target/debug/.fingerprint
-          key: ${{ steps.ws-key.outputs.deps_key }}
+          key: ${{ steps.ws-key.outputs.deps_legacy_key }}
           restore-keys: |
-            ${{ steps.ws-key.outputs.deps_restore_key }}
+            ${{ steps.ws-key.outputs.deps_legacy_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1517,8 +1822,15 @@ jobs:
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh clean-ws --vci-git
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.deps-fallback-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-matched-key != '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-deps-unpack.pid" ]; then
+            scripts/ci-bg.sh wait stock-git-deps-unpack
+          fi
+          scripts/ci-ws-cache.sh clean-ws --vci-git
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -1559,14 +1871,18 @@ jobs:
       - name: Start compiling lazy git store tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.deps-fallback-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh start stock-git-lazy-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-deps-unpack.pid" ]; then
+              scripts/ci-bg.sh wait stock-git-deps-unpack
+            fi
             rustup_pid=""
             if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
               export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
@@ -1756,11 +2072,26 @@ jobs:
             wait "$p_rest" || fail=1
             exit "$fail"
           '
-      - name: Pack lazy git store binaries for cache
+      - name: Start packing lazy git store binaries for cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
-        run: nice -n 5 ionice -c 2 -n 4 scripts/ci-ws-cache.sh pack-bins target/debug/.vci-ci-git-lazy target/debug/.vci-ci-git-lazy-pack
+        env:
+          VCI_PACK_BINS_BASE_LEVEL: "1"
+          VCI_PACK_BINS_WORKERS: "2"
+        run: >-
+          scripts/ci-bg.sh start stock-git-lazy-bins-pack --
+          nice -n 5 ionice -c 2 -n 4
+          scripts/ci-ws-cache.sh pack-bins target/debug/.vci-ci-git-lazy target/debug/.vci-ci-git-lazy-pack
+      - name: Wait for lazy git store tests
+        run: scripts/ci-bg.sh wait stock-git-lazy-tests
+      - name: Wait for lazy git store binary cache pack
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/stock-git-lazy-bins-pack.pid" ]; then
+            scripts/ci-bg.sh wait stock-git-lazy-bins-pack
+          fi
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1769,8 +2100,6 @@ jobs:
         with:
           path: target/debug/.vci-ci-git-lazy-pack
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Wait for lazy git store tests
-        run: scripts/ci-bg.sh wait stock-git-lazy-tests
 
   # The store contract, SQLite and PostgreSQL crates' tests and conformance
   # suites. None of these invoke git, so the job uses the native runner image
@@ -3781,8 +4110,9 @@ jobs:
             ~/.local/vci-sqld-0.24.32
           key: ${{ steps.bins-key.outputs.harness_go_key }}
       # Coalesce the minimal stable rustup toolchain and immutable third-party
-      # debug dependencies into a single restore (store-cli-toolchain-deps-v1,
-      # shared with store-cli-libsql and store-cli-credential) and keep the
+      # debug dependencies into a 3-stream zstd pack (store-cli-toolchain-deps-v2,
+      # unpacked in parallel beside ws-cache and shared with store-cli-libsql and
+      # store-cli-credential, with read-only fallback to v1) and keep the
       # workspace crates in a zstd --long=29 packed overlay (store-cli-ws-v15,
       # ~25 MiB, with read-only fallback to store-cli-ws-v14).
       - name: Prepare store-cli toolchain and cache keys
@@ -3806,18 +4136,67 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --fallback-prefix store-cli-ws-v14 \
-              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+              --toolchain-target "$target")
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
-              --fallback-prefix store-cli-ws-v14 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-cli-ws-v14)
           fi
+          printf '%s\n' "$prep_out" | grep -vE '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
+          deps_legacy_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_key=//p' | head -n1)
+          deps_legacy_restore_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_restore_key=//p' | head -n1)
+          printf 'deps_key=store-cli-toolchain-deps-v2-%s\n' "${deps_legacy_key#store-cli-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_restore_key=store-cli-toolchain-deps-v2-%s\n' "${deps_legacy_restore_key#store-cli-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_key=%s\n' "$deps_legacy_key" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_restore_key=%s\n' "$deps_legacy_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
         if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-key.outputs.triple != ''
+        with:
+          path: ${{ runner.temp }}/store-cli-deps-pack
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - name: Start unpacking store-cli deps cache
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/store-cli-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.ws-key.outputs.rustup_home }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug/build target/debug/deps target/debug/.fingerprint
+          scripts/ci-bg.sh start store-cli-deps-unpack -- bash -euo pipefail -c '
+            pack=$1
+            rustup_home=$2
+            cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+            pids=()
+            if [ -f "$pack/rustup.tar.zst" ]; then
+              mkdir -p "$rustup_home"
+              (zstd -q -d --long=29 -c "$pack/rustup.tar.zst" | tar -C "$rustup_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/cargo.tar.zst" ]; then
+              mkdir -p "$cargo_home"
+              (zstd -q -d -c "$pack/cargo.tar.zst" | tar -C "$cargo_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/target.tar.zst" ]; then
+              (zstd -q -d --long=29 -c "$pack/target.tar.zst" | tar -xf -) &
+              pids+=($!)
+            fi
+            rc=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || rc=1
+            done
+            rm -rf "$pack"
+            [ "$rc" -eq 0 ]
+          ' _ "$VCI_DEPS_PACK_DIR" "$VCI_DEPS_RUSTUP_HOME"
+      - uses: actions/cache/restore@v4
+        id: deps-fallback-cache
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
@@ -3828,21 +4207,21 @@ jobs:
             target/debug/build
             target/debug/deps
             target/debug/.fingerprint
-          key: ${{ steps.ws-key.outputs.deps_key }}
+          key: ${{ steps.ws-key.outputs.deps_legacy_key }}
           restore-keys: |
-            ${{ steps.ws-key.outputs.deps_restore_key }}
+            ${{ steps.ws-key.outputs.deps_legacy_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3851,8 +4230,15 @@ jobs:
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh clean-ws
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true' && steps.deps-fallback-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-matched-key != '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/store-cli-deps-unpack.pid" ]; then
+            scripts/ci-bg.sh wait store-cli-deps-unpack
+          fi
+          scripts/ci-ws-cache.sh clean-ws
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
@@ -3876,8 +4262,9 @@ jobs:
       - name: Start compiling the store CLI tests
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.deps-fallback-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
@@ -3894,6 +4281,9 @@ jobs:
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/store-cli-deps-unpack.pid" ]; then
+              scripts/ci-bg.sh wait store-cli-deps-unpack
+            fi
             rustup_pid=""
             if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
               export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
@@ -3998,7 +4388,7 @@ jobs:
       - name: Wait for the store CLI test compile
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
           VCI_SAVE_WS_MANIFEST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
           VCI_BACKENDS_HARNESS_HIT: ${{ (steps.backends-harness-go-hit.outputs.cache-hit == 'true' || steps.backends-harness-go-cache.outputs.cache-hit == 'true' || steps.backends-harness-go-v1-cache.outputs.cache-hit == 'true' || steps.backends-harness-cache.outputs.cache-hit == 'true') && '1' || '0' }}
@@ -4092,14 +4482,33 @@ jobs:
           rm -rf "${VCI_STORE_BACKENDS_TEMPLATE_DIR}" &&
           scripts/ci-bg.sh start store-cli-tests -- bash -euo pipefail -c
           'if [ "${VCI_WS_SAVE:-0}" = "1" ]; then renice -n 1 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 2 -p $$ >/dev/null 2>&1 || true; else sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; fi; exec scripts/ci-cargo-test.sh --store-cli-lpt'
-      - name: Pack store-cli workspace cache
+      - name: Start packing store-cli workspace cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-cache.outputs.cache-hit != 'true'
         env:
           VCI_WS_PACK_LEVEL: "3"
           VCI_WS_PACK_WORKERS: "2"
-        run: nice -n 5 ionice -c 2 -n 4 scripts/ci-ws-cache.sh pack-store-cli-ws
+        run: >-
+          scripts/ci-bg.sh start store-cli-ws-pack --
+          nice -n 2 ionice -c 2 -n 4
+          scripts/ci-ws-cache.sh pack-store-cli-ws
+      # store-cli-libsql owns saving the shared store-cli-bins-v17,
+      # store-cli-backends-go-v2, and store-cli-go-overlay-v1 caches on main
+      # (it has no ws-cache save and finishes first), keeping duplicate zstd
+      # compression and cache-reserve contention off store-cli's 22-test
+      # critical path. Wait for tests to succeed and the background workspace
+      # pack to finish before saving ws-v15 and packed deps-v2 on main (0 PR
+      # cache saves).
+      - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
+        run: scripts/ci-bg.sh wait store-cli-tests
+      - name: Wait for store-cli workspace cache pack
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/store-cli-ws-pack.pid" ]; then
+            scripts/ci-bg.sh wait store-cli-ws-pack
+          fi
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -4108,30 +4517,59 @@ jobs:
         with:
           path: target/debug/.vci-ci-store-cli-ws-pack
           key: ${{ steps.ws-key.outputs.key }}
-      # store-cli-libsql owns saving the shared store-cli-bins-v17,
-      # store-cli-backends-go-v2, and store-cli-go-overlay-v1 caches on main
-      # (it has no ws-cache save and finishes first), keeping duplicate zstd
-      # compression and cache-reserve contention off store-cli's 22-test
-      # critical path.
-      - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
-        run: scripts/ci-bg.sh wait store-cli-tests
-      - name: Prune workspace artifacts before saving store-cli deps cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
-        run: scripts/ci-ws-cache.sh prune-deps
+      - name: Prune workspace artifacts and pack store-cli deps cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/store-cli-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.ws-key.outputs.rustup_home }}
+          VCI_DEPS_TRIPLE: ${{ steps.ws-key.outputs.triple }}
+        run: |
+          set -euo pipefail
+          scripts/ci-ws-cache.sh prune-deps
+          pack="$VCI_DEPS_PACK_DIR"
+          rm -rf "$pack"
+          mkdir -p "$pack"
+          rustup_paths=()
+          for rel in "toolchains/$VCI_DEPS_TRIPLE" "update-hashes/$VCI_DEPS_TRIPLE"; do
+            [ -e "$VCI_DEPS_RUSTUP_HOME/$rel" ] && rustup_paths+=("$rel")
+          done
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          cargo_paths=()
+          for rel in registry/index registry/cache git/db; do
+            [ -e "$cargo_home/$rel" ] && cargo_paths+=("$rel")
+          done
+          target_paths=()
+          for rel in target/debug/build target/debug/deps target/debug/.fingerprint; do
+            [ -e "$rel" ] && target_paths+=("$rel")
+          done
+          pids=()
+          if [ "${#rustup_paths[@]}" -gt 0 ]; then
+            (tar -C "$VCI_DEPS_RUSTUP_HOME" -cf - "${rustup_paths[@]}" | zstd -q -9 --long=29 -T2 -o "$pack/rustup.tar.zst") &
+            pids+=($!)
+          fi
+          if [ "${#target_paths[@]}" -gt 0 ]; then
+            (tar -cf - "${target_paths[@]}" | zstd -q -9 --long=29 -T2 -o "$pack/target.tar.zst") &
+            pids+=($!)
+          fi
+          if [ "${#cargo_paths[@]}" -gt 0 ]; then
+            (tar -C "$cargo_home" -cf - "${cargo_paths[@]}" | zstd -q -3 -T2 -o "$pack/cargo.tar.zst") &
+            pids+=($!)
+          fi
+          rc=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || rc=1
+          done
+          [ "$rc" -eq 0 ]
+          ls -lh "$pack"
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 3
+        env:
+          ZSTD_CLEVEL: "1"
+          ZSTD_NBTHREADS: "4"
         with:
-          path: |
-            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
-            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/debug/build
-            target/debug/deps
-            target/debug/.fingerprint
+          path: ${{ runner.temp }}/store-cli-deps-pack
           key: ${{ steps.ws-key.outputs.deps_key }}
 
   # The libSQL half of store_backends, on its own job beside store-cli so the
@@ -4279,18 +4717,67 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --fallback-prefix store-cli-ws-v14 \
-              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+              --toolchain-target "$target")
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
-              --fallback-prefix store-cli-ws-v14 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-cli-ws-v14)
           fi
+          printf '%s\n' "$prep_out" | grep -vE '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
+          deps_legacy_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_key=//p' | head -n1)
+          deps_legacy_restore_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_restore_key=//p' | head -n1)
+          printf 'deps_key=store-cli-toolchain-deps-v2-%s\n' "${deps_legacy_key#store-cli-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_restore_key=store-cli-toolchain-deps-v2-%s\n' "${deps_legacy_restore_key#store-cli-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_key=%s\n' "$deps_legacy_key" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_restore_key=%s\n' "$deps_legacy_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
         if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.ws-key.outputs.triple != ''
+        with:
+          path: ${{ runner.temp }}/store-cli-deps-pack
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - name: Start unpacking store-cli deps cache
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/store-cli-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.ws-key.outputs.rustup_home }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug/build target/debug/deps target/debug/.fingerprint
+          scripts/ci-bg.sh start store-cli-deps-unpack -- bash -euo pipefail -c '
+            pack=$1
+            rustup_home=$2
+            cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+            pids=()
+            if [ -f "$pack/rustup.tar.zst" ]; then
+              mkdir -p "$rustup_home"
+              (zstd -q -d --long=29 -c "$pack/rustup.tar.zst" | tar -C "$rustup_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/cargo.tar.zst" ]; then
+              mkdir -p "$cargo_home"
+              (zstd -q -d -c "$pack/cargo.tar.zst" | tar -C "$cargo_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/target.tar.zst" ]; then
+              (zstd -q -d --long=29 -c "$pack/target.tar.zst" | tar -xf -) &
+              pids+=($!)
+            fi
+            rc=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || rc=1
+            done
+            rm -rf "$pack"
+            [ "$rc" -eq 0 ]
+          ' _ "$VCI_DEPS_PACK_DIR" "$VCI_DEPS_RUSTUP_HOME"
+      - uses: actions/cache/restore@v4
+        id: deps-fallback-cache
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
@@ -4301,21 +4788,21 @@ jobs:
             target/debug/build
             target/debug/deps
             target/debug/.fingerprint
-          key: ${{ steps.ws-key.outputs.deps_key }}
+          key: ${{ steps.ws-key.outputs.deps_legacy_key }}
           restore-keys: |
-            ${{ steps.ws-key.outputs.deps_restore_key }}
+            ${{ steps.ws-key.outputs.deps_legacy_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -4324,8 +4811,15 @@ jobs:
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh clean-ws
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true' && steps.deps-fallback-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-matched-key != '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/store-cli-deps-unpack.pid" ]; then
+            scripts/ci-bg.sh wait store-cli-deps-unpack
+          fi
+          scripts/ci-ws-cache.sh clean-ws
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
@@ -4349,8 +4843,9 @@ jobs:
       - name: Start compiling the libSQL store CLI tests
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.deps-fallback-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
@@ -4361,6 +4856,9 @@ jobs:
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/store-cli-deps-unpack.pid" ]; then
+              scripts/ci-bg.sh wait store-cli-deps-unpack
+            fi
             rustup_pid=""
             if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
               export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
@@ -4475,7 +4973,7 @@ jobs:
       - name: Wait for the libSQL store CLI test compile
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.backends-harness-go-hit.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
           VCI_BACKENDS_HARNESS_HIT: ${{ (steps.backends-harness-go-hit.outputs.cache-hit == 'true' || steps.backends-harness-go-cache.outputs.cache-hit == 'true' || steps.backends-harness-go-v1-cache.outputs.cache-hit == 'true' || steps.backends-harness-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: |
@@ -4750,18 +5248,67 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --fallback-prefix store-cli-ws-v14 \
-              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+              --toolchain-target "$target")
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
+            prep_out=$(scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v15 \
               --deps-prefix store-cli-toolchain-deps-v1 \
-              --fallback-prefix store-cli-ws-v14 >> "$GITHUB_OUTPUT"
+              --fallback-prefix store-cli-ws-v14)
           fi
+          printf '%s\n' "$prep_out" | grep -vE '^deps_(restore_)?key=' >> "$GITHUB_OUTPUT"
+          deps_legacy_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_key=//p' | head -n1)
+          deps_legacy_restore_key=$(printf '%s\n' "$prep_out" | sed -n 's/^deps_restore_key=//p' | head -n1)
+          printf 'deps_key=store-cli-toolchain-deps-v2-%s\n' "${deps_legacy_key#store-cli-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_restore_key=store-cli-toolchain-deps-v2-%s\n' "${deps_legacy_restore_key#store-cli-toolchain-deps-v1-}" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_key=%s\n' "$deps_legacy_key" >> "$GITHUB_OUTPUT"
+          printf 'deps_legacy_restore_key=%s\n' "$deps_legacy_restore_key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
         if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.ws-key.outputs.triple != ''
+        with:
+          path: ${{ runner.temp }}/store-cli-deps-pack
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - name: Start unpacking store-cli deps cache
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key != ''
+        env:
+          VCI_DEPS_PACK_DIR: ${{ runner.temp }}/store-cli-deps-pack
+          VCI_DEPS_RUSTUP_HOME: ${{ steps.ws-key.outputs.rustup_home }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug/build target/debug/deps target/debug/.fingerprint
+          scripts/ci-bg.sh start store-cli-deps-unpack -- bash -euo pipefail -c '
+            pack=$1
+            rustup_home=$2
+            cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+            pids=()
+            if [ -f "$pack/rustup.tar.zst" ]; then
+              mkdir -p "$rustup_home"
+              (zstd -q -d --long=29 -c "$pack/rustup.tar.zst" | tar -C "$rustup_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/cargo.tar.zst" ]; then
+              mkdir -p "$cargo_home"
+              (zstd -q -d -c "$pack/cargo.tar.zst" | tar -C "$cargo_home" -xf -) &
+              pids+=($!)
+            fi
+            if [ -f "$pack/target.tar.zst" ]; then
+              (zstd -q -d --long=29 -c "$pack/target.tar.zst" | tar -xf -) &
+              pids+=($!)
+            fi
+            rc=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || rc=1
+            done
+            rm -rf "$pack"
+            [ "$rc" -eq 0 ]
+          ' _ "$VCI_DEPS_PACK_DIR" "$VCI_DEPS_RUSTUP_HOME"
+      - uses: actions/cache/restore@v4
+        id: deps-fallback-cache
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.triple != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
@@ -4772,21 +5319,21 @@ jobs:
             target/debug/build
             target/debug/deps
             target/debug/.fingerprint
-          key: ${{ steps.ws-key.outputs.deps_key }}
+          key: ${{ steps.ws-key.outputs.deps_legacy_key }}
           restore-keys: |
-            ${{ steps.ws-key.outputs.deps_restore_key }}
+            ${{ steps.ws-key.outputs.deps_legacy_restore_key }}
       - uses: actions/cache/restore@v4
         id: rustup-cache
-        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
         with:
           path: |
             ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-matched-key == '' && steps.deps-fallback-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -4795,8 +5342,15 @@ jobs:
             ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
-        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh clean-ws
+        if: (steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true') && steps.deps-cache.outputs.cache-hit != 'true' && steps.deps-fallback-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-matched-key != '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/store-cli-deps-unpack.pid" ]; then
+            scripts/ci-bg.sh wait store-cli-deps-unpack
+          fi
+          scripts/ci-ws-cache.sh clean-ws
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
@@ -4820,8 +5374,9 @@ jobs:
       - name: Start compiling the credential and store-selection tests
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_WAIT_DEPS_UNPACK: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          VCI_ACTIVATE_RUSTUP: ${{ (steps.deps-cache.outputs.cache-matched-key != '' || steps.deps-fallback-cache.outputs.cache-matched-key != '' || steps.rustup-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
         run: |
           set -euo pipefail
@@ -4832,6 +5387,9 @@ jobs:
           scripts/ci-bg.sh start credential-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            if [ "${VCI_WAIT_DEPS_UNPACK:-0}" = "1" ] && [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/store-cli-deps-unpack.pid" ]; then
+              scripts/ci-bg.sh wait store-cli-deps-unpack
+            fi
             rustup_pid=""
             if [ -n "${VCI_RUSTUP_TOOLCHAIN_BIN:-}" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/cargo" ] && [ -x "${VCI_RUSTUP_TOOLCHAIN_BIN}/rustc" ]; then
               export PATH="${VCI_RUSTUP_TOOLCHAIN_BIN}:${PATH}"
@@ -4953,7 +5511,7 @@ jobs:
       - name: Wait for the credential test compile
         if: steps.bins-cache.outputs.cache-hit != 'true' || steps.cred-harnesses-go-hit.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_RUSTUP_TOOLCHAIN_BIN: ${{ steps.ws-key.outputs.triple != '' && format('{0}/toolchains/{1}/bin', steps.ws-key.outputs.rustup_home, steps.ws-key.outputs.triple) || '' }}
           VCI_CRED_HARNESSES_HIT: ${{ (steps.cred-harnesses-go-hit.outputs.cache-hit == 'true' || steps.cred-harnesses-go-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-go-v1-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: |
@@ -5063,7 +5621,7 @@ jobs:
         run: scripts/ci-bg.sh wait go-warm
       - name: Start store selection and libSQL tokens against a server that checks them
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ (steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-fallback-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ (steps.cred-harnesses-go-hit.outputs.cache-hit == 'true' || steps.cred-harnesses-go-cache.outputs.cache-hit == 'true' || steps.cred-harnesses-go-v1-cache.outputs.cache-hit == 'true' || steps.go-overlay-cache.outputs.cache-hit == 'true') && '1' || '0' }}
           VCI_OVERLAP_BINS_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bins-cache.outputs.cache-hit != 'true' && '1' || '0' }}
