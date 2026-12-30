@@ -2027,6 +2027,11 @@ pub(crate) mod file_cache {
         &SF
     }
 
+    fn cold_hidden_lock_sf() -> &'static Singleflight<PathBuf, Arc<HiddenLockIndex>> {
+        static SF: Singleflight<PathBuf, Arc<HiddenLockIndex>> = Singleflight::new();
+        &SF
+    }
+
     fn pnpm_store_cache() -> &'static RwLock<PnpmStoreCacheMap> {
         static CACHE: RwLock<PnpmStoreCacheMap> = RwLock::new(BTreeMap::new());
         &CACHE
@@ -2039,6 +2044,16 @@ pub(crate) mod file_cache {
 
     fn plan_pnpm_store_sf() -> &'static PlanPnpmStoreSf {
         static SF: PlanPnpmStoreSf = Singleflight::new();
+        &SF
+    }
+
+    fn cold_pnpm_store_sf() -> &'static Singleflight<PathBuf, Arc<PnpmStoreIndex>> {
+        static SF: Singleflight<PathBuf, Arc<PnpmStoreIndex>> = Singleflight::new();
+        &SF
+    }
+
+    fn cold_shared_utf8_sf() -> &'static Singleflight<PathBuf, Arc<str>> {
+        static SF: Singleflight<PathBuf, Arc<str>> = Singleflight::new();
         &SF
     }
 
@@ -2554,6 +2569,9 @@ pub(crate) mod file_cache {
         pub(super) fn open_dir_nofollow(dir: &Path) -> std::io::Result<std::fs::File> {
             use std::os::unix::fs::OpenOptionsExt as _;
 
+            if let Some(res) = crate::global::open_dir_nofollow_under_cached_dir_fd(dir) {
+                return res;
+            }
             std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(OPEN_DIR_NOFOLLOW_NONBLOCK_CLOEXEC)
@@ -2755,9 +2773,400 @@ pub(crate) mod file_cache {
         linux_stat_to_lstat(st)
     }
 
-    /// Zero-`statx` Linux `lstat(path)` via `SYS_newfstatat`: tries any cached
-    /// open directory fd first (sharing snapshot-mode lstat proofs when active),
-    /// then falls back to `SYS_newfstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW)`.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    const MAX_STAMP_WAVE_ENTRIES: usize = 1024;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    const MAX_STAMP_WAVE_DIR_FDS: usize = 24;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    struct StampWaveState {
+        active: usize,
+        #[cfg(test)]
+        test_scopes: Vec<PathBuf>,
+        entries: BTreeMap<PathBuf, LinuxLstat>,
+        dir_fds: Vec<(PathBuf, Arc<std::fs::File>)>,
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    static STAMP_WAVE_ACTIVE: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn stamp_wave_state() -> &'static RwLock<StampWaveState> {
+        static STATE: RwLock<StampWaveState> = RwLock::new(StampWaveState {
+            active: 0,
+            #[cfg(test)]
+            test_scopes: Vec::new(),
+            entries: BTreeMap::new(),
+            dir_fds: Vec::new(),
+        });
+        &STATE
+    }
+
+    /// RAII guard for a single-shot read-only recheck verification wave
+    /// (`VCI_PLAN_RECHECK=1` on `vci plan` / `vci explain`, or explicit unit
+    /// test scopes). Deduplicates repeated non-symlink, non-racy path stamps
+    /// and open dir-fds across sibling projects and adapters, and drops all
+    /// wave state when the guard leaves scope.
+    #[derive(Debug, Default)]
+    pub(crate) struct StampWaveGuard {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        active: bool,
+        #[cfg(all(
+            test,
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        test_scope: Option<PathBuf>,
+    }
+
+    impl StampWaveGuard {
+        pub(crate) fn empty() -> Self {
+            Self {
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                active: false,
+                #[cfg(all(
+                    test,
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                test_scope: None,
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    impl Drop for StampWaveGuard {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+
+            if !self.active {
+                return;
+            }
+            if let Ok(mut st) = stamp_wave_state().write() {
+                st.active = st.active.saturating_sub(1);
+                #[cfg(test)]
+                if let Some(scope) = self.test_scope.take() {
+                    if let Some(pos) = st.test_scopes.iter().position(|p| *p == scope) {
+                        st.test_scopes.remove(pos);
+                    }
+                    st.entries.retain(|k, _| !k.starts_with(&scope));
+                    st.dir_fds.retain(|(k, _)| !k.starts_with(&scope));
+                }
+                if st.active == 0 {
+                    st.entries.clear();
+                    st.dir_fds.clear();
+                    #[cfg(test)]
+                    st.test_scopes.clear();
+                }
+                STAMP_WAVE_ACTIVE.store(st.active, Ordering::Release);
+            }
+        }
+    }
+
+    /// Enter a scoped recheck stamp wave (refcounted; clears on last guard drop).
+    pub(crate) fn enter_stamp_wave() -> StampWaveGuard {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            use std::sync::atomic::Ordering;
+
+            if let Ok(mut st) = stamp_wave_state().write() {
+                st.active = st.active.saturating_add(1);
+                STAMP_WAVE_ACTIVE.store(st.active, Ordering::Release);
+                return StampWaveGuard {
+                    active: true,
+                    #[cfg(test)]
+                    test_scope: None,
+                };
+            }
+            StampWaveGuard::empty()
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            StampWaveGuard::empty()
+        }
+    }
+
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn enter_stamp_wave_scoped_for_test(scope: &Path) -> StampWaveGuard {
+        use std::sync::atomic::Ordering;
+
+        let norm = normalized_path_cow(scope).into_owned();
+        if let Ok(mut st) = stamp_wave_state().write() {
+            st.active = st.active.saturating_add(1);
+            st.test_scopes.push(norm.clone());
+            STAMP_WAVE_ACTIVE.store(st.active, Ordering::Release);
+            return StampWaveGuard {
+                active: true,
+                test_scope: Some(norm),
+            };
+        }
+        StampWaveGuard::empty()
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline]
+    fn stamp_wave_allows_path(st: &StampWaveState, norm: &Path) -> bool {
+        #[cfg(test)]
+        {
+            st.test_scopes.is_empty() || st.test_scopes.iter().any(|s| norm.starts_with(s))
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (st, norm);
+            true
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline]
+    pub(crate) fn stamp_wave_active() -> bool {
+        use std::sync::atomic::Ordering;
+        STAMP_WAVE_ACTIVE.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn stamp_wave_lstat_cacheable(st: LinuxLstat, now_sec: i64) -> bool {
+        if st.is_symlink {
+            return false;
+        }
+        if st.is_file {
+            return st.file_fp.is_some_and(|fp| !fp.is_racy(now_sec));
+        }
+        if st.is_dir {
+            return st.dir_fp.is_some_and(|fp| !fp.is_racy(now_sec));
+        }
+        false
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn lookup_stamp_wave(path: &Path, now_sec: i64) -> Option<LinuxLstat> {
+        if !stamp_wave_active() {
+            return None;
+        }
+        let norm = normalized_path_cow(path);
+        let st = stamp_wave_state().read().ok().and_then(|g| {
+            if g.active == 0 || !stamp_wave_allows_path(&g, norm.as_ref()) {
+                return None;
+            }
+            g.entries.get(norm.as_ref()).copied()
+        })?;
+        stamp_wave_lstat_cacheable(st, now_sec).then_some(st)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn store_stamp_wave(path: &Path, st: LinuxLstat, now_sec: i64) {
+        if !stamp_wave_active() || !stamp_wave_lstat_cacheable(st, now_sec) {
+            return;
+        }
+        let norm = normalized_path_cow(path);
+        if let Ok(mut g) = stamp_wave_state().write() {
+            if g.active == 0 || !stamp_wave_allows_path(&g, norm.as_ref()) {
+                return;
+            }
+            if g.entries.len() >= MAX_STAMP_WAVE_ENTRIES && !g.entries.contains_key(norm.as_ref()) {
+                g.entries.clear();
+            }
+            g.entries.insert(norm.into_owned(), st);
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn store_stamp_wave_dir_fp(path: &Path, fp: DirFingerprint, now_sec: i64) {
+        if !stamp_wave_active() || fp.is_racy(now_sec) {
+            return;
+        }
+        store_stamp_wave(
+            path,
+            LinuxLstat {
+                is_file: false,
+                is_dir: true,
+                is_symlink: false,
+                file_fp: None,
+                dir_fp: Some(fp),
+            },
+            now_sec,
+        );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn store_stamp_wave_file_fp(path: &Path, fp: FileFingerprint, now_sec: i64) {
+        if !stamp_wave_active() || fp.is_racy(now_sec) {
+            return;
+        }
+        store_stamp_wave(
+            path,
+            LinuxLstat {
+                is_file: true,
+                is_dir: false,
+                is_symlink: false,
+                file_fp: Some(fp),
+                dir_fp: None,
+            },
+            now_sec,
+        );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn record_stamp_wave_dir_fd(dir: &Path, fd: &Arc<std::fs::File>) {
+        if !stamp_wave_active() {
+            return;
+        }
+        let norm = normalized_path_cow(dir);
+        if let Ok(mut g) = stamp_wave_state().write() {
+            if g.active == 0 || !stamp_wave_allows_path(&g, norm.as_ref()) {
+                return;
+            }
+            if let Some((_, existing)) = g
+                .dir_fds
+                .iter_mut()
+                .find(|(p, _)| p.as_path() == norm.as_ref())
+            {
+                *existing = Arc::clone(fd);
+                return;
+            }
+            if g.dir_fds.len() >= MAX_STAMP_WAVE_DIR_FDS {
+                return;
+            }
+            g.dir_fds.push((norm.into_owned(), Arc::clone(fd)));
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn lookup_stamp_wave_dir_fd(dir: &Path) -> Option<Arc<std::fs::File>> {
+        if !stamp_wave_active() {
+            return None;
+        }
+        let norm = normalized_path_cow(dir);
+        stamp_wave_state().read().ok().and_then(|g| {
+            if g.active == 0 || !stamp_wave_allows_path(&g, norm.as_ref()) {
+                return None;
+            }
+            g.dir_fds
+                .iter()
+                .find(|(p, _)| p.as_path() == norm.as_ref())
+                .map(|(_, f)| Arc::clone(f))
+        })
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn clean_rel_under_dir<'a>(dir: &Path, abs: &'a Path) -> Option<&'a Path> {
+        let rel = abs.strip_prefix(dir).ok()?;
+        let mut has_normal = false;
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(_) => has_normal = true,
+                std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        has_normal.then_some(rel)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn lookup_best_stamp_wave_dir_fd<'a>(
+        abs: &'a Path,
+        stop_at: Option<&Path>,
+    ) -> Option<(usize, Arc<std::fs::File>, &'a Path)> {
+        if !stamp_wave_active() {
+            return None;
+        }
+        let norm = normalized_path_cow(abs);
+        let g = stamp_wave_state().read().ok()?;
+        if g.active == 0 || !stamp_wave_allows_path(&g, norm.as_ref()) {
+            return None;
+        }
+        let mut best: Option<(usize, Arc<std::fs::File>, &'a Path)> = None;
+        for (dir, fd) in &g.dir_fds {
+            if let Some(stop) = stop_at
+                && !dir.starts_with(stop)
+            {
+                continue;
+            }
+            let Some(rel) = clean_rel_under_dir(dir, abs) else {
+                continue;
+            };
+            let dlen = dir.as_os_str().len();
+            if best.as_ref().is_none_or(|(blen, _, _)| dlen > *blen) {
+                best = Some((dlen, Arc::clone(fd), rel));
+            }
+        }
+        best
+    }
+
+    /// Zero-`statx` Linux `lstat(path)` via `SYS_newfstatat`: tries any active
+    /// recheck stamp wave and cached open directory fd first (sharing
+    /// snapshot-mode lstat proofs when active), then falls back to
+    /// `SYS_newfstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW)`.
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -2765,10 +3174,16 @@ pub(crate) mod file_cache {
     pub(crate) fn lstat_nofollow_path(path: &Path) -> std::io::Result<LinuxLstat> {
         use std::os::unix::ffi::OsStrExt as _;
 
+        let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
+        if !snapshot_mode
+            && stamp_wave_active()
+            && let Some(st) = lookup_stamp_wave(path, now_unix_secs())
+        {
+            return Ok(st);
+        }
         if let Some(res) = crate::global::lstat_under_cached_dir_fd(path) {
             return res;
         }
-        let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
         if snapshot_mode && let Some(cached) = crate::global::lookup_lstat_snapshot(path) {
             return cached;
         }
@@ -2777,6 +3192,10 @@ pub(crate) mod file_cache {
                 .and_then(linux_stat_to_lstat);
         if snapshot_mode {
             crate::global::store_lstat_snapshot(path, &res);
+        } else if stamp_wave_active()
+            && let Ok(st) = res
+        {
+            store_stamp_wave(path, st, now_unix_secs());
         }
         res
     }
@@ -3228,6 +3647,9 @@ pub(crate) mod file_cache {
         }
         let fp = st.to_file_fingerprint()?;
         let text = read_open_file_with_len(&mut f, fp.len)?;
+        if stamp_wave_active() {
+            store_stamp_wave_file_fp(file, fp, now_unix_secs());
+        }
         if file.file_name() == Some(std::ffi::OsStr::new(crate::config::CONFIG_FILE)) {
             crate::config::record_working_tree_toml(file, fp, &text);
         }
@@ -3503,25 +3925,108 @@ pub(crate) mod file_cache {
             let (_, _, text) = read_file_to_string_fp(path)?;
             return Ok(Arc::from(text));
         }
+        let has_live_entry = shared_utf8_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()));
+        if !has_live_entry {
+            // Cold path: open directly with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+            // + `fstat(fd)` + `pread64` under Singleflight coalescing instead of
+            // `newfstatat` + `open` + `fstat`. Symlinks (`ELOOP`) and non-regular
+            // files fall through to live `stat_follow_path`.
+            let mut ran_leader = false;
+            let mut local_racy: Option<Arc<str>> = None;
+            let mut terminal_err: Option<std::io::Error> = None;
+            let sf_res = cold_shared_utf8_sf().run_or_wait(
+                norm.to_path_buf(),
+                || {
+                    let (cached_fp, text) = shared_utf8_cache().read().ok().and_then(|g| {
+                        let e = g.get(norm.as_ref())?;
+                        Some((e.live_fp?, Arc::clone(e.text.as_ref()?)))
+                    })?;
+                    if cached_fp.is_racy(now_sec) {
+                        return None;
+                    }
+                    let (_, live_fp) = stat_regular_file_fp(path)?;
+                    (live_fp == cached_fp && !live_fp.is_racy(now_sec)).then_some(text)
+                },
+                || {
+                    ran_leader = true;
+                    match read_regular_file_direct_fp(path) {
+                        Ok((open_fp, text)) => {
+                            let text: Arc<str> = Arc::from(text);
+                            if !open_fp.is_racy(now_sec) {
+                                store_shared_utf8(
+                                    norm.as_ref(),
+                                    open_fp,
+                                    Arc::clone(&text),
+                                    now_sec,
+                                );
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    any(target_arch = "x86_64", target_arch = "aarch64")
+                                ))]
+                                if stamp_wave_active() {
+                                    store_stamp_wave_file_fp(path, open_fp, now_sec);
+                                }
+                                Some(text)
+                            } else {
+                                evict_if_present(shared_utf8_cache(), norm.as_ref());
+                                local_racy = Some(text);
+                                None
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound
+                                || e.kind() == std::io::ErrorKind::InvalidData =>
+                        {
+                            evict_if_present(shared_utf8_cache(), norm.as_ref());
+                            terminal_err = Some(e);
+                            None
+                        }
+                        Err(_) => None,
+                    }
+                },
+            );
+            if let Some(text) = sf_res {
+                return Ok(text);
+            }
+            if ran_leader {
+                if let Some(text) = local_racy {
+                    return Ok(text);
+                }
+                if let Some(err) = terminal_err {
+                    return Err(err);
+                }
+            }
+        }
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let fp = match stat_follow_path(path) {
-            Ok(st) if st.is_file => match st.file_fp {
-                Some(fp) => fp,
-                None => {
+        let fp = if let Some(st) = lookup_stamp_wave(path, now_sec)
+            && st.is_file
+            && !st.is_symlink
+            && let Some(fp) = st.file_fp
+        {
+            fp
+        } else {
+            match stat_follow_path(path) {
+                Ok(st) if st.is_file => match st.file_fp {
+                    Some(fp) => fp,
+                    None => {
+                        evict_if_present(shared_utf8_cache(), norm.as_ref());
+                        return std::fs::read_to_string(path).map(Arc::from);
+                    }
+                },
+                Ok(_) => {
                     evict_if_present(shared_utf8_cache(), norm.as_ref());
                     return std::fs::read_to_string(path).map(Arc::from);
                 }
-            },
-            Ok(_) => {
-                evict_if_present(shared_utf8_cache(), norm.as_ref());
-                return std::fs::read_to_string(path).map(Arc::from);
-            }
-            Err(e) => {
-                evict_if_present(shared_utf8_cache(), norm.as_ref());
-                return Err(e);
+                Err(e) => {
+                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                    return Err(e);
+                }
             }
         };
         #[cfg(not(all(
@@ -5251,6 +5756,92 @@ pub(crate) mod file_cache {
                 .flatten();
         }
 
+        let has_live_entry = hidden_lock_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()))
+            || shared_utf8_cache()
+                .read()
+                .ok()
+                .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()));
+        if !has_live_entry {
+            let mut ran_leader = false;
+            let mut local_racy: Option<Option<Arc<HiddenLockIndex>>> = None;
+            let mut terminal_none = false;
+            let sf_res = cold_hidden_lock_sf().run_or_wait(
+                norm.to_path_buf(),
+                || {
+                    let (cached_fp, idx) = hidden_lock_cache().read().ok().and_then(|g| {
+                        let e = g.get(norm.as_ref())?;
+                        Some((e.live_fp?, Arc::clone(e.val.as_ref()?)))
+                    })?;
+                    if cached_fp.is_racy(now_sec) {
+                        return None;
+                    }
+                    let (_, live_fp) = stat_regular_file_fp(std_path)?;
+                    (live_fp == cached_fp && !live_fp.is_racy(now_sec)).then_some(idx)
+                },
+                || {
+                    ran_leader = true;
+                    match read_regular_file_direct_fp(std_path) {
+                        Ok((open_fp, text)) => {
+                            let cache_ok = !open_fp.is_racy(now_sec);
+                            let parsed = parse_hidden_lock_packages(&text).map(Arc::new);
+                            let Some(idx) = parsed else {
+                                evict_if_present(hidden_lock_cache(), norm.as_ref());
+                                if !cache_ok {
+                                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                                }
+                                terminal_none = true;
+                                return None;
+                            };
+                            if cache_ok {
+                                store_hidden_lock_entry(
+                                    norm.as_ref(),
+                                    HiddenLockEntry {
+                                        live_fp: Some(open_fp),
+                                        val: Some(Arc::clone(&idx)),
+                                    },
+                                );
+                                store_shared_utf8(norm.as_ref(), open_fp, Arc::from(text), now_sec);
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    any(target_arch = "x86_64", target_arch = "aarch64")
+                                ))]
+                                if stamp_wave_active() {
+                                    store_stamp_wave_file_fp(std_path, open_fp, now_sec);
+                                }
+                                Some(idx)
+                            } else {
+                                evict_if_present(hidden_lock_cache(), norm.as_ref());
+                                evict_if_present(shared_utf8_cache(), norm.as_ref());
+                                local_racy = Some(Some(idx));
+                                None
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            evict_if_present(hidden_lock_cache(), norm.as_ref());
+                            evict_if_present(shared_utf8_cache(), norm.as_ref());
+                            terminal_none = true;
+                            None
+                        }
+                        Err(_) => None,
+                    }
+                },
+            );
+            if let Some(idx) = sf_res {
+                return Some(idx);
+            }
+            if ran_leader {
+                if let Some(racy_val) = local_racy {
+                    return racy_val;
+                }
+                if terminal_none {
+                    return None;
+                }
+            }
+        }
+
         let Some((_, fp)) = stat_regular_file_fp(std_path) else {
             evict_if_present(hidden_lock_cache(), norm.as_ref());
             evict_if_present(shared_utf8_cache(), norm.as_ref());
@@ -5345,6 +5936,9 @@ pub(crate) mod file_cache {
         }
         let fp = st.to_dir_fingerprint();
         let names = linux_fstat::read_dir_utf8_names_from_fd(fd).ok()?;
+        if stamp_wave_active() {
+            store_stamp_wave_dir_fp(dir, fp, now_unix_secs());
+        }
         Some((fp, Arc::new(PnpmStoreIndex::from_names(names))))
     }
 
@@ -5475,6 +6069,110 @@ pub(crate) mod file_cache {
                     Some(idx)
                 })
                 .flatten();
+        }
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let has_live_pnpm = pnpm_store_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()));
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if !has_live_pnpm {
+            use std::os::fd::AsRawFd as _;
+
+            let mut ran_leader = false;
+            let mut local_racy: Option<Arc<PnpmStoreIndex>> = None;
+            let mut terminal_none = false;
+            let sf_res = cold_pnpm_store_sf().run_or_wait(
+                norm.to_path_buf(),
+                || {
+                    let (cached_fp, idx) = pnpm_store_cache().read().ok().and_then(|g| {
+                        let e = g.get(norm.as_ref())?;
+                        Some((e.live_fp?, Arc::clone(e.val.as_ref()?)))
+                    })?;
+                    if cached_fp.is_racy(now_sec) {
+                        return None;
+                    }
+                    let live_fp = lstat_nofollow_path(std_path).ok()?.dir_fp?;
+                    (live_fp == cached_fp && !live_fp.is_racy(now_sec)).then_some(idx)
+                },
+                || {
+                    ran_leader = true;
+                    match linux_fstat::open_dir_nofollow(std_path) {
+                        Ok(file) => {
+                            let fd = file.as_raw_fd();
+                            if let Ok(st) = linux_fstat::fstat_fd(fd)
+                                && st.is_dir()
+                            {
+                                let open_fp = st.to_dir_fingerprint();
+                                let Some(idx) = linux_fstat::read_dir_utf8_names_from_fd(fd)
+                                    .ok()
+                                    .map(|names| Arc::new(PnpmStoreIndex::from_names(names)))
+                                else {
+                                    evict_if_present(pnpm_store_cache(), norm.as_ref());
+                                    terminal_none = true;
+                                    return None;
+                                };
+                                if !open_fp.is_racy(now_sec) {
+                                    store_pnpm_store_entry(
+                                        norm.as_ref(),
+                                        PnpmStoreEntry {
+                                            live_fp: Some(open_fp),
+                                            val: Some(Arc::clone(&idx)),
+                                        },
+                                    );
+                                    if stamp_wave_active() {
+                                        store_stamp_wave_dir_fp(std_path, open_fp, now_sec);
+                                    }
+                                    return Some(idx);
+                                }
+                                evict_if_present(pnpm_store_cache(), norm.as_ref());
+                                local_racy = Some(idx);
+                                return None;
+                            }
+                            evict_if_present(pnpm_store_cache(), norm.as_ref());
+                            terminal_none = true;
+                            None
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            evict_if_present(pnpm_store_cache(), norm.as_ref());
+                            terminal_none = true;
+                            None
+                        }
+                        Err(e)
+                            if e.raw_os_error() == Some(linux_fstat::ELOOP)
+                                || e.raw_os_error() == Some(linux_fstat::ENOTDIR) =>
+                        {
+                            // Symlink `.pnpm` (Linux returns `ENOTDIR` or `ELOOP` for
+                            // `O_DIRECTORY | O_NOFOLLOW` on a symlink) or non-dir:
+                            // fall through to `lstat_nofollow_path` / `stat_follow_path`.
+                            None
+                        }
+                        Err(_) => {
+                            evict_if_present(pnpm_store_cache(), norm.as_ref());
+                            terminal_none = true;
+                            None
+                        }
+                    }
+                },
+            );
+            if let Some(idx) = sf_res {
+                return Some(idx);
+            }
+            if ran_leader {
+                if let Some(idx) = local_racy {
+                    return Some(idx);
+                }
+                if terminal_none {
+                    return None;
+                }
+            }
         }
 
         #[cfg(all(
@@ -7852,5 +8550,147 @@ source = { virtual = "." }
                 .unwrap(),
             None
         );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn stamp_wave_deduplicates_non_racy_stamps_and_fails_closed_on_symlinks_racy_and_drop() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().to_path_buf()).unwrap();
+        let reg = root.join("regular.txt");
+        let dir = root.join("sub");
+        let sym = root.join("sym.txt");
+        std::fs::write(&reg, "v1").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        symlink(&reg, &sym).unwrap();
+
+        let now = file_cache::now_unix_secs();
+        let future = now.saturating_add(3600);
+        let reg_st = file_cache::lstat_nofollow_path(reg.as_std_path()).unwrap();
+        let dir_st = file_cache::lstat_nofollow_path(dir.as_std_path()).unwrap();
+        let sym_st = file_cache::lstat_nofollow_path(sym.as_std_path()).unwrap();
+
+        // Inactive wave never stores or returns cached stamps.
+        file_cache::store_stamp_wave(reg.as_std_path(), reg_st, future);
+        assert!(file_cache::lookup_stamp_wave(reg.as_std_path(), future).is_none());
+
+        {
+            let _wave = file_cache::enter_stamp_wave_scoped_for_test(root.as_std_path());
+
+            // Racy timestamps (mtime/ctime >= now) are rejected fail-closed.
+            file_cache::store_stamp_wave(reg.as_std_path(), reg_st, now);
+            assert!(file_cache::lookup_stamp_wave(reg.as_std_path(), now).is_none());
+
+            // Symlinks are rejected fail-closed even with a non-racy timestamp.
+            file_cache::store_stamp_wave(sym.as_std_path(), sym_st, future);
+            assert!(file_cache::lookup_stamp_wave(sym.as_std_path(), future).is_none());
+
+            // Non-racy regular files and directories are deduplicated within the wave.
+            file_cache::store_stamp_wave(reg.as_std_path(), reg_st, future);
+            file_cache::store_stamp_wave(dir.as_std_path(), dir_st, future);
+            assert_eq!(
+                file_cache::lookup_stamp_wave(reg.as_std_path(), future).and_then(|s| s.file_fp),
+                reg_st.file_fp
+            );
+            assert_eq!(
+                file_cache::lookup_stamp_wave(dir.as_std_path(), future).and_then(|s| s.dir_fp),
+                dir_st.dir_fp
+            );
+            // Lookup with a racy `now_sec` still fails closed.
+            assert!(file_cache::lookup_stamp_wave(reg.as_std_path(), now).is_none());
+        }
+
+        // Dropping the wave guard evicts all cached stamps cleanly.
+        assert!(file_cache::lookup_stamp_wave(reg.as_std_path(), future).is_none());
+        assert!(file_cache::lookup_stamp_wave(dir.as_std_path(), future).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_direct_open_utf8_hidden_lock_and_pnpm_preserve_symlink_and_mutation_parity() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().to_path_buf()).unwrap();
+        let future = file_cache::now_unix_secs().saturating_add(3600);
+
+        // 1. `read_utf8_cached_mode`: regular cold open, symlink follow, missing, mutation.
+        let txt = root.join("config.rb");
+        let txt_link = root.join("config_link.rb");
+        std::fs::write(&txt, "alpha = 1\n").unwrap();
+        symlink(&txt, &txt_link).unwrap();
+        assert_eq!(
+            file_cache::read_utf8_cached_mode(txt.as_std_path(), future, false)
+                .unwrap()
+                .as_ref(),
+            "alpha = 1\n"
+        );
+        assert_eq!(
+            file_cache::read_utf8_cached_mode(txt_link.as_std_path(), future, false)
+                .unwrap()
+                .as_ref(),
+            "alpha = 1\n"
+        );
+        assert_eq!(
+            file_cache::read_utf8_cached_mode(root.join("absent.rb").as_std_path(), future, false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        std::fs::write(&txt, "alpha = 222\n").unwrap();
+        assert_eq!(
+            file_cache::read_utf8_cached_mode(txt.as_std_path(), future, false)
+                .unwrap()
+                .as_ref(),
+            "alpha = 222\n"
+        );
+
+        // 2. `read_hidden_lock_mode`: regular cold open, symlink follow, missing.
+        let lock = root.join(".package-lock.json");
+        let lock_link = root.join(".package-lock-link.json");
+        std::fs::write(
+            &lock,
+            r#"{"packages":{"node_modules/chalk":{"version":"5.3.0"}}}"#,
+        )
+        .unwrap();
+        symlink(&lock, &lock_link).unwrap();
+        let idx1 = file_cache::read_hidden_lock_mode(&lock, future, false).unwrap();
+        assert_eq!(
+            idx1.by_name.get("chalk").map(|v| v[0].version.as_ref()),
+            Some("5.3.0")
+        );
+        let idx2 = file_cache::read_hidden_lock_mode(&lock_link, future, false).unwrap();
+        assert_eq!(
+            idx2.by_name.get("chalk").map(|v| v[0].version.as_ref()),
+            Some("5.3.0")
+        );
+        assert!(
+            file_cache::read_hidden_lock_mode(&root.join("missing.json"), future, false).is_none()
+        );
+
+        // 3. `read_pnpm_store_mode`: regular dir cold open, symlink dir, missing, non-dir.
+        let pnpm = root.join(".pnpm");
+        let pnpm_link = root.join(".pnpm-link");
+        std::fs::create_dir_all(pnpm.join("lodash@4.17.21")).unwrap();
+        symlink(&pnpm, &pnpm_link).unwrap();
+        let p1 = file_cache::read_pnpm_store_mode(&pnpm, future, false).unwrap();
+        assert_eq!(
+            p1.candidates("lodash").map(|c| c[0].as_ref()),
+            Some("lodash@4.17.21")
+        );
+        let p2 = file_cache::read_pnpm_store_mode(&pnpm_link, future, false).unwrap();
+        assert_eq!(
+            p2.candidates("lodash").map(|c| c[0].as_ref()),
+            Some("lodash@4.17.21")
+        );
+        assert!(
+            file_cache::read_pnpm_store_mode(&root.join(".pnpm-absent"), future, false).is_none()
+        );
+        assert!(file_cache::read_pnpm_store_mode(&txt, future, false).is_none());
     }
 }

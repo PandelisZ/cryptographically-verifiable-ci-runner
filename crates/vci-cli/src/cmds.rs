@@ -1788,6 +1788,29 @@ fn auto_keep() -> usize {
 }
 const AUTO_KEEP: usize = 4;
 
+/// Check whether `path` exists (following symlinks, matching `Path::exists()`)
+/// using `SYS_newfstatat` instead of `statx` on Linux x86_64/aarch64.
+fn path_exists_no_statx(path: &std::path::Path) -> bool {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        match crate::externals::file_cache::lstat_nofollow_path(path) {
+            Ok(st) if !st.is_symlink => true,
+            Ok(_) => crate::externals::file_cache::stat_follow_path(path).is_ok(),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        path.exists()
+    }
+}
+
 /// What a push removes of the store before it publishes, so that the store
 /// stays the size of what plans use with no `vci prune` run by hand or on a
 /// schedule, all of it decided from keys and data already here (nothing is
@@ -1922,7 +1945,7 @@ fn drop_superseded(
         let gm = AttestStore::new(repo);
         gm.store_path()
             .ok()
-            .is_some_and(|p| p.exists())
+            .is_some_and(|p| path_exists_no_statx(p.as_std_path()))
             .then_some(gm)
     } else {
         None
@@ -7153,5 +7176,40 @@ mod tests {
         })
         .expect_err("non-BrokenPipe I/O error must propagate");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn path_exists_no_statx_matches_path_exists_for_files_dirs_and_symlinks() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("store.sqlite");
+        let dir = t.path().join("subdir");
+        let missing = t.path().join("absent.sqlite");
+        std::fs::write(&file, b"ok").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+
+        assert!(path_exists_no_statx(&file));
+        assert_eq!(path_exists_no_statx(&file), file.exists());
+        assert!(path_exists_no_statx(&dir));
+        assert_eq!(path_exists_no_statx(&dir), dir.exists());
+        assert!(!path_exists_no_statx(&missing));
+        assert_eq!(path_exists_no_statx(&missing), missing.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let good_link = t.path().join("good-link");
+            let dangling_link = t.path().join("dangling-link");
+            let dir_link = t.path().join("dir-link");
+            symlink(&file, &good_link).unwrap();
+            symlink(&missing, &dangling_link).unwrap();
+            symlink(&dir, &dir_link).unwrap();
+
+            assert!(path_exists_no_statx(&good_link));
+            assert_eq!(path_exists_no_statx(&good_link), good_link.exists());
+            assert!(!path_exists_no_statx(&dangling_link));
+            assert_eq!(path_exists_no_statx(&dangling_link), dangling_link.exists());
+            assert!(path_exists_no_statx(&dir_link));
+            assert_eq!(path_exists_no_statx(&dir_link), dir_link.exists());
+        }
     }
 }

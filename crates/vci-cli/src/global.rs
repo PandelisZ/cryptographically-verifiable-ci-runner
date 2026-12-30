@@ -1205,6 +1205,19 @@ pub(crate) fn readonly_plan_snapshot_mode() -> bool {
     dir_stat_cache::readonly_plan_snapshot_mode()
 }
 
+/// True when running as the single-shot, read-only `vci plan` or `vci explain`
+/// CLI command with `VCI_PLAN_RECHECK=1`. Always `false` in tests, `vci run`,
+/// and `vci ci`.
+#[cfg(unix)]
+pub(crate) fn is_readonly_plan_recheck_cli() -> bool {
+    dir_stat_cache::is_readonly_plan_recheck_cli()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_readonly_plan_recheck_cli() -> bool {
+    false
+}
+
 /// Return a live stat-validated directory snapshot for `dir` when `dir` is a
 /// non-symlink directory, sharing the `dir_stat_cache` and `VitestAdapter`
 /// bridge across `global` and `early`.
@@ -1292,7 +1305,23 @@ pub(crate) fn open_file_nofollow_under_cached_dir_fd(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(crate) use dir_stat_cache::{ScopedDirFdGuard, register_scoped_dir_fd};
+pub(crate) fn open_dir_nofollow_under_cached_dir_fd(
+    path: &std::path::Path,
+) -> Option<std::io::Result<std::fs::File>> {
+    dir_stat_cache::open_dir_under_cached_dir_fd(path)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[allow(unused_imports)]
+pub(crate) use dir_stat_cache::register_scoped_dir_fd;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) use dir_stat_cache::{ScopedDirFdGuard, register_scoped_dir_fd_with_preload};
 
 #[cfg(not(all(
     target_os = "linux",
@@ -1315,7 +1344,19 @@ impl ScopedDirFdGuard {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
+#[allow(dead_code)]
 pub(crate) fn register_scoped_dir_fd(_dir: &std::path::Path) -> ScopedDirFdGuard {
+    ScopedDirFdGuard
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub(crate) fn register_scoped_dir_fd_with_preload(
+    _dir: &std::path::Path,
+    _preload_listing: bool,
+) -> ScopedDirFdGuard {
     ScopedDirFdGuard
 }
 
@@ -1709,7 +1750,26 @@ mod dir_stat_cache {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
+    #[allow(dead_code)]
     pub(crate) fn register_scoped_dir_fd(dir: &Path) -> ScopedDirFdGuard {
+        register_scoped_dir_fd_with_preload(dir, false)
+    }
+
+    /// Open `dir` once (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`),
+    /// optionally preloading its non-racy `DirSnapshot` and `DirFingerprint`
+    /// from the same fresh descriptor before sharing it (eliminating a second
+    /// `openat(dir)` + `fstat(fd)` + `close(fd)` in `vci plan` recheck and
+    /// `vci run`), and register it in `scoped_root_dir_fds` for the lifetime of
+    /// the returned guard.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn register_scoped_dir_fd_with_preload(
+        dir: &Path,
+        preload_listing: bool,
+    ) -> ScopedDirFdGuard {
+        use std::os::fd::AsRawFd as _;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1730,7 +1790,30 @@ mod dir_stat_cache {
         let fd = match existing {
             Some(f) => f,
             None => match open_dir_nofollow(dir) {
-                Some(f) => Arc::new(f),
+                Some(f) => {
+                    if preload_listing {
+                        let already_cached = cache()
+                            .read()
+                            .is_ok_and(|g| g.get(dir).is_some_and(|(fp, _)| fp.is_some()));
+                        if !already_cached
+                            && let Some(fp) =
+                                crate::externals::file_cache::fstat_dir_fp(f.as_raw_fd())
+                        {
+                            let now_sec = now_unix_secs();
+                            if !fp.is_racy(now_sec)
+                                && let Some(snap) = read_dir_entries_from_fd(dir, f.as_raw_fd())
+                            {
+                                store_dir_cache(dir, Some(fp), &snap);
+                                if crate::externals::file_cache::stamp_wave_active() {
+                                    crate::externals::file_cache::store_stamp_wave_dir_fp(
+                                        dir, fp, now_sec,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Arc::new(f)
+                }
                 None => return ScopedDirFdGuard::empty(),
             },
         };
@@ -1786,6 +1869,12 @@ mod dir_stat_cache {
                     best = Some((dlen, Arc::clone(fd), rel));
                 }
             }
+        } else if crate::externals::file_cache::stamp_wave_active()
+            && let Some((dlen, fd, rel)) =
+                crate::externals::file_cache::lookup_best_stamp_wave_dir_fd(abs, stop_at)
+            && best.as_ref().is_none_or(|(blen, _, _)| dlen > *blen)
+        {
+            best = Some((dlen, fd, rel));
         }
         best.map(|(_, fd, rel)| (fd, rel))
     }
@@ -1801,6 +1890,12 @@ mod dir_stat_cache {
     ) -> Option<std::io::Result<crate::externals::file_cache::LinuxLstat>> {
         use std::os::fd::AsRawFd as _;
 
+        if !snapshot_mode
+            && crate::externals::file_cache::stamp_wave_active()
+            && let Some(st) = crate::externals::file_cache::lookup_stamp_wave(abs, now_unix_secs())
+        {
+            return Some(Ok(st));
+        }
         let (fd, rel) = lookup_best_cached_dir_fd(abs, stop_at)?;
         if snapshot_mode && let Some(hit) = lookup_lstat_snapshot(abs) {
             return Some(hit);
@@ -1808,6 +1903,10 @@ mod dir_stat_cache {
         let res = crate::externals::file_cache::fstatat_nofollow_rel(fd.as_raw_fd(), rel);
         if snapshot_mode {
             store_lstat_snapshot(abs, &res);
+        } else if crate::externals::file_cache::stamp_wave_active()
+            && let Ok(st) = res
+        {
+            crate::externals::file_cache::store_stamp_wave(abs, st, now_unix_secs());
         }
         Some(res)
     }
@@ -1853,7 +1952,9 @@ mod dir_stat_cache {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    fn open_dir_under_cached_dir_fd(abs: &Path) -> Option<std::io::Result<std::fs::File>> {
+    pub(super) fn open_dir_under_cached_dir_fd(
+        abs: &Path,
+    ) -> Option<std::io::Result<std::fs::File>> {
         use std::os::fd::AsRawFd as _;
 
         let (fd, rel) = lookup_best_cached_dir_fd(abs, None)?;
@@ -1871,13 +1972,23 @@ mod dir_stat_cache {
         {
             use std::os::fd::AsRawFd as _;
 
+            if crate::externals::file_cache::stamp_wave_active()
+                && let Some(st) =
+                    crate::externals::file_cache::lookup_stamp_wave(dir, now_unix_secs())
+            {
+                return st.dir_fp;
+            }
             let exact_fd = scoped_root_dir_fds().read().ok().and_then(|g| {
                 g.iter()
                     .find(|(_, p, _)| p.as_path() == dir)
                     .map(|(_, _, f)| Arc::clone(f))
             });
             if let Some(fd) = exact_fd {
-                return crate::externals::file_cache::fstat_dir_fp(fd.as_raw_fd());
+                let fp = crate::externals::file_cache::fstat_dir_fp(fd.as_raw_fd())?;
+                if crate::externals::file_cache::stamp_wave_active() {
+                    crate::externals::file_cache::store_stamp_wave_dir_fp(dir, fp, now_unix_secs());
+                }
+                return Some(fp);
             }
             crate::externals::file_cache::lstat_nofollow_path(dir)
                 .ok()
@@ -1941,6 +2052,27 @@ mod dir_stat_cache {
                     std::env::args_os().nth(1).as_deref(),
                     Some(cmd) if cmd == OsStr::new("plan") || cmd == OsStr::new("explain")
                 )
+            })
+        }
+    }
+
+    /// True when running as the single-shot, read-only `vci plan` or `vci explain`
+    /// CLI command with `VCI_PLAN_RECHECK=1`. Always `false` in `#[cfg(test)]`,
+    /// `vci run`, and `vci ci`.
+    pub(super) fn is_readonly_plan_recheck_cli() -> bool {
+        #[cfg(test)]
+        {
+            false
+        }
+        #[cfg(not(test))]
+        {
+            static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *MODE.get_or_init(|| {
+                std::env::var_os("VCI_PLAN_RECHECK").as_deref() == Some(OsStr::new("1"))
+                    && matches!(
+                        std::env::args_os().nth(1).as_deref(),
+                        Some(cmd) if cmd == OsStr::new("plan") || cmd == OsStr::new("explain")
+                    )
             })
         }
     }
@@ -2717,7 +2849,12 @@ mod dir_stat_cache {
             return None;
         }
         let snap = read_dir_entries_from_fd(dir, fd)?;
-        Some((fp, racy, snap, Some(Arc::new(file))))
+        let arc_fd = Arc::new(file);
+        if !racy && crate::externals::file_cache::stamp_wave_active() {
+            crate::externals::file_cache::store_stamp_wave_dir_fp(dir, fp, now_sec);
+            crate::externals::file_cache::record_stamp_wave_dir_fd(dir, &arc_fd);
+        }
+        Some((fp, racy, snap, Some(arc_fd)))
     }
 
     /// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`
@@ -2739,7 +2876,15 @@ mod dir_stat_cache {
         let fd = file.as_raw_fd();
         let fp = crate::externals::file_cache::fstat_dir_fp(fd)?;
         let snap = read_dir_entries_from_fd(dir, fd)?;
-        Some((fp, snap, Some(Arc::new(file))))
+        let arc_fd = Arc::new(file);
+        if crate::externals::file_cache::stamp_wave_active() {
+            let now_sec = now_unix_secs();
+            if !fp.is_racy(now_sec) {
+                crate::externals::file_cache::store_stamp_wave_dir_fp(dir, fp, now_sec);
+                crate::externals::file_cache::record_stamp_wave_dir_fd(dir, &arc_fd);
+            }
+        }
+        Some((fp, snap, Some(arc_fd)))
     }
 
     #[cfg(not(all(
@@ -3081,7 +3226,17 @@ mod dir_stat_cache {
         };
         if !racy {
             if let Some(hit) = lookup() {
-                return Some((Some(fp), false, hit, None));
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                let dir_fd = crate::externals::file_cache::lookup_stamp_wave_dir_fd(dir);
+                #[cfg(not(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )))]
+                let dir_fd = None;
+                return Some((Some(fp), false, hit, dir_fd));
             }
             if check_vitest_bridge && let Some(snap) = lookup_vitest_dir_bridge(dir, fp) {
                 store_dir_cache(dir, Some(fp), &snap);
@@ -3384,9 +3539,20 @@ mod dir_stat_cache {
                 {
                     return Some(hit);
                 }
+                if !self.snapshot_mode
+                    && crate::externals::file_cache::stamp_wave_active()
+                    && let Some(st) =
+                        crate::externals::file_cache::lookup_stamp_wave(abs, self.now_sec)
+                {
+                    return Some(Ok(st));
+                }
                 let res = crate::externals::file_cache::fstatat_nofollow_rel(raw_fd, rel);
                 if self.snapshot_mode {
                     store_lstat_snapshot(abs, &res);
+                } else if crate::externals::file_cache::stamp_wave_active()
+                    && let Ok(st) = res
+                {
+                    crate::externals::file_cache::store_stamp_wave(abs, st, self.now_sec);
                 }
                 return Some(res);
             }
@@ -3514,9 +3680,19 @@ mod dir_stat_cache {
                 return None;
             }
             let kind = snap.get(name).copied();
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let dir_fd = crate::externals::file_cache::lookup_stamp_wave_dir_fd(parent);
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            let dir_fd = None;
             self.entries.push((
                 parent.to_path_buf(),
-                Some((Some(live_fp), false, snap, None)),
+                Some((Some(live_fp), false, snap, dir_fd)),
             ));
             Some(kind)
         }
@@ -3581,6 +3757,40 @@ mod dir_stat_cache {
                     let absent = matches!(cached.2.get(seg), None | Some(EntryKind::RegularFile));
                     self.entries.push((anc_parent.to_path_buf(), Some(cached)));
                     return absent;
+                }
+                if !self.snapshot_mode
+                    && let Some((cached_fp, snap)) = cache().read().ok().and_then(|g| {
+                        g.get(anc_parent)
+                            .and_then(|(fp, snap)| (*fp).map(|f| (f, Arc::clone(snap))))
+                    })
+                    && !cached_fp.is_racy(self.now_sec)
+                    && let Some(live_fp) = lstat_dir_fp_live(anc_parent)
+                {
+                    if live_fp == cached_fp && !live_fp.is_racy(self.now_sec) {
+                        let absent = matches!(snap.get(seg), None | Some(EntryKind::RegularFile));
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        let dir_fd =
+                            crate::externals::file_cache::lookup_stamp_wave_dir_fd(anc_parent);
+                        #[cfg(not(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )))]
+                        let dir_fd = None;
+                        self.entries.push((
+                            anc_parent.to_path_buf(),
+                            Some((Some(live_fp), false, snap, dir_fd)),
+                        ));
+                        return absent;
+                    }
+                    if let Ok(mut g) = cache().write()
+                        && g.get(anc_parent)
+                            .is_some_and(|(fp, _)| *fp == Some(cached_fp))
+                    {
+                        g.remove(anc_parent);
+                    }
                 }
                 cur = anc_parent;
             }
@@ -7008,5 +7218,95 @@ mod tests {
                 .expect("scoped dir-fd active")
                 .expect("live mode must observe created file");
         assert!(r_live.is_file && !r_live.is_symlink);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn register_scoped_dir_fd_with_preload_shares_dir_walk_and_invalidates_on_change() {
+        let (_t, root) = tmp_repo();
+        write(&root, "demo/a/file.txt", "a");
+        write(&root, "demo/b/file.txt", "b");
+
+        let future = dir_stat_cache::now_unix_secs().saturating_add(3600);
+
+        // Preload via `register_scoped_dir_fd_with_preload` shares the open dir-fd
+        // and populates `dir_stat_cache` in a single open (no second `openat`).
+        let scope = register_scoped_dir_fd_with_preload(root.as_std_path(), true);
+        let snap1 = dir_stat_cache::listing_meta_at_opts_mode(
+            root.as_std_path(),
+            future,
+            false,
+            false,
+            false,
+        )
+        .expect("live dir listing")
+        .2;
+        assert_eq!(
+            snap1.get(std::ffi::OsStr::new("demo")),
+            Some(&EntryKind::Directory)
+        );
+        assert_eq!(snap1.get(std::ffi::OsStr::new("added")), None);
+
+        // Creating a new entry bumps `root`'s dir mtime/ctime -> live mode MUST
+        // observe the change fail-closed without needing a manual cache flush.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        write(&root, "added/x.txt", "x");
+        let future2 = dir_stat_cache::now_unix_secs().saturating_add(7200);
+        let snap2 = dir_stat_cache::listing_meta_at_opts_mode(
+            root.as_std_path(),
+            future2,
+            false,
+            false,
+            false,
+        )
+        .expect("reloaded live dir listing")
+        .2;
+        assert_eq!(
+            snap2.get(std::ffi::OsStr::new("added")),
+            Some(&EntryKind::Directory)
+        );
+        drop(scope);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_lookup_loaded_ancestor_absent_folds_missing_and_invalidates_on_create() {
+        let (_t, root) = tmp_repo();
+        write(&root, "demo/app/a.txt", "ok");
+        let future = dir_stat_cache::now_unix_secs().saturating_add(3600);
+
+        // Populate `demo/app` in global `dir_stat_cache` in live mode.
+        let app = root.join("demo/app");
+        let _ = dir_stat_cache::listing_meta_at_opts_mode(
+            app.as_std_path(),
+            future,
+            false,
+            false,
+            false,
+        )
+        .expect("seed app listing");
+
+        // Fresh Collector in live mode (`snapshot_mode = false`) has an empty
+        // local `entries` vec yet still folds `demo/app/missing_dir/deep.txt`
+        // via live-stat-validated global `dir_stat_cache`.
+        let mut c1 = Collector::new_at_mode(&root, future, false, false);
+        assert!(c1.dir_cache.lookup_loaded_ancestor_absent(
+            app.join("missing_dir/deep.txt").as_std_path(),
+            root.as_std_path(),
+        ));
+
+        // Once `missing_dir/deep.txt` is created, `demo/app`'s dir stamp changes
+        // so live mode MUST fail closed (return `false`, no longer absent).
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        write(&app, "missing_dir/deep.txt", "now present");
+        let future2 = dir_stat_cache::now_unix_secs().saturating_add(7200);
+        let mut c2 = Collector::new_at_mode(&root, future2, false, false);
+        assert!(!c2.dir_cache.lookup_loaded_ancestor_absent(
+            app.join("missing_dir/deep.txt").as_std_path(),
+            root.as_std_path(),
+        ));
     }
 }

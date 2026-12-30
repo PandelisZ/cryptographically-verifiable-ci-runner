@@ -817,12 +817,18 @@ pub struct Ctx {
     pub root: Utf8PathBuf,
     pub projects: Vec<Project>,
     _dir_fd_scope: crate::global::ScopedDirFdGuard,
+    _stamp_wave: crate::externals::file_cache::StampWaveGuard,
 }
 
 impl Ctx {
     pub fn new(repo: Repo, root: Utf8PathBuf, config: Config) -> Result<Self> {
         let mut projects = Vec::new();
         let specs = config.project_specs();
+        let stamp_wave = if crate::global::is_readonly_plan_recheck_cli() {
+            crate::externals::file_cache::enter_stamp_wave()
+        } else {
+            crate::externals::file_cache::StampWaveGuard::empty()
+        };
         #[cfg(target_os = "linux")]
         let root_is_canonical = is_known_canonical_root(&root)
             || root.canonicalize_utf8().ok().as_deref() == Some(root.as_path());
@@ -830,7 +836,9 @@ impl Ctx {
         let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
         #[cfg(target_os = "linux")]
         let dir_fd_scope = if root_is_canonical && !snapshot_mode {
-            crate::global::register_scoped_dir_fd(root.as_std_path())
+            let preload_root =
+                !specs.is_empty() && !specs.iter().any(|s| s.rel == "." && s.adapter == "vitest");
+            crate::global::register_scoped_dir_fd_with_preload(root.as_std_path(), preload_root)
         } else {
             crate::global::ScopedDirFdGuard::empty()
         };
@@ -955,6 +963,7 @@ impl Ctx {
             root,
             projects,
             _dir_fd_scope: dir_fd_scope,
+            _stamp_wave: stamp_wave,
         })
     }
 }
