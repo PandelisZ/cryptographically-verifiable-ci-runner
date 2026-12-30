@@ -2155,10 +2155,36 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
     max_go_bytes: u64,
 ) -> Result<Vec<Utf8PathBuf>, &'static str> {
     let preloaded_root = match preloaded_root_entries {
-        Some(entries) => match super::wave::GoWaveLstat::probe_live(root.as_std_path()) {
-            super::wave::GoWaveLstat::Dir(fp) => Some((fp, entries)),
-            _ => return Err("read_dir failed"),
-        },
+        Some(entries) => {
+            let std_root = root.as_std_path();
+            let cached_fp = super::dirfd_scope::get_pre_stat(std_root)
+                .filter(|fp| {
+                    #[cfg(unix)]
+                    {
+                        #[allow(clippy::unnecessary_cast)]
+                        {
+                            (fp.mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = fp;
+                        true
+                    }
+                })
+                .or_else(|| match super::wave::get_lstat_if_cached(std_root) {
+                    Some(super::wave::GoWaveLstat::Dir(fp)) => Some(fp),
+                    _ => None,
+                });
+            let fp = match cached_fp {
+                Some(fp) => fp,
+                None => match super::wave::GoWaveLstat::probe_live(std_root) {
+                    super::wave::GoWaveLstat::Dir(fp) => fp,
+                    _ => return Err("read_dir failed"),
+                },
+            };
+            Some((fp, entries))
+        }
         None => None,
     };
     scan_module_test_dirs_with_stamps(
