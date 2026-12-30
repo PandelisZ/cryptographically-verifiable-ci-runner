@@ -32,7 +32,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::cache_util::{read_checked_cache_with_path, write_checked_cache_returning_path};
+use crate::cache_util::read_checked_cache_with_path;
+#[cfg(test)]
+use crate::cache_util::write_checked_cache_returning_path;
 use crate::pytest::StatFingerprint;
 
 /// Synthesized `cargo -vV`, `rustc -vV`, and (for verified Linux x86_64
@@ -224,10 +226,11 @@ mod linux_x86_64 {
 
     use crate::cache_util::FxHashMap;
 
+    #[cfg(test)]
+    use super::write_checked_cache_returning_path;
     use super::{
         DirectVersions, DirectVersionsCacheEntry, DirectVersionsProof, PrecomputedDirStats,
         StatFingerprint, direct_versions_cache_key, read_checked_cache_with_path,
-        write_checked_cache_returning_path,
     };
 
     const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -3865,6 +3868,43 @@ mod linux_x86_64 {
             llvm_stat,
             rustlib_host_lib_stat,
         };
+        if super::super::cargo_wave_active() || super::super::cargo_plan_snapshot_wave_active() {
+            let mut batch: Vec<(std::path::PathBuf, super::super::WaveStampLstat)> =
+                Vec::with_capacity(10);
+            batch.push((
+                sysroot.as_std_path().to_path_buf(),
+                super::super::WaveStampLstat::Dir(proof.sysroot_stat.clone()),
+            ));
+            batch.push((
+                bin_dir.as_std_path().to_path_buf(),
+                super::super::WaveStampLstat::Dir(proof.bin_dir_stat.clone()),
+            ));
+            batch.push((
+                rustlib.as_std_path().to_path_buf(),
+                super::super::WaveStampLstat::Dir(proof.rustlib_dir_stat.clone()),
+            ));
+            batch.push((
+                std::path::PathBuf::from(&proof.manifest_path),
+                super::super::WaveStampLstat::RegularFile(proof.manifest_stat.clone()),
+            ));
+            batch.push((
+                std::path::PathBuf::from(&proof.cargo_path),
+                super::super::WaveStampLstat::RegularFile(proof.cargo_stat.clone()),
+            ));
+            batch.push((
+                std::path::PathBuf::from(&proof.rustc_path),
+                super::super::WaveStampLstat::RegularFile(proof.rustc_stat.clone()),
+            ));
+            batch.push((
+                std::path::PathBuf::from(&proof.driver_path),
+                super::super::WaveStampLstat::RegularFile(proof.driver_stat.clone()),
+            ));
+            batch.push((
+                std::path::PathBuf::from(&proof.llvm_path),
+                super::super::WaveStampLstat::RegularFile(proof.llvm_stat.clone()),
+            ));
+            super::super::seed_wave_stamp_lstats_batch(&batch);
+        }
         Some(DirectVersionsCacheEntry {
             proof,
             versions: DirectVersions {
@@ -4243,7 +4283,7 @@ mod linux_x86_64 {
             return None;
         }
         let key = direct_versions_cache_key(Utf8Path::new(&p.sysroot), &p.toolchain_name, &p.host);
-        let written = write_checked_cache_returning_path(dirs, &key, entry)?;
+        let written = super::super::write_checked_cache_wave_fast_dirs(dirs, &key, entry)?;
         let mut guard = mem_direct_versions_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
