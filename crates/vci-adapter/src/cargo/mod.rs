@@ -3089,16 +3089,22 @@ impl CargoAdapter {
         if self.lock_bytes.get().is_some() {
             return self.lock_bytes.get().is_some_and(Result::is_ok);
         }
+        let lock_path = self.project_dir.join("Cargo.lock");
         let pre_stat = need_stat
-            .then(|| {
-                lookup_wave_stamp_regular_file(self.project_dir.join("Cargo.lock").as_std_path())
-            })
+            .then(|| lookup_wave_stamp_regular_file(lock_path.as_std_path()))
             .flatten();
-        if let Ok((bytes, stat)) = if pre_stat.is_some() {
+        let had_pre_stat = pre_stat.is_some();
+        if let Ok((bytes, stat)) = if had_pre_stat {
             read_file_at_no_symlink_with_prestat(root_fd, c"Cargo.lock", need_stat, pre_stat)
         } else {
             read_file_at_no_symlink_with_stat(root_fd, c"Cargo.lock", need_stat, known_regular)
         } {
+            if !had_pre_stat && let Some(ref fp) = stat {
+                seed_wave_stamp_lstat(
+                    lock_path.as_std_path(),
+                    WaveStampLstat::RegularFile(fp.clone()),
+                );
+            }
             let _ = self.lock_bytes.set(Ok((Arc::new(bytes), stat)));
             return true;
         }
@@ -10256,6 +10262,10 @@ where
     })
 }
 
+pub(super) fn stat_stamp_kind_shared(path: &Path) -> WaveLstatKind {
+    stat_stamp_kind_shared_with(path, WaveStampLstat::probe_live_kind)
+}
+
 fn stat_stamp_kind_shared_with<F>(path: &Path, probe: F) -> WaveLstatKind
 where
     F: FnOnce(&Path) -> WaveLstatKind,
@@ -11477,29 +11487,18 @@ impl AncestorProbeCache {
             // Probe outermost-first when `inner_dirs.len() <= lca_depth`: a
             // plain `.git` dir strictly below `lca` proves `canon` is outside
             // `repo_root` in one wave-shared stat (avoiding `lca_depth` ENOENTs
-            // up to `/.git`). On `DotGitEntryProbe::Complex` when
-            // `inner_dirs.len() == lca_depth`, fall through to `lca.ancestors()`
-            // rather than eagerly calling `repo_root()` / `commondir` so linked
-            // worktrees do not expand `commondir` when no `.git` exists at/above `lca`.
+            // up to `/.git`). On `DotGitEntryProbe::Complex` (e.g. a linked
+            // worktree `.git` file), fall through to `lca.ancestors()` rather
+            // than eagerly calling `repo_root()` / `commondir` so linked
+            // worktrees never read `.git`/`commondir` or canonicalize
+            // `common_dir` when no `.git` exists at or above `lca`.
             if !inner_dirs.is_empty() && inner_dirs.len() <= lca_depth {
-                let mut hit_complex = false;
                 for dir in inner_dirs.iter().rev() {
                     match self.probe_dot_git_cached(dir) {
                         DotGitEntryProbe::PlainDir => return false,
-                        DotGitEntryProbe::Complex => {
-                            hit_complex = true;
-                            break;
-                        }
+                        DotGitEntryProbe::Complex => break,
                         DotGitEntryProbe::Absent => {}
                     }
-                }
-                if hit_complex && inner_dirs.len() < lca_depth {
-                    return is_canon_inside_clone(
-                        canon,
-                        &self.project_dir,
-                        &self.raw_project_dir,
-                        self.repo_root(),
-                    );
                 }
             }
             let mut any_dot_git_at_or_above_lca = false;
@@ -13934,7 +13933,10 @@ fn relativize_metadata(
     repo_root: &Utf8Path,
 ) -> Option<(Metadata, TargetDirSpec)> {
     let td = Utf8Path::new(&meta.target_directory);
-    if std::fs::symlink_metadata(td.as_std_path()).is_ok_and(|m| m.file_type().is_symlink()) {
+    if matches!(
+        stat_stamp_kind_shared(td.as_std_path()),
+        WaveLstatKind::Symlink(_)
+    ) {
         return None;
     }
     let target_spec = if let Ok(rel) = td.strip_prefix(project_dir) {
@@ -14139,21 +14141,19 @@ fn read_rustup_settings_cached(
         .get(settings_path)
         .cloned();
     if let (Some(entry), Some(now_ts)) = (cached, now) {
-        if let Ok(lmeta) = std::fs::symlink_metadata(settings_path)
-            && lmeta.file_type().is_file()
+        if let WaveStampLstat::RegularFile(cur_stat) = stat_stamp_path_shared_direct(settings_path)
+            && cur_stat == entry.stat
+            && dir_stat_is_non_racy(&cur_stat, now_ts)
         {
-            let cur_stat = stat_fingerprint_from_meta(&lmeta);
-            if cur_stat == entry.stat && dir_stat_is_non_racy(&cur_stat, now_ts) {
-                cargo_probe_wave().insert_rustup_settings(
-                    settings_path,
-                    &Some(RawRustupSettings::Present {
-                        bytes: entry.bytes.clone(),
-                        parsed: entry.parsed.clone(),
-                    }),
-                );
-                let state = settings_state_for_project(&entry.parsed, project_dir, raw_project_dir);
-                return Some((Some(entry.bytes), state));
-            }
+            cargo_probe_wave().insert_rustup_settings(
+                settings_path,
+                &Some(RawRustupSettings::Present {
+                    bytes: entry.bytes.clone(),
+                    parsed: entry.parsed.clone(),
+                }),
+            );
+            let state = settings_state_for_project(&entry.parsed, project_dir, raw_project_dir);
+            return Some((Some(entry.bytes), state));
         }
         rustup_settings_cache()
             .write()
@@ -16238,8 +16238,13 @@ impl Adapter for CargoAdapter {
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
         let _s = vci_core::span!(info, "vci.cargo.run_collect", units = files.len());
         // Evict any read-only process-wave lstats before `vci run` mutates the
-        // workspace or target directory.
+        // workspace or target directory. Keep a wave scope live strictly across
+        // read-only `run_ctx` + `resolve_proxy_env` so parallel workspaces share
+        // `rustup` binary identity, `cargo-rustup-cap-v1` bucket probes, and
+        // `WaveStampLstat` entries, then drop it before any receipt removal or
+        // build/test execution mutates the filesystem.
         evict_cargo_process_wave_lstats();
+        let read_only_wave = CargoWaveGuard::enter(&self.project_dir, &self.cargo, env);
         let ctx = self.run_ctx(env)?;
         // Clean only the workspace members named by `files` and their
         // transitive in-repo dependencies (normal, build, and root dev-deps).
@@ -16250,11 +16255,22 @@ impl Adapter for CargoAdapter {
         let mut verified_pkgs = BTreeSet::new();
         let mut dirty_to_clean = BTreeSet::new();
         if !target_dir_needs_clean(&ctx.target_dir, ctx.has_build_dir) {
+            drop(read_only_wave);
             lock(&ctx.cleaned).extend(pkgs.iter().cloned());
         } else if let Some(plan) = {
             let needs_proxy = ctx.cargo_exe.1 && ctx.proxy_env.get().is_none();
-            if needs_proxy {
-                std::thread::scope(|sc| {
+            let fast_direct_proxy = needs_proxy
+                && ctx
+                    .shared_ctx
+                    .direct_toolchain(env)
+                    .is_some_and(|d| d.sysroot == ctx.probe.sysroot);
+            if fast_direct_proxy {
+                let _ = self.resolve_proxy_env(env, &ctx);
+                drop(read_only_wave);
+                let _guard = ReceiptSharedGuard::enter(&self.project_dir, env, &ctx.shared_ctx);
+                receipt::plan_receipts(self, files, env, &ctx, &pkgs)
+            } else if needs_proxy {
+                let plan = std::thread::scope(|sc| {
                     let pe = sc.spawn(|| {
                         let _ = self.resolve_proxy_env(env, &ctx);
                     });
@@ -16265,8 +16281,11 @@ impl Adapter for CargoAdapter {
                     };
                     let _ = pe.join();
                     plan
-                })
+                });
+                drop(read_only_wave);
+                plan
             } else {
+                drop(read_only_wave);
                 let _guard = ReceiptSharedGuard::enter(&self.project_dir, env, &ctx.shared_ctx);
                 receipt::plan_receipts(self, files, env, &ctx, &pkgs)
             }
@@ -23199,5 +23218,135 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             recheck_anc.git_root_entry(),
             Some(GitRootEntry::PlainDir(p)) if p == &base.join("plain-repo")
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linked_worktree_shallower_than_lca_skips_repo_root_and_preserves_outer_repo_containment() {
+        let td = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        let real_git = base.join("main-repo/.git");
+        std::fs::create_dir_all(real_git.join("worktrees/wt")).unwrap();
+        std::fs::write(real_git.join("worktrees/wt/commondir"), "../..\n").unwrap();
+
+        // `wt/cargo-app` has 2 inner dirs below `lca = base`, while `lca` has
+        // `>= 3` ancestors (`/tmp/...`), so `inner_dirs.len() < lca_depth`.
+        let wt_root = base.join("wt");
+        let wt_proj = wt_root.join("cargo-app");
+        std::fs::create_dir_all(&wt_proj).unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", real_git.join("worktrees/wt")),
+        )
+        .unwrap();
+        let ext_cache = base.join("xdg/vci");
+        std::fs::create_dir_all(&ext_cache).unwrap();
+
+        let _wg = CargoWaveGuard::enter(&wt_proj, OsStr::new("cargo"), &None);
+        let anc = AncestorProbeCache::new(&wt_proj, &wt_proj);
+        assert!(
+            !anc.is_canon_inside_clone_lazy(ext_cache.as_std_path()),
+            "external XDG cache must be outside linked worktree"
+        );
+        assert!(
+            anc.repo_root.get().is_none(),
+            "linked worktree shallower than LCA must not eagerly expand repo_root/commondir"
+        );
+        assert!(
+            anc.is_canon_inside_clone_lazy(wt_proj.join("src").as_std_path()),
+            "path inside project_dir must remain inside clone"
+        );
+
+        // If a bogus/dangling `.git` sits inside an outer real repo enclosing
+        // both `proj` and `ext_cache`, falling through to `lca.ancestors()`
+        // still detects the outer `.git` and reports containment accurately.
+        let outer = base.join("outer-repo");
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        let sub_wt = outer.join("sub");
+        let sub_proj = sub_wt.join("pkg");
+        let sibling_file = outer.join("shared/tool");
+        std::fs::create_dir_all(&sub_proj).unwrap();
+        std::fs::create_dir_all(sibling_file.parent().unwrap()).unwrap();
+        std::fs::write(&sibling_file, b"x").unwrap();
+        std::os::unix::fs::symlink(outer.join("nonexistent-gitdir"), sub_wt.join(".git")).unwrap();
+
+        let _wg2 = CargoWaveGuard::enter(&sub_proj, OsStr::new("cargo"), &None);
+        let anc2 = AncestorProbeCache::new(&sub_proj, &sub_proj);
+        assert!(
+            anc2.is_canon_inside_clone_lazy(sibling_file.as_std_path()),
+            "dangling inner .git symlink must fall through to enclosing outer repo"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_wave_stamp_lstat_seeds_lock_evicts_on_drop_and_bypasses_under_recheck() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        let ws1 = base.join("ws1");
+        let ws2 = base.join("ws2");
+        let rustup_home = base.join("rustup-home");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+        std::fs::create_dir_all(&rustup_home).unwrap();
+        std::fs::write(ws1.join("Cargo.lock"), "version = 4\n").unwrap();
+        let settings_path = rustup_home.join("settings.toml");
+        std::fs::write(&settings_path, "default_toolchain = \"1.95.0\"\n").unwrap();
+
+        let env: ChildEnv = Some(vec![("RUSTUP_HOME".into(), rustup_home.as_str().into())]);
+        let g1 = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env);
+        let g2 = CargoWaveGuard::enter(&ws2, OsStr::new("cargo"), &env);
+
+        // `load_lock_bytes_from_root_fd` seeds `ws1/Cargo.lock` into `WaveStampLstat`.
+        let ws1_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(ws1.as_std_path())
+            .unwrap();
+        let adapter1 = CargoAdapter::new(&ws1);
+        assert!(adapter1.load_lock_bytes_from_root_fd(ws1_fd.as_raw_fd(), true, true));
+        let seeded = lookup_wave_stamp_regular_file(ws1.join("Cargo.lock").as_std_path())
+            .expect("load_lock_bytes_from_root_fd must seed Cargo.lock into WaveStampLstat");
+
+        // Shared `RUSTUP_HOME/settings.toml` lstat is shared across sibling workspaces `ws1` & `ws2`.
+        let st_s = stat_stamp_path_shared_direct(settings_path.as_std_path());
+        assert!(matches!(st_s, WaveStampLstat::RegularFile(_)));
+        assert!(
+            lookup_wave_stamp_regular_file(settings_path.as_std_path()).is_some(),
+            "settings.toml must be cached in WaveStampLstat"
+        );
+
+        // Dropping `g1` immediately evicts `ws1/Cargo.lock` while preserving `g2`'s shared `settings.toml`.
+        drop(g1);
+        assert!(
+            lookup_wave_stamp_regular_file(ws1.join("Cargo.lock").as_std_path()).is_none(),
+            "ws1/Cargo.lock must be evicted as soon as ws1's guard drops"
+        );
+        assert!(
+            lookup_wave_stamp_regular_file(settings_path.as_std_path()).is_some(),
+            "shared settings.toml must remain live while sibling guard g2 holds RUSTUP_HOME"
+        );
+
+        // Dropping `g2` evicts `settings.toml` as well.
+        drop(g2);
+        assert!(lookup_wave_stamp_regular_file(settings_path.as_std_path()).is_none());
+
+        // Under `VCI_PLAN_RECHECK=1`, `lookup_wave_stamp_regular_file` strictly bypasses cache.
+        let recheck_env: ChildEnv = Some(vec![
+            ("RUSTUP_HOME".into(), rustup_home.as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+        let _rg = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &recheck_env);
+        seed_wave_stamp_lstat(
+            ws1.join("Cargo.lock").as_std_path(),
+            WaveStampLstat::RegularFile(seeded),
+        );
+        assert!(
+            lookup_wave_stamp_regular_file(ws1.join("Cargo.lock").as_std_path()).is_none(),
+            "VCI_PLAN_RECHECK=1 must strictly bypass WaveStampLstat"
+        );
     }
 }

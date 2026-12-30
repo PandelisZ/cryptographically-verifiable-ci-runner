@@ -134,17 +134,43 @@ pub(super) fn resolve_target_dir_with_exists_hint(
         }
     }
 
-    match std::fs::symlink_metadata(raw.as_std_path()) {
-        Ok(m) if m.file_type().is_symlink() => return None,
-        Ok(_) if raw.parent() == Some(project_dir) => return Some((raw, true)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && raw.parent() == Some(project_dir) => {
-            return Some((raw, false));
+    match super::stat_stamp_kind_shared(raw.as_std_path()) {
+        super::WaveLstatKind::Symlink(_) => return None,
+        super::WaveLstatKind::Dir(_) | super::WaveLstatKind::RegularFile(_) => {
+            return Some((
+                if raw.parent() == Some(project_dir) {
+                    raw
+                } else {
+                    canonical(&raw)
+                },
+                true,
+            ));
         }
-        Ok(_) => return Some((canonical(&raw), true)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Some((canonical(&raw), false));
+        super::WaveLstatKind::NotFound => {
+            return Some((
+                if raw.parent() == Some(project_dir) {
+                    raw
+                } else {
+                    canonical(&raw)
+                },
+                false,
+            ));
         }
-        Err(_) => {}
+        super::WaveLstatKind::Other => match std::fs::symlink_metadata(raw.as_std_path()) {
+            Ok(m) if m.file_type().is_symlink() => return None,
+            Ok(_) if raw.parent() == Some(project_dir) => return Some((raw, true)),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && raw.parent() == Some(project_dir) =>
+            {
+                return Some((raw, false));
+            }
+            Ok(_) => return Some((canonical(&raw), true)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Some((canonical(&raw), false));
+            }
+            Err(_) => {}
+        },
     }
     Some((canonical(&raw), true))
 }
@@ -563,6 +589,62 @@ fn validate_and_seed_root_snapshot_inner(
         return None;
     };
     if cur_root != snap.root_stat || !stat_is_stable_for_cache(&cur_root, now) {
+        // When the workspace root directory mtime drifted (e.g. `vci run`
+        // created `target/`), directory-membership assertions (`dot_cargo`,
+        // `dot_git`, `target`, `DirStrict("")`) must not be trusted, but
+        // individual non-racy files (`rust-toolchain.toml` paired with absent
+        // `rust-toolchain`, and `Cargo.lock`) can still be soundly validated by
+        // their own `StatFingerprint` via `newfstatat`, avoiding full
+        // `openat + fstat + pread64 + close` fallbacks on every warm plan.
+        let mut path_buf = root_std.to_path_buf();
+        if snap.rust_toolchain_plain_absent
+            && !ctx.root_toolchain_is_loaded()
+            && let Some(CachedRootFile::Present { stat, text }) = &snap.rust_toolchain_toml
+            && stat_is_stable_for_cache(stat, recorded_at)
+        {
+            path_buf.push("rust-toolchain");
+            let plain_lstat = probe_path("rust-toolchain", &path_buf);
+            if batch_disjoint && let Some((ref mut lstats, _)) = deferred_batch {
+                lstats.push((path_buf.clone(), plain_lstat.clone()));
+            }
+            path_buf.pop();
+            if matches!(plain_lstat, WaveStampLstat::NotFound) {
+                path_buf.push("rust-toolchain.toml");
+                let toml_lstat = probe_path("rust-toolchain.toml", &path_buf);
+                if batch_disjoint && let Some((ref mut lstats, _)) = deferred_batch {
+                    lstats.push((path_buf.clone(), toml_lstat.clone()));
+                }
+                if let WaveStampLstat::RegularFile(cur) = toml_lstat
+                    && &cur == stat
+                    && stat_is_stable_for_cache(&cur, now)
+                {
+                    ctx.seed_root_toolchain_files(SharedToolchainDirFiles {
+                        toml_bytes: Some(text.as_bytes().to_vec()),
+                        toml_stat: Some(cur),
+                        plain_bytes: None,
+                        portable: true,
+                    });
+                }
+                path_buf.pop();
+            }
+        }
+        if !adapter.lock_bytes_is_loaded()
+            && let Some(lock) = &snap.cargo_lock
+            && stat_is_stable_for_cache(&lock.stat, recorded_at)
+        {
+            path_buf.push("Cargo.lock");
+            let lstat = probe_path("Cargo.lock", &path_buf);
+            if batch_disjoint && let Some((ref mut lstats, _)) = deferred_batch {
+                lstats.push((path_buf.clone(), lstat.clone()));
+            }
+            if let WaveStampLstat::RegularFile(cur) = lstat
+                && cur == lock.stat
+                && stat_is_stable_for_cache(&cur, now)
+            {
+                adapter.seed_lock_bytes(lock.text.as_bytes().to_vec(), cur);
+            }
+            path_buf.pop();
+        }
         return None;
     }
     if batch_disjoint {
@@ -2099,6 +2181,89 @@ struct PkgDirEntries {
     tests: Option<EntryKind>,
     benches: Option<EntryKind>,
     build_rs: Option<EntryKind>,
+}
+
+/// Presence classification of a package-relative path derived strictly from the
+/// already-drained `getdents64` [`PkgDirEntries`] mask of the member directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PkgDirRelPresence {
+    /// The top-level tracked entry is definitively absent (or is a regular file
+    /// when a subdirectory traversal is requested), so `fstatat` can be skipped.
+    Absent,
+    /// The top-level tracked entry is a symlink (`DT_LNK`) or special file, so
+    /// direct discovery must fail closed immediately with zero `fstatat`.
+    FailClosed,
+    /// The entry may exist (present dir/file, `DT_UNKNOWN`, or an untracked
+    /// top-level name) and must be probed live via `fstatat`.
+    ProbeLive,
+}
+
+impl PkgDirEntries {
+    fn tracked_top_entry(&self, top: &str) -> Option<Option<EntryKind>> {
+        match top {
+            "Cargo.toml" => Some(self.cargo_toml),
+            "README.md" => Some(self.readme_md),
+            "README.txt" => Some(self.readme_txt),
+            "README" => Some(self.readme),
+            "src" => Some(self.src),
+            "examples" => Some(self.examples),
+            "tests" => Some(self.tests),
+            "benches" => Some(self.benches),
+            "build.rs" => Some(self.build_rs),
+            _ => None,
+        }
+    }
+
+    /// Classify a normalized relative path under `pkg_dir` using the drained
+    /// `getdents64` entry mask:
+    /// - Absent tracked top-level entry -> [`PkgDirRelPresence::Absent`]
+    /// - `DT_LNK` / special top-level entry -> [`PkgDirRelPresence::FailClosed`]
+    /// - `DT_UNKNOWN` or present matching kind or untracked top-level name ->
+    ///   [`PkgDirRelPresence::ProbeLive`]
+    fn presence_for_rel(&self, rel: &str) -> PkgDirRelPresence {
+        let trimmed = rel.trim_start_matches("./");
+        let (top, has_subpath) = match trimmed.split_once('/') {
+            Some((t, rest)) => (t, !rest.is_empty()),
+            None => (trimmed, false),
+        };
+        let Some(entry) = self.tracked_top_entry(top) else {
+            return PkgDirRelPresence::ProbeLive;
+        };
+        match entry {
+            None => PkgDirRelPresence::Absent,
+            Some(EntryKind::OtherOrSymlink) => PkgDirRelPresence::FailClosed,
+            Some(EntryKind::Unknown) => PkgDirRelPresence::ProbeLive,
+            Some(EntryKind::Dir) => {
+                if has_subpath {
+                    PkgDirRelPresence::ProbeLive
+                } else {
+                    PkgDirRelPresence::Absent
+                }
+            }
+            Some(EntryKind::Regular) => {
+                if has_subpath {
+                    PkgDirRelPresence::Absent
+                } else {
+                    PkgDirRelPresence::ProbeLive
+                }
+            }
+        }
+    }
+
+    /// Classify a normalized relative directory path under `pkg_dir`.
+    fn dir_presence_for_rel(&self, rel: &str) -> PkgDirRelPresence {
+        let trimmed = rel.trim_start_matches("./");
+        let top = trimmed.split('/').next().unwrap_or("");
+        let Some(entry) = self.tracked_top_entry(top) else {
+            return PkgDirRelPresence::ProbeLive;
+        };
+        match entry {
+            None => PkgDirRelPresence::Absent,
+            Some(EntryKind::OtherOrSymlink) => PkgDirRelPresence::FailClosed,
+            Some(EntryKind::Regular) => PkgDirRelPresence::Absent,
+            Some(EntryKind::Dir | EntryKind::Unknown) => PkgDirRelPresence::ProbeLive,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -3896,8 +4061,17 @@ fn opt_bool(tbl: &toml::Table, key: &str, default: bool) -> Option<bool> {
 fn is_regular_file_at_pkg_dir_no_symlink(
     pkg_dir: &Utf8Path,
     abs_path: &Utf8Path,
+    dir_entries: Option<&PkgDirEntries>,
     pkg_dir_file: Option<&std::fs::File>,
 ) -> bool {
+    if let Some(entries) = dir_entries
+        && let Ok(rel) = abs_path.strip_prefix(pkg_dir)
+    {
+        match entries.presence_for_rel(rel.as_str()) {
+            PkgDirRelPresence::Absent | PkgDirRelPresence::FailClosed => return false,
+            PkgDirRelPresence::ProbeLive => {}
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(dir_f) = pkg_dir_file
         && let Ok(rel) = abs_path.strip_prefix(pkg_dir)
@@ -4080,7 +4254,12 @@ fn discover_targets(
                         pkg_dir_file,
                         tracker,
                     )?;
-                    if !is_regular_file_at_pkg_dir_no_symlink(pkg_dir, &s, pkg_dir_file) {
+                    if !is_regular_file_at_pkg_dir_no_symlink(
+                        pkg_dir,
+                        &s,
+                        Some(dir_entries),
+                        pkg_dir_file,
+                    ) {
                         return None;
                     }
                     tracker.record_regular_file(&s);
@@ -4094,7 +4273,8 @@ fn discover_targets(
                 pkg_dir_file,
                 tracker,
             )?;
-            if !is_regular_file_at_pkg_dir_no_symlink(pkg_dir, &s, pkg_dir_file) {
+            if !is_regular_file_at_pkg_dir_no_symlink(pkg_dir, &s, Some(dir_entries), pkg_dir_file)
+            {
                 return None;
             }
             tracker.record_regular_file(&s);
@@ -4249,7 +4429,12 @@ fn discover_targets(
                 pkg_dir_file,
                 tracker,
             )?;
-            if !is_regular_file_at_pkg_dir_no_symlink(pkg_dir, &src, pkg_dir_file) {
+            if !is_regular_file_at_pkg_dir_no_symlink(
+                pkg_dir,
+                &src,
+                Some(dir_entries),
+                pkg_dir_file,
+            ) {
                 return None;
             }
             tracker.record_regular_file(&src);
@@ -4336,6 +4521,14 @@ fn resolve_target_src_with_entries(
     if let Some(parent) = abs.parent()
         && parent != pkg_dir
     {
+        if let Some(entries) = dir_entries
+            && let Ok(parent_rel) = parent.strip_prefix(pkg_dir)
+        {
+            match entries.dir_presence_for_rel(parent_rel.as_str()) {
+                PkgDirRelPresence::Absent | PkgDirRelPresence::FailClosed => return None,
+                PkgDirRelPresence::ProbeLive => {}
+            }
+        }
         let verified_top_dir = dir_entries.is_some_and(|e| {
             parent.parent() == Some(pkg_dir)
                 && match parent.file_name() {
@@ -4386,13 +4579,26 @@ fn discover_bin_targets(
                     pkg_dir_file,
                     tracker,
                 )?;
-                if !is_regular_file_at_pkg_dir_no_symlink(pkg_dir, &p, pkg_dir_file) {
+                if !is_regular_file_at_pkg_dir_no_symlink(
+                    pkg_dir,
+                    &p,
+                    Some(dir_entries),
+                    pkg_dir_file,
+                ) {
                     return None;
                 }
                 tracker.record_regular_file(&p);
                 p
             } else {
-                infer_bin_path(pkg_dir, pkg_name, &name, src_scan, pkg_dir_file, tracker)?
+                infer_bin_path(
+                    pkg_dir,
+                    pkg_name,
+                    &name,
+                    src_scan,
+                    Some(dir_entries),
+                    pkg_dir_file,
+                    tracker,
+                )?
             };
             let test = opt_bool(t, "test", true)?;
             let doctest = opt_bool(t, "doctest", false)?;
@@ -4510,8 +4716,9 @@ fn discover_bin_targets(
 /// missing auto-target candidate path, allowing `DirectStampTracker::finalize`
 /// to fold it into an enclosing `DirStrict` parent whenever an intermediate
 /// directory itself does not exist.
-fn record_absent_target_candidate_at_fd(
+fn record_absent_target_candidate_at_fd_with_entries(
     pkg_dir: &Utf8Path,
+    dir_entries: Option<&PkgDirEntries>,
     pkg_dir_file: Option<&std::fs::File>,
     candidate: &Utf8Path,
     tracker: &mut DirectStampTracker,
@@ -4520,6 +4727,18 @@ fn record_absent_target_candidate_at_fd(
     while let Some(parent) = cur.parent() {
         if parent == pkg_dir || !parent.starts_with(pkg_dir) {
             break;
+        }
+        if let Some(entries) = dir_entries
+            && let Ok(rel) = parent.strip_prefix(pkg_dir)
+        {
+            match entries.dir_presence_for_rel(rel.as_str()) {
+                PkgDirRelPresence::Absent => {
+                    cur = parent;
+                    continue;
+                }
+                PkgDirRelPresence::FailClosed => break,
+                PkgDirRelPresence::ProbeLive => {}
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(dir_f) = pkg_dir_file
@@ -4560,14 +4779,39 @@ fn record_absent_target_candidate_at_fd(
     tracker.record_absent(cur);
 }
 
+#[cfg(test)]
+fn record_absent_target_candidate_at_fd(
+    pkg_dir: &Utf8Path,
+    pkg_dir_file: Option<&std::fs::File>,
+    candidate: &Utf8Path,
+    tracker: &mut DirectStampTracker,
+) {
+    record_absent_target_candidate_at_fd_with_entries(
+        pkg_dir,
+        None,
+        pkg_dir_file,
+        candidate,
+        tracker,
+    );
+}
+
 fn infer_bin_path(
     pkg_dir: &Utf8Path,
     pkg_name: &str,
     bin_name: &str,
     src_scan: Option<&SrcDirScan>,
+    dir_entries: Option<&PkgDirEntries>,
     pkg_dir_file: Option<&std::fs::File>,
     tracker: &mut DirectStampTracker,
 ) -> Option<Utf8PathBuf> {
+    if src_scan.is_none()
+        && let Some(entries) = dir_entries
+    {
+        match entries.dir_presence_for_rel("src") {
+            PkgDirRelPresence::Absent | PkgDirRelPresence::FailClosed => return None,
+            PkgDirRelPresence::ProbeLive => {}
+        }
+    }
     if let Some(scan) = src_scan
         && scan.entries.bin.is_none()
     {
@@ -4684,7 +4928,13 @@ fn infer_bin_path(
         }
         tracker.record_regular_file(&hit);
         for a in absent {
-            record_absent_target_candidate_at_fd(pkg_dir, pkg_dir_file, &a, tracker);
+            record_absent_target_candidate_at_fd_with_entries(
+                pkg_dir,
+                dir_entries,
+                pkg_dir_file,
+                &a,
+                tracker,
+            );
         }
         Some(hit)
     } else {
@@ -4729,13 +4979,26 @@ fn discover_dir_targets(
                     pkg_dir_file,
                     tracker,
                 )?;
-                if !is_regular_file_at_pkg_dir_no_symlink(pkg_dir, &p, pkg_dir_file) {
+                if !is_regular_file_at_pkg_dir_no_symlink(
+                    pkg_dir,
+                    &p,
+                    Some(dir_entries),
+                    pkg_dir_file,
+                ) {
                     return None;
                 }
                 tracker.record_regular_file(&p);
                 p
             } else {
-                infer_dir_target_path(pkg_dir, dir_rel, &name, dir_hint, pkg_dir_file, tracker)?
+                infer_dir_target_path(
+                    pkg_dir,
+                    dir_rel,
+                    &name,
+                    Some(dir_entries),
+                    dir_hint,
+                    pkg_dir_file,
+                    tracker,
+                )?
             };
             let test = opt_bool(t, "test", default_test)?;
             let doctest = opt_bool(t, "doctest", false)?;
@@ -4800,6 +5063,7 @@ fn infer_dir_target_path(
     pkg_dir: &Utf8Path,
     dir_rel: &str,
     name: &str,
+    dir_entries: Option<&PkgDirEntries>,
     dir_hint: Option<EntryKind>,
     pkg_dir_file: Option<&std::fs::File>,
     tracker: &mut DirectStampTracker,
@@ -4868,7 +5132,13 @@ fn infer_dir_target_path(
         }
         tracker.record_regular_file(&hit);
         for a in absent {
-            record_absent_target_candidate_at_fd(pkg_dir, pkg_dir_file, &a, tracker);
+            record_absent_target_candidate_at_fd_with_entries(
+                pkg_dir,
+                dir_entries,
+                pkg_dir_file,
+                &a,
+                tracker,
+            );
         }
         Some(hit)
     } else {
@@ -8876,6 +9146,294 @@ path = "tests/integration/run.rs"
             )
             .is_none(),
             "symlink src/lib.rs must fail closed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pkg_dir_getdents_presence_mask_filters_absent_fails_closed_on_symlink_and_probes_unknown() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let pkg_dir = Utf8PathBuf::from_path_buf(td.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
+        std::fs::write(pkg_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::create_dir_all(pkg_dir.join("tests")).unwrap();
+        std::fs::write(pkg_dir.join("tests/it.rs"), "#[test] fn t() {}\n").unwrap();
+        let real_benches = pkg_dir.join("real_benches");
+        std::fs::create_dir_all(&real_benches).unwrap();
+        std::fs::write(real_benches.join("b.rs"), "fn main() {}\n").unwrap();
+        std::os::unix::fs::symlink(&real_benches, pkg_dir.join("benches")).unwrap();
+
+        let dir_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(pkg_dir.as_std_path())
+            .unwrap();
+        let (entries, _, kept_fd) =
+            scan_opened_pkg_dir_no_symlink(dir_file, false, None).expect("scan must succeed");
+
+        // 1) Present dir (`src`, `tests`) -> `ProbeLive`, absent (`examples`, `build.rs`) -> `Absent`,
+        //    symlink (`benches`, `DT_LNK`) -> `FailClosed`.
+        assert_eq!(
+            entries.presence_for_rel("src/lib.rs"),
+            PkgDirRelPresence::ProbeLive
+        );
+        assert_eq!(
+            entries.presence_for_rel("examples/ex.rs"),
+            PkgDirRelPresence::Absent
+        );
+        assert_eq!(
+            entries.presence_for_rel("build.rs"),
+            PkgDirRelPresence::Absent
+        );
+        assert_eq!(
+            entries.presence_for_rel("benches/b.rs"),
+            PkgDirRelPresence::FailClosed
+        );
+        assert_eq!(
+            entries.dir_presence_for_rel("benches"),
+            PkgDirRelPresence::FailClosed
+        );
+        assert_eq!(
+            entries.dir_presence_for_rel("examples/sub"),
+            PkgDirRelPresence::Absent
+        );
+
+        // 2) `is_regular_file_at_pkg_dir_no_symlink` short-circuits absent & symlink entries
+        //    and succeeds on present non-symlink files.
+        assert!(is_regular_file_at_pkg_dir_no_symlink(
+            &pkg_dir,
+            &pkg_dir.join("src/lib.rs"),
+            Some(&entries),
+            kept_fd.as_ref(),
+        ));
+        assert!(!is_regular_file_at_pkg_dir_no_symlink(
+            &pkg_dir,
+            &pkg_dir.join("examples/ex.rs"),
+            Some(&entries),
+            kept_fd.as_ref(),
+        ));
+        assert!(!is_regular_file_at_pkg_dir_no_symlink(
+            &pkg_dir,
+            &pkg_dir.join("benches/b.rs"),
+            Some(&entries),
+            kept_fd.as_ref(),
+        ));
+
+        // 3) `DT_UNKNOWN` (`EntryKind::Unknown`) falls back fail-closed to live `fstatat`:
+        //    resolves real files and rejects real symlinks.
+        let unknown_entries = PkgDirEntries {
+            src: Some(EntryKind::Unknown),
+            benches: Some(EntryKind::Unknown),
+            examples: Some(EntryKind::Unknown),
+            ..PkgDirEntries::default()
+        };
+        assert_eq!(
+            unknown_entries.presence_for_rel("src/lib.rs"),
+            PkgDirRelPresence::ProbeLive
+        );
+        assert_eq!(
+            unknown_entries.presence_for_rel("benches/b.rs"),
+            PkgDirRelPresence::ProbeLive
+        );
+        assert!(is_regular_file_at_pkg_dir_no_symlink(
+            &pkg_dir,
+            &pkg_dir.join("src/lib.rs"),
+            Some(&unknown_entries),
+            kept_fd.as_ref(),
+        ));
+        let mut tracker = DirectStampTracker::new(&pkg_dir);
+        assert!(
+            resolve_target_src_with_entries(
+                &pkg_dir,
+                "benches/b.rs",
+                Some(&unknown_entries),
+                kept_fd.as_ref(),
+                &mut tracker,
+            )
+            .is_none(),
+            "DT_UNKNOWN symlink subdir must fail closed via live fstatat"
+        );
+        assert!(
+            resolve_target_src_with_entries(
+                &pkg_dir,
+                "examples/ex.rs",
+                Some(&entries),
+                kept_fd.as_ref(),
+                &mut tracker,
+            )
+            .is_none(),
+            "absent top-level dir must short-circuit with zero fstatat"
+        );
+
+        // 4) `record_absent_target_candidate_at_fd_with_entries` folds absent subdirs
+        //    straight to `examples` using `PkgDirEntries` without probing disk.
+        let mut abs_tracker = DirectStampTracker::new(&pkg_dir);
+        record_absent_target_candidate_at_fd_with_entries(
+            &pkg_dir,
+            Some(&entries),
+            kept_fd.as_ref(),
+            &pkg_dir.join("examples/nested/main.rs"),
+            &mut abs_tracker,
+        );
+        assert!(
+            matches!(
+                abs_tracker.stamps.get("examples"),
+                Some(DirectStampKind::Absent)
+            ),
+            "absent examples/nested/main.rs must fold to top-level examples"
+        );
+
+        // 5) `infer_bin_path` with `src_scan == None` short-circuits when `src` is absent
+        //    or symlink, and probes live when `src` is `DT_UNKNOWN`.
+        let absent_src = PkgDirEntries {
+            src: None,
+            ..PkgDirEntries::default()
+        };
+        let symlink_src = PkgDirEntries {
+            src: Some(EntryKind::OtherOrSymlink),
+            ..PkgDirEntries::default()
+        };
+        std::fs::write(pkg_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let mut bin_tracker = DirectStampTracker::new(&pkg_dir);
+        assert!(
+            infer_bin_path(
+                &pkg_dir,
+                "demo",
+                "demo",
+                None,
+                Some(&absent_src),
+                kept_fd.as_ref(),
+                &mut bin_tracker,
+            )
+            .is_none()
+        );
+        assert!(
+            infer_bin_path(
+                &pkg_dir,
+                "demo",
+                "demo",
+                None,
+                Some(&symlink_src),
+                kept_fd.as_ref(),
+                &mut bin_tracker,
+            )
+            .is_none()
+        );
+        assert_eq!(
+            infer_bin_path(
+                &pkg_dir,
+                "demo",
+                "demo",
+                None,
+                Some(&unknown_entries),
+                kept_fd.as_ref(),
+                &mut bin_tracker,
+            ),
+            Some(pkg_dir.join("src/main.rs")),
+            "DT_UNKNOWN src must live-probe and find src/main.rs"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_snapshot_drifted_root_stat_still_validates_lock_and_toolchain_soundly() {
+        let td = tempfile::tempdir().unwrap();
+        let ws = Utf8PathBuf::from_path_buf(td.path().to_path_buf()).unwrap();
+        let lock_text = "# lockfile\nversion = 4\n";
+        let tc_text = "[toolchain]\nchannel = \"1.95.0\"\n";
+        std::fs::write(ws.join("Cargo.lock"), lock_text).unwrap();
+        std::fs::write(ws.join("rust-toolchain.toml"), tc_text).unwrap();
+
+        let root_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&ws).unwrap());
+        let lock_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(ws.join("Cargo.lock")).unwrap());
+        let tc_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(ws.join("rust-toolchain.toml")).unwrap(),
+        );
+        let recorded_at = (
+            root_fp
+                .mtime_sec
+                .max(lock_fp.mtime_sec)
+                .max(tc_fp.mtime_sec)
+                .saturating_add(10),
+            0,
+        );
+        let now = (recorded_at.0.saturating_add(10), 0);
+
+        let mut drifted_root_fp = root_fp.clone();
+        drifted_root_fp.mtime_sec = drifted_root_fp.mtime_sec.saturating_sub(5);
+        let snap = RootDirSnapshot {
+            root_stat: drifted_root_fp,
+            dot_cargo_absent: true,
+            dot_git: Some(CachedRootDotGit::Absent),
+            target_absent: true,
+            target_present_non_symlink: false,
+            rust_toolchain_plain_absent: true,
+            rust_toolchain_toml: Some(CachedRootFile::Present {
+                stat: tc_fp.clone(),
+                text: tc_text.to_owned(),
+            }),
+            cargo_lock: Some(CachedRootLock {
+                stat: lock_fp.clone(),
+                text: lock_text.to_owned(),
+            }),
+        };
+
+        let adapter = CargoAdapter::new(&ws);
+        let ctx = SharedEnvCtx::compute(&ws, &ws, &adapter.cargo, &None);
+        let verified = validate_and_seed_root_snapshot_inner(
+            &ws,
+            &snap,
+            recorded_at,
+            now,
+            &adapter,
+            &ctx,
+            None,
+            None,
+        );
+        assert!(
+            verified.is_none(),
+            "drifted root_stat must not return verified_root or seed dir-membership claims"
+        );
+        assert!(
+            !ctx.observed_root_dot_cargo_absent(),
+            "dot_cargo_absent must not be seeded when root_stat drifted"
+        );
+        assert!(
+            adapter.lock_bytes_is_loaded(),
+            "unchanged non-racy Cargo.lock must still be seeded by stat fingerprint"
+        );
+        assert!(
+            ctx.root_toolchain_is_loaded(),
+            "unchanged non-racy rust-toolchain.toml with absent plain rust-toolchain must be seeded"
+        );
+
+        // Creating a plain `rust-toolchain` file must prevent seeding `rust-toolchain.toml`.
+        std::fs::write(ws.join("rust-toolchain"), "1.83.0\n").unwrap();
+        let adapter2 = CargoAdapter::new(&ws);
+        let ctx2 = SharedEnvCtx::compute(&ws, &ws, &adapter2.cargo, &None);
+        assert!(
+            validate_and_seed_root_snapshot_inner(
+                &ws,
+                &snap,
+                recorded_at,
+                now,
+                &adapter2,
+                &ctx2,
+                None,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            !ctx2.root_toolchain_is_loaded(),
+            "new plain rust-toolchain file must fail closed on drifted-root fallback"
+        );
+        assert!(
+            adapter2.lock_bytes_is_loaded(),
+            "unchanged Cargo.lock remains independently sound"
         );
     }
 }
