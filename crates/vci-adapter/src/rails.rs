@@ -992,21 +992,16 @@ fn canonicalize_utf8_with_known_canonical_ancestor(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
 fn canonicalize_dir_via_proc_self_fd(path: &Utf8Path) -> Option<Utf8PathBuf> {
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let dir = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(path.as_std_path())
-        .ok()?;
-    let link = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()?;
-    let s = link.to_str()?;
-    if !s.starts_with('/') || s.ends_with(" (deleted)") {
+    let (fp, uid, canon) =
+        crate::rails_probe::stat_uid_and_canonicalize_opath_linux(path.as_std_path())?;
+    if (fp.mode & (libc::S_IFMT as u32)) != (libc::S_IFDIR as u32) {
         return None;
     }
-    Some(Utf8PathBuf::from(s))
+    seed_readonly_external_dir_owner(&canon, &fp, uid);
+    seed_warm_lstat_if_plan_wave(&canon, WarmLstatResult::Dir(fp));
+    Utf8PathBuf::from_path_buf(canon).ok()
 }
 
 static EXPLICIT_COLLECTOR_IN_FLIGHT: std::sync::atomic::AtomicUsize =
@@ -5942,14 +5937,9 @@ fn lstat_readonly_external_dir_live(dir: &Path) -> Option<(StatFingerprint, bool
         if let Some(allowed) = lookup_readonly_external_dir_owner(dir, &st) {
             return Some((st, allowed));
         }
-        use std::os::unix::fs::MetadataExt as _;
-        let lmeta = std::fs::symlink_metadata(dir).ok()?;
-        if !lmeta.file_type().is_dir() {
-            return None;
-        }
-        let live_st = crate::rails_probe::stat_fingerprint_from_meta(&lmeta);
+        let (live_st, uid) = crate::rails_probe::warm_lstat_dir_with_uid_live(dir)?;
         seed_warm_lstat_if_plan_wave(dir, WarmLstatResult::Dir(live_st.clone()));
-        let allowed = seed_readonly_external_dir_owner(dir, &live_st, lmeta.uid());
+        let allowed = seed_readonly_external_dir_owner(dir, &live_st, uid);
         Some((live_st, allowed))
     }
     #[cfg(not(unix))]
