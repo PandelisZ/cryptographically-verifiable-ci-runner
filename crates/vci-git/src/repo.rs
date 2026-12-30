@@ -330,21 +330,28 @@ impl Repo {
 
     /// The repository's git directory (for a linked worktree, its own).
     pub fn git_dir(&self) -> Result<Utf8PathBuf, GitError> {
+        self.git_dir_ref().map(Utf8Path::to_owned)
+    }
+
+    pub(crate) fn git_dir_ref(&self) -> Result<&Utf8Path, GitError> {
         if let Some(d) = self.git_dir.get() {
-            return Ok(d.clone());
+            return Ok(d.as_path());
         }
         if let Some((gd, _)) = gix_read::lookup_known_git_dirs_for_root(self.root.as_std_path()) {
-            return Ok(self.git_dir.get_or_init(|| gd).clone());
+            return Ok(self.git_dir.get_or_init(|| gd).as_path());
         }
         if let Some((gd, _)) = self.gix_repo().and_then(|r| gix_read::git_dirs_in_repo(&r)) {
-            let gd = gd.canonicalize_utf8().unwrap_or(gd);
-            return Ok(self.git_dir.get_or_init(|| gd).clone());
+            let gd = gix_read::canonicalize_fast_utf8(&gd).unwrap_or(gd);
+            return Ok(self.git_dir.get_or_init(|| gd).as_path());
         }
         let dir = self
             .git()
             .args(["rev-parse", "--absolute-git-dir"])
             .run_str()?;
-        Ok(self.git_dir.get_or_init(|| Utf8PathBuf::from(dir)).clone())
+        Ok(self
+            .git_dir
+            .get_or_init(|| Utf8PathBuf::from(dir))
+            .as_path())
     }
 
     /// The git directory every worktree of the repository shares: for a
@@ -353,8 +360,12 @@ impl Repo {
     /// [`Repo::git_dir`], spelled as that returns it. vci's git-meta store
     /// lives here (2.7.33: one per repository, not one per worktree).
     pub fn common_git_dir(&self) -> Result<Utf8PathBuf, GitError> {
-        match self.linked_common() {
-            Some(common) => Ok(common),
+        match self
+            .linked_common
+            .get_or_init(|| self.resolve_linked_worktree_common_dir())
+            .as_deref()
+        {
+            Some(common) => Ok(common.to_owned()),
             None => self.git_dir(),
         }
     }
@@ -378,9 +389,8 @@ impl Repo {
             return (gd != cd).then_some(cd);
         }
         let canon = |p: &str| {
-            Utf8Path::new(p)
-                .canonicalize_utf8()
-                .unwrap_or_else(|_| Utf8PathBuf::from(p))
+            let up = Utf8Path::new(p);
+            gix_read::canonicalize_fast_utf8(up).unwrap_or_else(|| up.to_owned())
         };
         if let Some((git_dir, common)) =
             self.gix_repo().and_then(|r| gix_read::git_dirs_in_repo(&r))
