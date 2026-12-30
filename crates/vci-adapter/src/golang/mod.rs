@@ -2546,6 +2546,7 @@ pub(crate) fn read_regular_non_symlink_with_stat(
             .ok_or(RegularReadErr::Io)?
         };
         if !had_pre_stat && let Ok((ref fp, _)) = res {
+            dirfd_scope::record_pre_stat(path, fp.clone());
             wave::record_lstat_if_active(
                 path,
                 &wave::GoWaveLstat::RegularFile {
@@ -2642,6 +2643,7 @@ fn open_dir_entries_fast_linux(
                 return Err("read_dir failed");
             }
             let fp = stat_fingerprint_from_libc_stat(&st);
+            dirfd_scope::record_pre_stat(std_dir, fp.clone());
             wave::record_lstat_if_active(std_dir, &wave::GoWaveLstat::Dir(fp.clone()));
             Some(fp)
         }
@@ -2827,7 +2829,9 @@ fn capture_goroot_check_with_hints(
     let go_bin = match go_id_hint {
         Some(hint)
             if Path::new(&hint.canonical_path) == go_bin_path
-                || std::fs::canonicalize(&go_bin_path).ok().as_deref()
+                || crate::cache_util::canonicalize_path_cached(&go_bin_path)
+                    .ok()
+                    .as_deref()
                     == Some(Path::new(&hint.canonical_path)) =>
         {
             hint.clone()
@@ -4196,7 +4200,7 @@ impl GoAdapter {
             let Some(sha) = sha256_file_hex(Path::new(p)) else {
                 return;
             };
-            let canon = std::fs::canonicalize(p)
+            let canon = crate::cache_util::canonicalize_path_cached(Path::new(p))
                 .ok()
                 .and_then(|c| Utf8PathBuf::from_path_buf(c).ok());
             if let Some(ref c) = canon
@@ -4406,7 +4410,8 @@ impl GoAdapter {
         if !self.verify_goroot_check_cached(&entry.goroot) {
             return None;
         }
-        let gomodcache_canon = std::fs::canonicalize(gomodcache).ok();
+        let gomodcache_canon =
+            crate::cache_util::canonicalize_path_cached(Path::new(gomodcache)).ok();
         let mut pkgs = Vec::with_capacity(entry.packages.len());
         for cp in entry.packages {
             pkgs.push(decode_cached_package(
@@ -4605,10 +4610,15 @@ impl GoAdapter {
             if root_ver < (1, 17, None) {
                 return Err("go version < 1.17");
             }
-            let sum_meta = std::fs::symlink_metadata(self.project_dir.join("go.sum"))
-                .map_err(|_| "missing go.sum")?;
-            if sum_meta.file_type().is_symlink() || !sum_meta.is_file() {
-                return Err("go.sum is not regular file");
+            let sum_path = self.project_dir.join("go.sum");
+            let sum_probe = dirfd_scope::lstat_rel_from_root("go.sum")
+                .unwrap_or_else(|| wave::GoWaveLstat::probe_live(sum_path.as_std_path()));
+            match sum_probe {
+                wave::GoWaveLstat::RegularFile { fp, .. } => {
+                    dirfd_scope::record_pre_stat(sum_path.as_std_path(), fp);
+                }
+                wave::GoWaveLstat::NotFound => return Err("missing go.sum"),
+                _ => return Err("go.sum is not regular file"),
             }
         }
         Ok(parsed)
@@ -4965,7 +4975,7 @@ fn decode_cached_path(
             if !p.is_absolute() || !has_no_dot_components(p) {
                 return None;
             }
-            let canon = std::fs::canonicalize(p).ok()?;
+            let canon = crate::cache_util::canonicalize_path_cached(p.as_std_path()).ok()?;
             if expect_dir && !canon.is_dir() {
                 return None;
             }
@@ -5053,7 +5063,7 @@ fn encode_cached_package(
             if !dp.is_absolute() || !has_no_dot_components(dp) || !dp.starts_with(goroot) {
                 return None;
             }
-            let canon = std::fs::canonicalize(dp).ok()?;
+            let canon = crate::cache_util::canonicalize_path_cached(dp.as_std_path()).ok()?;
             if !canon.is_dir() || !canon.starts_with(goroot_canon) {
                 return None;
             }
@@ -5072,8 +5082,9 @@ fn encode_cached_package(
             if src.sum.is_empty() || src.dir.is_empty() {
                 return None;
             }
-            let pkg_canon = std::fs::canonicalize(&p.dir).ok()?;
-            let mod_canon = std::fs::canonicalize(&src.dir).ok()?;
+            let pkg_canon = crate::cache_util::canonicalize_path_cached(Path::new(&p.dir)).ok()?;
+            let mod_canon =
+                crate::cache_util::canonicalize_path_cached(Path::new(&src.dir)).ok()?;
             if !pkg_canon.starts_with(&mod_canon) {
                 return None;
             }
@@ -5297,7 +5308,12 @@ fn overlay_cache_key(goroot: &str, goroot_check: &GoRootCheck) -> Option<String>
     let root = Path::new(goroot);
     let src_root = root.join("src");
     for rel in GO_OVERLAY_ADDED_STDLIB {
-        if src_root.join(rel).exists() {
+        let p = src_root.join(rel);
+        #[cfg(target_os = "linux")]
+        let exists = crate::cache_util::stat_fingerprint(&p).is_some();
+        #[cfg(not(target_os = "linux"))]
+        let exists = p.exists();
+        if exists {
             return None;
         }
     }
@@ -5310,19 +5326,33 @@ fn overlay_cache_key(goroot: &str, goroot_check: &GoRootCheck) -> Option<String>
     h.update(testlog_src_sha256());
     h.update(b"\0");
     for rel in GO_OVERLAY_PATCHED_STDLIB {
-        let meta = std::fs::metadata(src_root.join(rel)).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
+        let p = src_root.join(rel);
+        #[cfg(target_os = "linux")]
+        let (len, mtime_secs, mtime_nanos) = {
+            let fp = crate::cache_util::stat_fingerprint(&p)?;
+            if (fp.mode & libc::S_IFMT) != libc::S_IFREG {
+                return None;
+            }
+            let secs = u64::try_from(fp.mtime_sec).ok()?;
+            (fp.size, secs, fp.mtime_nsec)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (len, mtime_secs, mtime_nanos) = {
+            let meta = std::fs::metadata(&p).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
+            (meta.len(), mtime.as_secs(), mtime.subsec_nanos())
+        };
         hash_str(&mut h, "std", rel);
-        h.update(meta.len().to_le_bytes());
-        let mtime = meta
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        h.update(mtime.as_secs().to_le_bytes());
-        h.update(mtime.subsec_nanos().to_le_bytes());
+        h.update(len.to_le_bytes());
+        h.update(mtime_secs.to_le_bytes());
+        h.update(mtime_nanos.to_le_bytes());
     }
     let full = hex::encode(h.finalize());
     Some(full[..32].to_owned())
@@ -5515,11 +5545,23 @@ fn verify_cached_overlay_full(dir: &Utf8Path, key: &str, goroot: &str) -> bool {
             return false;
         }
         let full = dir.join(p);
-        let Ok(m) = std::fs::symlink_metadata(&full) else {
-            return false;
-        };
-        if !m.is_file() || m.file_type().is_symlink() || m.len() != *expected_len {
-            return false;
+        #[cfg(target_os = "linux")]
+        {
+            let Some(fp) = stat_fingerprint_no_follow(full.as_std_path()) else {
+                return false;
+            };
+            if (fp.mode & libc::S_IFMT) != libc::S_IFREG || fp.size != *expected_len {
+                return false;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Ok(m) = std::fs::symlink_metadata(&full) else {
+                return false;
+            };
+            if !m.is_file() || m.file_type().is_symlink() || m.len() != *expected_len {
+                return false;
+            }
         }
         if !manifest.file_sha256s.is_empty() {
             let Some(&expected_sha) = hash_map.get(fname.as_str()) else {

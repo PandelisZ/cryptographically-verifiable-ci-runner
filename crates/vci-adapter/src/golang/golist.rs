@@ -10,13 +10,13 @@
 //! so packages only the `testing` harness links (`internal/fuzz`, which
 //! imports `os/exec`) are not held against the test.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
 
-use crate::cache_util::StatFingerprint;
+use crate::cache_util::{FxHashMap, StatFingerprint};
 
 use super::scan_cache::{GoPkgScanSection, build_scan_section, rel_to_root};
 use super::{dirhash, scan};
@@ -343,7 +343,7 @@ pub(crate) fn module_id(m: &GoModule) -> Option<(String, String)> {
 /// against its go.sum hash), shared by the packages of one run.
 #[derive(Default)]
 pub(crate) struct ModuleCheck {
-    done: Mutex<HashMap<String, Result<(), String>>>,
+    done: Mutex<FxHashMap<String, Result<(), String>>>,
 }
 
 impl ModuleCheck {
@@ -420,9 +420,11 @@ fn embed_dirs(pkg_dir: &Utf8Path, pattern: &str, out: &mut BTreeSet<Utf8PathBuf>
     }
     let mut stack = vec![prefix];
     while let Some(d) = stack.pop() {
-        match std::fs::symlink_metadata(&d) {
-            Ok(m) if m.is_dir() => {}
-            _ => continue,
+        if !matches!(
+            super::wave::GoWaveLstat::probe_live(d.as_std_path()),
+            super::wave::GoWaveLstat::Dir(_)
+        ) {
+            continue;
         }
         if let Ok(rd) = d.read_dir_utf8() {
             for e in rd.flatten() {
@@ -508,7 +510,7 @@ pub(crate) fn reachable_for_pattern<'a>(
 /// refers to.
 fn scan_source(
     path: &Utf8Path,
-    file_texts: &mut HashMap<Utf8PathBuf, String>,
+    file_texts: &mut FxHashMap<Utf8PathBuf, String>,
     taints: &mut Vec<String>,
 ) -> Option<scan::GoTokens> {
     let text = if let Some(cached) = file_texts.get(path) {
@@ -565,7 +567,7 @@ pub(crate) fn analyse(
     let ip = unit.import_path.as_str();
     let xtest = format!("{ip}_test");
     let unit_dir = Utf8PathBuf::from(&unit.dir);
-    let mut file_texts: HashMap<Utf8PathBuf, String> = HashMap::new();
+    let mut file_texts: FxHashMap<Utf8PathBuf, String> = FxHashMap::default();
     for f in unit.test_go_files.iter().chain(&unit.x_test_go_files) {
         let path = unit_dir.join(f);
         match std::fs::read_to_string(&path) {
@@ -1581,7 +1583,7 @@ fn simple_star_match(pattern: &str, name: &str) -> bool {
 /// (broken patterns, `all:`, directory embeds, `_test.go` embeds, missing
 /// `import "embed"`, quotes, `?`, `[...]`, symlinks, etc.) bails out to live
 /// `go list`.
-type DirScanCache = HashMap<Utf8PathBuf, super::DirEntriesWithStat>;
+type DirScanCache = FxHashMap<Utf8PathBuf, super::DirEntriesWithStat>;
 
 #[allow(clippy::too_many_arguments)]
 fn validate_simple_go_embeds(
@@ -2153,16 +2155,10 @@ pub(crate) fn scan_module_test_dirs_with_gomod(
     max_go_bytes: u64,
 ) -> Result<Vec<Utf8PathBuf>, &'static str> {
     let preloaded_root = match preloaded_root_entries {
-        Some(entries) => {
-            let meta = std::fs::symlink_metadata(root).map_err(|_| "read_dir failed")?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err("read_dir failed");
-            }
-            Some((
-                crate::cache_util::stat_fingerprint_from_meta(&meta),
-                entries,
-            ))
-        }
+        Some(entries) => match super::wave::GoWaveLstat::probe_live(root.as_std_path()) {
+            super::wave::GoWaveLstat::Dir(fp) => Some((fp, entries)),
+            _ => return Err("read_dir failed"),
+        },
         None => None,
     };
     scan_module_test_dirs_with_stamps(
@@ -2206,17 +2202,22 @@ pub(crate) fn scan_module_test_dirs_with_stamps(
     match prechecked_vendor_present {
         Some(true) => return Err("vendor dir present"),
         Some(false) => {}
-        None => match std::fs::symlink_metadata(root.join("vendor")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err("vendor dir present"),
-        },
+        None => {
+            let vendor_probe =
+                super::dirfd_scope::lstat_rel_from_root("vendor").unwrap_or_else(|| {
+                    super::wave::GoWaveLstat::probe_live(root.join("vendor").as_std_path())
+                });
+            if !matches!(vendor_probe, super::wave::GoWaveLstat::NotFound) {
+                return Err("vendor dir present");
+            }
+        }
     }
 
     let mut test_dirs: Vec<Utf8PathBuf> = Vec::new();
     let mut dir_stamps: BTreeMap<String, StatFingerprint> = BTreeMap::new();
     let mut file_stamps: BTreeMap<String, StatFingerprint> = BTreeMap::new();
     let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
-    let mut dir_cache: DirScanCache = HashMap::new();
+    let mut dir_cache: DirScanCache = FxHashMap::default();
     let mut dirs_seen = 0usize;
     let mut go_files_seen = 0usize;
     let mut go_bytes_seen = 0u64;

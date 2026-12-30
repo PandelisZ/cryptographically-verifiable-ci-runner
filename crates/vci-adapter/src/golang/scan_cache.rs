@@ -512,9 +512,22 @@ fn verify_regular_non_symlink_rel(
     expected: &StatFingerprint,
     now: (i64, u32),
 ) -> bool {
-    let probe = super::dirfd_scope::lstat_rel_from_root(rel).unwrap_or_else(|| {
-        super::wave::GoWaveLstat::probe_live(project_dir.join(rel).as_std_path())
-    });
+    let snap = super::wave::snapshot_wave_is_active();
+    let probe = if snap {
+        let abs = project_dir.join(rel);
+        if let Some(hit) = super::wave::get_lstat_if_cached(abs.as_std_path()) {
+            hit
+        } else {
+            let live = super::dirfd_scope::lstat_rel_from_root(rel)
+                .unwrap_or_else(|| super::wave::GoWaveLstat::probe_live(abs.as_std_path()));
+            super::wave::record_lstat_if_active(abs.as_std_path(), &live);
+            live
+        }
+    } else {
+        super::dirfd_scope::lstat_rel_from_root(rel).unwrap_or_else(|| {
+            super::wave::GoWaveLstat::probe_live(project_dir.join(rel).as_std_path())
+        })
+    };
     match probe {
         super::wave::GoWaveLstat::RegularFile { fp, .. } => {
             fp == *expected && stat_is_stable_for_cache(&fp, now)
@@ -539,9 +552,22 @@ fn verify_dir_non_symlink_rel(
     expected: &StatFingerprint,
     now: (i64, u32),
 ) -> bool {
-    let probe = super::dirfd_scope::lstat_rel_from_root(rel).unwrap_or_else(|| {
-        super::wave::GoWaveLstat::probe_live(project_dir.join(rel).as_std_path())
-    });
+    let snap = super::wave::snapshot_wave_is_active();
+    let probe = if snap {
+        let abs = project_dir.join(rel);
+        if let Some(hit) = super::wave::get_lstat_if_cached(abs.as_std_path()) {
+            hit
+        } else {
+            let live = super::dirfd_scope::lstat_rel_from_root(rel)
+                .unwrap_or_else(|| super::wave::GoWaveLstat::probe_live(abs.as_std_path()));
+            super::wave::record_lstat_if_active(abs.as_std_path(), &live);
+            live
+        }
+    } else {
+        super::dirfd_scope::lstat_rel_from_root(rel).unwrap_or_else(|| {
+            super::wave::GoWaveLstat::probe_live(project_dir.join(rel).as_std_path())
+        })
+    };
     match probe {
         super::wave::GoWaveLstat::Dir(cur) => {
             cur == *expected && stat_is_stable_for_cache(&cur, now)
@@ -558,9 +584,22 @@ fn verify_absent_non_symlink(path: &Path) -> bool {
 }
 
 fn verify_absent_non_symlink_rel(project_dir: &Utf8Path, rel: &str) -> bool {
-    let probe = super::dirfd_scope::lstat_rel_from_root(rel).unwrap_or_else(|| {
-        super::wave::GoWaveLstat::probe_live(project_dir.join(rel).as_std_path())
-    });
+    let snap = super::wave::snapshot_wave_is_active();
+    let probe = if snap {
+        let abs = project_dir.join(rel);
+        if let Some(hit) = super::wave::get_lstat_if_cached(abs.as_std_path()) {
+            hit
+        } else {
+            let live = super::dirfd_scope::lstat_rel_from_root(rel)
+                .unwrap_or_else(|| super::wave::GoWaveLstat::probe_live(abs.as_std_path()));
+            super::wave::record_lstat_if_active(abs.as_std_path(), &live);
+            live
+        }
+    } else {
+        super::dirfd_scope::lstat_rel_from_root(rel).unwrap_or_else(|| {
+            super::wave::GoWaveLstat::probe_live(project_dir.join(rel).as_std_path())
+        })
+    };
     matches!(probe, super::wave::GoWaveLstat::NotFound)
 }
 
