@@ -301,9 +301,141 @@ fn u64_field(v: &Value, k: &str) -> Option<u64> {
     v.get(k).and_then(Value::as_u64)
 }
 
+/// Read a collector JSONL file into a UTF-8 string. On Linux, uses
+/// `openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat` + pre-sized
+/// `pread64` so zero `statx` syscalls are emitted and symlinks / non-regular
+/// files are rejected cleanly.
+fn read_jsonl_to_string_no_statx(path: &std::path::Path) -> std::io::Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::mem::MaybeUninit;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.contains(&0) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let fd = if bytes.len() < 512 {
+            let mut stack = MaybeUninit::<[u8; 512]>::uninit();
+            let ptr = stack.as_mut_ptr().cast::<u8>();
+            // SAFETY: `bytes.len() < 512`, so copying `bytes` + NUL stays within `stack`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                *ptr.add(bytes.len()) = 0;
+                libc::openat(
+                    libc::AT_FDCWD,
+                    ptr.cast::<libc::c_char>().cast_const(),
+                    flags,
+                )
+            }
+        } else {
+            let cstr =
+                CString::new(bytes).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            // SAFETY: `cstr` is a valid NUL-terminated path.
+            unsafe { libc::openat(libc::AT_FDCWD, cstr.as_ptr(), flags) }
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a freshly opened owned descriptor; `File` closes it on drop.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let raw_fd = file.as_raw_fd();
+
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `raw_fd` is open and `st` is writable.
+        if unsafe { libc::fstat(raw_fd, st.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded so `st` is initialized.
+        let st = unsafe { st.assume_init() };
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFDIR {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        if kind != libc::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+
+        fn pread_once(
+            fd: libc::c_int,
+            buf: *mut u8,
+            len: usize,
+            offset: i64,
+        ) -> std::io::Result<usize> {
+            loop {
+                // SAFETY: `fd` is open and `[buf, buf + len)` is writable.
+                let n = unsafe { libc::pread(fd, buf.cast::<libc::c_void>(), len, offset) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return usize::try_from(n).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid pread count")
+                });
+            }
+        }
+
+        let expected = usize::try_from(st.st_size).unwrap_or(0);
+        let data = if expected == 0 {
+            let mut probe = [0u8; 64];
+            let first = pread_once(raw_fd, probe.as_mut_ptr(), probe.len(), 0)?;
+            if first == 0 {
+                Vec::new()
+            } else {
+                let mut out = Vec::with_capacity(first.saturating_mul(2));
+                out.extend_from_slice(&probe[..first]);
+                let mut offset = first;
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    let got = pread_once(raw_fd, chunk.as_mut_ptr(), chunk.len(), offset as i64)?;
+                    if got == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&chunk[..got]);
+                    offset += got;
+                }
+                out
+            }
+        } else {
+            let req = expected.saturating_add(1);
+            let mut buf: Vec<u8> = Vec::with_capacity(req);
+            let first = pread_once(raw_fd, buf.as_mut_ptr(), req, 0)?;
+            // SAFETY: `pread_once` initialized the first `first` bytes of `buf`.
+            unsafe { buf.set_len(first) };
+            if first != expected {
+                let mut offset = first;
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    let got = pread_once(raw_fd, chunk.as_mut_ptr(), chunk.len(), offset as i64)?;
+                    if got == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..got]);
+                    offset += got;
+                }
+            }
+            buf
+        };
+        String::from_utf8(data).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::read_to_string(path)
+    }
+}
+
 /// Parse one collector output file.
 pub fn parse_jsonl_file(path: &Utf8Path) -> Result<Observed, AdapterError> {
-    let text = std::fs::read_to_string(path)?;
+    let text = read_jsonl_to_string_no_statx(path.as_std_path())?;
     Ok(parse_jsonl_text(&text, path))
 }
 
@@ -833,5 +965,64 @@ mod tests {
         let all = parse_jsonl_dir(&d).unwrap();
         assert_eq!(all.len(), 1);
         assert!(all[0].taints.iter().any(|t| t == "vci:jsonl-name-mismatch"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_jsonl_file_rejects_symlinks_via_nofollow() {
+        let (_t, d) = tmp();
+        let p = write(
+            &d,
+            "src/sym.test.ts",
+            "{\"v\":1,\"kind\":\"meta\",\"testId\":\"src/sym.test.ts\"}\n{\"kind\":\"result\",\"state\":\"passed\",\"failed\":0}\n",
+        );
+        let link = d.join("link.jsonl");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        let err = parse_jsonl_file(&link).unwrap_err();
+        match err {
+            AdapterError::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::ELOOP)),
+            other => panic!("expected ELOOP io error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_jsonl_file_errors_on_missing_dir_and_invalid_utf8_and_reads_large() {
+        let (_t, d) = tmp();
+
+        let missing = parse_jsonl_file(&d.join("absent.jsonl")).unwrap_err();
+        assert!(matches!(
+            missing,
+            AdapterError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+
+        let dir_err = parse_jsonl_file(&d).unwrap_err();
+        assert!(matches!(dir_err, AdapterError::Io(_)));
+
+        let bad_utf8 = d.join("bad.jsonl");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, b'\n']).unwrap();
+        let utf8_err = parse_jsonl_file(&bad_utf8).unwrap_err();
+        assert!(matches!(
+            utf8_err,
+            AdapterError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidData
+        ));
+
+        let empty = write(&d, "empty.test.ts", "");
+        let empty_obs = parse_jsonl_file(&empty).unwrap();
+        assert!(empty_obs.taints.iter().any(|t| t == "vci:missing-meta"));
+        assert!(empty_obs.taints.iter().any(|t| t == "vci:missing-result"));
+
+        let mut big = String::from("{\"v\":1,\"kind\":\"meta\",\"testId\":\"big.test.ts\"}\n");
+        for i in 0..2500 {
+            big.push_str(&format!(
+                "{{\"kind\":\"read\",\"path\":\"/p/f/{i:04}.ts\"}}\n"
+            ));
+        }
+        big.push_str("{\"kind\":\"result\",\"state\":\"passed\",\"tests\":1,\"failed\":0,\"skipped\":0,\"durationMs\":1}\n");
+        assert!(big.len() > 80 * 1024);
+        let big_path = write(&d, "big.test.ts", &big);
+        let big_obs = parse_jsonl_file(&big_path).unwrap();
+        assert!(big_obs.taints.is_empty(), "{:?}", big_obs.taints);
+        assert_eq!(big_obs.reads.len(), 2500);
+        assert!(big_obs.result.unwrap().is_pass());
     }
 }
