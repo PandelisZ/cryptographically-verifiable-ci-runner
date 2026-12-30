@@ -575,8 +575,24 @@ fn append_with_limit(path: &Path, line: &str, max_bytes: u64) -> std::io::Result
     let len = f.seek(SeekFrom::End(0)).unwrap_or(0);
     if len > max_bytes {
         drop(f);
-        // Keep the newer half.
-        let text = std::fs::read_to_string(path)?;
+        // Keep the newer half. Read with raw `Read::read` chunks into a buffer
+        // pre-sized from the `lseek` length so Linux rotation never calls
+        // `File::read_to_end` / `buffer_capacity_required` / `statx`.
+        let mut rf = std::fs::File::open(path)?;
+        let cap = usize::try_from(len).unwrap_or(0).saturating_add(1);
+        let mut buf = Vec::new();
+        let _ = buf.try_reserve_exact(cap);
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match rf.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let text = String::from_utf8(buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let all: Vec<&str> = text.lines().collect();
         let keep = all[all.len() / 2..].join("\n");
         return std::fs::write(path, format!("{keep}\n{line}\n"));
