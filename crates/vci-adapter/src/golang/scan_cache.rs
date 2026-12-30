@@ -3303,4 +3303,145 @@ mod tests {
             Err(())
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn go_wave_cross_module_lstat_dedup_pre_stat_live_edit_and_appearing_go_work() {
+        use crate::cache_util::stat_fingerprint_from_meta;
+
+        let _wave_lock = super::super::wave::lock_wave_test();
+        let _plan_lock = crate::cache_util::lock_plan_snapshot_test();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::try_from(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let workspace = root.join("ws");
+        let mod_a = workspace.join("mod_a");
+        let mod_b = workspace.join("mod_b");
+        for m in [&mod_a, &mod_b] {
+            std::fs::create_dir_all(m.join("pkg")).unwrap();
+            std::fs::write(m.join("go.mod"), b"module example.com/m\n\ngo 1.26\n").unwrap();
+            std::fs::write(
+                m.join("pkg/a.go"),
+                b"package pkg\nfunc F() int { return 1 }\n",
+            )
+            .unwrap();
+        }
+
+        let env: ChildEnv = Some(vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), root.join("home").as_str().into()),
+            ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+        ]);
+
+        // 1. Sibling `GoWaveGuard` scopes share `PATH` (`Arc<OsStr>` / `Arc<[PathBuf]>`)
+        //    and cross-module snapshot lstats (`vendor` ENOENT + `go.mod` regular stamp).
+        {
+            let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+            let _ga = super::super::wave::GoWaveGuard::enter(&mod_a, OsStr::new("go"), &env);
+            let _gb = super::super::wave::GoWaveGuard::enter(&mod_b, OsStr::new("go"), &env);
+
+            let _dir_scope = super::super::dirfd_scope::GoDirFdScope::enter();
+            let root_fp_a = super::super::dirfd_scope::open_and_store_root_dir(mod_a.as_std_path())
+                .expect("root dir must open");
+
+            // Seed `pkg/a.go` pre-stat and verify `read_regular_non_symlink_with_stat`
+            // forwards the verified fingerprint without mismatch.
+            let file_a = mod_a.join("pkg/a.go");
+            let expected_a =
+                stat_fingerprint_from_meta(&std::fs::symlink_metadata(&file_a).unwrap());
+            super::super::dirfd_scope::record_pre_stat(file_a.as_std_path(), expected_a.clone());
+            let (got_fp, got_bytes) =
+                super::super::read_regular_non_symlink_with_stat(file_a.as_std_path()).unwrap();
+            assert_eq!(got_fp, expected_a);
+            assert!(got_bytes.starts_with(b"package pkg"));
+
+            // Seed `go.work` absence on shared `workspace` ancestor from `mod_a`,
+            // then confirm `mod_b` hits cached ancestor with zero extra probes.
+            let ws_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&workspace).unwrap());
+            let future_now = (ws_fp.mtime_sec.max(ws_fp.ctime_sec) + 10, 0);
+            let mut stab = super::super::wave::WarmStampStability::default();
+            assert_eq!(
+                verify_dir_without_child_live(
+                    workspace.as_std_path(),
+                    Some(&ws_fp),
+                    "go.work",
+                    future_now,
+                    &mut stab,
+                ),
+                Ok(true)
+            );
+            assert!(matches!(
+                super::super::wave::get_ancestor_if_cached(&workspace),
+                Some(super::super::wave::AncestorProbe::Dir {
+                    has_go_work: false,
+                    ..
+                })
+            ));
+
+            // Scan section validates against live stamps.
+            let dir_a_fp =
+                stat_fingerprint_from_meta(&std::fs::symlink_metadata(mod_a.join("pkg")).unwrap());
+            let scan_sec = GoPkgScanSection {
+                dir_stamps: vec![(String::new(), root_fp_a.clone()), ("pkg".into(), dir_a_fp)],
+                file_stamps: vec![("pkg/a.go".into(), expected_a.clone())],
+                test_dirs: vec!["pkg".into()],
+            };
+            let stable_now = (
+                root_fp_a
+                    .mtime_sec
+                    .max(expected_a.mtime_sec)
+                    .max(expected_a.ctime_sec)
+                    + 10,
+                0,
+            );
+            assert!(validate_scan_section(&mod_a, &root_fp_a, &scan_sec, stable_now).is_some());
+        }
+
+        // 2. Live Go source edit in place MUST invalidate `validate_scan_section` immediately.
+        let file_a = mod_a.join("pkg/a.go");
+        let old_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&file_a).unwrap());
+        let old_root_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&mod_a).unwrap());
+        let old_pkg_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(mod_a.join("pkg")).unwrap());
+        std::fs::write(
+            &file_a,
+            b"package pkg\nfunc F() int { return 2 }\n// edited\n",
+        )
+        .unwrap();
+        let scan_sec = GoPkgScanSection {
+            dir_stamps: vec![
+                (String::new(), old_root_fp.clone()),
+                ("pkg".into(), old_pkg_fp),
+            ],
+            file_stamps: vec![("pkg/a.go".into(), old_fp)],
+            test_dirs: vec!["pkg".into()],
+        };
+        {
+            let _dir_scope = super::super::dirfd_scope::GoDirFdScope::enter();
+            let cur_root_fp =
+                super::super::dirfd_scope::open_and_store_root_dir(mod_a.as_std_path()).unwrap();
+            let live_now = now_unix_timespec().unwrap();
+            assert!(
+                validate_scan_section(&mod_a, &cur_root_fp, &scan_sec, live_now).is_none(),
+                "live in-place Go file edit must invalidate warm scan section"
+            );
+        }
+
+        // 3. Appearing `go.work` in shared ancestor MUST invalidate immediately.
+        let old_ws_fp = stat_fingerprint_from_meta(&std::fs::symlink_metadata(&workspace).unwrap());
+        std::fs::write(workspace.join("go.work"), b"go 1.26\n\nuse ./mod_a\n").unwrap();
+        let live_now = now_unix_timespec().unwrap();
+        let mut stab_after = super::super::wave::WarmStampStability::default();
+        assert_eq!(
+            verify_dir_without_child_live(
+                workspace.as_std_path(),
+                Some(&old_ws_fp),
+                "go.work",
+                live_now,
+                &mut stab_after,
+            ),
+            Err(()),
+            "appearing go.work in shared ancestor must fail closed"
+        );
+    }
 }

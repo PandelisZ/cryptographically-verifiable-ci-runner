@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -19,7 +19,7 @@ use super::scan_cache;
 use crate::ChildEnv;
 #[cfg(not(target_os = "linux"))]
 use crate::cache_util::stat_fingerprint_from_meta;
-use crate::cache_util::{StatFingerprint, env_var_pub};
+use crate::cache_util::{StatFingerprint, env_var_ref};
 
 thread_local! {
     static GO_WAVE_RECHECK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -268,8 +268,8 @@ struct GoWaveScope {
     id: u64,
     project_dir: Utf8PathBuf,
     go_bin: OsString,
-    path_env: Option<OsString>,
-    path_dirs: Vec<PathBuf>,
+    path_env: Option<Arc<OsStr>>,
+    path_dirs: Arc<[PathBuf]>,
     user_go_env: Option<PathBuf>,
     goroot_hints: Vec<PathBuf>,
     gomodcache_hints: Vec<PathBuf>,
@@ -322,7 +322,7 @@ impl GoWaveScope {
     }
 
     fn owns_toolchain_key(&self, key: &GoToolchainWaveKey) -> bool {
-        self.go_bin == key.go_bin && self.path_env == key.path_env
+        self.go_bin == key.go_bin && self.path_env.as_deref() == key.path_env.as_deref()
     }
 }
 
@@ -467,17 +467,28 @@ impl GoProbeWave {
     }
 
     fn enter(&self, project_dir: &Utf8Path, go_bin: &std::ffi::OsStr, env: &ChildEnv) -> u64 {
-        let path_env = env_var_pub(env, "PATH");
-        let path_dirs: Vec<PathBuf> = path_env
-            .as_deref()
-            .map(|p| {
-                std::env::split_paths(p)
-                    .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let path_env_ref = env_var_ref(env, "PATH");
         let user_go_env = super::user_go_env_path(env);
         let mut st = self.write();
+        let (path_env, path_dirs) = if let Some(existing) = st
+            .active_scopes
+            .iter()
+            .find(|s| s.path_env.as_deref() == path_env_ref.as_deref())
+        {
+            (existing.path_env.clone(), Arc::clone(&existing.path_dirs))
+        } else {
+            let dirs: Arc<[PathBuf]> = path_env_ref
+                .as_deref()
+                .map(|p| {
+                    std::env::split_paths(p)
+                        .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
+                        .collect::<Vec<_>>()
+                        .into()
+                })
+                .unwrap_or_else(|| Arc::from([]));
+            let owned = path_env_ref.as_deref().map(Arc::<OsStr>::from);
+            (owned, dirs)
+        };
         st.next_id = st.next_id.wrapping_add(1);
         let id = st.next_id;
         st.active_scopes.push(GoWaveScope {
