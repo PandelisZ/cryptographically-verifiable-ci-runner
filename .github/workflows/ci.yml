@@ -3466,7 +3466,9 @@ jobs:
           PY
           fi
           find demo/pytest-app/.venv ~/.local/share/uv/python -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
-          scripts/ci-bg.sh wait otelcol-install 2>/dev/null || true
+          if [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/otelcol-install.pid" ]; then
+            scripts/ci-bg.sh wait otelcol-install 2>/dev/null || true
+          fi
           du -sh \
             "${{ runner.tool_cache }}/otelcol/0.116.1/x64" \
             "$tc_uv" ~/.local/share/uv/python demo/pytest-app/.venv \
