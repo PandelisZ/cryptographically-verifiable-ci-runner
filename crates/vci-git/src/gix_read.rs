@@ -263,6 +263,63 @@ pub(crate) fn file_stamp_from_open_file(file: &std::fs::File) -> std::io::Result
     file_stamp_and_is_reg_from_open_file(file).map(|(st, _)| st)
 }
 
+/// Cached process ID (`getpid` called at most once per process), eliminating
+/// per-object `getpid(2)` syscalls on loose-object and tempfile write loops.
+#[inline]
+pub(crate) fn cached_pid() -> u32 {
+    static PID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PID.get_or_init(std::process::id)
+}
+
+/// Following-symlink `is_file` probe using `SYS_newfstatat(AT_FDCWD, ..., 0)`
+/// on Linux (zero `statx`).
+pub(crate) fn file_exists_live_fast(path: &Path) -> bool {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::ffi::c_long;
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        #[cfg(target_arch = "x86_64")]
+        const SYS_NEWFSTATAT: c_long = 262;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_NEWFSTATAT: c_long = 79;
+        const AT_FDCWD: c_long = -100;
+        const S_IFMT: u32 = 0o170_000;
+        const S_IFREG: u32 = 0o100_000;
+
+        unsafe extern "C" {
+            fn syscall(number: c_long, ...) -> c_long;
+        }
+
+        if let Some(res) = with_stack_name_nul(path.as_os_str().as_bytes(), |nul| {
+            let mut st = MaybeUninit::<LinuxKernelStat>::uninit();
+            // SAFETY: `nul` is NUL-terminated and `st` matches `struct stat`.
+            let rc = unsafe {
+                syscall(
+                    SYS_NEWFSTATAT,
+                    AT_FDCWD,
+                    nul.as_ptr(),
+                    st.as_mut_ptr(),
+                    0 as c_long,
+                )
+            };
+            if rc < 0 {
+                return false;
+            }
+            // SAFETY: `SYS_newfstatat` initialized `st` on success.
+            let st = unsafe { st.assume_init() };
+            (st.st_mode & S_IFMT) == S_IFREG
+        }) {
+            return res;
+        }
+    }
+    path.is_file()
+}
+
 /// Following-symlink `is_dir` probe using `SYS_newfstatat(AT_FDCWD, ..., 0)`
 /// on Linux (zero `statx`).
 pub(crate) fn dir_exists_live_fast(path: &Path) -> bool {
@@ -8324,7 +8381,7 @@ impl RecentWrittenSnapshot {
         hist: &mut [u16; 256],
         skip_in_packs: impl Fn(gix::ObjectId) -> bool,
     ) -> Option<CountedRecentSource> {
-        let mut seen: gix::hashtable::HashSet = gix::hashtable::HashSet::default();
+        let mut seen: HashSet<gix::ObjectId> = fx_set();
         let mut record = |oid: gix::ObjectId| {
             if seen.insert(oid) && !skip_in_packs(oid) {
                 let b = oid.as_bytes()[0] as usize;
@@ -13184,17 +13241,17 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
                         (
                             s.has_head,
                             s.objects_is_dir
-                                .unwrap_or_else(|| dot_git.join("objects").is_dir()),
+                                .unwrap_or_else(|| dir_exists_live_fast(&dot_git.join("objects"))),
                             s.refs_is_dir
-                                .unwrap_or_else(|| dot_git.join("refs").is_dir()),
+                                .unwrap_or_else(|| dir_exists_live_fast(&dot_git.join("refs"))),
                             s.has_config,
                             Some(dir_file.as_raw_fd()),
                         )
                     }
                     None => (
                         true,
-                        dot_git.join("objects").is_dir(),
-                        dot_git.join("refs").is_dir(),
+                        dir_exists_live_fast(&dot_git.join("objects")),
+                        dir_exists_live_fast(&dot_git.join("refs")),
                         true,
                         None,
                     ),
@@ -17106,7 +17163,7 @@ fn is_ancestor_direct(git_dir: &Path, common_dir: &Path, a: &str, b: &str) -> Op
         return None;
     }
 
-    let mut visited: gix::hashtable::HashSet = gix::hashtable::HashSet::default();
+    let mut visited: HashSet<gix::ObjectId> = fx_set();
     let mut queue = std::collections::VecDeque::new();
     visited.insert(b_id);
     for &p in &b_parents {
@@ -17216,8 +17273,8 @@ pub(crate) fn merge_base_direct(
                                  initial_parents: &[gix::ObjectId],
                                  target: gix::ObjectId,
                                  edges: &mut HashMap<gix::ObjectId, Vec<gix::ObjectId>>|
-     -> Option<Result<(), gix::hashtable::HashSet>> {
-        let mut visited: gix::hashtable::HashSet = gix::hashtable::HashSet::default();
+     -> Option<Result<(), HashSet<gix::ObjectId>>> {
+        let mut visited: HashSet<gix::ObjectId> = fx_set();
         let mut queue = std::collections::VecDeque::new();
         visited.insert(start);
         for &p in initial_parents {
@@ -17299,7 +17356,7 @@ pub(crate) fn merge_base_direct(
     }
     // Any common ancestor that is a strict ancestor of another common ancestor
     // is dominated and cannot be a lowest common ancestor (merge base).
-    let mut dominated: gix::hashtable::HashSet = gix::hashtable::HashSet::default();
+    let mut dominated: HashSet<gix::ObjectId> = fx_set();
     let mut stack: Vec<gix::ObjectId> = Vec::new();
     for &c in &common {
         if dominated.contains(&c) {
@@ -18874,7 +18931,7 @@ fn walk_min_root_counted(
     buf: &mut Vec<u8>,
 ) -> Option<(gix::ObjectId, usize)> {
     let graph = repo.commit_graph_if_enabled().ok().flatten();
-    let mut visited: gix::hashtable::HashSet = gix::hashtable::HashSet::default();
+    let mut visited: HashSet<gix::ObjectId> = fx_set();
     let mut stack = vec![head_id];
     visited.insert(head_id);
     let mut min_root: Option<gix::ObjectId> = None;
@@ -20179,7 +20236,7 @@ pub(crate) fn repo_id_from_paths_cached(
     for &(k, v) in &entries {
         cache_map.insert(k, v);
     }
-    let mut visited: gix::hashtable::HashSet = gix::hashtable::HashSet::default();
+    let mut visited: HashSet<gix::ObjectId> = fx_set();
     let mut stack = vec![head_id];
     visited.insert(head_id);
     let mut min_root: Option<gix::ObjectId> = None;
@@ -23602,7 +23659,7 @@ fn write_clean_blob_sidecar_atomic(path: &Path, sidecar: &CleanBlobSidecar) -> b
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("sidecar"));
-    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    tmp_name.push(format!(".tmp.{}.{seq}", cached_pid()));
     let tmp_path = parent.join(tmp_name);
 
     let mut opts = std::fs::OpenOptions::new();
@@ -24284,19 +24341,30 @@ fn with_stack_name_nul<R>(name_bytes: &[u8], f: impl FnOnce(&[u8]) -> R) -> Opti
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+struct VerifiedUntrCache<'a> {
+    untr: &'a gix::index::extension::UntrackedCache,
+    map: Vec<Option<usize>>,
+    verified_gitignore: Vec<bool>,
+    under_nested_gitignore: Vec<bool>,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 struct TrackedWalkCtx<'a> {
     /// `Some(root_dev)` when `verify_single_shot_tree_root_linux` proved
     /// `workdir` lives on a verified local filesystem (`ext4`, `tmpfs`, `xfs`)
     /// with no strict descendant mount points.
     single_shot_root_dev: Option<u64>,
     /// Verified `.git/index` `UNTR` directory map aligned with
-    /// `TrackedDirTree::nodes`: `untr_dirs[node_idx]` is `Some(u_idx)` iff
-    /// `UNTR` is globally valid (exclude files verified) AND `u_idx` has zero
-    /// untracked entries, no `.gitignore`, and only tracked subdirectories.
-    untr_cache: Option<(
-        &'a gix::index::extension::UntrackedCache,
-        Vec<Option<usize>>,
-    )>,
+    /// `TrackedDirTree::nodes`: `map[node_idx]` is `Some(u_idx)` iff `UNTR` is
+    /// globally valid (exclude files verified) AND `u_idx` has zero untracked
+    /// entries and only tracked subdirectories. `verified_gitignore` marks
+    /// nodes whose nested `.gitignore` OID was verified against live disk
+    /// contents; `under_nested_gitignore` marks nodes at or under a verified
+    /// nested `.gitignore` (excluded from XDG sidecar recording).
+    untr_cache: Option<VerifiedUntrCache<'a>>,
     /// Verified pure-tracked directory stats loaded from the read-only XDG
     /// sidecar, aligned with `TrackedDirTree::nodes` (for linked worktrees and
     /// copied repos where `.git/index` has no usable `UNTR`).
@@ -24353,6 +24421,129 @@ fn untr_stat_matches_non_racy_linux(
 /// exclude invariants cannot be proven (missing `UNTR`, `DIR_SHOW_IGNORED`,
 /// custom exclude filename, modified/racy `info/exclude`, any global
 /// `excludesfile`, or changed root `.gitignore`).
+/// Verify that `<node.dir_rel>/.gitignore` (or root `.gitignore`) exists as a
+/// regular file (never following symlinks) whose Git blob SHA-1 matches
+/// `expected_oid`. Uses a single `fstatat` fast path when `.gitignore` is a
+/// tracked, non-racy index entry with `entry.id == expected_oid`, and falls
+/// back to `openat(O_NOFOLLOW) + fstat + read + sha1` on any racy stat,
+/// mismatch, `ASSUME_VALID`, or untracked `.gitignore` so dirty/racy edits
+/// can never produce a false-clean result.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_untr_gitignore_linux(
+    root_fd: std::os::fd::RawFd,
+    index: &gix::index::State,
+    node: &TrackedDirNode<'_>,
+    expected_oid: gix::ObjectId,
+    idx_mtime: (i64, i64),
+) -> bool {
+    use gix::index::entry::{Flags, Mode};
+    use std::io::Read as _;
+
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFREG: u32 = 0o100_000;
+
+    let mut rel_stack = [0u8; 512];
+    let mut rel_heap: Vec<u8> = Vec::new();
+    let rel: &[u8] = if node.dir_rel.is_empty() {
+        b".gitignore"
+    } else {
+        let need = node.dir_rel.len() + 1 + b".gitignore".len();
+        if need <= rel_stack.len() {
+            rel_stack[..node.dir_rel.len()].copy_from_slice(node.dir_rel);
+            rel_stack[node.dir_rel.len()] = b'/';
+            rel_stack[node.dir_rel.len() + 1..need].copy_from_slice(b".gitignore");
+            &rel_stack[..need]
+        } else {
+            rel_heap.reserve(need);
+            rel_heap.extend_from_slice(node.dir_rel);
+            rel_heap.push(b'/');
+            rel_heap.extend_from_slice(b".gitignore");
+            &rel_heap
+        }
+    };
+
+    // Fast path: tracked, non-racy regular `.gitignore` in the index whose
+    // recorded blob OID already equals `expected_oid`.
+    let sub = &index.entries()[node.range.clone()];
+    let prefix_len = if node.dir_rel.is_empty() {
+        0
+    } else {
+        node.dir_rel.len() + 1
+    };
+    if let Ok(pos) =
+        sub.binary_search_by(|e| e.path(index).as_bytes()[prefix_len..].cmp(b".gitignore"))
+    {
+        let entry = &sub[pos];
+        if matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
+            && !entry.flags.contains(Flags::ASSUME_VALID)
+            && entry.id == expected_oid
+            && let Some(Ok(st)) =
+                with_stack_name_nul(rel, |nul| fstatat_nofollow_linux(root_fd, nul))
+            && (st.st_mode & S_IFMT) == S_IFREG
+            && stat_matches_non_racy_linux(entry, &st, idx_mtime.0, idx_mtime.1)
+        {
+            return true;
+        }
+    }
+
+    // Fallback: open without following symlinks, verify regular file size, and
+    // hash live contents against `expected_oid`.
+    let Ok(mut f) = open_file_at_nofollow_linux(root_fd, rel) else {
+        return false;
+    };
+    let Ok(st) = ({
+        use std::os::fd::AsRawFd as _;
+        fstat_raw_linux(f.as_raw_fd())
+    }) else {
+        return false;
+    };
+    if (st.st_mode & S_IFMT) != S_IFREG || st.st_size < 0 || st.st_size > 1_048_576 {
+        return false;
+    }
+    let mut bytes = vec![0u8; st.st_size as usize];
+    if f.read_exact(&mut bytes).is_err() {
+        return false;
+    }
+    sha1_blob_bytes(&bytes).is_some_and(|actual| actual == expected_oid)
+}
+
+/// Verify that `<node.dir_rel>/.gitignore` does not exist (returns `ENOENT`).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_untr_gitignore_absent_linux(
+    root_fd: std::os::fd::RawFd,
+    node: &TrackedDirNode<'_>,
+) -> bool {
+    let mut rel_stack = [0u8; 512];
+    let mut rel_heap: Vec<u8> = Vec::new();
+    let rel: &[u8] = if node.dir_rel.is_empty() {
+        b".gitignore"
+    } else {
+        let need = node.dir_rel.len() + 1 + b".gitignore".len();
+        if need <= rel_stack.len() {
+            rel_stack[..node.dir_rel.len()].copy_from_slice(node.dir_rel);
+            rel_stack[node.dir_rel.len()] = b'/';
+            rel_stack[node.dir_rel.len() + 1..need].copy_from_slice(b".gitignore");
+            &rel_stack[..need]
+        } else {
+            rel_heap.reserve(need);
+            rel_heap.extend_from_slice(node.dir_rel);
+            rel_heap.push(b'/');
+            rel_heap.extend_from_slice(b".gitignore");
+            &rel_heap
+        }
+    };
+    matches!(
+        with_stack_name_nul(rel, |nul| fstatat_nofollow_linux(root_fd, nul)),
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -24363,11 +24554,7 @@ fn build_verified_untr_map_linux<'a>(
     index: &'a gix::index::State,
     tree: &TrackedDirTree<'_>,
     idx_mtime: (i64, i64),
-) -> Option<(
-    &'a gix::index::extension::UntrackedCache,
-    Vec<Option<usize>>,
-)> {
-    use std::io::Read as _;
+) -> Option<VerifiedUntrCache<'a>> {
     // Only accept standard `git status` dir_flags:
     //   DIR_SHOW_OTHER_DIRECTORIES (0x02) and/or DIR_HIDE_EMPTY_DIRECTORIES (0x04).
     // Reject DIR_SHOW_IGNORED (0x01), DIR_NO_GITLINKS (0x08),
@@ -24433,26 +24620,15 @@ fn build_verified_untr_map_linux<'a>(
     }
     match root_u.exclude_file_oid() {
         Some(expected_oid) if !expected_oid.is_null() => {
-            let mut f = open_file_at_nofollow_linux(root_fd, b".gitignore").ok()?;
-            let st = {
-                use std::os::fd::AsRawFd as _;
-                fstat_raw_linux(f.as_raw_fd()).ok()?
-            };
-            if (st.st_mode & S_IFMT) != S_IFREG || st.st_size < 0 || st.st_size > 1_048_576 {
-                return None;
-            }
-            let mut bytes = vec![0u8; st.st_size as usize];
-            f.read_exact(&mut bytes).ok()?;
-            let actual = sha1_blob_bytes(&bytes)?;
-            if actual != expected_oid {
+            if !verify_untr_gitignore_linux(root_fd, index, &tree.nodes[0], expected_oid, idx_mtime)
+            {
                 return None;
             }
         }
         None | Some(_) => {
             // No root `.gitignore` recorded in `UNTR`: verify it is still absent.
-            match fstatat_nofollow_linux(root_fd, b".gitignore\0") {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return None,
+            if !verify_untr_gitignore_absent_linux(root_fd, &tree.nodes[0]) {
+                return None;
             }
         }
     }
@@ -24460,22 +24636,46 @@ fn build_verified_untr_map_linux<'a>(
     // Top-down alignment of `TrackedDirTree::nodes` against `untr.directories()`.
     // In Git's `UNTR` format (`dir.c`), `valid == 1` (`stat().is_some()`) means
     // the directory's stat, untracked list, and `.gitignore` state are valid;
-    // `hash_valid == 1` with a non-null OID is only set when a `.gitignore` file
-    // actually existed in that directory. Subtrees rooted at a nested
-    // `.gitignore` are skipped locally without invalidating sibling subtrees.
+    // `hash_valid == 1` with a non-null OID is set when a `.gitignore` existed
+    // in that directory. Verify nested `.gitignore` blobs (fast-path non-racy
+    // index stat check, falling back to full `O_NOFOLLOW` content SHA-1) so
+    // clean subtrees under unchanged nested `.gitignore` files still prune via
+    // `UNTR`, while any modified/racy/missing `.gitignore` skips the entire
+    // subtree fail-closed.
     let mut map = vec![None; tree.nodes.len()];
-    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(16);
-    stack.push((0, 0));
-    while let Some((node_idx, u_idx)) = stack.pop() {
+    let mut verified_gitignore = vec![false; tree.nodes.len()];
+    let mut under_nested_gitignore = vec![false; tree.nodes.len()];
+    let mut stack: Vec<(usize, usize, bool)> = Vec::with_capacity(16);
+    stack.push((0, 0, false));
+    while let Some((node_idx, u_idx, mut in_nested_gi)) = stack.pop() {
         let node = &tree.nodes[node_idx];
         let u_dir = untr.directories().get(u_idx)?;
         // Root (node 0) is always scanned via `getdents64` anyway; only child
         // directories (`node_idx > 0`) are candidates for `UNTR` pruning.
         if node_idx > 0 {
-            if u_dir.exclude_file_oid().is_some_and(|oid| !oid.is_null()) {
-                // Nested `.gitignore`: skip this subtree for `UNTR` pruning.
-                continue;
+            match u_dir.exclude_file_oid() {
+                Some(expected_oid) if !expected_oid.is_null() => {
+                    if !verify_untr_gitignore_linux(root_fd, index, node, expected_oid, idx_mtime) {
+                        // Modified, racy-changed, symlinked, or unreadable nested
+                        // `.gitignore`: skip this entire subtree fail-closed.
+                        continue;
+                    }
+                    verified_gitignore[node_idx] = true;
+                    in_nested_gi = true;
+                }
+                None | Some(_) => {
+                    // In Git's `UNTR` format (`dir.c`), `valid == 1`
+                    // (`stat().is_some()`) means no `.gitignore` existed in
+                    // this directory when `UNTR` was recorded (`gix_index`
+                    // maps absent `.gitignore` to `None` or null OID). If the
+                    // directory stat still matches (`untr_hit`), no `.gitignore`
+                    // could have been added; if it misses (or `stat().is_none()`),
+                    // `scan_one_tracked_dir_fd_linux` detects `saw_gitignore`
+                    // and propagates `untr_allowed_for_subtree = false` to all
+                    // descendants.
+                }
             }
+            under_nested_gitignore[node_idx] = in_nested_gi;
             let all_subs_tracked = u_dir.sub_directories().iter().all(|&sub_u_idx| {
                 let Some(sub_u) = untr.directories().get(sub_u_idx) else {
                     return false;
@@ -24509,14 +24709,19 @@ fn build_verified_untr_map_linux<'a>(
                     .get(sub_u_idx)
                     .is_some_and(|d| AsRef::<[u8]>::as_ref(d.name()) == child_name)
             }) {
-                stack.push((child_idx, sub_u_idx));
+                stack.push((child_idx, sub_u_idx, in_nested_gi));
             }
             c = tree.nodes[child_idx].next_sibling;
         }
     }
 
     if map.iter().any(Option::is_some) {
-        Some((untr, map))
+        Some(VerifiedUntrCache {
+            untr,
+            map,
+            verified_gitignore,
+            under_nested_gitignore,
+        })
     } else {
         None
     }
@@ -24719,6 +24924,7 @@ fn scan_one_tracked_dir_fd_linux(
     accum: &mut WorkerAccum,
     early_stop: Option<&std::sync::atomic::AtomicBool>,
     out_pure_tracked: Option<&mut bool>,
+    out_saw_gitignore: Option<&mut bool>,
 ) -> CheckOutcome {
     use gix::index::entry::{Flags, Mode};
     use std::sync::atomic::Ordering as AtomicOrdering;
@@ -24761,6 +24967,7 @@ fn scan_one_tracked_dir_fd_linux(
 
     let untracked_before = accum.untracked.len();
     let mut saw_dot_git = false;
+    let mut saw_gitignore = false;
     let mut matched_direct = 0usize;
     let mut outcome = CheckOutcome::Clean;
 
@@ -24769,6 +24976,9 @@ fn scan_one_tracked_dir_fd_linux(
             if name_bytes == b".git" {
                 saw_dot_git = true;
                 return true;
+            }
+            if name_bytes == b".gitignore" {
+                saw_gitignore = true;
             }
             let (is_dir, pre_stat) = match d_type {
                 LINUX_DT_DIR => (true, None),
@@ -24980,6 +25190,9 @@ fn scan_one_tracked_dir_fd_linux(
     if let Some(pure) = out_pure_tracked {
         *pure = !saw_dot_git && !has_direct_submodule && accum.untracked.len() == untracked_before;
     }
+    if let Some(gi) = out_saw_gitignore {
+        *gi = saw_gitignore;
+    }
     CheckOutcome::Clean
 }
 
@@ -25046,6 +25259,7 @@ fn walk_tracked_subtree_fd_linux(
     max_depth: usize,
     idx_mtime: (i64, i64),
     walk_ctx: &TrackedWalkCtx<'_>,
+    untr_allowed_for_subtree: bool,
     accum: &mut WorkerAccum,
     early_stop: Option<&std::sync::atomic::AtomicBool>,
     retained_fd_budget: &std::sync::atomic::AtomicUsize,
@@ -25096,10 +25310,18 @@ fn walk_tracked_subtree_fd_linux(
     // racy-safe. Prefix-forwarding eliminates `openat + getdents64 + close` on
     // BOTH leaf AND interior verified directories while still `fstatat`-checking
     // every tracked file inside them.
-    let untr_stat = walk_ctx
+    let untr_stat = if untr_allowed_for_subtree {
+        walk_ctx
+            .untr_cache
+            .as_ref()
+            .and_then(|uc| uc.map[node_idx].and_then(|u_idx| uc.untr.directories()[u_idx].stat()))
+    } else {
+        None
+    };
+    let under_nested_gi = walk_ctx
         .untr_cache
         .as_ref()
-        .and_then(|(untr, map)| map[node_idx].and_then(|u_idx| untr.directories()[u_idx].stat()));
+        .is_some_and(|uc| uc.under_nested_gitignore[node_idx]);
     let sidecar_stat = if walk_ctx.single_shot_root_dev.is_some() {
         walk_ctx.sidecar_dirs.as_ref().and_then(|v| v[node_idx])
     } else {
@@ -25129,6 +25351,7 @@ fn walk_tracked_subtree_fd_linux(
                     });
                 if untr_hit || sidecar_hit {
                     if untr_hit
+                        && !under_nested_gi
                         && walk_ctx.record_pure_dirs
                         && !node.dir_rel.is_empty()
                         && let Some(dir_stat) = CleanDirStat::from_linux_stat(&st)
@@ -25168,6 +25391,7 @@ fn walk_tracked_subtree_fd_linux(
                                 max_depth,
                                 idx_mtime,
                                 walk_ctx,
+                                untr_allowed_for_subtree,
                                 accum,
                                 early_stop,
                                 retained_fd_budget,
@@ -25218,6 +25442,7 @@ fn walk_tracked_subtree_fd_linux(
 
     let dir_fd = dir_file.as_raw_fd();
     let before_direct = accum.need_hash.len();
+    let mut saw_gitignore = false;
     if !direct_already_checked {
         let mut pure_tracked = false;
         let scan_outcome = scan_one_tracked_dir_fd_linux(
@@ -25230,6 +25455,7 @@ fn walk_tracked_subtree_fd_linux(
             accum,
             early_stop,
             walk_ctx.record_pure_dirs.then_some(&mut pure_tracked),
+            Some(&mut saw_gitignore),
         );
         match scan_outcome {
             CheckOutcome::Clean => {}
@@ -25247,6 +25473,16 @@ fn walk_tracked_subtree_fd_linux(
         }
     }
     let after_direct = accum.need_hash.len();
+    // If this directory fell back to a full scan and contains a `.gitignore`
+    // that was NOT verified in `UNTR` (e.g. a brand-new `.gitignore` created
+    // after `UNTR` was recorded), disallow `UNTR` pruning in its descendants
+    // because the new rules could change ignored/untracked classification of
+    // files inside unchanged child directories.
+    let node_verified_gi = walk_ctx
+        .untr_cache
+        .as_ref()
+        .is_some_and(|uc| uc.verified_gitignore[node_idx]);
+    let child_untr_allowed = untr_allowed_for_subtree && !(saw_gitignore && !node_verified_gi);
 
     let mut child = node.first_child;
     while child != TRACKED_NODE_NONE {
@@ -25261,6 +25497,7 @@ fn walk_tracked_subtree_fd_linux(
             max_depth,
             idx_mtime,
             walk_ctx,
+            child_untr_allowed,
             accum,
             early_stop,
             retained_fd_budget,
@@ -25367,9 +25604,9 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
         None
     };
     let non_root_dirs = tree.nodes.len().saturating_sub(1);
-    let untr_covered = untr_cache
-        .as_ref()
-        .map_or(0, |(_, m)| m.iter().skip(1).filter(|x| x.is_some()).count());
+    let untr_covered = untr_cache.as_ref().map_or(0, |uc| {
+        uc.map.iter().skip(1).filter(|x| x.is_some()).count()
+    });
     let mut need_sidecar_dirs = false;
     if single_shot_root_dev.is_some()
         && non_root_dirs > 0
@@ -25400,7 +25637,7 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
     };
 
     match scan_one_tracked_dir_fd_linux(
-        root_fd, index, &tree, 0, idx_mtime, &walk_ctx, accum, None, None,
+        root_fd, index, &tree, 0, idx_mtime, &walk_ctx, accum, None, None, None,
     ) {
         CheckOutcome::Clean => {}
         other => return other,
@@ -25423,6 +25660,7 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
     let mut peeled_direct_range: Option<(std::ops::Range<usize>, u32)> = None;
     let mut base_parent_fd = root_fd;
     let mut base_depth = 1usize;
+    let mut base_untr_allowed = true;
     let walk_parallel_worthwhile =
         !should_walk_tracked_inline(threads, usize::MAX, tree.nodes.len(), index.entries().len());
     if walk_parallel_worthwhile && work_children.len() == 1 && max_depth > 1 {
@@ -25436,6 +25674,7 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
                     let fd = f.as_raw_fd();
                     let before_peeled = accum.need_hash.len();
                     let mut pure_tracked = false;
+                    let mut sole_saw_gitignore = false;
                     match scan_one_tracked_dir_fd_linux(
                         fd,
                         index,
@@ -25446,10 +25685,16 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
                         accum,
                         None,
                         walk_ctx.record_pure_dirs.then_some(&mut pure_tracked),
+                        Some(&mut sole_saw_gitignore),
                     ) {
                         CheckOutcome::Clean => {}
                         other => return other,
                     }
+                    let sole_verified_gi = walk_ctx
+                        .untr_cache
+                        .as_ref()
+                        .is_some_and(|uc| uc.verified_gitignore[sole]);
+                    base_untr_allowed = !(sole_saw_gitignore && !sole_verified_gi);
                     if pure_tracked
                         && let Some(root_dev) = walk_ctx.single_shot_root_dev
                         && !sole_node.dir_rel.is_empty()
@@ -25518,6 +25763,7 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
                 max_depth,
                 idx_mtime,
                 &walk_ctx,
+                base_untr_allowed,
                 accum,
                 None,
                 &retained_fd_budget,
@@ -25573,6 +25819,7 @@ fn walk_tracked_worktree_fd_linux_with_ctx(
                     max_depth,
                     idx_mtime,
                     walk_ctx_ref,
+                    base_untr_allowed,
                     &mut local,
                     Some(&stop),
                     budget_ref,
@@ -30127,6 +30374,112 @@ impl FastObjectLookup {
         }
     }
 
+    /// Local-first verified tree probe for `ColdWalker`: checks `RepoScope`
+    /// memoization -> global ODB cache -> local packs -> loose object via
+    /// `objects_dir_fd`, verifying `hash_git_object(Kind::Tree, &raw) == Some(oid)`
+    /// before memoizing into `RepoScope` and `ODB_OBJ_CACHE`.
+    /// Returns `Ok(Some(raw))` on verified hit, `Ok(None)` when confirmed
+    /// absent from local packs and loose objects, or `Err(())` when unable to
+    /// prove absence (e.g. corrupt or non-tree object).
+    fn read_verified_tree_direct(
+        &self,
+        oid: gix::ObjectId,
+        inflate: &mut gix::zlib::Decompress,
+    ) -> Result<Option<Vec<u8>>, ()> {
+        let common_dir = self.common_dir.as_deref();
+        if let Some(cd) = common_dir {
+            if let Some((kind, bytes)) = scoped_object_get(cd, &oid) {
+                return if kind == Kind::Tree {
+                    Ok(Some(bytes.to_vec()))
+                } else {
+                    Err(())
+                };
+            }
+            if let Some((kind, raw)) = odb_cache_get_raw_object(cd, oid) {
+                return if kind == Kind::Tree {
+                    scoped_object_put(cd, oid, Kind::Tree, raw.as_ref());
+                    Ok(Some(raw.to_vec()))
+                } else {
+                    Err(())
+                };
+            }
+        }
+        let cache_verified = |cd: Option<&Path>, raw: &[u8]| -> Result<Option<Vec<u8>>, ()> {
+            if hash_git_object(Kind::Tree, raw) != Some(oid) {
+                return Err(());
+            }
+            if let Some(cd) = cd {
+                scoped_object_put(cd, oid, Kind::Tree, raw);
+                if raw.len() <= ODB_OBJ_CACHE_MAX_LOOSE_SINGLE_BYTES {
+                    odb_cache_put_raw_object(cd, oid, Kind::Tree, std::sync::Arc::from(raw));
+                }
+            }
+            Ok(Some(raw.to_vec()))
+        };
+        let mut defer_lazy_pack_lookup = false;
+        if let Some(packs) = self.packs.as_deref() {
+            let hit = if packs.prefer_loose_before_lazy_idx() {
+                defer_lazy_pack_lookup = true;
+                packs.lookup_loaded(oid)
+            } else {
+                packs.lookup(oid)
+            };
+            if let Some((slot_i, offset)) = hit {
+                let (kind, data) = packs
+                    .read_object_full_at(slot_i, offset, 0, inflate)
+                    .ok_or(())?;
+                if kind != Kind::Tree {
+                    return Err(());
+                }
+                return cache_verified(common_dir, &data);
+            }
+        }
+        let loose_absent = self.loose_definitely_absent(oid)
+            || common_dir.is_some_and(|cd| scoped_loose_definitely_absent(cd, oid));
+        if !loose_absent {
+            let res = {
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                {
+                    self.with_objects_dir_fd(|fd| {
+                        read_loose_object_full_at(&self.objects_dir, fd, oid, inflate)
+                    })
+                }
+                #[cfg(not(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )))]
+                {
+                    read_loose_object_full_at(&self.objects_dir, None, oid, inflate)
+                }
+            };
+            match res {
+                Some((Kind::Tree, data)) => return cache_verified(common_dir, &data),
+                Some(_) => return Err(()),
+                None => {
+                    if let Some(cd) = common_dir {
+                        scoped_mark_missing_loose(cd, oid);
+                    }
+                }
+            }
+        }
+        if defer_lazy_pack_lookup
+            && let Some(packs) = self.packs.as_deref()
+            && let Some((slot_i, offset)) = packs.lookup(oid)
+        {
+            let (kind, data) = packs
+                .read_object_full_at(slot_i, offset, 0, inflate)
+                .ok_or(())?;
+            if kind != Kind::Tree {
+                return Err(());
+            }
+            return cache_verified(common_dir, &data);
+        }
+        Ok(None)
+    }
+
     /// Read an object via `RepoScope` memoization -> `packs` -> `Loaded`-bucket
     /// negative-skip -> `objects_dir_fd` loose read, caching decoded objects in
     /// `RepoScope` keyed by `(common_dir_id, oid)`.
@@ -30363,7 +30716,7 @@ impl FastObjectLookup {
         let mut path = self.objects_dir.clone();
         path.push(&hex[..2]);
         path.push(&hex[2..]);
-        path.exists()
+        file_stamp_live_fast(&path).is_some()
     }
 
     fn object_kind_in_packs_loaded(&self, oid: gix::ObjectId) -> Option<Kind> {
@@ -30788,6 +31141,12 @@ pub(crate) fn direct_local_fetch_pack(
             )
         };
 
+    enum LocalTreeProbe {
+        Hit(Vec<u8>),
+        Absent,
+        Unknown,
+    }
+
     struct LocalHasChecker<'a> {
         root: &'a Path,
         common_dir: &'a Path,
@@ -30796,6 +31155,33 @@ pub(crate) fn direct_local_fetch_pack(
         inflate: std::cell::RefCell<gix::zlib::Decompress>,
     }
     impl LocalHasChecker<'_> {
+        fn try_read_local_tree(&self, oid: gix::ObjectId) -> LocalTreeProbe {
+            if let Some((kind, bytes)) = scoped_object_get(self.common_dir, &oid) {
+                return if kind == Kind::Tree {
+                    LocalTreeProbe::Hit(bytes.to_vec())
+                } else {
+                    LocalTreeProbe::Unknown
+                };
+            }
+            if let Some((kind, raw)) = odb_cache_get_raw_object(self.common_dir, oid) {
+                return if kind == Kind::Tree {
+                    scoped_object_put(self.common_dir, oid, Kind::Tree, raw.as_ref());
+                    LocalTreeProbe::Hit(raw.to_vec())
+                } else {
+                    LocalTreeProbe::Unknown
+                };
+            }
+            if let Some(lu) = self.lookup.as_ref() {
+                let mut inflate = self.inflate.borrow_mut();
+                return match lu.read_verified_tree_direct(oid, &mut inflate) {
+                    Ok(Some(raw)) => LocalTreeProbe::Hit(raw),
+                    Ok(None) => LocalTreeProbe::Absent,
+                    Err(()) => LocalTreeProbe::Unknown,
+                };
+            }
+            LocalTreeProbe::Unknown
+        }
+
         fn has(&self, oid: &gix::ObjectId) -> bool {
             if let Some((kind, _)) = scoped_object_get(self.common_dir, oid)
                 && kind != Kind::Blob
@@ -30854,6 +31240,22 @@ pub(crate) fn direct_local_fetch_pack(
                 return Some(());
             }
             if local_checker.has(&oid) {
+                if matches!(kind, Kind::Commit | Kind::Tree)
+                    && data.len() <= SCOPED_OBJECT_MAX_SINGLE_BYTES
+                {
+                    scoped_object_put(&local_common, oid, kind, &data);
+                    if kind == Kind::Commit {
+                        let _ = parse_and_cache_scoped_commit_header(&local_common, oid, &data);
+                    }
+                    if data.len() <= ODB_OBJ_CACHE_MAX_LOOSE_SINGLE_BYTES {
+                        odb_cache_put_raw_object(
+                            &local_common,
+                            oid,
+                            kind,
+                            std::sync::Arc::from(data.as_slice()),
+                        );
+                    }
+                }
                 return Some(());
             }
             if objects.len() >= MAX_OBJECTS || total_bytes.saturating_add(data.len()) > MAX_BYTES {
@@ -30892,14 +31294,28 @@ pub(crate) fn direct_local_fetch_pack(
         }
         if track_inc {
             let first_parent_tree = if let Some(&p0) = parents.first() {
-                remote_reader
-                    .find(p0)
-                    .filter(|(k, _)| *k == Kind::Commit)
-                    .and_then(|(_, d)| {
-                        gix::objs::CommitRef::from_bytes(&d, gix::hash::Kind::Sha1)
-                            .ok()
-                            .map(|c| c.tree())
-                    })
+                if let Some(hdr) = scoped_commit_header_get(&local_common, p0) {
+                    Some(hdr.tree_oid)
+                } else if let Some((Kind::Commit, raw_p0)) = scoped_object_get(&local_common, &p0) {
+                    gix::objs::CommitRef::from_bytes(&raw_p0, gix::hash::Kind::Sha1)
+                        .ok()
+                        .map(|c| c.tree())
+                } else if let Some((Kind::Commit, raw_p0)) =
+                    odb_cache_get_raw_object(&local_common, p0)
+                {
+                    gix::objs::CommitRef::from_bytes(&raw_p0, gix::hash::Kind::Sha1)
+                        .ok()
+                        .map(|c| c.tree())
+                } else {
+                    remote_reader
+                        .find(p0)
+                        .filter(|(k, _)| *k == Kind::Commit)
+                        .and_then(|(_, d)| {
+                            gix::objs::CommitRef::from_bytes(&d, gix::hash::Kind::Sha1)
+                                .ok()
+                                .map(|c| c.tree())
+                        })
+                }
             } else {
                 None
             };
@@ -30959,11 +31375,14 @@ pub(crate) fn direct_local_fetch_pack(
                 self.order.push(tree_id);
 
                 let base_raw: Option<Vec<u8>> = match base_tree {
-                    Some(bt) => self
-                        .remote_reader
-                        .find(bt)
-                        .filter(|(k, _)| *k == Kind::Tree)
-                        .map(|(_, d)| d),
+                    Some(bt) => match self.local_checker.try_read_local_tree(bt) {
+                        LocalTreeProbe::Hit(raw) => Some(raw),
+                        LocalTreeProbe::Absent | LocalTreeProbe::Unknown => self
+                            .remote_reader
+                            .find(bt)
+                            .filter(|(k, _)| *k == Kind::Tree)
+                            .map(|(_, d)| d),
+                    },
                     None => None,
                 };
                 let mut base_map: HashMap<&[u8], (bool, gix::ObjectId)> = fx_map();
@@ -31045,12 +31464,36 @@ pub(crate) fn direct_local_fetch_pack(
         }
         impl ColdWalker<'_> {
             fn walk(&mut self, tree_id: gix::ObjectId, under_tombstones: bool) -> Option<()> {
-                let (kind, raw) = self.remote_reader.find(tree_id)?;
-                if kind != Kind::Tree {
-                    return None;
-                }
-                let need_pack =
-                    !self.objects.contains_key(&tree_id) && !self.local_checker.has(&tree_id);
+                let (raw, need_pack) = if let Some((Kind::Tree, raw)) = self.objects.get(&tree_id) {
+                    (raw.clone(), false)
+                } else {
+                    match self.local_checker.try_read_local_tree(tree_id) {
+                        LocalTreeProbe::Hit(raw) => (raw, false),
+                        LocalTreeProbe::Absent => {
+                            let (kind, raw) = self.remote_reader.find(tree_id)?;
+                            if kind != Kind::Tree {
+                                return None;
+                            }
+                            (raw, true)
+                        }
+                        LocalTreeProbe::Unknown => {
+                            let (kind, raw) = self.remote_reader.find(tree_id)?;
+                            if kind != Kind::Tree {
+                                return None;
+                            }
+                            let has_local = self.local_checker.has(&tree_id);
+                            if has_local && raw.len() <= SCOPED_OBJECT_MAX_SINGLE_BYTES {
+                                scoped_object_put(
+                                    self.local_checker.common_dir,
+                                    tree_id,
+                                    Kind::Tree,
+                                    &raw,
+                                );
+                            }
+                            (raw, !has_local)
+                        }
+                    }
+                };
 
                 let tree = gix::objs::TreeRef::from_bytes(&raw, gix::hash::Kind::Sha1).ok()?;
                 let base_len = self.prefix.len();
@@ -31836,6 +32279,7 @@ pub(crate) fn direct_local_push_pack(
     }
 
     struct PushTreeWalker<'a> {
+        local_common: Option<&'a Path>,
         local_odb: &'a FastLocalOdb,
         lazy_remote: &'a LazyRemoteRepo<'a>,
         remote_objects_dir: &'a Path,
@@ -31988,7 +32432,17 @@ pub(crate) fn direct_local_push_pack(
 
             base_raw.clear();
             let base_map: HashMap<&[u8], (bool, gix::ObjectId)> = if let Some(bid) = base_tree_id {
-                let direct_hit = if let Some(lu) = self.remote_lookup {
+                let direct_hit = if let Some(lc) = self.local_common
+                    && let Some((Kind::Tree, raw)) = scoped_object_get(lc, &bid)
+                {
+                    base_raw.extend_from_slice(raw.as_ref());
+                    true
+                } else if let Some(lc) = self.local_common
+                    && let Some((Kind::Tree, raw)) = odb_cache_get_raw_object(lc, bid)
+                {
+                    base_raw.extend_from_slice(raw.as_ref());
+                    true
+                } else if let Some(lu) = self.remote_lookup {
                     if let Some((Kind::Tree, raw)) = lu.read_object_direct(bid, &mut self.inflate) {
                         *base_raw = raw;
                         true
@@ -32125,7 +32579,9 @@ pub(crate) fn direct_local_push_pack(
         }
     }
 
+    let local_common_for_push = resolve_common_dir_fast(root.as_std_path());
     let mut walker = PushTreeWalker {
+        local_common: local_common_for_push.as_deref(),
         local_odb: &local_odb,
         lazy_remote: &lazy_remote,
         remote_objects_dir: &remote_objects_dir,
@@ -32948,6 +33404,49 @@ fn unlinkat_linux(dir_fd: std::os::fd::RawFd, name_nul: &[u8]) -> std::io::Resul
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+fn renameat2_noreplace_linux(
+    old_dir_fd: std::os::fd::RawFd,
+    old_nul: &[u8],
+    new_dir_fd: std::os::fd::RawFd,
+    new_nul: &[u8],
+) -> std::io::Result<()> {
+    use std::ffi::c_long;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_RENAMEAT2: c_long = 316;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_RENAMEAT2: c_long = 276;
+    const RENAME_NOREPLACE: c_long = 1;
+
+    if !old_nul.ends_with(&[0]) || !new_nul.ends_with(&[0]) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing NUL terminator",
+        ));
+    }
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+    // SAFETY: both dir fds are valid and both paths are NUL-terminated.
+    let rc = unsafe {
+        syscall(
+            SYS_RENAMEAT2,
+            old_dir_fd,
+            old_nul.as_ptr(),
+            new_dir_fd,
+            new_nul.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 enum FanoutWriteResult {
     Published,
     FallbackTempfile,
@@ -32969,7 +33468,7 @@ fn write_loose_object_at_dir_fd_linux(
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_OBJ_SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
+    let pid = cached_pid();
 
     let mut tmp_name = [0u8; 64];
     let mut tmp_len = 0usize;
@@ -33028,6 +33527,31 @@ fn write_loose_object_at_dir_fd_linux(
         return FanoutWriteResult::Failed;
     }
     drop(tmp_file);
+
+    match renameat2_noreplace_linux(dir_fd, tmp_nul, dir_fd, dest_nul) {
+        Ok(()) => {
+            guard.armed = false;
+            return FanoutWriteResult::Published;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = unlinkat_linux(dir_fd, tmp_nul);
+            guard.armed = false;
+            return FanoutWriteResult::Published;
+        }
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(22 /* EINVAL */ | 38 /* ENOSYS */ | 95 /* EOPNOTSUPP */)
+            ) =>
+        {
+            // Filesystem or kernel does not support `RENAME_NOREPLACE`;
+            // fall back to `linkat` + `unlinkat`.
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(1 /* EPERM */ | 18 /* EXDEV */)) => {
+            return FanoutWriteResult::FallbackTempfile;
+        }
+        Err(_) => return FanoutWriteResult::Failed,
+    }
 
     match linkat_linux(dir_fd, tmp_nul, dir_fd, dest_nul) {
         Ok(()) => {
@@ -35609,7 +36133,7 @@ fn inspect_local_repo_fast_checked(
             Ok((scan, dir_file)) => {
                 let objs_ok = scan
                     .objects_is_dir
-                    .unwrap_or_else(|| repo_path.join("objects").is_dir());
+                    .unwrap_or_else(|| dir_exists_live_fast(&repo_path.join("objects")));
                 if scan.has_config && objs_ok && scan.has_head {
                     Some((repo_path.to_path_buf(), scan, dir_file, true))
                 } else {
@@ -35618,7 +36142,7 @@ fn inspect_local_repo_fast_checked(
                         |(scan, dir_file)| {
                             let objs_ok = scan
                                 .objects_is_dir
-                                .unwrap_or_else(|| dot_git.join("objects").is_dir());
+                                .unwrap_or_else(|| dir_exists_live_fast(&dot_git.join("objects")));
                             if scan.has_config && objs_ok && scan.has_head {
                                 Some((dot_git, scan, dir_file, true))
                             } else {
@@ -35635,7 +36159,7 @@ fn inspect_local_repo_fast_checked(
                     .and_then(|(scan, dir_file)| {
                         let objs_ok = scan
                             .objects_is_dir
-                            .unwrap_or_else(|| dot_git.join("objects").is_dir());
+                            .unwrap_or_else(|| dir_exists_live_fast(&dot_git.join("objects")));
                         if scan.has_config && objs_ok && scan.has_head {
                             Some((dot_git, scan, dir_file, false))
                         } else {
@@ -35651,10 +36175,10 @@ fn inspect_local_repo_fast_checked(
         if let Some((cd, scan, dir_file, repo_path_is_real_dir)) = linux_cd {
             let has_commondir = scan
                 .has_commondir
-                .unwrap_or_else(|| cd.join("commondir").exists());
+                .unwrap_or_else(|| file_stamp_live_fast(&cd.join("commondir")).is_some());
             let has_reftable = scan
                 .has_reftable
-                .unwrap_or_else(|| cd.join("reftable").exists());
+                .unwrap_or_else(|| file_stamp_live_fast(&cd.join("reftable")).is_some());
             if has_commondir || has_reftable {
                 return None;
             }
@@ -35699,24 +36223,26 @@ fn inspect_local_repo_fast_checked(
             scanned_dir_file = Some(dir_file);
             (cd, nf_ok)
         } else {
-            let cd = if repo_path.join("config").is_file()
-                && repo_path.join("objects").is_dir()
-                && repo_path.join("HEAD").is_file()
+            let cd = if file_exists_live_fast(&repo_path.join("config"))
+                && dir_exists_live_fast(&repo_path.join("objects"))
+                && file_exists_live_fast(&repo_path.join("HEAD"))
             {
                 repo_path.to_path_buf()
             } else {
                 let dot_git = repo_path.join(".git");
-                if dot_git.is_dir()
-                    && dot_git.join("config").is_file()
-                    && dot_git.join("objects").is_dir()
-                    && dot_git.join("HEAD").is_file()
+                if dir_exists_live_fast(&dot_git)
+                    && file_exists_live_fast(&dot_git.join("config"))
+                    && dir_exists_live_fast(&dot_git.join("objects"))
+                    && file_exists_live_fast(&dot_git.join("HEAD"))
                 {
                     dot_git
                 } else {
                     return None;
                 }
             };
-            if cd.join("commondir").exists() || cd.join("reftable").exists() {
+            if file_stamp_live_fast(&cd.join("commondir")).is_some()
+                || file_stamp_live_fast(&cd.join("reftable")).is_some()
+            {
                 return None;
             }
             scoped_has_reftable_set(&cd, false);
@@ -46361,6 +46887,371 @@ mod tests {
             assert!(!path_exists_fast(&link_dangling));
             assert!(path_lstat_exists_fast(&link_dangling));
             assert_eq!(lstat_kind_fast(&link_dangling).unwrap(), LstatKind::Symlink);
+        }
+    }
+
+    #[test]
+    fn cached_pid_matches_process_id_and_file_exists_live_fast_works() {
+        assert_eq!(cached_pid(), std::process::id());
+        assert_eq!(cached_pid(), std::process::id());
+
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path();
+        let file = dir.join("reg.txt");
+        let sub = dir.join("sub");
+        let missing = dir.join("nope");
+        std::fs::write(&file, b"ok").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        assert!(file_exists_live_fast(&file));
+        assert!(!file_exists_live_fast(&sub));
+        assert!(!file_exists_live_fast(&missing));
+
+        #[cfg(unix)]
+        {
+            let link_file = dir.join("link_file");
+            let link_dir = dir.join("link_dir");
+            let link_broken = dir.join("link_broken");
+            std::os::unix::fs::symlink(&file, &link_file).unwrap();
+            std::os::unix::fs::symlink(&sub, &link_dir).unwrap();
+            std::os::unix::fs::symlink(&missing, &link_broken).unwrap();
+
+            assert!(file_exists_live_fast(&link_file));
+            assert!(!file_exists_live_fast(&link_dir));
+            assert!(!file_exists_live_fast(&link_broken));
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn write_loose_object_renameat2_noreplace_preserves_existing_and_cleans_tmp() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let fanout = td.path().join("ab");
+        std::fs::create_dir(&fanout).unwrap();
+        let dir_file = std::fs::File::open(&fanout).unwrap();
+        let dir_fd = dir_file.as_raw_fd();
+
+        // 1. Fresh write publishes via renameat2(RENAME_NOREPLACE) with zero leftover temp files.
+        let dest_name = b"0123456789abcdef0123456789abcdef012345\0";
+        let payload_a = b"compressed-payload-alpha";
+        match write_loose_object_at_dir_fd_linux(dir_fd, b"obj", dest_name, payload_a, false) {
+            FanoutWriteResult::Published => {}
+            _ => panic!("expected Published on fresh publish"),
+        }
+        let dest_path = fanout.join("0123456789abcdef0123456789abcdef012345");
+        assert_eq!(std::fs::read(&dest_path).unwrap(), payload_a);
+        let orig_ino = std::fs::symlink_metadata(&dest_path).unwrap().ino();
+        let entries_after_first: Vec<_> = std::fs::read_dir(&fanout)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries_after_first.len(), 1, "no leftover tmp files");
+
+        // 2. Collision (`EEXIST`): pre-existing file bytes & inode MUST stay untouched
+        //    and the temporary file MUST be unlinked cleanly.
+        let payload_b = b"different-bytes-must-not-overwrite";
+        match write_loose_object_at_dir_fd_linux(dir_fd, b"obj", dest_name, payload_b, false) {
+            FanoutWriteResult::Published => {}
+            _ => panic!("expected Published (EEXIST idempotent) on collision"),
+        }
+        assert_eq!(
+            std::fs::read(&dest_path).unwrap(),
+            payload_a,
+            "RENAME_NOREPLACE must never overwrite an existing loose object"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&dest_path).unwrap().ino(),
+            orig_ino,
+            "existing loose object inode must remain unchanged"
+        );
+        let entries_after_collision: Vec<_> = std::fs::read_dir(&fanout)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries_after_collision.len(),
+            1,
+            "collision temp file must be unlinked cleanly"
+        );
+    }
+
+    #[test]
+    fn fast_object_lookup_read_verified_tree_direct_memoizes_and_rejects_corrupt() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join("hello.txt"), b"hello\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@t",
+                    "add",
+                    "hello.txt",
+                ])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let tree_hex = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD^{tree}"])
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let tree_oid = gix::ObjectId::from_hex(tree_hex.trim().as_bytes()).unwrap();
+        let common_dir = root.canonicalize().unwrap().join(".git");
+        let objects_dir = common_dir.join("objects");
+        let loose_path = objects_dir
+            .join(&tree_hex.trim()[..2])
+            .join(&tree_hex.trim()[2..]);
+        assert!(loose_path.is_file(), "expected loose tree object");
+
+        // 1. Inside a RepoScope: first read loads loose tree & populates RepoScope;
+        //    removing the loose file on disk still hits the scope memo!
+        let canon_root = root.canonicalize().unwrap();
+        let utf8_root = Utf8Path::from_path(&canon_root).unwrap();
+        let expected_raw = {
+            let _scope = repo_scope(utf8_root);
+            let lookup = FastObjectLookup::for_objects_dir_checked(&objects_dir, true).unwrap();
+            let mut inflate = gix::zlib::Decompress::new();
+            let raw = lookup
+                .read_verified_tree_direct(tree_oid, &mut inflate)
+                .unwrap()
+                .expect("expected loose tree hit");
+            assert!(
+                scoped_object_get(&common_dir, &tree_oid).is_some(),
+                "verified loose tree must be memoized in RepoScope"
+            );
+
+            // Remove loose object from disk while still inside the same RepoScope:
+            // read_verified_tree_direct must serve it from RepoScope memo!
+            let saved = std::fs::read(&loose_path).unwrap();
+            std::fs::remove_file(&loose_path).unwrap();
+            let raw2 = lookup
+                .read_verified_tree_direct(tree_oid, &mut inflate)
+                .unwrap()
+                .expect("expected RepoScope memo hit");
+            assert_eq!(raw, raw2);
+            std::fs::write(&loose_path, &saved).unwrap();
+            raw
+        };
+
+        // 2. Corrupt loose tree on disk (valid zlib of a DIFFERENT tree payload so
+        //    SHA-1 != target oid): must return Err(()) and NEVER poison RepoScope!
+        let fake_oid_hex = "1111111111111111111111111111111111111111";
+        let fake_oid = gix::ObjectId::from_hex(fake_oid_hex.as_bytes()).unwrap();
+        let fake_dir = objects_dir.join(&fake_oid_hex[..2]);
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        let fake_path = fake_dir.join(&fake_oid_hex[2..]);
+        let valid_loose_bytes = std::fs::read(&loose_path).unwrap();
+        std::fs::write(&fake_path, &valid_loose_bytes).unwrap();
+        {
+            let _scope = repo_scope(utf8_root);
+            let lookup = FastObjectLookup::for_objects_dir_checked(&objects_dir, true).unwrap();
+            let mut inflate = gix::zlib::Decompress::new();
+            let res = lookup.read_verified_tree_direct(fake_oid, &mut inflate);
+            assert!(
+                res.is_err(),
+                "corrupt loose tree (SHA-1 mismatch) must fail closed"
+            );
+            assert!(
+                scoped_object_get(&common_dir, &fake_oid).is_none(),
+                "corrupt loose tree must never be memoized in RepoScope"
+            );
+            assert!(!expected_raw.is_empty());
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn build_verified_untr_map_verifies_nested_gitignore_and_invalidates_on_racy_edit() {
+        use std::os::fd::AsRawFd as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().canonicalize().unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .env("GIT_AUTHOR_NAME", "T")
+                    .env("GIT_AUTHOR_EMAIL", "t@t")
+                    .env("GIT_COMMITTER_NAME", "T")
+                    .env("GIT_COMMITTER_EMAIL", "t@t")
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        run_git(&["init", "-q"]);
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(root.join("plain/deep")).unwrap();
+        std::fs::write(root.join(".gitignore"), b"*.log\n").unwrap();
+        std::fs::write(root.join("sub/.gitignore"), b"*.tmp\n").unwrap();
+        std::fs::write(root.join("sub/deep/a.txt"), b"hello\n").unwrap();
+        std::fs::write(root.join("plain/deep/b.txt"), b"world\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        run_git(&["update-index", "--untracked-cache"]);
+        run_git(&["status", "--porcelain"]);
+
+        // Backdate index + tracked files & dirs by 5s so UNTR stats are non-racy.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        let backdate = |p: &Path| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(past).unwrap();
+        };
+        backdate(&root.join(".gitignore"));
+        backdate(&root.join("sub/.gitignore"));
+        backdate(&root.join("sub/deep/a.txt"));
+        backdate(&root.join("plain/deep/b.txt"));
+        // Also touch index slightly AFTER the backdated files so files are non-racy.
+        let idx_time = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+        let idx_path = root.join(".git/index");
+        let idx_f = std::fs::File::options()
+            .write(true)
+            .open(&idx_path)
+            .unwrap();
+        idx_f.set_modified(idx_time).unwrap();
+        drop(idx_f);
+        // Re-run `git status` after backdating files so UNTR records the settled dir mtimes,
+        // then wait? No: git status writes fresh index mtime > old dir mtimes!
+        run_git(&["status", "--porcelain"]);
+
+        let common_dir = root.join(".git");
+        let index =
+            gix::index::File::at(&idx_path, gix::hash::Kind::Sha1, true, Default::default())
+                .unwrap();
+        let tree = build_tracked_dir_tree(&index);
+        let idx_meta = std::fs::symlink_metadata(&idx_path).unwrap();
+        use std::os::unix::fs::MetadataExt as _;
+        let idx_mtime = (idx_meta.mtime(), idx_meta.mtime_nsec());
+        let root_file = std::fs::File::open(&root).unwrap();
+
+        let sub_idx = tree
+            .nodes
+            .iter()
+            .position(|n| n.dir_rel == b"sub")
+            .expect("sub node");
+        let sub_deep_idx = tree
+            .nodes
+            .iter()
+            .position(|n| n.dir_rel == b"sub/deep")
+            .expect("sub/deep node");
+
+        // Wait 1.1s? No, simply backdate sub/.gitignore & dirs relative to index mtime:
+        // `idx_mtime` is already >= files, shift idx_mtime +2s in the test call to avoid sleeping!
+        let settled_idx_mtime = (idx_mtime.0 + 2, idx_mtime.1);
+        let cache = build_verified_untr_map_linux(
+            root_file.as_raw_fd(),
+            &common_dir,
+            &index,
+            &tree,
+            settled_idx_mtime,
+        )
+        .expect("expected verified UNTR map with nested .gitignore");
+        assert!(
+            cache.verified_gitignore[sub_idx],
+            "sub/.gitignore must be verified"
+        );
+        assert!(
+            cache.under_nested_gitignore[sub_idx] && cache.under_nested_gitignore[sub_deep_idx],
+            "sub and sub/deep must be marked under_nested_gitignore"
+        );
+        assert!(
+            cache.map[sub_idx].is_some() && cache.map[sub_deep_idx].is_some(),
+            "clean nested-.gitignore subtrees must be UNTR-prunable"
+        );
+
+        // Mutate sub/.gitignore in-place with SAME size & SAME mtime (racy edit!):
+        // build_verified_untr_map_linux must fail closed for sub and sub/deep!
+        let gi = root.join("sub/.gitignore");
+        let orig_gi = std::fs::read(&gi).unwrap();
+        std::fs::write(&gi, b"*.xxx\n").unwrap();
+        // Keep mtime <= settled_idx_mtime (racy!) by setting mtime == settled_idx_mtime.
+        let racy_sys = std::time::UNIX_EPOCH
+            + std::time::Duration::new(settled_idx_mtime.0 as u64, settled_idx_mtime.1 as u32);
+        std::fs::File::options()
+            .write(true)
+            .open(&gi)
+            .unwrap()
+            .set_modified(racy_sys)
+            .unwrap();
+        let cache_racy = build_verified_untr_map_linux(
+            root_file.as_raw_fd(),
+            &common_dir,
+            &index,
+            &tree,
+            settled_idx_mtime,
+        );
+        if let Some(c) = cache_racy {
+            assert!(
+                !c.verified_gitignore[sub_idx],
+                "racy-modified nested .gitignore must fail verification"
+            );
+            assert!(
+                c.map[sub_idx].is_none() && c.map[sub_deep_idx].is_none(),
+                "racy-modified nested .gitignore must disable UNTR for entire subtree"
+            );
+        }
+        std::fs::write(&gi, &orig_gi).unwrap();
+
+        // Replace sub/.gitignore with a symlink: must fail closed!
+        std::fs::remove_file(&gi).unwrap();
+        std::os::unix::fs::symlink(root.join(".gitignore"), &gi).unwrap();
+        let cache_sym = build_verified_untr_map_linux(
+            root_file.as_raw_fd(),
+            &common_dir,
+            &index,
+            &tree,
+            settled_idx_mtime,
+        );
+        if let Some(c) = cache_sym {
+            assert!(
+                c.map[sub_idx].is_none() && c.map[sub_deep_idx].is_none(),
+                "symlink nested .gitignore must fail closed"
+            );
         }
     }
 }
