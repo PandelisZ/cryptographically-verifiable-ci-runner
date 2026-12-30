@@ -3006,6 +3006,15 @@ mod dir_stat_cache {
                             Arc::from(text),
                             now_sec,
                         );
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        if crate::externals::file_cache::stamp_wave_active() {
+                            crate::externals::file_cache::store_stamp_wave_file_fp(
+                                std_path, open_fp, now_sec,
+                            );
+                        }
                         return Some((exts, Some(open_fp)));
                     }
                     if let Ok(mut g) = tsconfig_cache().write() {
@@ -3705,6 +3714,20 @@ mod dir_stat_cache {
         let has_cached = cache()
             .read()
             .is_ok_and(|g| g.get(dir).is_some_and(|(fp, _)| fp.is_some()));
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if !has_cached
+            && crate::externals::file_cache::stamp_wave_active()
+            && let Some(hit) = crate::externals::file_cache::lookup_stamp_wave_result(dir, now_sec)
+        {
+            match hit {
+                Ok(st) if !st.is_dir && !st.is_symlink => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                _ => {}
+            }
+        }
         if !has_cached && !check_vitest_bridge {
             let mut ran_leader = false;
             let mut local_racy: Option<(DirFingerprint, DirSnapshot, Option<Arc<std::fs::File>>)> =
@@ -4087,18 +4110,16 @@ mod dir_stat_cache {
                 }
                 if !self.snapshot_mode
                     && crate::externals::file_cache::stamp_wave_active()
-                    && let Some(st) =
-                        crate::externals::file_cache::lookup_stamp_wave(abs, self.now_sec)
+                    && let Some(hit) =
+                        crate::externals::file_cache::lookup_stamp_wave_result(abs, self.now_sec)
                 {
-                    return Some(Ok(st));
+                    return Some(hit);
                 }
                 let res = crate::externals::file_cache::fstatat_nofollow_rel(raw_fd, rel);
                 if self.snapshot_mode {
                     store_lstat_snapshot(abs, &res);
-                } else if crate::externals::file_cache::stamp_wave_active()
-                    && let Ok(st) = res
-                {
-                    crate::externals::file_cache::store_stamp_wave(abs, st, self.now_sec);
+                } else if crate::externals::file_cache::stamp_wave_active() {
+                    crate::externals::file_cache::store_stamp_wave_result(abs, &res, self.now_sec);
                 }
                 return Some(res);
             }
@@ -4502,17 +4523,32 @@ fn rails_observations(
     project_dir: &Utf8Path,
     candidates: &[Utf8PathBuf],
 ) -> Result<()> {
-    // In snapshot mode (`vci plan`), `config/` has only 3 direct candidates
-    // (`application.rb`, `boot.rb`, `environment.rb`; `environments/test.rb` is
-    // depth 2), so 3 direct `statx` probes beat a 4-syscall `read_dir` on a
-    // potentially large `config/` tree while still resolving absent `config/`
-    // from `project_dir`'s snapshot in 0 syscalls. In live mode, keep listing
-    // `config/` so absent optional `config/*.rb` candidates remain live-cacheable.
-    let allow_config_subdir: fn(&str) -> bool = if c.is_snapshot_mode() {
-        |_| false
-    } else {
-        |seg| seg == "config"
-    };
+    // In verified single-shot snapshot mode (`openat` + single `getdents64`,
+    // 0 `fstat`, 0 `close`), listing `config/` takes 2 syscalls and resolves
+    // `config/{application,boot,environment}.rb` (and absent `config/environments`)
+    // in 0 syscalls, beating 3–4 direct `newfstatat` probes while staying
+    // fail-closed on symlinks (`ELOOP` / `EntryKind::Other`). Outside verified
+    // single-shot snapshot mode, `config/` has only 3 direct candidates so
+    // direct probes beat an unverified 2-`getdents64` `read_dir`. In live mode,
+    // keep listing `config/` so absent optional `config/*.rb` candidates remain
+    // live-cacheable.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let snapshot_single_shot_config = c.is_snapshot_mode()
+        && dir_stat_cache::is_verified_single_shot_snapshot_dir(project_dir.as_std_path());
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let snapshot_single_shot_config = false;
+    let allow_config_subdir: fn(&str) -> bool =
+        if !c.is_snapshot_mode() || snapshot_single_shot_config {
+            |seg| seg == "config"
+        } else {
+            |_| false
+        };
 
     for p in candidates {
         c.observe_under(project_dir, p, Some(allow_config_subdir))?;
@@ -8033,5 +8069,114 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn ancestor_dir_snapshot_reuse_and_rails_single_shot_config_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let (_t, root) = tmp_repo();
+        let future = dir_stat_cache::now_unix_secs().saturating_add(3600);
+
+        // Multi-project sibling layout sharing `apps/` and `root`.
+        let p1 = root.join("apps/p1");
+        let p2 = root.join("apps/p2");
+        write(
+            &root,
+            "apps/p1/pyproject.toml",
+            "[project]\nname = \"p1\"\n",
+        );
+        write(&root, "apps/p1/tests/test_a.py", "def test_a(): pass\n");
+        write(
+            &root,
+            "apps/p2/pyproject.toml",
+            "[project]\nname = \"p2\"\n",
+        );
+        write(&root, "apps/p2/tests/test_b.py", "def test_b(): pass\n");
+
+        // In scoped `StampWave` recheck mode, sibling projects reuse `apps/`
+        // and `root` snapshots AND negative `lstat_under_open_dir_fd` probes.
+        let missing_probe = root.join("apps/does_not_exist.toml");
+        {
+            let _wave =
+                crate::externals::file_cache::enter_stamp_wave_scoped_for_test(root.as_std_path());
+            let mut local1 = dir_stat_cache::LocalDirCache::new_at_mode(future, false, false);
+            assert!(local1.entry_kind(root.as_std_path(), "apps").is_some());
+            assert!(
+                local1
+                    .entry_kind(root.join("apps").as_std_path(), "p1")
+                    .is_some()
+            );
+            assert!(matches!(
+                local1.lstat_under_open_dir_fd(missing_probe.as_std_path(), root.as_std_path()),
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound
+            ));
+            assert!(matches!(
+                crate::externals::file_cache::lookup_stamp_wave_result(
+                    missing_probe.as_std_path(),
+                    future
+                ),
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound
+            ));
+
+            // Second sibling project shares the cached ancestor dir snapshots and
+            // `StampWave` entries with zero invalidation drift.
+            let mut c1 = Collector::new_at_mode(&root, future, false, false);
+            pytest_observations(&mut c1, &root, &p1, &p1.join("tests/test_a.py")).unwrap();
+            let mut c2 = Collector::new_at_mode(&root, future, false, false);
+            pytest_observations(&mut c2, &root, &p2, &p2.join("tests/test_b.py")).unwrap();
+            assert_eq!(
+                c1.out.get(&RepoPath::new("apps/pyproject.toml").unwrap()),
+                Some(&Observation::Probe)
+            );
+            assert_eq!(
+                c2.out.get(&RepoPath::new("apps/pyproject.toml").unwrap()),
+                Some(&Observation::Probe)
+            );
+        }
+        // Wave drop clears negative probe.
+        assert!(
+            crate::externals::file_cache::lookup_stamp_wave_result(
+                missing_probe.as_std_path(),
+                future
+            )
+            .is_none()
+        );
+
+        // Rails `config/` single-shot snapshot parity + fail-closed symlink check.
+        let rails = root.join("demo/rails-app");
+        write(
+            &root,
+            "demo/rails-app/Gemfile",
+            "source 'https://rubygems.org'\n",
+        );
+        write(&root, "demo/rails-app/config/application.rb", "# app\n");
+        write(&root, "demo/rails-app/config/boot.rb", "# boot\n");
+        write(&root, "demo/rails-app/config/environment.rb", "# env\n");
+        let external_rb = root.join("demo/rails-app/real_test_env.rb");
+        write(&root, "demo/rails-app/real_test_env.rb", "# test env\n");
+        std::fs::create_dir_all(rails.join("config/environments")).unwrap();
+        symlink(&external_rb, rails.join("config/environments/test.rb")).unwrap();
+
+        let candidates = vec![
+            rails.join("Gemfile"),
+            rails.join("config/application.rb"),
+            rails.join("config/boot.rb"),
+            rails.join("config/environment.rb"),
+            rails.join("config/environments/test.rb"),
+        ];
+        let mut live_c = Collector::new_at_mode(&root, future, false, false);
+        rails_observations(&mut live_c, &root, &rails, &candidates).unwrap();
+
+        let _single = dir_stat_cache::verify_single_shot_snapshot_root(root.as_std_path());
+        let _ = dir_stat_cache::read_dir_snapshot_direct(root.as_std_path());
+        let _ = dir_stat_cache::read_dir_snapshot_direct(root.join("demo").as_std_path());
+        let mut snap_c = Collector::new_at_mode(&root, future, false, true);
+        rails_observations(&mut snap_c, &root, &rails, &candidates).unwrap();
+        assert_eq!(snap_c.out, live_c.out);
     }
 }
