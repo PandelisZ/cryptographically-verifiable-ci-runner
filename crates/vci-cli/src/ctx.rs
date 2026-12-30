@@ -537,8 +537,8 @@ fn working_tree_config_mode(root: &Utf8Path, snapshot_mode: bool) -> Result<Conf
             }
         }
     } else {
-        match crate::externals::file_cache::read_regular_file_direct_fp(p.as_std_path()) {
-            Ok((_, text)) => Ok(text),
+        match crate::externals::file_cache::read_regular_file_direct_no_stat(p.as_std_path()) {
+            Ok(text) => Ok(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
             Err(_) => std::fs::read_to_string(&p),
         }
@@ -817,14 +817,17 @@ pub struct Ctx {
     pub root: Utf8PathBuf,
     pub projects: Vec<Project>,
     _dir_fd_scope: crate::global::ScopedDirFdGuard,
+    _snapshot_single_shot: crate::global::ScopedSnapshotSingleShotGuard,
     _stamp_wave: crate::externals::file_cache::StampWaveGuard,
+    _uv_lock_wave: crate::externals::file_cache::UvLockWaveGuard,
 }
 
 impl Ctx {
     pub fn new(repo: Repo, root: Utf8PathBuf, config: Config) -> Result<Self> {
         let mut projects = Vec::new();
         let specs = config.project_specs();
-        let stamp_wave = if crate::global::is_readonly_plan_recheck_cli() {
+        let is_recheck = crate::global::is_readonly_plan_recheck_cli();
+        let stamp_wave = if is_recheck {
             crate::externals::file_cache::enter_stamp_wave()
         } else {
             crate::externals::file_cache::StampWaveGuard::empty()
@@ -835,19 +838,34 @@ impl Ctx {
         #[cfg(target_os = "linux")]
         let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
         #[cfg(target_os = "linux")]
+        let mut loaded_snaps: BTreeMap<Utf8PathBuf, crate::global::DirSnapshot> = BTreeMap::new();
+        #[cfg(target_os = "linux")]
         let dir_fd_scope = if root_is_canonical && !snapshot_mode {
             let preload_root =
                 !specs.is_empty() && !specs.iter().any(|s| s.rel == "." && s.adapter == "vitest");
-            crate::global::register_scoped_dir_fd_with_preload(root.as_std_path(), preload_root)
+            let (guard, preloaded) = crate::global::register_scoped_dir_fd_with_preload_snap(
+                root.as_std_path(),
+                preload_root,
+            );
+            if let Some((_, snap)) = preloaded {
+                loaded_snaps.insert(root.clone(), snap);
+            }
+            guard
         } else {
             crate::global::ScopedDirFdGuard::empty()
         };
         #[cfg(not(target_os = "linux"))]
         let dir_fd_scope = crate::global::ScopedDirFdGuard::empty();
         #[cfg(target_os = "linux")]
-        let mut verified_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+        let snapshot_single_shot = if root_is_canonical && snapshot_mode && specs.len() >= 3 {
+            crate::global::verify_single_shot_snapshot_root(root.as_std_path())
+        } else {
+            crate::global::ScopedSnapshotSingleShotGuard::empty()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let snapshot_single_shot = crate::global::ScopedSnapshotSingleShotGuard::empty();
         #[cfg(target_os = "linux")]
-        let mut loaded_snaps: BTreeMap<Utf8PathBuf, crate::global::DirSnapshot> = BTreeMap::new();
+        let mut verified_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
         #[cfg(target_os = "linux")]
         let preload_parents: BTreeSet<Utf8PathBuf> = if root_is_canonical {
             compute_preload_parents(&root, &specs, snapshot_mode)
@@ -958,12 +976,46 @@ impl Ctx {
                 adapter,
             });
         }
+        #[cfg(target_os = "linux")]
+        let uv_lock_wave = if !snapshot_mode && !is_recheck && projects.len() >= 2 {
+            let absent_dirs: Vec<std::path::PathBuf> = loaded_snaps
+                .iter()
+                .filter_map(|(dir, snap)| {
+                    let no_uv_lock = matches!(
+                        snap.get(std::ffi::OsStr::new("uv.lock")),
+                        None | Some(&crate::global::EntryKind::Directory)
+                    );
+                    if no_uv_lock
+                        && crate::global::cached_dir_snapshot_with_fp(dir.as_std_path())
+                            .is_some_and(|(fp, _)| fp.is_some())
+                    {
+                        Some(dir.as_std_path().to_path_buf())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            crate::externals::file_cache::enter_uv_lock_wave(
+                root.as_std_path(),
+                projects.len(),
+                absent_dirs,
+            )
+        } else {
+            crate::externals::file_cache::UvLockWaveGuard::empty()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let uv_lock_wave = {
+            let _ = is_recheck;
+            crate::externals::file_cache::UvLockWaveGuard::empty()
+        };
         Ok(Self {
             repo,
             root,
             projects,
             _dir_fd_scope: dir_fd_scope,
+            _snapshot_single_shot: snapshot_single_shot,
             _stamp_wave: stamp_wave,
+            _uv_lock_wave: uv_lock_wave,
         })
     }
 }

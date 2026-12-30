@@ -50,8 +50,42 @@ pub fn uv_lock_packages(
     project_dir: &Utf8Path,
     repo_root: &Utf8Path,
 ) -> Result<Option<LockedPackages>, String> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let wave_token = file_cache::begin_uv_lock_wave_call(repo_root.as_std_path());
+
     let mut dir = Some(project_dir);
-    while let Some(d) = dir {
+    let result = loop {
+        let Some(d) = dir else {
+            break Ok(None);
+        };
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let wave_entry = wave_token
+            .then(|| file_cache::lookup_uv_lock_wave_dir(d.as_std_path()))
+            .flatten();
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(hit) = wave_entry {
+            match hit {
+                file_cache::UvLockWaveDir::Absent => {
+                    if d == repo_root || !d.starts_with(repo_root) {
+                        break Ok(None);
+                    }
+                    dir = d.parent();
+                    continue;
+                }
+                file_cache::UvLockWaveDir::Parsed(pkgs) => {
+                    break Ok(Some((*pkgs).clone()));
+                }
+            }
+        }
         #[cfg(unix)]
         let known_entry = crate::global::cached_dir_entry_if_loaded(d.as_std_path(), "uv.lock");
         #[cfg(unix)]
@@ -68,15 +102,32 @@ pub fn uv_lock_packages(
             #[cfg(not(unix))]
             let res_opt = file_cache::read_uv_lock_if_file(&p);
             if let Some(res) = res_opt {
-                return res.map(|arc| Some((*arc).clone()));
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                if wave_token
+                    && let Ok(ref arc) = res
+                    && file_cache::is_uv_lock_live_cached(p.as_std_path())
+                {
+                    file_cache::store_uv_lock_wave_parsed(d.as_std_path(), arc);
+                }
+                break res.map(|arc| Some((*arc).clone()));
             }
         }
         if d == repo_root || !d.starts_with(repo_root) {
-            break;
+            break Ok(None);
         }
         dir = d.parent();
+    };
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if wave_token {
+        file_cache::finish_uv_lock_wave_call();
     }
-    Ok(None)
+    result
 }
 
 pub fn parse_uv_lock(text: &str) -> Result<LockedPackages, String> {
@@ -2012,6 +2063,11 @@ pub(crate) mod file_cache {
         &SF
     }
 
+    fn cold_pkg_json_sf() -> &'static Singleflight<PathBuf, Option<Arc<str>>> {
+        static SF: Singleflight<PathBuf, Option<Arc<str>>> = Singleflight::new();
+        &SF
+    }
+
     fn hidden_lock_cache() -> &'static RwLock<HiddenLockCacheMap> {
         static CACHE: RwLock<HiddenLockCacheMap> = RwLock::new(BTreeMap::new());
         &CACHE
@@ -2313,6 +2369,11 @@ pub(crate) mod file_cache {
         const SYS_GETDENTS64: c_long = 61;
 
         #[cfg(target_arch = "x86_64")]
+        const SYS_FSTATFS: c_long = 138;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_FSTATFS: c_long = 44;
+
+        #[cfg(target_arch = "x86_64")]
         const SYS_OPENAT: c_long = 257;
         #[cfg(target_arch = "aarch64")]
         const SYS_OPENAT: c_long = 56;
@@ -2578,15 +2639,207 @@ pub(crate) mod file_cache {
                 .open(dir)
         }
 
+        /// Minimum remaining buffer headroom (bytes) required to treat a single
+        /// `getdents64` return on a verified local Linux filesystem (`ext4`,
+        /// `tmpfs`, `xfs`) as complete without issuing a trailing EOF
+        /// `getdents64` syscall. The largest `linux_dirent64` for
+        /// `NAME_MAX = 255` is `align8(19 + 255 + 1) = 280` bytes.
+        pub(super) const GETDENTS64_SINGLE_SHOT_MIN_HEADROOM: usize = 512;
+
+        static SINGLE_SHOT_DEV_CACHE: std::sync::Mutex<Vec<(u64, bool)>> =
+            std::sync::Mutex::new(Vec::new());
+
+        /// Return `true` iff `fd` resides on a verified local Linux filesystem
+        /// whose `iterate_shared` strictly fills the `getdents64` buffer until
+        /// EOF or `reclen > remaining` (`ext4`, `tmpfs`, `xfs`). Caches per-`st_dev`
+        /// results when `st_dev` is already known from `fstat`.
+        pub(super) fn fstatfs_is_single_shot_local_fs(fd: RawFd, st_dev: Option<u64>) -> bool {
+            const EXT4_SUPER_MAGIC: u64 = 0xef53;
+            const TMPFS_MAGIC: u64 = 0x0102_1994;
+            const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+
+            if let Some(dev) = st_dev
+                && let Ok(cache) = SINGLE_SHOT_DEV_CACHE.lock()
+                && let Some(&(_, ok)) = cache.iter().find(|&&(d, _)| d == dev)
+            {
+                return ok;
+            }
+
+            // `struct statfs` has `f_type` (`__kernel_long_t`) at offset 0 on
+            // both x86_64 and aarch64 Linux.
+            let mut buf = MaybeUninit::<[u64; 32]>::zeroed();
+            // SAFETY: `fd` is open and `buf` is a 256-byte 8-byte-aligned buffer.
+            let rc = unsafe { syscall(SYS_FSTATFS, fd, buf.as_mut_ptr()) };
+            let ok = if rc == 0 {
+                // SAFETY: `fstatfs` succeeded and populated `f_type` at word 0.
+                let f_type = unsafe { buf.assume_init()[0] };
+                matches!(f_type, EXT4_SUPER_MAGIC | TMPFS_MAGIC | XFS_SUPER_MAGIC)
+            } else {
+                false
+            };
+            if let Some(dev) = st_dev
+                && let Ok(mut cache) = SINGLE_SHOT_DEV_CACHE.lock()
+            {
+                if let Some(slot) = cache.iter_mut().find(|(d, _)| *d == dev) {
+                    slot.1 = ok;
+                } else {
+                    if cache.len() >= 16 {
+                        cache.remove(0);
+                    }
+                    cache.push((dev, ok));
+                }
+            }
+            ok
+        }
+
+        fn unescape_mountinfo_field(raw: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+            if !raw.contains(&b'\\') {
+                return Some(std::borrow::Cow::Borrowed(raw));
+            }
+            let mut out = Vec::with_capacity(raw.len());
+            let mut i = 0usize;
+            while i < raw.len() {
+                if raw[i] == b'\\' {
+                    if i + 3 >= raw.len() {
+                        return None;
+                    }
+                    let d0 = raw[i + 1].checked_sub(b'0')?;
+                    let d1 = raw[i + 2].checked_sub(b'0')?;
+                    let d2 = raw[i + 3].checked_sub(b'0')?;
+                    if d0 > 7 || d1 > 7 || d2 > 7 {
+                        return None;
+                    }
+                    let val = (u16::from(d0) << 6) | (u16::from(d1) << 3) | u16::from(d2);
+                    let byte = u8::try_from(val).ok()?;
+                    out.push(byte);
+                    i += 4;
+                } else {
+                    out.push(raw[i]);
+                    i += 1;
+                }
+            }
+            Some(std::borrow::Cow::Owned(out))
+        }
+
+        /// Parse `/proc/self/mountinfo` bytes and return `Some(false)` when no
+        /// strict descendant mount point exists under `root_bytes`, `Some(true)`
+        /// when one exists, or `None` on empty/malformed payload (fail-closed).
+        pub(super) fn mountinfo_has_strict_descendant_mount(
+            mountinfo: &[u8],
+            root_bytes: &[u8],
+        ) -> Option<bool> {
+            if mountinfo.is_empty() || root_bytes.is_empty() || root_bytes[0] != b'/' {
+                return None;
+            }
+            let mut root_norm = root_bytes;
+            while root_norm.len() > 1 && root_norm.ends_with(b"/") {
+                root_norm = &root_norm[..root_norm.len() - 1];
+            }
+            let mut saw_line = false;
+            for line in mountinfo.split(|&b| b == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                saw_line = true;
+                let mp_raw = line.split(|&b| b == b' ').nth(4)?;
+                if mp_raw.is_empty() {
+                    return None;
+                }
+                let mp = unescape_mountinfo_field(mp_raw)?;
+                let mut mp_norm = mp.as_ref();
+                while mp_norm.len() > 1 && mp_norm.ends_with(b"/") {
+                    mp_norm = &mp_norm[..mp_norm.len() - 1];
+                }
+                if mp_norm == root_norm {
+                    continue;
+                }
+                if root_norm == b"/"
+                    || (mp_norm.len() > root_norm.len()
+                        && mp_norm.starts_with(root_norm)
+                        && mp_norm[root_norm.len()] == b'/')
+                {
+                    return Some(true);
+                }
+            }
+            saw_line.then_some(false)
+        }
+
+        /// Verify that canonical `root_path` (`root_fd`) resides on a
+        /// single-shot-safe local Linux filesystem (`ext4`, `tmpfs`, `xfs`)
+        /// AND has no strict descendant mount points under `root_path`.
+        pub(super) fn verify_single_shot_local_root(root_fd: RawFd, root_path: &Path) -> bool {
+            use std::io::Read as _;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            const O_RDONLY_CLOEXEC: i32 = 0x0008_0000;
+            if !fstatfs_is_single_shot_local_fs(root_fd, None) {
+                return false;
+            }
+            let Ok(mut f) = openat_bytes(AT_FDCWD, b"/proc/self/mountinfo", O_RDONLY_CLOEXEC)
+            else {
+                return false;
+            };
+            let mut stack = [0u8; 16_384];
+            let mut heap: Vec<u8> = Vec::new();
+            let mut filled = 0usize;
+            loop {
+                if heap.is_empty() {
+                    match f.read(&mut stack[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            filled += n;
+                            if filled == stack.len() {
+                                heap.reserve(stack.len() * 2);
+                                heap.extend_from_slice(&stack[..filled]);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return false,
+                    }
+                } else {
+                    let mut chunk = [0u8; 8192];
+                    match f.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            heap.extend_from_slice(&chunk[..n]);
+                            if heap.len() > 2 * 1024 * 1024 {
+                                return false;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return false,
+                    }
+                }
+            }
+            let mountinfo: &[u8] = if heap.is_empty() {
+                &stack[..filled]
+            } else {
+                &heap
+            };
+            matches!(
+                mountinfo_has_strict_descendant_mount(mountinfo, root_path.as_os_str().as_bytes()),
+                Some(false)
+            )
+        }
+
         /// Stream UTF-8 entry names from an open directory fd via
         /// `SYS_getdents64` into a 64 KiB aligned uninitialized TLS scratch
         /// buffer (zero glibc `fdopendir` heap allocation, zero per-entry stat,
-        /// fewer refills on large `.pnpm` stores).
-        pub(super) fn read_dir_utf8_names_from_fd(fd: RawFd) -> std::io::Result<Vec<Arc<str>>> {
+        /// fewer refills on large `.pnpm` stores, and single-shot EOF elision on
+        /// verified local Linux filesystems).
+        pub(super) fn read_dir_utf8_names_from_fd_opts(
+            fd: RawFd,
+            st_dev: Option<u64>,
+            verified_local_fs: bool,
+        ) -> std::io::Result<Vec<Arc<str>>> {
+            let single_shot = verified_local_fs
+                || st_dev.is_some_and(|dev| fstatfs_is_single_shot_local_fs(fd, Some(dev)));
+
             fn drain_with_buf(
                 fd: RawFd,
                 buf_ptr: *mut u8,
                 buf_len: usize,
+                single_shot: bool,
             ) -> std::io::Result<Vec<Arc<str>>> {
                 let mut entries = Vec::new();
                 loop {
@@ -2648,6 +2901,9 @@ pub(crate) mod file_cache {
                             entries.push(Arc::from(utf8));
                         }
                     }
+                    if single_shot && buf_len - total >= GETDENTS64_SINGLE_SHOT_MIN_HEADROOM {
+                        break;
+                    }
                 }
                 Ok(entries)
             }
@@ -2659,11 +2915,16 @@ pub(crate) mod file_cache {
                         scratch.reserve_exact(need);
                     }
                     let buf_len = scratch.capacity() * std::mem::size_of::<MaybeUninit<u64>>();
-                    return drain_with_buf(fd, scratch.as_mut_ptr().cast::<u8>(), buf_len);
+                    return drain_with_buf(
+                        fd,
+                        scratch.as_mut_ptr().cast::<u8>(),
+                        buf_len,
+                        single_shot,
+                    );
                 }
                 let mut fallback = Vec::<MaybeUninit<u64>>::with_capacity(GETDENTS64_TLS_U64S);
                 let buf_len = fallback.capacity() * std::mem::size_of::<MaybeUninit<u64>>();
-                drain_with_buf(fd, fallback.as_mut_ptr().cast::<u8>(), buf_len)
+                drain_with_buf(fd, fallback.as_mut_ptr().cast::<u8>(), buf_len, single_shot)
             })
         }
 
@@ -2777,6 +3038,57 @@ pub(crate) mod file_cache {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
+    pub(crate) const GETDENTS64_SINGLE_SHOT_MIN_HEADROOM: usize =
+        linux_fstat::GETDENTS64_SINGLE_SHOT_MIN_HEADROOM;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn fstatfs_is_single_shot_local_fs(
+        fd: std::os::fd::RawFd,
+        st_dev: Option<u64>,
+    ) -> bool {
+        linux_fstat::fstatfs_is_single_shot_local_fs(fd, st_dev)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn verify_single_shot_local_root(
+        root_fd: std::os::fd::RawFd,
+        root_path: &Path,
+    ) -> bool {
+        linux_fstat::verify_single_shot_local_root(root_fd, root_path)
+    }
+
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn mountinfo_has_strict_descendant_mount_for_test(
+        mountinfo: &[u8],
+        root_bytes: &[u8],
+    ) -> Option<bool> {
+        linux_fstat::mountinfo_has_strict_descendant_mount(mountinfo, root_bytes)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[derive(Debug, Clone, Copy)]
+    enum StampWaveEntry {
+        Found(LinuxLstat),
+        NotFound,
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     const MAX_STAMP_WAVE_ENTRIES: usize = 1024;
     #[cfg(all(
         target_os = "linux",
@@ -2792,7 +3104,7 @@ pub(crate) mod file_cache {
         active: usize,
         #[cfg(test)]
         test_scopes: Vec<PathBuf>,
-        entries: BTreeMap<PathBuf, LinuxLstat>,
+        entries: BTreeMap<PathBuf, StampWaveEntry>,
         dir_fds: Vec<(PathBuf, Arc<std::fs::File>)>,
     }
 
@@ -2991,13 +3303,42 @@ pub(crate) mod file_cache {
             return None;
         }
         let norm = normalized_path_cow(path);
-        let st = stamp_wave_state().read().ok().and_then(|g| {
+        let entry = stamp_wave_state().read().ok().and_then(|g| {
             if g.active == 0 || !stamp_wave_allows_path(&g, norm.as_ref()) {
                 return None;
             }
             g.entries.get(norm.as_ref()).copied()
         })?;
-        stamp_wave_lstat_cacheable(st, now_sec).then_some(st)
+        match entry {
+            StampWaveEntry::Found(st) => stamp_wave_lstat_cacheable(st, now_sec).then_some(st),
+            StampWaveEntry::NotFound => None,
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn lookup_stamp_wave_result(
+        path: &Path,
+        now_sec: i64,
+    ) -> Option<std::io::Result<LinuxLstat>> {
+        if !stamp_wave_active() {
+            return None;
+        }
+        let norm = normalized_path_cow(path);
+        let entry = stamp_wave_state().read().ok().and_then(|g| {
+            if g.active == 0 || !stamp_wave_allows_path(&g, norm.as_ref()) {
+                return None;
+            }
+            g.entries.get(norm.as_ref()).copied()
+        })?;
+        match entry {
+            StampWaveEntry::Found(st) => stamp_wave_lstat_cacheable(st, now_sec).then_some(Ok(st)),
+            StampWaveEntry::NotFound => {
+                Some(Err(std::io::Error::from(std::io::ErrorKind::NotFound)))
+            }
+        }
     }
 
     #[cfg(all(
@@ -3016,8 +3357,311 @@ pub(crate) mod file_cache {
             if g.entries.len() >= MAX_STAMP_WAVE_ENTRIES && !g.entries.contains_key(norm.as_ref()) {
                 g.entries.clear();
             }
-            g.entries.insert(norm.into_owned(), st);
+            g.entries
+                .insert(norm.into_owned(), StampWaveEntry::Found(st));
         }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn store_stamp_wave_not_found(path: &Path) {
+        if !stamp_wave_active() {
+            return;
+        }
+        let norm = normalized_path_cow(path);
+        if let Ok(mut g) = stamp_wave_state().write() {
+            if g.active == 0 || !stamp_wave_allows_path(&g, norm.as_ref()) {
+                return;
+            }
+            if g.entries.len() >= MAX_STAMP_WAVE_ENTRIES && !g.entries.contains_key(norm.as_ref()) {
+                g.entries.clear();
+            }
+            g.entries
+                .insert(norm.into_owned(), StampWaveEntry::NotFound);
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn store_stamp_wave_result(
+        path: &Path,
+        res: &std::io::Result<LinuxLstat>,
+        now_sec: i64,
+    ) {
+        if !stamp_wave_active() {
+            return;
+        }
+        match res {
+            Ok(st) => store_stamp_wave(path, *st, now_sec),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(linux_fstat::ENOTDIR) =>
+            {
+                store_stamp_wave_not_found(path);
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[derive(Clone)]
+    pub(super) enum UvLockWaveDir {
+        Absent,
+        Parsed(Arc<LockedPackages>),
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    struct UvLockWaveState {
+        token: u64,
+        root: PathBuf,
+        remaining: usize,
+        dirs: BTreeMap<PathBuf, UvLockWaveDir>,
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    static UV_LOCK_WAVE_ACTIVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn uv_lock_wave_state() -> &'static RwLock<Option<UvLockWaveState>> {
+        static STATE: RwLock<Option<UvLockWaveState>> = RwLock::new(None);
+        &STATE
+    }
+
+    /// Self-expiring pre-execution `uv.lock` wave guard for multi-project
+    /// `vci run` / `vci ci` startup.
+    ///
+    /// Shares non-racy preloaded ancestor directory absence proofs and parsed
+    /// lockfiles across the initial `ctx.projects.iter().map(uv_lock_packages)`
+    /// burst BEFORE any test process is listed or spawned, then immediately
+    /// self-destructs once all `project_count` calls finish (or on `Drop`).
+    /// Never consulted by `global::observations` or post-test hashing.
+    #[derive(Debug, Default)]
+    pub(crate) struct UvLockWaveGuard {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        token: Option<u64>,
+    }
+
+    impl UvLockWaveGuard {
+        pub(crate) fn empty() -> Self {
+            Self {
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                token: None,
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    impl Drop for UvLockWaveGuard {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+
+            let Some(token) = self.token.take() else {
+                return;
+            };
+            if let Ok(mut g) = uv_lock_wave_state().write()
+                && g.as_ref().is_some_and(|st| st.token == token)
+            {
+                *g = None;
+                UV_LOCK_WAVE_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn enter_uv_lock_wave_impl(
+        root: &Path,
+        project_count: usize,
+        absent_dirs: Vec<PathBuf>,
+    ) -> UvLockWaveGuard {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+        if project_count < 2 {
+            return UvLockWaveGuard::empty();
+        }
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let mut dirs = BTreeMap::new();
+        for d in absent_dirs {
+            dirs.insert(normalized_path_cow(&d).into_owned(), UvLockWaveDir::Absent);
+        }
+        let norm_root = normalized_path_cow(root).into_owned();
+        if let Ok(mut g) = uv_lock_wave_state().write() {
+            *g = Some(UvLockWaveState {
+                token,
+                root: norm_root,
+                remaining: project_count,
+                dirs,
+            });
+            UV_LOCK_WAVE_ACTIVE.store(true, Ordering::Release);
+            return UvLockWaveGuard { token: Some(token) };
+        }
+        UvLockWaveGuard::empty()
+    }
+
+    /// Arm a self-expiring pre-execution `uv.lock` wave for a multi-project
+    /// `Ctx` in production (`vci run` / `vci ci`). Disabled in `#[cfg(test)]`
+    /// unless explicitly entered via `enter_uv_lock_wave_for_test`.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn enter_uv_lock_wave(
+        root: &Path,
+        project_count: usize,
+        absent_dirs: Vec<PathBuf>,
+    ) -> UvLockWaveGuard {
+        #[cfg(test)]
+        {
+            let _ = (root, project_count, absent_dirs);
+            UvLockWaveGuard::empty()
+        }
+        #[cfg(not(test))]
+        {
+            enter_uv_lock_wave_impl(root, project_count, absent_dirs)
+        }
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(crate) fn enter_uv_lock_wave(
+        _root: &Path,
+        _project_count: usize,
+        _absent_dirs: Vec<PathBuf>,
+    ) -> UvLockWaveGuard {
+        UvLockWaveGuard::empty()
+    }
+
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn enter_uv_lock_wave_for_test(
+        root: &Path,
+        project_count: usize,
+        absent_dirs: Vec<PathBuf>,
+    ) -> UvLockWaveGuard {
+        enter_uv_lock_wave_impl(root, project_count, absent_dirs)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn begin_uv_lock_wave_call(repo_root: &Path) -> bool {
+        use std::sync::atomic::Ordering;
+
+        if !UV_LOCK_WAVE_ACTIVE.load(Ordering::Acquire) {
+            return false;
+        }
+        let norm_root = normalized_path_cow(repo_root);
+        uv_lock_wave_state().read().ok().is_some_and(|g| {
+            g.as_ref()
+                .is_some_and(|st| st.remaining > 0 && st.root == norm_root.as_ref())
+        })
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn lookup_uv_lock_wave_dir(dir: &Path) -> Option<UvLockWaveDir> {
+        use std::sync::atomic::Ordering;
+
+        if !UV_LOCK_WAVE_ACTIVE.load(Ordering::Acquire) {
+            return None;
+        }
+        let norm = normalized_path_cow(dir);
+        uv_lock_wave_state()
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref()?.dirs.get(norm.as_ref()).cloned())
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn store_uv_lock_wave_parsed(dir: &Path, pkgs: &Arc<LockedPackages>) {
+        use std::sync::atomic::Ordering;
+
+        if !UV_LOCK_WAVE_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let norm = normalized_path_cow(dir);
+        if let Ok(mut g) = uv_lock_wave_state().write()
+            && let Some(st) = g.as_mut()
+            && st.remaining > 0
+            && st.dirs.len() < 64
+        {
+            st.dirs
+                .insert(norm.into_owned(), UvLockWaveDir::Parsed(Arc::clone(pkgs)));
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn finish_uv_lock_wave_call() {
+        use std::sync::atomic::Ordering;
+
+        if !UV_LOCK_WAVE_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut g) = uv_lock_wave_state().write()
+            && let Some(st) = g.as_mut()
+        {
+            st.remaining = st.remaining.saturating_sub(1);
+            if st.remaining == 0 {
+                *g = None;
+                UV_LOCK_WAVE_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn is_uv_lock_live_cached(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        uv_lock_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.get(norm.as_ref()).is_some_and(|e| e.live_fp.is_some()))
     }
 
     #[cfg(all(
@@ -3177,9 +3821,9 @@ pub(crate) mod file_cache {
         let snapshot_mode = crate::global::readonly_plan_snapshot_mode();
         if !snapshot_mode
             && stamp_wave_active()
-            && let Some(st) = lookup_stamp_wave(path, now_unix_secs())
+            && let Some(cached) = lookup_stamp_wave_result(path, now_unix_secs())
         {
-            return Ok(st);
+            return cached;
         }
         if let Some(res) = crate::global::lstat_under_cached_dir_fd(path) {
             return res;
@@ -3192,10 +3836,8 @@ pub(crate) mod file_cache {
                 .and_then(linux_stat_to_lstat);
         if snapshot_mode {
             crate::global::store_lstat_snapshot(path, &res);
-        } else if stamp_wave_active()
-            && let Ok(st) = res
-        {
-            store_stamp_wave(path, st, now_unix_secs());
+        } else if stamp_wave_active() {
+            store_stamp_wave_result(path, &res, now_unix_secs());
         }
         res
     }
@@ -3213,46 +3855,165 @@ pub(crate) mod file_cache {
         linux_stat_to_lstat(st)
     }
 
-    /// Open `path` (following symlinks), check `S_IFREG` via `fstat(fd)`, and
-    /// read as UTF-8 with a 32 KiB stack `pread64` — zero `statx` syscalls.
-    /// Returns `Ok(None)` when `path` does not exist or is not a regular file,
-    /// and preserves `EACCES` errors when `path` resolves to an unreadable
-    /// regular file (matching `path.is_file()` + `std::fs::read_to_string`).
+    /// Open `path` (following symlinks) and read as UTF-8 with a 32 KiB stack
+    /// `pread64` — zero `statx` syscalls, and zero `fstat(fd)` syscalls for
+    /// non-empty regular files `< 32 KiB`. Falls back to `fstat(fd)` for
+    /// `first_n == 0` (to distinguish empty regular files from `/dev/null`) and
+    /// `first_n == 32 KiB` (to reject non-regular streams like `/dev/zero` and
+    /// size the tail read). Returns `Ok(None)` when `path` does not exist or is
+    /// not a regular file, and preserves `EACCES` errors when `path` resolves
+    /// to an unreadable regular file (matching `path.is_file()` +
+    /// `std::fs::read_to_string`).
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn read_regular_file_if_file_fstat(path: &Path) -> std::io::Result<Option<String>> {
+        use std::mem::MaybeUninit;
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
-        let mut f = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(linux_fstat::OPEN_NONBLOCK_CLOEXEC)
-            .open(path)
-        {
-            Ok(f) => f,
-            Err(e)
+        let f = match crate::global::open_file_nofollow_under_cached_dir_fd(path) {
+            Some(Ok(f)) => f,
+            Some(Err(e)) if e.raw_os_error() == Some(linux_fstat::ELOOP) => {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(linux_fstat::OPEN_NONBLOCK_CLOEXEC)
+                    .open(path)
+                {
+                    Ok(f) => f,
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(linux_fstat::ENOENT | linux_fstat::ENOTDIR | linux_fstat::ELOOP)
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) if e.raw_os_error() == Some(linux_fstat::EACCES) => {
+                        return match stat_follow_path(path) {
+                            Ok(st) if st.is_file => Err(e),
+                            _ => Ok(None),
+                        };
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Some(Err(e))
                 if matches!(
                     e.raw_os_error(),
-                    Some(linux_fstat::ENOENT | linux_fstat::ENOTDIR | linux_fstat::ELOOP)
+                    Some(linux_fstat::ENOENT | linux_fstat::ENOTDIR)
                 ) =>
             {
                 return Ok(None);
             }
-            Err(e) if e.raw_os_error() == Some(linux_fstat::EACCES) => {
+            Some(Err(e)) if e.raw_os_error() == Some(linux_fstat::EACCES) => {
                 return match stat_follow_path(path) {
                     Ok(st) if st.is_file => Err(e),
                     _ => Ok(None),
                 };
             }
+            Some(Err(e)) => return Err(e),
+            None => match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(linux_fstat::OPEN_NONBLOCK_CLOEXEC)
+                .open(path)
+            {
+                Ok(f) => f,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(linux_fstat::ENOENT | linux_fstat::ENOTDIR | linux_fstat::ELOOP)
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) if e.raw_os_error() == Some(linux_fstat::EACCES) => {
+                    return match stat_follow_path(path) {
+                        Ok(st) if st.is_file => Err(e),
+                        _ => Ok(None),
+                    };
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        let fd = f.as_raw_fd();
+        let mut stack = MaybeUninit::<[u8; linux_fstat::SMALL_FILE_PREAD_STACK_CAP]>::uninit();
+        let buf_ptr = stack.as_mut_ptr().cast::<u8>();
+
+        let first_n = match linux_fstat::pread64_fd(
+            fd,
+            buf_ptr,
+            linux_fstat::SMALL_FILE_PREAD_STACK_CAP,
+            0,
+        ) {
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(linux_fstat::EISDIR | linux_fstat::ESPIPE)
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
-        let st = linux_fstat::fstat_fd(f.as_raw_fd())?;
+
+        if first_n == 0 {
+            let st = linux_fstat::fstat_fd(fd)?;
+            return Ok(st.is_regular_file().then(String::new));
+        }
+
+        if first_n < linux_fstat::SMALL_FILE_PREAD_STACK_CAP {
+            // SAFETY: `pread64` initialized `stack[..first_n]`.
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
+            let s = std::str::from_utf8(slice)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            return Ok(Some(s.to_owned()));
+        }
+
+        let st = linux_fstat::fstat_fd(fd)?;
         if !st.is_regular_file() {
             return Ok(None);
         }
-        read_open_file_with_len(&mut f, st.size_u64()).map(Some)
+        let expected = usize::try_from(st.size_u64()).ok();
+        let cap = expected.unwrap_or(first_n).clamp(first_n, 16 * 1024 * 1024);
+        let mut out = Vec::with_capacity(cap.saturating_add(1));
+        // SAFETY: `pread64` initialized `stack[..first_n]`.
+        let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
+        out.extend_from_slice(slice);
+        let mut off = i64::try_from(first_n).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+        })?;
+        loop {
+            if out.len() == out.capacity() {
+                let grow = out.capacity().max(linux_fstat::SMALL_FILE_PREAD_STACK_CAP);
+                out.reserve(grow);
+            }
+            let spare = out.spare_capacity_mut();
+            let req = spare.len();
+            let n = linux_fstat::pread64_fd(fd, spare.as_mut_ptr().cast::<u8>(), req, off)?;
+            if n == 0 {
+                break;
+            }
+            let new_len = out.len().checked_add(n).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file size overflow")
+            })?;
+            // SAFETY: `pread64` initialized `n` bytes at `spare[..n]` and `new_len <= out.capacity()`.
+            unsafe { out.set_len(new_len) };
+            if expected == Some(new_len) && n < req {
+                break;
+            }
+            let step = i64::try_from(n).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+            })?;
+            off = off.checked_add(step).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file offset overflow")
+            })?;
+        }
+        String::from_utf8(out)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// Open `file` (following symlinks), inspect `fstat(fd)` (zero `statx` on
@@ -3266,7 +4027,14 @@ pub(crate) mod file_cache {
     ) -> std::io::Result<(bool, FileFingerprint, String)> {
         use std::os::fd::AsRawFd as _;
 
-        let mut f = std::fs::File::open(file)?;
+        let mut f = match crate::global::open_file_nofollow_under_cached_dir_fd(file) {
+            Some(Ok(f)) => f,
+            Some(Err(e)) if e.raw_os_error() == Some(linux_fstat::ELOOP) => {
+                std::fs::File::open(file)?
+            }
+            Some(Err(e)) => return Err(e),
+            None => std::fs::File::open(file)?,
+        };
         let st = linux_fstat::fstat_fd(f.as_raw_fd())?;
         let is_file = st.is_regular_file();
         let fp = st.to_file_fingerprint()?;
@@ -3628,6 +4396,24 @@ pub(crate) mod file_cache {
     pub(crate) fn read_regular_file_direct_fp(
         file: &Path,
     ) -> std::io::Result<(FileFingerprint, String)> {
+        read_regular_file_direct_with_pre_stat(file, None)
+    }
+
+    /// Direct non-blocking, no-follow open + read for a regular file, reusing
+    /// an already-obtained non-symlink `pre_fp` (`len < 32 KiB`) to skip
+    /// `fstat(fd)` when the single 32 KiB `pread64` matches `pre_fp.len`
+    /// exactly. Falls back fail-closed to `fstat(fd)` on any size drift or
+    /// `>= 32 KiB` file.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[inline(never)]
+    pub(crate) fn read_regular_file_direct_with_pre_stat(
+        file: &Path,
+        pre_fp: Option<FileFingerprint>,
+    ) -> std::io::Result<(FileFingerprint, String)> {
+        use std::mem::MaybeUninit;
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -3638,6 +4424,49 @@ pub(crate) mod file_cache {
                 .custom_flags(linux_fstat::OPEN_NOFOLLOW_NONBLOCK_CLOEXEC)
                 .open(file)?,
         };
+        if let Some(hint_fp) = pre_fp
+            && hint_fp.len < linux_fstat::SMALL_FILE_PREAD_STACK_CAP as u64
+        {
+            let fd = f.as_raw_fd();
+            let mut stack = MaybeUninit::<[u8; linux_fstat::SMALL_FILE_PREAD_STACK_CAP]>::uninit();
+            let buf_ptr = stack.as_mut_ptr().cast::<u8>();
+            let first_n = match linux_fstat::pread64_fd(
+                fd,
+                buf_ptr,
+                linux_fstat::SMALL_FILE_PREAD_STACK_CAP,
+                0,
+            ) {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(linux_fstat::EISDIR | linux_fstat::ESPIPE)
+                    ) =>
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "not a regular file",
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            if first_n < linux_fstat::SMALL_FILE_PREAD_STACK_CAP
+                && u64::try_from(first_n).ok() == Some(hint_fp.len)
+            {
+                // SAFETY: `pread64` initialized `stack[..first_n]`.
+                let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), first_n) };
+                let text = std::str::from_utf8(slice)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+                    .to_owned();
+                if stamp_wave_active() {
+                    store_stamp_wave_file_fp(file, hint_fp, now_unix_secs());
+                }
+                if file.file_name() == Some(std::ffi::OsStr::new(crate::config::CONFIG_FILE)) {
+                    crate::config::record_working_tree_toml(file, hint_fp, &text);
+                }
+                return Ok((hint_fp, text));
+            }
+        }
         let st = linux_fstat::fstat_fd(f.as_raw_fd())?;
         if !st.is_regular_file() {
             return Err(std::io::Error::new(
@@ -3654,6 +4483,18 @@ pub(crate) mod file_cache {
             crate::config::record_working_tree_toml(file, fp, &text);
         }
         Ok((fp, text))
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    #[inline(never)]
+    pub(crate) fn read_regular_file_direct_with_pre_stat(
+        file: &Path,
+        _pre_fp: Option<FileFingerprint>,
+    ) -> std::io::Result<(FileFingerprint, String)> {
+        read_regular_file_direct_fp(file)
     }
 
     #[cfg(not(all(
@@ -3770,6 +4611,14 @@ pub(crate) mod file_cache {
     ) -> Option<(Option<FileFingerprint>, Arc<str>)> {
         let norm = normalized_path_cow(path);
         lookup_shared_utf8_snapshot_entry(norm.as_ref())
+    }
+
+    pub(crate) fn has_shared_utf8_entry(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        shared_utf8_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
     }
 
     pub(crate) fn store_shared_utf8(
@@ -4815,7 +5664,22 @@ pub(crate) mod file_cache {
                             Err(_) => {}
                         }
                     } else {
-                        match read_regular_file_direct_fp(std_path) {
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        let pre_fp =
+                            crate::global::lookup_lstat_snapshot(std_path).and_then(|res| {
+                                res.ok()
+                                    .filter(|st| st.is_file && !st.is_symlink)
+                                    .and_then(|st| st.file_fp)
+                            });
+                        #[cfg(not(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )))]
+                        let pre_fp: Option<FileFingerprint> = None;
+                        match read_regular_file_direct_with_pre_stat(std_path, pre_fp) {
                             Ok((open_fp, text)) => {
                                 let live_ok = !open_fp.is_racy(now_sec);
                                 let parsed_res = if live_ok {
@@ -5214,6 +6078,13 @@ pub(crate) mod file_cache {
                         );
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        if stamp_wave_active() {
+                            store_stamp_wave_not_found(std_path);
+                        }
                         evict_if_present(uv_lock_cache(), norm.as_ref());
                         evict_if_present(shared_utf8_cache(), norm.as_ref());
                         return None;
@@ -5274,7 +6145,21 @@ pub(crate) mod file_cache {
                                     (hit, fp, true, None, true)
                                 } else {
                                     let (open_fp, is_reg, text) = if !is_symlink {
-                                        match read_regular_file_direct_fp(std_path) {
+                                        #[cfg(all(
+                                            target_os = "linux",
+                                            any(target_arch = "x86_64", target_arch = "aarch64")
+                                        ))]
+                                        let pre_fp = stamp_wave_active().then_some(fp);
+                                        #[cfg(not(all(
+                                            target_os = "linux",
+                                            any(target_arch = "x86_64", target_arch = "aarch64")
+                                        )))]
+                                        let pre_fp: Option<
+                                            FileFingerprint,
+                                        > = None;
+                                        match read_regular_file_direct_with_pre_stat(
+                                            std_path, pre_fp,
+                                        ) {
                                             Ok((fp, text)) => (fp, true, text),
                                             Err(_) => {
                                                 let (is_file, open_fp, text) =
@@ -5547,6 +6432,109 @@ pub(crate) mod file_cache {
                     Some(val)
                 })
                 .flatten();
+        }
+
+        let has_mem_entry = pkg_json_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
+            || shared_utf8_cache()
+                .read()
+                .ok()
+                .is_some_and(|g| g.contains_key(norm.as_ref()));
+        if !has_mem_entry {
+            let mut ran_leader = false;
+            let mut local_racy: Option<Option<Arc<str>>> = None;
+            let mut terminal_none = false;
+            let sf_res = cold_pkg_json_sf().run_or_wait(
+                norm.to_path_buf(),
+                || {
+                    let (cached_fp, ver) = pkg_json_cache().read().ok().and_then(|g| {
+                        let e = g.get(norm.as_ref())?;
+                        Some((e.live_fp?, e.val.clone()?))
+                    })?;
+                    if cached_fp.is_racy(now_sec) {
+                        return None;
+                    }
+                    let (_, live_fp) = stat_regular_file_fp(std_path)?;
+                    (live_fp == cached_fp && !live_fp.is_racy(now_sec)).then_some(ver)
+                },
+                || {
+                    ran_leader = true;
+                    match read_regular_file_direct_fp(std_path) {
+                        Ok((open_fp, text)) => {
+                            let racy = open_fp.is_racy(now_sec);
+                            match parse_package_json_version(&text) {
+                                Ok(ver) => {
+                                    if !racy {
+                                        store_pkg_json_entry(
+                                            norm.as_ref(),
+                                            PkgJsonEntry {
+                                                live_fp: Some(open_fp),
+                                                val: Some(ver.clone()),
+                                            },
+                                        );
+                                        store_shared_utf8(
+                                            norm.as_ref(),
+                                            open_fp,
+                                            Arc::from(text),
+                                            now_sec,
+                                        );
+                                        return Some(ver);
+                                    }
+                                    evict_if_present(pkg_json_cache(), norm.as_ref());
+                                    evict_if_present(shared_utf8_cache(), norm.as_ref());
+                                    local_racy = Some(ver);
+                                    None
+                                }
+                                Err(()) => {
+                                    evict_if_present(pkg_json_cache(), norm.as_ref());
+                                    if !racy {
+                                        store_shared_utf8(
+                                            norm.as_ref(),
+                                            open_fp,
+                                            Arc::from(text),
+                                            now_sec,
+                                        );
+                                    } else {
+                                        evict_if_present(shared_utf8_cache(), norm.as_ref());
+                                    }
+                                    local_racy = Some(None);
+                                    None
+                                }
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound
+                                || e.raw_os_error() == Some(20) =>
+                        {
+                            #[cfg(all(
+                                target_os = "linux",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            ))]
+                            if stamp_wave_active() {
+                                store_stamp_wave_not_found(std_path);
+                            }
+                            evict_if_present(pkg_json_cache(), norm.as_ref());
+                            evict_if_present(shared_utf8_cache(), norm.as_ref());
+                            terminal_none = true;
+                            None
+                        }
+                        Err(_) => None,
+                    }
+                },
+            );
+            if let Some(ver) = sf_res {
+                return Some(ver);
+            }
+            if ran_leader {
+                if let Some(ver) = local_racy {
+                    return Some(ver);
+                }
+                if terminal_none {
+                    return None;
+                }
+            }
         }
 
         let Some((_, fp)) = stat_regular_file_fp(std_path) else {
@@ -5935,7 +6923,7 @@ pub(crate) mod file_cache {
             return None;
         }
         let fp = st.to_dir_fingerprint();
-        let names = linux_fstat::read_dir_utf8_names_from_fd(fd).ok()?;
+        let names = linux_fstat::read_dir_utf8_names_from_fd_opts(fd, Some(fp.dev), false).ok()?;
         if stamp_wave_active() {
             store_stamp_wave_dir_fp(dir, fp, now_unix_secs());
         }
@@ -6015,10 +7003,18 @@ pub(crate) mod file_cache {
 
                         match linux_fstat::open_dir_nofollow(std_path) {
                             Ok(file) => {
-                                let idx =
-                                    linux_fstat::read_dir_utf8_names_from_fd(file.as_raw_fd())
-                                        .ok()
-                                        .map(|names| Arc::new(PnpmStoreIndex::from_names(names)));
+                                let snap_dev = crate::global::lookup_lstat_snapshot(std_path)
+                                    .and_then(|res| res.ok())
+                                    .and_then(|st| st.dir_fp.map(|fp| fp.dev));
+                                let verified_local =
+                                    crate::global::is_verified_single_shot_snapshot_dir(std_path);
+                                let idx = linux_fstat::read_dir_utf8_names_from_fd_opts(
+                                    file.as_raw_fd(),
+                                    snap_dev,
+                                    verified_local,
+                                )
+                                .ok()
+                                .map(|names| Arc::new(PnpmStoreIndex::from_names(names)));
                                 store_pnpm_store_entry(
                                     norm.as_ref(),
                                     PnpmStoreEntry {
@@ -6111,10 +7107,13 @@ pub(crate) mod file_cache {
                                 && st.is_dir()
                             {
                                 let open_fp = st.to_dir_fingerprint();
-                                let Some(idx) = linux_fstat::read_dir_utf8_names_from_fd(fd)
-                                    .ok()
-                                    .map(|names| Arc::new(PnpmStoreIndex::from_names(names)))
-                                else {
+                                let Some(idx) = linux_fstat::read_dir_utf8_names_from_fd_opts(
+                                    fd,
+                                    Some(open_fp.dev),
+                                    false,
+                                )
+                                .ok()
+                                .map(|names| Arc::new(PnpmStoreIndex::from_names(names))) else {
                                     evict_if_present(pnpm_store_cache(), norm.as_ref());
                                     terminal_none = true;
                                     return None;
@@ -8692,5 +9691,247 @@ source = { virtual = "." }
             file_cache::read_pnpm_store_mode(&root.join(".pnpm-absent"), future, false).is_none()
         );
         assert!(file_cache::read_pnpm_store_mode(&txt, future, false).is_none());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn mountinfo_strict_descendant_parser_handles_octal_escapes_and_fails_closed() {
+        let normal = "\
+22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+23 22 0:21 / /proc rw,nosuid - proc proc rw
+24 22 0:30 / /tmp/other rw - tmpfs tmpfs rw
+25 22 0:31 / /repo2/sub rw - tmpfs tmpfs rw
+";
+        assert_eq!(
+            file_cache::mountinfo_has_strict_descendant_mount_for_test(normal.as_bytes(), b"/repo"),
+            Some(false)
+        );
+        assert_eq!(
+            file_cache::mountinfo_has_strict_descendant_mount_for_test(normal.as_bytes(), b"/"),
+            Some(true)
+        );
+
+        let with_descendant = "\
+22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+26 22 0:44 / /repo/sub rw - nfs4 server:/exp rw
+";
+        assert_eq!(
+            file_cache::mountinfo_has_strict_descendant_mount_for_test(
+                with_descendant.as_bytes(),
+                b"/repo",
+            ),
+            Some(true)
+        );
+
+        let with_octal_space = "\
+22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+27 22 0:45 / /repo/my\\040sub rw - tmpfs tmpfs rw
+";
+        assert_eq!(
+            file_cache::mountinfo_has_strict_descendant_mount_for_test(
+                with_octal_space.as_bytes(),
+                b"/repo",
+            ),
+            Some(true)
+        );
+
+        // Malformed or empty mountinfo must fail closed (`None`).
+        assert_eq!(
+            file_cache::mountinfo_has_strict_descendant_mount_for_test(b"", b"/repo"),
+            None
+        );
+        assert_eq!(
+            file_cache::mountinfo_has_strict_descendant_mount_for_test(b"corrupt line\n", b"/repo"),
+            None
+        );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn stamp_wave_caches_not_found_and_evicts_on_drop_and_rejects_symlinks_and_racy() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("missing.txt");
+        let reg = root.join("reg.txt");
+        let link = root.join("link.txt");
+        std::fs::write(&reg, "hello").unwrap();
+        symlink(&reg, &link).unwrap();
+        let future = file_cache::now_unix_secs() + 3600;
+
+        {
+            let _wave = file_cache::enter_stamp_wave_scoped_for_test(&root);
+            let res = file_cache::lstat_nofollow_path(&missing);
+            assert!(res.is_err());
+            let cached = file_cache::lookup_stamp_wave_result(&missing, future);
+            assert!(matches!(
+                cached,
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound
+            ));
+
+            // Symlinks are never cached in StampWave.
+            let link_st = file_cache::lstat_nofollow_path(&link).unwrap();
+            assert!(link_st.is_symlink);
+            assert!(file_cache::lookup_stamp_wave_result(&link, future).is_none());
+
+            // Racy regular files (mtime >= now_sec) are never returned from StampWave.
+            let _ = file_cache::lstat_nofollow_path(&reg).unwrap();
+            assert!(file_cache::lookup_stamp_wave_result(&reg, 0).is_none());
+        }
+
+        // After the wave drops, creating `missing` is observed immediately.
+        std::fs::write(&missing, "created").unwrap();
+        assert!(file_cache::lookup_stamp_wave_result(&missing, future).is_none());
+        let st = file_cache::lstat_nofollow_path(&missing).unwrap();
+        assert!(st.is_file && !st.is_symlink);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn uv_lock_wave_shares_ancestors_and_self_expires_before_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_std = dir.path().canonicalize().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(root_std.clone()).unwrap();
+        let demo = root.join("demo");
+        let p1 = demo.join("p1");
+        let p2 = demo.join("p2");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+
+        // 1. Absent ancestors (`root`, `demo`) are shared for exactly `remaining = 2`
+        //    calls, then the wave self-expires BEFORE guard drop so a subsequent
+        //    live mutation is immediately visible.
+        {
+            let _guard = file_cache::enter_uv_lock_wave_for_test(
+                root.as_std_path(),
+                2,
+                vec![
+                    root.as_std_path().to_path_buf(),
+                    demo.as_std_path().to_path_buf(),
+                ],
+            );
+            assert!(uv_lock_packages(&p1, &root).unwrap().is_none());
+            assert!(uv_lock_packages(&p2, &root).unwrap().is_none());
+            // Wave has now self-expired (`remaining == 0`) while `_guard` is still held.
+            std::fs::write(
+                demo.join("uv.lock"),
+                "[[package]]\nname = \"pytest\"\nversion = \"8.3.1\"\n",
+            )
+            .unwrap();
+            let after = uv_lock_packages(&p1, &root).unwrap().unwrap();
+            assert!(after.get("pytest").is_some_and(|s| s.contains("8.3.1")));
+        }
+
+        // 2. Shared ancestor `uv.lock` is parsed once and reused across projects
+        //    within the wave, and guard Drop cleans up even if fewer than `remaining`
+        //    calls run.
+        {
+            let _guard = file_cache::enter_uv_lock_wave_for_test(
+                root.as_std_path(),
+                5,
+                vec![root.as_std_path().to_path_buf()],
+            );
+            let a = uv_lock_packages(&p1, &root).unwrap().unwrap();
+            let b = uv_lock_packages(&p2, &root).unwrap().unwrap();
+            assert!(a.get("pytest").is_some_and(|s| s.contains("8.3.1")));
+            assert!(b.get("pytest").is_some_and(|s| s.contains("8.3.1")));
+        }
+        std::fs::remove_file(demo.join("uv.lock")).unwrap();
+        assert!(uv_lock_packages(&p1, &root).unwrap().is_none());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn read_regular_file_if_file_fstat_and_pre_stat_boundaries_and_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        let empty = root.join("empty.txt");
+        let small = root.join("small.txt");
+        let exact_32k = root.join("exact32k.txt");
+        let large_70k = root.join("large70k.txt");
+        let sub = root.join("subdir");
+        let link = root.join("small.link");
+
+        let exact_body = "a".repeat(32 * 1024);
+        let large_body = "b".repeat(70 * 1024);
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&small, "hello world").unwrap();
+        std::fs::write(&exact_32k, &exact_body).unwrap();
+        std::fs::write(&large_70k, &large_body).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        symlink(&small, &link).unwrap();
+
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(&empty).unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(&small).unwrap(),
+            Some("hello world".to_owned())
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(&exact_32k).unwrap(),
+            Some(exact_body.clone())
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(&large_70k).unwrap(),
+            Some(large_body.clone())
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(&sub).unwrap(),
+            None
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(std::path::Path::new("/dev/null")).unwrap(),
+            None
+        );
+        assert_eq!(
+            file_cache::read_regular_file_if_file_fstat(&link).unwrap(),
+            Some("hello world".to_owned())
+        );
+
+        // `read_regular_file_direct_with_pre_stat`: exact match, size-drift fail-closed,
+        // and >= 32 KiB boundary.
+        let small_fp = file_cache::lstat_nofollow_path(&small)
+            .unwrap()
+            .file_fp
+            .unwrap();
+        let (got_fp, got_text) =
+            file_cache::read_regular_file_direct_with_pre_stat(&small, Some(small_fp)).unwrap();
+        assert_eq!(got_fp, small_fp);
+        assert_eq!(got_text, "hello world");
+
+        // Stale pre_fp with wrong `len` must fail closed to `fstat(fd)` and return live fp.
+        let mut stale_fp = small_fp;
+        stale_fp.len = small_fp.len + 5;
+        let (live_fp, live_text) =
+            file_cache::read_regular_file_direct_with_pre_stat(&small, Some(stale_fp)).unwrap();
+        assert_eq!(live_fp, small_fp);
+        assert_eq!(live_text, "hello world");
+
+        let exact_fp = file_cache::lstat_nofollow_path(&exact_32k)
+            .unwrap()
+            .file_fp
+            .unwrap();
+        let (got_32k_fp, got_32k_text) =
+            file_cache::read_regular_file_direct_with_pre_stat(&exact_32k, Some(exact_fp)).unwrap();
+        assert_eq!(got_32k_fp, exact_fp);
+        assert_eq!(got_32k_text, exact_body);
     }
 }
