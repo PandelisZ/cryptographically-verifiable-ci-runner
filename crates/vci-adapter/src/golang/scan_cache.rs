@@ -25,7 +25,7 @@ use sha2::{Digest as _, Sha256};
 #[cfg(not(target_os = "linux"))]
 use crate::cache_util::stat_fingerprint_from_meta;
 use crate::cache_util::{
-    StatFingerprint, env_var_pub, probe_cache_disabled, read_checked_cache, write_checked_cache,
+    StatFingerprint, env_var_ref, probe_cache_disabled, read_checked_cache, write_checked_cache,
 };
 use crate::{ChildEnv, InstalledExternals, ToolVersions};
 
@@ -51,7 +51,13 @@ const RACY_COARSE_SECS: i64 = 2;
 /// than `"0"` in either `env` or the parent process environment.
 pub(crate) fn plan_recheck_enabled(env: &ChildEnv) -> bool {
     let check = |v: &OsStr| !v.is_empty() && v != OsStr::new("0");
-    if env_var_pub(env, PLAN_RECHECK_ENV).is_some_and(|v| check(v.as_os_str())) {
+    if let Some(vars) = env
+        && vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k == PLAN_RECHECK_ENV)
+            .is_some_and(|(_, v)| check(v.as_os_str()))
+    {
         return true;
     }
     std::env::var_os(PLAN_RECHECK_ENV).is_some_and(|v| check(&v))
@@ -115,20 +121,22 @@ pub(crate) fn fast_xdg_cache_dir(
     project_dir: &Utf8Path,
     raw_project_dir: &Utf8Path,
 ) -> Option<Utf8PathBuf> {
-    let base: PathBuf = if let Some(xdg) = env_var_pub(env, "XDG_CACHE_HOME") {
-        let p = PathBuf::from(xdg);
+    let base: PathBuf = if let Some(xdg) = env_var_ref(env, "XDG_CACHE_HOME") {
+        let p = Path::new(&*xdg);
         if !p.is_absolute() {
             return None;
         }
-        p
+        p.to_path_buf()
     } else if cfg!(windows) {
-        let p = PathBuf::from(env_var_pub(env, "LOCALAPPDATA")?);
+        let v = env_var_ref(env, "LOCALAPPDATA")?;
+        let p = Path::new(&*v);
         if !p.is_absolute() {
             return None;
         }
-        p
+        p.to_path_buf()
     } else {
-        let home = PathBuf::from(env_var_pub(env, "HOME")?);
+        let v = env_var_ref(env, "HOME")?;
+        let home = Path::new(&*v);
         if !home.is_absolute() {
             return None;
         }
@@ -1189,6 +1197,10 @@ fn validate_env_section(
     if !verify_regular_non_symlink_rel(project_dir, "go.mod", &stamps.go_mod_stat, now) {
         return None;
     }
+    super::dirfd_scope::record_pre_stat(
+        project_dir.join("go.mod").as_std_path(),
+        stamps.go_mod_stat.clone(),
+    );
 
     Some(root_dir_unchanged)
 }

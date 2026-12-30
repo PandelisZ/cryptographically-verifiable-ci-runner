@@ -61,10 +61,10 @@ use sha2::{Digest as _, Sha256};
 use crate::cache_util::probe_cache_dirs;
 use crate::cache_util::{
     GitRepo, NativeBinaryIdentity, StatFingerprint, apply_env, canonicalize_path_cached,
-    canonicalize_utf8_cached, describe, env_var_pub, find_git_repo, find_git_root_fast,
-    hash_env_matching, hash_optional_file, native_binary_identity_at, probe_cache_dirs_with_git,
-    probe_cache_disabled, read_checked_cache, resolve_for_containment, resolve_native_executable,
-    write_checked_cache,
+    canonicalize_utf8_cached, describe, env_var_pub, env_var_ref, find_git_repo,
+    find_git_root_fast, hash_env_matching, hash_optional_file, native_binary_identity_at,
+    probe_cache_dirs_with_git, probe_cache_disabled, read_checked_cache, resolve_for_containment,
+    resolve_native_executable, write_checked_cache,
 };
 use crate::{
     Adapter, AdapterError, ChildEnv, InstalledExternals, ListedFile, Observed, RunOutput,
@@ -315,7 +315,7 @@ pub struct GoAdapter {
 }
 
 fn utf8_tmp(t: &tempfile::TempDir) -> Result<Utf8PathBuf, AdapterError> {
-    let p = t.path().canonicalize()?;
+    let p = canonicalize_path_cached(t.path())?;
     Utf8PathBuf::from_path_buf(p)
         .map_err(|p| AdapterError::NotFound(format!("non-UTF-8 temp dir {p:?}")))
 }
@@ -661,7 +661,9 @@ impl GoAdapter {
         prechecked_ancestor_go_work: Option<bool>,
     ) -> Option<(GoEnv, scan_cache::DirectEnvSection)> {
         let _s = vci_core::span!(info, "vci.adapter.go_direct_env");
-        if prechecked_ancestor_go_work == Some(true) {
+        let effective_prechecked_go_work =
+            prechecked_ancestor_go_work.or_else(|| self.ancestor_go_work.get().copied());
+        if effective_prechecked_go_work == Some(true) {
             return None;
         }
         let caches_off = scan_cache::caches_disabled(env);
@@ -672,7 +674,7 @@ impl GoAdapter {
                 .get()
                 .and_then(|o| o.as_ref().map(|(st, _)| st.clone()))
         };
-        let prechecked_ancestors = if caches_off && prechecked_ancestor_go_work == Some(false) {
+        let prechecked_ancestors = if caches_off && effective_prechecked_go_work == Some(false) {
             Some(Vec::new())
         } else {
             self.ancestor_dir_stamps.get().and_then(Clone::clone)
@@ -683,11 +685,19 @@ impl GoAdapter {
             self.project_dir_is_canonical,
             env,
             preloaded_go_mod,
-            prechecked_ancestor_go_work,
+            effective_prechecked_go_work,
             root_dir_stat,
             prechecked_ancestors,
         )
         .ok()?;
+        if direct.vars.get("GOWORK").map(String::as_str) != Some("off") {
+            let _ = self.ancestor_go_work.set(false);
+            if !stamps.ancestor_dirs.is_empty() {
+                let _ = self
+                    .ancestor_dir_stamps
+                    .set(Some(stamps.ancestor_dirs.clone()));
+            }
+        }
         let goroot = direct.goroot;
         let goroot_go_env_sha256 = direct.goroot_go_env_sha256;
         {
@@ -761,7 +771,10 @@ impl GoAdapter {
         let same = if from_direct && self.project_dir_is_canonical && gomod == want.as_str() {
             true
         } else {
-            Utf8Path::new(&gomod).canonicalize_utf8().ok().as_deref() == Some(want.as_path())
+            canonicalize_utf8_cached(Utf8Path::new(&gomod))
+                .ok()
+                .as_deref()
+                == Some(want.as_path())
         };
         if !same {
             return Err(bad(format!(
@@ -840,7 +853,7 @@ impl GoAdapter {
         } else {
             self.project_dir.join(trimmed)
         };
-        p.canonicalize_utf8().unwrap_or(p)
+        canonicalize_utf8_cached(&p).unwrap_or(p)
     }
 
     fn observed(
@@ -1179,9 +1192,7 @@ fn read_testlog_dir(
             continue;
         }
         let raw_dir = &ev.pkgdirs[0];
-        let canon = raw_dir
-            .canonicalize_utf8()
-            .unwrap_or_else(|_| raw_dir.clone());
+        let canon = canonicalize_utf8_cached(raw_dir).unwrap_or_else(|_| raw_dir.clone());
         if !expected_dirs.contains(&canon) {
             out.global_taints.push(format!(
                 "vci:unexpected-testlog: {name} has pkgdir {canon} not matching any requested package"
@@ -2883,19 +2894,19 @@ fn go_probe_env_relevant(k: &str) -> bool {
 }
 
 fn user_go_env_path(env: &ChildEnv) -> Option<PathBuf> {
-    if let Some(v) = env_var_pub(env, "GOENV") {
+    if let Some(v) = env_var_ref(env, "GOENV") {
         let s = v.to_string_lossy();
         if s == "off" {
             return None;
         }
         if !s.is_empty() {
-            return Some(PathBuf::from(v));
+            return Some(PathBuf::from(v.into_owned()));
         }
     }
     if cfg!(target_os = "macos") {
-        let home = env_var_pub(env, "HOME")?;
+        let home = env_var_ref(env, "HOME")?;
         return Some(
-            PathBuf::from(home)
+            Path::new(&*home)
                 .join("Library")
                 .join("Application Support")
                 .join("go")
@@ -2903,14 +2914,14 @@ fn user_go_env_path(env: &ChildEnv) -> Option<PathBuf> {
         );
     }
     if cfg!(windows) {
-        let appdata = env_var_pub(env, "APPDATA")?;
-        return Some(PathBuf::from(appdata).join("go").join("env"));
+        let appdata = env_var_ref(env, "APPDATA")?;
+        return Some(Path::new(&*appdata).join("go").join("env"));
     }
-    if let Some(xdg) = env_var_pub(env, "XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("go").join("env"));
+    if let Some(xdg) = env_var_ref(env, "XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(Path::new(&*xdg).join("go").join("env"));
     }
-    let home = env_var_pub(env, "HOME")?;
-    Some(PathBuf::from(home).join(".config").join("go").join("env"))
+    let home = env_var_ref(env, "HOME")?;
+    Some(Path::new(&*home).join(".config").join("go").join("env"))
 }
 
 fn hash_str(h: &mut Sha256, tag: &str, val: &str) {
@@ -3016,24 +3027,22 @@ fn is_clean_rel_path(rel: &Utf8Path) -> bool {
 }
 
 fn reorder_xdg_first(mut dirs: Vec<Utf8PathBuf>, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
-    let explicit_xdg_dir = env_var_pub(env, "XDG_CACHE_HOME").and_then(|v| {
-        let p = PathBuf::from(v);
-        if p.is_absolute() {
-            Utf8PathBuf::from_path_buf(p)
-                .ok()
-                .map(|u| u.join("vci").join(bucket))
-        } else {
-            None
-        }
+    let explicit_xdg_dir = env_var_ref(env, "XDG_CACHE_HOME").and_then(|v| {
+        let p = Utf8Path::from_path(Path::new(&*v))?;
+        p.is_absolute().then(|| p.join("vci").join(bucket))
     });
     let default_user_dir = {
         #[cfg(windows)]
-        let base = env_var_pub(env, "LOCALAPPDATA").map(PathBuf::from);
+        let base = env_var_ref(env, "LOCALAPPDATA").and_then(|v| {
+            let p = Utf8Path::from_path(Path::new(&*v))?;
+            p.is_absolute().then(|| p.to_owned())
+        });
         #[cfg(not(windows))]
-        let base = env_var_pub(env, "HOME").map(|h| PathBuf::from(h).join(".cache"));
-        base.filter(|p| p.is_absolute())
-            .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
-            .map(|u| u.join("vci").join(bucket))
+        let base = env_var_ref(env, "HOME").and_then(|h| {
+            let p = Utf8Path::from_path(Path::new(&*h))?;
+            p.is_absolute().then(|| p.join(".cache"))
+        });
+        base.map(|u| u.join("vci").join(bucket))
     };
 
     if let Some(xdg) = explicit_xdg_dir
@@ -3354,7 +3363,7 @@ fn resolve_inside_project_rel(
             return None;
         }
     }
-    let canon = cur.canonicalize_utf8().ok()?;
+    let canon = canonicalize_utf8_cached(&cur).ok()?;
     if canon != cur || !canon.starts_with(project_dir) {
         return None;
     }
@@ -3740,7 +3749,7 @@ impl GoAdapter {
         if probe_cache_disabled(env, GO_PROBE_CACHE_ENV) {
             return None;
         }
-        if let Some(gf) = env_var_pub(env, "GOFLAGS") {
+        if let Some(gf) = env_var_ref(env, "GOFLAGS") {
             let s = gf.to_string_lossy();
             if goflags_sets_modfile(&s) {
                 return None;
@@ -3762,14 +3771,14 @@ impl GoAdapter {
             )
             && !env_has_clone_path(env, &self.project_dir, &self.raw_project_dir, &repo_root);
 
-        if let Some(gf) = env_var_pub(env, "GOFLAGS")
+        if let Some(gf) = env_var_ref(env, "GOFLAGS")
             && unsupported_goflag(&gf.to_string_lossy()).is_some()
         {
             portable = false;
         }
-        if let Some(goenv) = env_var_pub(env, "GOENV") {
+        if let Some(goenv) = env_var_ref(env, "GOENV") {
             let s = goenv.to_string_lossy();
-            if !s.is_empty() && s != "off" && !Path::new(&goenv).is_absolute() {
+            if !s.is_empty() && s != "off" && !Path::new(&*goenv).is_absolute() {
                 portable = false;
             }
         }
@@ -3913,13 +3922,13 @@ impl GoAdapter {
         }
         h.update(b"end-ancestor-go-work\0");
 
-        if let Some(gowork) = env_var_pub(env, "GOWORK") {
+        if let Some(gowork) = env_var_ref(env, "GOWORK") {
             let s = gowork.to_string_lossy();
             if !s.is_empty() && s != "off" && s != "auto" {
                 portable = false;
-                let p = PathBuf::from(&gowork);
+                let p = Path::new(&*gowork);
                 let resolved = if p.is_absolute() {
-                    p
+                    p.to_path_buf()
                 } else {
                     self.project_dir.as_std_path().join(p)
                 };
@@ -5243,17 +5252,17 @@ fn fast_list_env_ok_with_parts(
     } else if !project_dir.is_absolute() || !project_dir_is_canonical {
         return Err("non-canonical project_dir");
     }
-    if let Some(gf) = env_var_pub(env, "GOFLAGS")
+    if let Some(gf) = env_var_ref(env, "GOFLAGS")
         && !gf.to_string_lossy().trim().is_empty()
     {
         return Err("non-empty GOFLAGS");
     }
-    if let Some(ge) = env_var_pub(env, "GOEXPERIMENT")
+    if let Some(ge) = env_var_ref(env, "GOEXPERIMENT")
         && !ge.to_string_lossy().trim().is_empty()
     {
         return Err("non-empty GOEXPERIMENT");
     }
-    let gowork_off = match env_var_pub(env, "GOWORK") {
+    let gowork_off = match env_var_ref(env, "GOWORK") {
         None => false,
         Some(v) => {
             let s = v.to_string_lossy();
@@ -5841,13 +5850,12 @@ impl GoAdapter {
             if !p.has_tests() {
                 continue;
             }
-            let abs =
-                Utf8PathBuf::from(&p.dir)
-                    .canonicalize_utf8()
-                    .map_err(|e| AdapterError::Parse {
-                        what: "go list -json ./...".into(),
-                        detail: format!("package dir {}: {e}", p.dir),
-                    })?;
+            let abs = canonicalize_utf8_cached(Utf8Path::new(&p.dir)).map_err(|e| {
+                AdapterError::Parse {
+                    what: "go list -json ./...".into(),
+                    detail: format!("package dir {}: {e}", p.dir),
+                }
+            })?;
             if !abs.starts_with(&self.project_dir) {
                 return Err(AdapterError::Parse {
                     what: "go list -json ./...".into(),
@@ -6078,31 +6086,27 @@ impl GoAdapter {
         if !scan_cache::caches_disabled(env) {
             return self.has_ancestor_go_work();
         }
-        if let Some(&cached) = self.ancestor_go_work.get() {
-            return cached;
-        }
-        let root_has_go_work = self
-            .root_entries()
-            .map(|entries| entries.iter().any(|(name, _)| name == "go.work"));
-        if root_has_go_work == Some(true) {
-            let _ = self.ancestor_go_work.set(true);
-            return true;
-        }
-        let mut ancestors = self.project_dir.ancestors();
-        if root_has_go_work == Some(false) {
-            let _ = ancestors.next();
-        }
-        for ancestor in ancestors {
-            if !matches!(
-                wave::wave_lstat_shared(ancestor.join("go.work").as_std_path()),
-                wave::GoWaveLstat::NotFound
-            ) {
-                let _ = self.ancestor_go_work.set(true);
+        *self.ancestor_go_work.get_or_init(|| {
+            let root_has_go_work = self
+                .root_entries()
+                .map(|entries| entries.iter().any(|(name, _)| name == "go.work"));
+            if root_has_go_work == Some(true) {
                 return true;
             }
-        }
-        let _ = self.ancestor_go_work.set(false);
-        false
+            let mut ancestors = self.project_dir.ancestors();
+            if root_has_go_work == Some(false) {
+                let _ = ancestors.next();
+            }
+            for ancestor in ancestors {
+                if !matches!(
+                    wave::wave_lstat_shared(ancestor.join("go.work").as_std_path()),
+                    wave::GoWaveLstat::NotFound
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
     }
 
     fn has_vendor_dir(&self) -> bool {
@@ -6500,17 +6504,17 @@ impl GoAdapter {
         if !self.project_dir.is_absolute() || !self.project_dir_is_canonical {
             return Err("non-canonical project_dir");
         }
-        if let Some(gf) = env_var_pub(env, "GOFLAGS")
+        if let Some(gf) = env_var_ref(env, "GOFLAGS")
             && !gf.to_string_lossy().trim().is_empty()
         {
             return Err("non-empty GOFLAGS");
         }
-        if let Some(ge) = env_var_pub(env, "GOEXPERIMENT")
+        if let Some(ge) = env_var_ref(env, "GOEXPERIMENT")
             && !ge.to_string_lossy().trim().is_empty()
         {
             return Err("non-empty GOEXPERIMENT");
         }
-        let gowork_off = match env_var_pub(env, "GOWORK") {
+        let gowork_off = match env_var_ref(env, "GOWORK") {
             None => false,
             Some(v) => {
                 let s = v.to_string_lossy();
@@ -6685,7 +6689,7 @@ impl GoAdapter {
                 .map(|(st, bytes)| (st.clone(), bytes.as_slice()))
         });
         let gowork_hint = prechecked_ancestor_go_work.or_else(|| {
-            let needs_walk = match env_var_pub(env, "GOWORK") {
+            let needs_walk = match env_var_ref(env, "GOWORK") {
                 None => true,
                 Some(v) => {
                     let s = v.to_string_lossy();
@@ -7462,7 +7466,7 @@ impl Adapter for GoAdapter {
         let tmp = tempfile::Builder::new().prefix("vci-gotmp-").tempdir()?;
         let tmp_p = utf8_tmp(&tmp)?;
         let probed_go = self.probe.get().and_then(|r| r.as_ref().ok());
-        let env_sets_buildvcs = env_var_pub(env, "GOFLAGS")
+        let env_sets_buildvcs = env_var_ref(env, "GOFLAGS")
             .is_some_and(|v| goflags_sets_buildvcs(&v.to_string_lossy()));
         let pass_buildvcs_false = !env_sets_buildvcs
             && probed_go.is_none_or(|go| {
@@ -12211,6 +12215,78 @@ replace ( example.com/inline => ./inline )
             assert_eq!(elided_fp, ELIDED_STAT_FINGERPRINT);
             let got_elided: BTreeMap<String, DirEntryKind> = elided_entries.into_iter().collect();
             assert_eq!(got_elided, expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn go_sibling_lstat_invalidation_and_recheck_ancestor_go_work_sync() {
+        use std::os::unix::fs::symlink;
+
+        let _wave_lock = wave::lock_wave_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let mod_a = root.join("mod-a");
+        let mod_b = root.join("mod-b");
+        for m in [&mod_a, &mod_b] {
+            std::fs::create_dir_all(m.join("pkg")).unwrap();
+            std::fs::write(m.join("go.mod"), "module example.com/m\n\ngo 1.24\n").unwrap();
+            std::fs::write(m.join("pkg/p.go"), "package pkg\n").unwrap();
+        }
+
+        let recheck_env: ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
+
+        // 1. Concurrent `has_ancestor_go_work_for_env` on the same adapter under
+        //    `VCI_PLAN_RECHECK=1` synchronizes via `OnceLock::get_or_init`.
+        let adapter_a = GoAdapter::new(&mod_a);
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let a = &adapter_a;
+                let e = &recheck_env;
+                handles.push(s.spawn(move || a.has_ancestor_go_work_for_env(e)));
+            }
+            for h in handles {
+                assert!(!h.join().unwrap());
+            }
+        });
+
+        // 2. Sibling lstat invalidation: after `go.work` appears in the shared parent,
+        //    a new wave and fresh adapters observe it immediately.
+        std::fs::write(
+            root.join("go.work"),
+            "go 1.24\n\nuse (\n\t./mod-a\n\t./mod-b\n)\n",
+        )
+        .unwrap();
+        let adapter_a2 = GoAdapter::new(&mod_a);
+        let adapter_b2 = GoAdapter::new(&mod_b);
+        assert!(adapter_a2.has_ancestor_go_work_for_env(&recheck_env));
+        assert!(adapter_b2.has_ancestor_go_work());
+
+        // 3. `dirfd_scope::record_pre_stat` forwards `go.mod` `StatFingerprint` into
+        //    `read_regular_non_symlink_with_stat`, and still rejects symlinks fail-closed.
+        let go_mod = mod_a.join("go.mod");
+        let expected_fp = stat_fingerprint_no_follow(go_mod.as_std_path()).unwrap();
+        {
+            let _scope = dirfd_scope::GoDirFdScope::enter();
+            dirfd_scope::record_pre_stat(go_mod.as_std_path(), expected_fp.clone());
+            let (fp, bytes) = read_regular_non_symlink_with_stat(go_mod.as_std_path()).unwrap();
+            assert_eq!(fp, expected_fp);
+            assert!(bytes.starts_with(b"module example.com/m"));
+        }
+
+        // Swap `go.mod` to a symlink: even if a stale `pre_stat` were seeded,
+        // `O_NOFOLLOW` MUST reject the symlink fail-closed (`RegularReadErr::NotRegular`).
+        let real_mod = mod_a.join("real.mod");
+        std::fs::rename(&go_mod, &real_mod).unwrap();
+        symlink(&real_mod, &go_mod).unwrap();
+        {
+            let _scope = dirfd_scope::GoDirFdScope::enter();
+            dirfd_scope::record_pre_stat(go_mod.as_std_path(), expected_fp);
+            assert!(matches!(
+                read_regular_non_symlink_with_stat(go_mod.as_std_path()),
+                Err(RegularReadErr::NotRegular)
+            ));
         }
     }
 }
