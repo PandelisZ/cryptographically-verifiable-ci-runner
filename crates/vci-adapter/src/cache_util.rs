@@ -327,6 +327,7 @@ mod fs_cache {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum WaveOwnerToken {
         PlanSnapshot,
+        RecheckPlan,
         ScopeId(u64),
     }
 
@@ -466,13 +467,16 @@ mod fs_cache {
         }
 
         fn path_owned_by_active_scope(&self, path: &Path) -> bool {
-            plan_snapshot_wave_active() || self.scopes.iter().any(|s| s.owns_path(path))
+            snapshot_or_recheck_plan_active() || self.scopes.iter().any(|s| s.owns_path(path))
         }
 
         /// Return the owning token for `path` (preferring an explicit root
         /// match over a generic system-prefix match so unrelated concurrent
         /// scope drops never invalidate writes belonging to `path`'s own wave).
         fn owner_token_for_path(&self, path: &Path) -> Option<WaveOwnerToken> {
+            if recheck_plan_wave_active() {
+                return Some(WaveOwnerToken::RecheckPlan);
+            }
             if plan_snapshot_wave_active() {
                 return Some(WaveOwnerToken::PlanSnapshot);
             }
@@ -490,6 +494,9 @@ mod fs_cache {
         }
 
         fn any_active_owner_token(&self) -> Option<WaveOwnerToken> {
+            if recheck_plan_wave_active() {
+                return Some(WaveOwnerToken::RecheckPlan);
+            }
             if plan_snapshot_wave_active() {
                 return Some(WaveOwnerToken::PlanSnapshot);
             }
@@ -499,12 +506,13 @@ mod fs_cache {
         fn is_token_still_active(&self, token: WaveOwnerToken) -> bool {
             match token {
                 WaveOwnerToken::PlanSnapshot => plan_snapshot_wave_active(),
+                WaveOwnerToken::RecheckPlan => recheck_plan_wave_active(),
                 WaveOwnerToken::ScopeId(id) => self.scopes.iter().any(|s| s.id == id),
             }
         }
 
         fn record_canonical_chain(&mut self, original: Option<&Path>, canon: &Path) {
-            if self.scopes.is_empty() && !plan_snapshot_wave_active() {
+            if self.scopes.is_empty() && !snapshot_or_recheck_plan_active() {
                 return;
             }
             if !is_clean_abs_path(canon) {
@@ -544,7 +552,7 @@ mod fs_cache {
 
         #[cfg(target_os = "linux")]
         fn record_parent_hint(&mut self, orig: &Path, canon: &Path, target_dev_ino: (u64, u64)) {
-            if !plan_snapshot_wave_active() {
+            if !snapshot_or_recheck_plan_active() {
                 return;
             }
             if orig == canon
@@ -586,7 +594,7 @@ mod fs_cache {
         }
 
         fn record_enoent(&mut self, path: &Path) {
-            if self.scopes.is_empty() && !plan_snapshot_wave_active() {
+            if self.scopes.is_empty() && !snapshot_or_recheck_plan_active() {
                 return;
             }
             if !is_clean_abs_path(path) || has_trailing_slash(path) {
@@ -614,7 +622,7 @@ mod fs_cache {
 
         #[cfg(target_os = "linux")]
         fn record_non_symlink_lstat(&mut self, path: &Path, fp: &StatFingerprint) {
-            if self.scopes.is_empty() && !plan_snapshot_wave_active() {
+            if self.scopes.is_empty() && !snapshot_or_recheck_plan_active() {
                 return;
             }
             if (fp.mode & libc::S_IFMT) == libc::S_IFLNK {
@@ -639,7 +647,7 @@ mod fs_cache {
 
         #[cfg(target_os = "linux")]
         fn record_non_symlink_meta_fp(&mut self, path: &Path, meta: &LinuxStatMetaFp) {
-            if self.scopes.is_empty() && !plan_snapshot_wave_active() {
+            if self.scopes.is_empty() && !snapshot_or_recheck_plan_active() {
                 return;
             }
             if (meta.mode & libc::S_IFMT) == libc::S_IFLNK {
@@ -665,7 +673,7 @@ mod fs_cache {
 
         #[cfg(target_os = "linux")]
         fn record_follow_stat(&mut self, path: &Path, fp: Option<StatFingerprint>) {
-            if !plan_snapshot_wave_active() {
+            if !snapshot_or_recheck_plan_active() {
                 return;
             }
             if !is_clean_abs_path(path) || has_trailing_slash(path) {
@@ -687,7 +695,7 @@ mod fs_cache {
 
         #[cfg(target_os = "linux")]
         fn record_follow_meta_fp(&mut self, path: &Path, meta: &LinuxStatMetaFp) {
-            if !plan_snapshot_wave_active() {
+            if !snapshot_or_recheck_plan_active() {
                 return;
             }
             if !is_clean_abs_path(path) || has_trailing_slash(path) {
@@ -713,7 +721,7 @@ mod fs_cache {
             target_fp: EntryStatFp,
             meta: std::fs::Metadata,
         ) {
-            if self.scopes.is_empty() && !plan_snapshot_wave_active() {
+            if self.scopes.is_empty() && !snapshot_or_recheck_plan_active() {
                 return;
             }
             if !is_clean_abs_path(original) || has_trailing_slash(original) {
@@ -760,6 +768,26 @@ mod fs_cache {
         WAVE.get_or_init(|| RwLock::new(CanonWaveState::default()))
     }
 
+    /// Disjoint single-shot read-only `vci plan` / `vci explain` wave state used
+    /// strictly under `VCI_PLAN_RECHECK=1`. Completely isolated from `canon_wave()`
+    /// and never reads on-disk caches or normal non-recheck wave entries.
+    fn recheck_canon_wave() -> &'static RwLock<CanonWaveState> {
+        static WAVE: OnceLock<RwLock<CanonWaveState>> = OnceLock::new();
+        WAVE.get_or_init(|| RwLock::new(CanonWaveState::default()))
+    }
+
+    fn active_canon_wave() -> &'static RwLock<CanonWaveState> {
+        if recheck_plan_wave_active() {
+            recheck_canon_wave()
+        } else {
+            canon_wave()
+        }
+    }
+
+    fn snapshot_or_recheck_plan_active() -> bool {
+        plan_snapshot_wave_active() || recheck_plan_wave_active()
+    }
+
     /// Process-wide count of active `CanonWaveGuard::enter` scopes so Rayon and
     /// other worker threads spawned under an active wave share prefix, stat,
     /// and negative `ENOENT` memoization without thread-local misses.
@@ -797,6 +825,7 @@ mod fs_cache {
     #[cfg(test)]
     thread_local! {
         static TL_TEST_PLAN_SNAPSHOT_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static TL_TEST_RECHECK_PLAN_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static TL_PLAN_SNAPSHOT_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -859,6 +888,70 @@ mod fs_cache {
                     Some(cmd) if cmd == OsStr::new("plan") || cmd == OsStr::new("explain")
                 )
             }) && TL_CANON_WAVE_RECHECK.with(|r| r.get() == 0)
+        }
+    }
+
+    /// True during single-shot, read-only `vci plan` / `vci explain` CLI runs
+    /// when `VCI_PLAN_RECHECK` is active. Always `false` in `#[cfg(test)]`
+    /// unless a test explicitly enters [`TestRecheckPlanGuard`], and always
+    /// `false` in `vci run` and `vci ci`.
+    pub(super) fn recheck_plan_wave_active() -> bool {
+        #[cfg(test)]
+        {
+            TL_TEST_RECHECK_PLAN_WAVE.with(|f| f.get())
+        }
+        #[cfg(not(test))]
+        {
+            static MODE: OnceLock<bool> = OnceLock::new();
+            *MODE.get_or_init(|| {
+                plan_recheck_env_active()
+                    && matches!(
+                        std::env::args_os().nth(1).as_deref(),
+                        Some(cmd) if cmd == OsStr::new("plan") || cmd == OsStr::new("explain")
+                    )
+            })
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) struct TestRecheckPlanGuard {
+        _lock: TestPlanSnapshotLockGuard,
+    }
+
+    #[cfg(test)]
+    impl TestRecheckPlanGuard {
+        pub(super) fn enter() -> Self {
+            let lock = lock_plan_snapshot_test();
+            if let Ok(mut st) = recheck_canon_wave().write() {
+                st.scopes.clear();
+                st.evict_unowned();
+            }
+            TL_TEST_RECHECK_PLAN_WAVE.with(|f| f.set(true));
+            Self { _lock: lock }
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for TestRecheckPlanGuard {
+        fn drop(&mut self) {
+            TL_TEST_RECHECK_PLAN_WAVE.with(|f| f.set(false));
+            if let Ok(mut st) = recheck_canon_wave().write() {
+                st.scopes.clear();
+                st.prefixes.clear();
+                st.enoent.clear();
+                #[cfg(target_os = "linux")]
+                {
+                    st.stat_canon.clear();
+                    st.non_symlink_lstat.clear();
+                    st.non_symlink_uid.clear();
+                    st.follow_stat.clear();
+                    st.follow_uid.clear();
+                    st.bucket_dir_fds.clear();
+                    st.fresh_bucket_parents.clear();
+                    st.parent_hints.clear();
+                }
+                st.exec_resolve.clear();
+            }
         }
     }
 
@@ -1307,6 +1400,9 @@ mod fs_cache {
     }
 
     pub(super) fn wave_potentially_active() -> bool {
+        if recheck_plan_wave_active() {
+            return true;
+        }
         if plan_recheck_env_active() || TL_CANON_WAVE_RECHECK.with(|r| r.get() > 0) {
             return false;
         }
@@ -1379,7 +1475,9 @@ mod fs_cache {
         if !wave_potentially_active() {
             return;
         }
-        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        let mut st = active_canon_wave()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !st.is_token_still_active(token) {
             return;
         }
@@ -1393,7 +1491,9 @@ mod fs_cache {
         if !wave_potentially_active() {
             return;
         }
-        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        let mut st = active_canon_wave()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !st.is_token_still_active(token) {
             return;
         }
@@ -1413,7 +1513,9 @@ mod fs_cache {
         if !wave_potentially_active() {
             return;
         }
-        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        let mut st = active_canon_wave()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !st.is_token_still_active(token) {
             return;
         }
@@ -1436,7 +1538,9 @@ mod fs_cache {
         if !wave_potentially_active() {
             return;
         }
-        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        let mut st = active_canon_wave()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !st.is_token_still_active(token) {
             return;
         }
@@ -1460,7 +1564,9 @@ mod fs_cache {
         if !wave_potentially_active() {
             return;
         }
-        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        let mut st = active_canon_wave()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !st.is_token_still_active(token) {
             return;
         }
@@ -1479,10 +1585,12 @@ mod fs_cache {
         let Some(token) = owner_token else {
             return;
         };
-        if !plan_snapshot_wave_active() || !wave_potentially_active() {
+        if !snapshot_or_recheck_plan_active() || !wave_potentially_active() {
             return;
         }
-        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        let mut st = active_canon_wave()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !st.is_token_still_active(token) {
             return;
         }
@@ -1497,7 +1605,9 @@ mod fs_cache {
         if !wave_potentially_active() {
             return;
         }
-        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        let mut st = active_canon_wave()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !st.is_token_still_active(token) {
             return;
         }
@@ -1626,7 +1736,9 @@ mod fs_cache {
         if !wave_potentially_active() {
             return;
         }
-        let mut st = canon_wave().write().unwrap_or_else(|e| e.into_inner());
+        let mut st = active_canon_wave()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         #[cfg(target_os = "linux")]
         let mut saw_missing_parent = false;
         for anc in dir.ancestors() {
@@ -1665,7 +1777,7 @@ mod fs_cache {
         if !wave_potentially_active() || !is_clean_abs_path(parent) || has_trailing_slash(parent) {
             return false;
         }
-        canon_wave()
+        active_canon_wave()
             .read()
             .ok()
             .is_some_and(|st| st.fresh_bucket_parents.contains(parent))
@@ -1676,7 +1788,7 @@ mod fs_cache {
         if !wave_potentially_active() || !is_clean_abs_path(parent) || has_trailing_slash(parent) {
             return;
         }
-        if let Ok(mut st) = canon_wave().write()
+        if let Ok(mut st) = active_canon_wave().write()
             && st.path_owned_by_active_scope(parent)
         {
             if st.fresh_bucket_parents.len() >= MAX_BUCKET_DIR_FDS
@@ -1774,7 +1886,7 @@ mod fs_cache {
         if !wave_potentially_active() || !is_clean_abs_path(dir) || has_trailing_slash(dir) {
             return None;
         }
-        canon_wave()
+        active_canon_wave()
             .read()
             .ok()
             .and_then(|st| st.bucket_dir_fds.get(dir).cloned())
@@ -1785,7 +1897,7 @@ mod fs_cache {
         if !wave_potentially_active() {
             return;
         }
-        if let Ok(mut st) = canon_wave().write() {
+        if let Ok(mut st) = active_canon_wave().write() {
             st.bucket_dir_fds.remove(dir);
         }
     }
@@ -1795,7 +1907,7 @@ mod fs_cache {
         if wave_potentially_active()
             && is_clean_abs_path(dir)
             && !has_trailing_slash(dir)
-            && let Ok(mut st) = canon_wave().write()
+            && let Ok(mut st) = active_canon_wave().write()
             && st.path_owned_by_active_scope(dir)
         {
             if st.bucket_dir_fds.len() >= MAX_BUCKET_DIR_FDS && !st.bucket_dir_fds.contains_key(dir)
@@ -1862,7 +1974,7 @@ mod fs_cache {
                 record_verified_dir_chain(dir);
                 return Ok(false);
             }
-            if plan_snapshot_wave_active()
+            if snapshot_or_recheck_plan_active()
                 && (matches!(
                     lookup_snapshot_wave_lstat(dir),
                     super::PlanSnapshotLstat::NonSymlink(fp)
@@ -1879,7 +1991,7 @@ mod fs_cache {
         }
         // When the parent is already proven `ENOENT` in the active snapshot
         // wave, create the parent first to skip a doomed `mkdir(dir) -> ENOENT`.
-        if plan_snapshot_wave_active()
+        if snapshot_or_recheck_plan_active()
             && let Some(parent) = dir.parent()
             && parent != dir
             && !parent.as_os_str().is_empty()
@@ -2022,7 +2134,7 @@ mod fs_cache {
                     // canonical-to-self in `CanonWave` / `RunCanonWave`, `dir` is too (0 syscalls).
                     if is_clean_abs_path(dir) && !has_trailing_slash(dir) {
                         if wave_potentially_active()
-                            && let Ok(mut st) = canon_wave().write()
+                            && let Ok(mut st) = active_canon_wave().write()
                             && st.path_owned_by_active_scope(dir)
                             && st.prefixes.get(parent).map(PathBuf::as_path) == Some(parent)
                         {
@@ -2079,11 +2191,11 @@ mod fs_cache {
     #[cfg(target_os = "linux")]
     pub(super) fn probe_bucket_dir_is_symlink_linux(dir: &Path) -> bool {
         if wave_potentially_active() && is_clean_abs_path(dir) && !has_trailing_slash(dir) {
-            if let Ok(st) = canon_wave().read() {
+            if let Ok(st) = active_canon_wave().read() {
                 if st.bucket_dir_fds.contains_key(dir) {
                     return false;
                 }
-                if plan_snapshot_wave_active() {
+                if snapshot_or_recheck_plan_active() {
                     if st.enoent.contains(dir)
                         || dir.parent().is_some_and(|p| {
                             st.enoent.contains(p) || st.fresh_bucket_parents.contains(p)
@@ -2250,14 +2362,14 @@ mod fs_cache {
     #[cfg(target_os = "linux")]
     #[allow(dead_code)]
     pub(super) fn lookup_snapshot_wave_non_symlink_meta(path: &Path) -> Option<std::fs::Metadata> {
-        if !plan_snapshot_wave_active()
+        if !snapshot_or_recheck_plan_active()
             || !wave_potentially_active()
             || !is_clean_abs_path(path)
             || has_trailing_slash(path)
         {
             return None;
         }
-        let st = canon_wave().read().ok()?;
+        let st = active_canon_wave().read().ok()?;
         if let Some((canon, _, meta)) = st.stat_canon.get(path)
             && canon.as_path() == path
         {
@@ -2270,14 +2382,19 @@ mod fs_cache {
     /// snapshot waves so repeated absent `$PATH` probes take 0 syscalls.
     #[cfg(target_os = "linux")]
     pub(super) fn record_snapshot_wave_enoent(path: &Path) {
-        if !plan_snapshot_wave_active()
+        if !snapshot_or_recheck_plan_active()
             || !wave_potentially_active()
             || !is_clean_abs_path(path)
             || has_trailing_slash(path)
         {
             return;
         }
-        record_wave_enoent(path, Some(WaveOwnerToken::PlanSnapshot));
+        let token = if recheck_plan_wave_active() {
+            WaveOwnerToken::RecheckPlan
+        } else {
+            WaveOwnerToken::PlanSnapshot
+        };
+        record_wave_enoent(path, Some(token));
     }
 
     #[cfg(target_os = "linux")]
@@ -2292,14 +2409,14 @@ mod fs_cache {
     /// snapshot waves (`VCI_PLAN_RECHECK` unset, non-test, non-`vci run`).
     #[cfg(target_os = "linux")]
     pub(super) fn lookup_snapshot_wave_follow_stat(path: &Path) -> WaveStatProbe {
-        if !plan_snapshot_wave_active()
+        if !snapshot_or_recheck_plan_active()
             || !wave_potentially_active()
             || !is_clean_abs_path(path)
             || has_trailing_slash(path)
         {
             return WaveStatProbe::Miss;
         }
-        let Ok(st) = canon_wave().read() else {
+        let Ok(st) = active_canon_wave().read() else {
             return WaveStatProbe::Miss;
         };
         if st.enoent.contains(path) {
@@ -2330,42 +2447,42 @@ mod fs_cache {
 
     #[cfg(target_os = "linux")]
     pub(super) fn record_snapshot_wave_follow_stat(path: &Path, fp: StatFingerprint) {
-        if !plan_snapshot_wave_active()
+        if !snapshot_or_recheck_plan_active()
             || !wave_potentially_active()
             || !is_clean_abs_path(path)
             || has_trailing_slash(path)
         {
             return;
         }
-        if let Ok(mut st) = canon_wave().write() {
+        if let Ok(mut st) = active_canon_wave().write() {
             st.record_follow_stat(path, Some(fp));
         }
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn record_snapshot_wave_follow_meta_fp(path: &Path, meta: LinuxStatMetaFp) {
-        if !plan_snapshot_wave_active()
+        if !snapshot_or_recheck_plan_active()
             || !wave_potentially_active()
             || !is_clean_abs_path(path)
             || has_trailing_slash(path)
         {
             return;
         }
-        if let Ok(mut st) = canon_wave().write() {
+        if let Ok(mut st) = active_canon_wave().write() {
             st.record_follow_meta_fp(path, &meta);
         }
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn record_snapshot_wave_follow_enoent(path: &Path) {
-        if !plan_snapshot_wave_active()
+        if !snapshot_or_recheck_plan_active()
             || !wave_potentially_active()
             || !is_clean_abs_path(path)
             || has_trailing_slash(path)
         {
             return;
         }
-        if let Ok(mut st) = canon_wave().write() {
+        if let Ok(mut st) = active_canon_wave().write() {
             st.record_follow_stat(path, None);
         }
     }
@@ -2376,14 +2493,14 @@ mod fs_cache {
     /// consulted here).
     #[cfg(target_os = "linux")]
     pub(super) fn lookup_snapshot_wave_lstat(path: &Path) -> super::PlanSnapshotLstat {
-        if !plan_snapshot_wave_active()
+        if !snapshot_or_recheck_plan_active()
             || !wave_potentially_active()
             || !is_clean_abs_path(path)
             || has_trailing_slash(path)
         {
             return super::PlanSnapshotLstat::Miss;
         }
-        let Ok(st) = canon_wave().read() else {
+        let Ok(st) = active_canon_wave().read() else {
             return super::PlanSnapshotLstat::Miss;
         };
         if st.enoent.contains(path) {
@@ -2402,7 +2519,7 @@ mod fs_cache {
 
     #[cfg(target_os = "linux")]
     pub(super) fn record_snapshot_wave_non_symlink_lstat(path: &Path, fp: &StatFingerprint) {
-        if !plan_snapshot_wave_active()
+        if !snapshot_or_recheck_plan_active()
             || !wave_potentially_active()
             || !is_clean_abs_path(path)
             || has_trailing_slash(path)
@@ -2410,7 +2527,7 @@ mod fs_cache {
         {
             return;
         }
-        if let Ok(mut st) = canon_wave().write() {
+        if let Ok(mut st) = active_canon_wave().write() {
             st.record_non_symlink_lstat(path, fp);
         }
     }
@@ -2419,10 +2536,10 @@ mod fs_cache {
         program: &OsStr,
         path_env: &OsStr,
     ) -> Option<Option<PathBuf>> {
-        if !plan_snapshot_wave_active() || !wave_potentially_active() {
+        if !snapshot_or_recheck_plan_active() || !wave_potentially_active() {
             return None;
         }
-        let st = canon_wave().read().ok()?;
+        let st = active_canon_wave().read().ok()?;
         let key = (program.to_os_string(), path_env.to_os_string());
         st.exec_resolve.get(&key).cloned()
     }
@@ -2432,10 +2549,10 @@ mod fs_cache {
         path_env: &OsStr,
         resolved: Option<&Path>,
     ) {
-        if !plan_snapshot_wave_active() || !wave_potentially_active() {
+        if !snapshot_or_recheck_plan_active() || !wave_potentially_active() {
             return;
         }
-        if let Ok(mut st) = canon_wave().write() {
+        if let Ok(mut st) = active_canon_wave().write() {
             let key = (program.to_os_string(), path_env.to_os_string());
             if st.exec_resolve.len() >= MAX_WAVE_CANON_ENTRIES
                 && !st.exec_resolve.contains_key(&key)
@@ -2467,9 +2584,11 @@ mod fs_cache {
 
         if wave_potentially_active() {
             if clean {
-                let is_snapshot = plan_snapshot_wave_active();
+                let is_snapshot = snapshot_or_recheck_plan_active();
                 let lookup = {
-                    let st = canon_wave().read().unwrap_or_else(|e| e.into_inner());
+                    let st = active_canon_wave()
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
                     if let Some(tok) = st.owner_token_for_path(path) {
                         wave_gen = Some(tok);
                         if st.enoent.contains(path) {
@@ -2601,7 +2720,7 @@ mod fs_cache {
                         let mut hit_symlink = false;
                         let mut last_meta: Option<std::fs::Metadata> = None;
                         let mut intermediates: Vec<(PathBuf, StatFingerprint)> = Vec::new();
-                        let is_snapshot = plan_snapshot_wave_active();
+                        let is_snapshot = snapshot_or_recheck_plan_active();
                         let total = suffix.len();
                         for (idx, seg) in suffix.as_slice().iter().enumerate() {
                             cur.push(seg);
@@ -2696,7 +2815,7 @@ mod fs_cache {
                     }
                     None => {}
                 }
-            } else if let Ok(st) = canon_wave().read() {
+            } else if let Ok(st) = active_canon_wave().read() {
                 wave_gen = st.any_active_owner_token();
             }
         }
@@ -2874,9 +2993,11 @@ mod fs_cache {
                     },
                     Suffix(PathBuf, SmallSuffix),
                 }
-                let is_snapshot = plan_snapshot_wave_active();
+                let is_snapshot = snapshot_or_recheck_plan_active();
                 let lookup = {
-                    let st = canon_wave().read().unwrap_or_else(|e| e.into_inner());
+                    let st = active_canon_wave()
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
                     if let Some(tok) = st.owner_token_for_path(path) {
                         wave_gen = Some(tok);
                         let snapshot_meta = |p: &Path, canon: &Path| -> Option<LinuxStatMetaFp> {
@@ -3058,11 +3179,149 @@ mod fs_cache {
                      suffix: SmallSuffix,
                      wave_gen: Option<WaveOwnerToken>|
                      -> std::io::Result<Option<(LinuxStatMetaFp, PathBuf)>> {
-                        let mut hit_symlink = false;
-                        let mut verified: Vec<(PathBuf, LinuxStatMetaFp)> =
-                            Vec::with_capacity(suffix.len());
-                        let mut last_meta: Option<LinuxStatMetaFp> = None;
                         let total = suffix.len();
+                        let mut verified: Vec<(PathBuf, LinuxStatMetaFp)> =
+                            Vec::with_capacity(total);
+                        if total >= 2 {
+                            // Leaf-first symlink short-circuit: probe the full leaf
+                            // path first so symlinked leaves (e.g. `.venv/bin/python`)
+                            // bail straight to kernel-atomic `O_PATH + readlink`
+                            // without wasting `total - 1` intermediate `lstat`s.
+                            let mut target_path = cur.clone();
+                            for seg in suffix.as_slice() {
+                                target_path.push(seg);
+                            }
+                            let cached_leaf = if is_snapshot && !require_uid {
+                                match lookup_snapshot_wave_lstat(&target_path) {
+                                    super::PlanSnapshotLstat::NonSymlink(fp) => {
+                                        Some(LinuxStatMetaFp {
+                                            mode: fp.mode,
+                                            uid: 0,
+                                            fp,
+                                        })
+                                    }
+                                    super::PlanSnapshotLstat::Enoent => {
+                                        record_wave_enoent(path, wave_gen);
+                                        if target_path.as_path() != path {
+                                            record_wave_enoent(&target_path, wave_gen);
+                                        }
+                                        return Err(std::io::Error::from_raw_os_error(
+                                            libc::ENOENT,
+                                        ));
+                                    }
+                                    super::PlanSnapshotLstat::Miss => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let (leaf_meta, leaf_fresh) = match cached_leaf {
+                                Some(m) => (m, false),
+                                None => match lstat_meta_fp_linux(&target_path) {
+                                    Ok(m) => {
+                                        if (m.mode & libc::S_IFMT) == libc::S_IFLNK {
+                                            return Ok(None);
+                                        }
+                                        (m, true)
+                                    }
+                                    Err(e) => {
+                                        if e.raw_os_error() == Some(libc::ENOENT) {
+                                            record_wave_enoent(path, wave_gen);
+                                            if target_path.as_path() != path {
+                                                record_wave_enoent(&target_path, wave_gen);
+                                            }
+                                        }
+                                        return Err(e);
+                                    }
+                                },
+                            };
+                            let mut hit_symlink = false;
+                            for seg in &suffix.as_slice()[..total - 1] {
+                                cur.push(seg);
+                                let cached_mid = if is_snapshot {
+                                    match lookup_snapshot_wave_lstat(&cur) {
+                                        super::PlanSnapshotLstat::NonSymlink(fp) => {
+                                            Some(LinuxStatMetaFp {
+                                                mode: fp.mode,
+                                                uid: 0,
+                                                fp,
+                                            })
+                                        }
+                                        super::PlanSnapshotLstat::Enoent => {
+                                            if !verified.is_empty()
+                                                && let Some((last_mid, _)) = verified.last()
+                                            {
+                                                record_wave_canonical_prefixes_with_meta_fps(
+                                                    None, last_mid, &verified, wave_gen,
+                                                );
+                                            }
+                                            record_wave_enoent(path, wave_gen);
+                                            if cur.as_path() != path {
+                                                record_wave_enoent(&cur, wave_gen);
+                                            }
+                                            return Err(std::io::Error::from_raw_os_error(
+                                                libc::ENOENT,
+                                            ));
+                                        }
+                                        super::PlanSnapshotLstat::Miss => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                let meta = match cached_mid {
+                                    Some(meta) => meta,
+                                    None => match lstat_meta_fp_linux(&cur) {
+                                        Ok(meta) => {
+                                            if (meta.mode & libc::S_IFMT) == libc::S_IFLNK {
+                                                hit_symlink = true;
+                                                break;
+                                            }
+                                            verified.push((cur.clone(), meta.clone()));
+                                            meta
+                                        }
+                                        Err(e) => {
+                                            if !verified.is_empty()
+                                                && let Some((last_mid, _)) = verified.last()
+                                            {
+                                                record_wave_canonical_prefixes_with_meta_fps(
+                                                    None, last_mid, &verified, wave_gen,
+                                                );
+                                            }
+                                            if e.raw_os_error() == Some(libc::ENOENT) {
+                                                record_wave_enoent(path, wave_gen);
+                                                if cur.as_path() != path {
+                                                    record_wave_enoent(&cur, wave_gen);
+                                                }
+                                            }
+                                            return Err(e);
+                                        }
+                                    },
+                                };
+                                if (meta.mode & libc::S_IFMT) != libc::S_IFDIR {
+                                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                                }
+                            }
+                            if !hit_symlink {
+                                if leaf_fresh {
+                                    verified.push((target_path.clone(), leaf_meta.clone()));
+                                }
+                                record_wave_canonical_prefixes_with_meta_fps(
+                                    Some(path),
+                                    &target_path,
+                                    &verified,
+                                    wave_gen,
+                                );
+                                if run_canon_wave_active() {
+                                    record_run_canon_prefixes(
+                                        &target_path,
+                                        Some(EntryStatFp::from_stat_fp(&leaf_meta.fp)),
+                                    );
+                                }
+                                return Ok(Some((leaf_meta, target_path)));
+                            }
+                            return Ok(None);
+                        }
+                        let mut hit_symlink = false;
+                        let mut last_meta: Option<LinuxStatMetaFp> = None;
                         for (idx, seg) in suffix.as_slice().iter().enumerate() {
                             cur.push(seg);
                             let is_last = idx + 1 == total;
@@ -3218,7 +3477,7 @@ mod fs_cache {
                     }
                     None => {}
                 }
-            } else if let Ok(st) = canon_wave().read() {
+            } else if let Ok(st) = active_canon_wave().read() {
                 wave_gen = st.any_active_owner_token();
             }
         }
@@ -3327,13 +3586,13 @@ mod fs_cache {
             Ok((meta, canon))
         };
 
-        if clean && wave_gen.is_some() && plan_snapshot_wave_active() {
+        if clean && wave_gen.is_some() && snapshot_or_recheck_plan_active() {
             static STAT_META_CANON_OPATH_SF: OnceLock<SingleFlight<PathBuf>> = OnceLock::new();
             let sf = STAT_META_CANON_OPATH_SF.get_or_init(SingleFlight::new);
             return sf.run_or_wait(
                 path.to_path_buf(),
                 || {
-                    let st = canon_wave().read().ok()?;
+                    let st = active_canon_wave().read().ok()?;
                     if st.enoent.contains(path) {
                         return Some(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
                     }
@@ -3432,7 +3691,9 @@ mod fs_cache {
         let mut wave_gen: Option<WaveOwnerToken> = None;
 
         if use_wave {
-            let st = canon_wave().read().unwrap_or_else(|e| e.into_inner());
+            let st = active_canon_wave()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if clean_abs && let Some(tok) = st.owner_token_for_path(&abs) {
                 wave_gen = Some(tok);
                 if st.enoent.contains(&abs) {
@@ -3500,7 +3761,7 @@ mod fs_cache {
                 continue;
             }
             if use_wave {
-                let wave_hit = canon_wave().read().ok().and_then(|st| {
+                let wave_hit = active_canon_wave().read().ok().and_then(|st| {
                     st.path_owned_by_active_scope(&candidate)
                         .then(|| st.prefixes.get(&candidate).cloned())
                         .flatten()
@@ -4295,7 +4556,7 @@ mod fs_cache {
     pub(super) fn seed_active_canon_from_fd(original: &Path, canon: &Path, stat: &StatFingerprint) {
         let clean = is_clean_abs_path(original) && !has_trailing_slash(original);
         if wave_potentially_active() {
-            let wave_gen = canon_wave().read().ok().and_then(|st| {
+            let wave_gen = active_canon_wave().read().ok().and_then(|st| {
                 if clean {
                     st.owner_token_for_path(original)
                 } else {
@@ -4303,7 +4564,7 @@ mod fs_cache {
                 }
             });
             if let Some(token) = wave_gen
-                && let Ok(mut st) = canon_wave().write()
+                && let Ok(mut st) = active_canon_wave().write()
                 && st.is_token_still_active(token)
             {
                 st.record_canonical_chain(clean.then_some(original), canon);
@@ -4370,7 +4631,7 @@ mod fs_cache {
                         false
                     }
                 };
-                let exists = if plan_snapshot_wave_active() && is_clean_abs_path(dg) {
+                let exists = if snapshot_or_recheck_plan_active() && is_clean_abs_path(dg) {
                     static GIT_FAST_SF: OnceLock<SingleFlight<PathBuf>> = OnceLock::new();
                     GIT_FAST_SF.get_or_init(SingleFlight::new).run_or_wait(
                         dg.to_path_buf(),
@@ -4443,9 +4704,11 @@ mod fs_cache {
         if use_wave {
             if clean {
                 #[cfg(target_os = "linux")]
-                let is_snapshot = plan_snapshot_wave_active();
+                let is_snapshot = snapshot_or_recheck_plan_active();
                 let wave_lookup = {
-                    let st = canon_wave().read().unwrap_or_else(|e| e.into_inner());
+                    let st = active_canon_wave()
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
                     if let Some(tok) = st.owner_token_for_path(path) {
                         wave_gen = Some(tok);
                         if st.enoent.contains(path) {
@@ -4794,9 +5057,11 @@ mod fs_cache {
                 // non-symlink directory in `CanonWave`.
                 if let Some((prefix, pop_count, tail)) = split_dot_dot_abs_path(path) {
                     #[cfg(target_os = "linux")]
-                    let is_snapshot = plan_snapshot_wave_active();
+                    let is_snapshot = snapshot_or_recheck_plan_active();
                     let prefix_hit = {
-                        let st = canon_wave().read().unwrap_or_else(|e| e.into_inner());
+                        let st = active_canon_wave()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
                         wave_gen = st.any_active_owner_token();
                         if let Some(canon_prefix) = st.prefixes.get(&prefix) {
                             #[cfg(target_os = "linux")]
@@ -4852,7 +5117,7 @@ mod fs_cache {
                             return canonicalize_path_at(&base, now_sec);
                         }
                     }
-                } else if let Ok(st) = canon_wave().read() {
+                } else if let Ok(st) = active_canon_wave().read() {
                     wave_gen = st.any_active_owner_token();
                 }
             }
@@ -4997,7 +5262,7 @@ mod fs_cache {
             return sf.run_or_wait(
                 path.to_path_buf(),
                 || {
-                    let st = canon_wave().read().ok()?;
+                    let st = active_canon_wave().read().ok()?;
                     if st.enoent.contains(path) {
                         return Some(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
                     }
@@ -5097,8 +5362,8 @@ mod fs_cache {
         let mut skipped_via_fresh_parent = false;
         let (canon_existing, resolved_existing_fp) = loop {
             #[cfg(target_os = "linux")]
-            if clean && plan_snapshot_wave_active() {
-                let skip_kind = canon_wave().read().ok().and_then(|st| {
+            if clean && snapshot_or_recheck_plan_active() {
+                let skip_kind = active_canon_wave().read().ok().and_then(|st| {
                     let p = existing.as_std_path();
                     if st.bucket_dir_fds.contains_key(p) {
                         return None;
@@ -5387,7 +5652,7 @@ mod fs_cache {
             // adapters resolve `<repo_root>/<subproject>` via a 1-syscall lstat
             // suffix walk instead of 3-syscall `open(O_PATH) + readlink + close`.
             if wave_potentially_active() {
-                let wave_tok = canon_wave()
+                let wave_tok = active_canon_wave()
                     .read()
                     .ok()
                     .and_then(|st| st.owner_token_for_path(dir.as_std_path()));
@@ -5667,6 +5932,21 @@ pub(crate) fn plan_snapshot_wave_active() -> bool {
     }
 }
 
+/// True during single-shot, read-only `vci plan` / `vci explain` CLI runs when
+/// `VCI_PLAN_RECHECK` is active. Always `false` in `#[cfg(test)]` unless a test
+/// explicitly enters [`TestRecheckPlanWaveGuard`], and always `false` in `vci run`
+/// and `vci ci`.
+pub(crate) fn recheck_plan_wave_active() -> bool {
+    #[cfg(unix)]
+    {
+        fs_cache::recheck_plan_wave_active()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn lookup_plan_snapshot_lstat(path: &Path) -> PlanSnapshotLstat {
     fs_cache::lookup_snapshot_wave_lstat(path)
@@ -5713,6 +5993,16 @@ pub(crate) struct TestPlanSnapshotWaveGuard(#[allow(dead_code)] fs_cache::TestPl
 impl TestPlanSnapshotWaveGuard {
     pub(crate) fn enter() -> Self {
         Self(fs_cache::TestPlanSnapshotGuard::enter())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct TestRecheckPlanWaveGuard(#[allow(dead_code)] fs_cache::TestRecheckPlanGuard);
+
+#[cfg(all(test, target_os = "linux"))]
+impl TestRecheckPlanWaveGuard {
+    pub(crate) fn enter() -> Self {
+        Self(fs_cache::TestRecheckPlanGuard::enter())
     }
 }
 
@@ -6643,18 +6933,30 @@ fn default_user_cache_root(env: &ChildEnv) -> Option<Utf8PathBuf> {
     p.is_absolute().then(|| p.join(".cache"))
 }
 
+#[cfg(unix)]
+type ResolvedDefaultUser = (
+    Option<Utf8PathBuf>,
+    Option<(Utf8PathBuf, fs_cache::EntryStatFp)>,
+);
+
 /// Pre-validated external cache roots (`$XDG_CACHE_HOME`, `<git-common-dir>`,
 /// `$HOME/.cache`) so `run_probe` resolves containment once across all cache
 /// buckets instead of re-canonicalizing the same roots per bucket.
+///
+/// `$HOME/.cache/vci` (`default_user`) is resolved lazily on first use so
+/// callers that only consult `xdg_first_dirs` when `$XDG_CACHE_HOME` is valid
+/// avoid speculative `open(O_PATH)`/`readlink`/`fstat` syscalls on `$HOME/.cache`.
 pub(crate) struct ExternalCacheRoots {
     working_tree_roots: Vec<Utf8PathBuf>,
     explicit_xdg: Option<Utf8PathBuf>,
     #[cfg(unix)]
     explicit_xdg_missing_under: Option<(Utf8PathBuf, fs_cache::EntryStatFp)>,
     git_common: Option<Utf8PathBuf>,
-    default_user: Option<Utf8PathBuf>,
+    default_user_raw: Option<Utf8PathBuf>,
     #[cfg(unix)]
-    default_user_missing_under: Option<(Utf8PathBuf, fs_cache::EntryStatFp)>,
+    default_user_resolved: OnceLock<ResolvedDefaultUser>,
+    #[cfg(not(unix))]
+    default_user_resolved: OnceLock<Option<Utf8PathBuf>>,
 }
 
 impl ExternalCacheRoots {
@@ -6678,47 +6980,14 @@ impl ExternalCacheRoots {
         push_unique(&mut working_tree_roots, raw_project_dir.to_owned());
 
         #[cfg(unix)]
-        let now_sec = fs_cache::now_unix_secs();
-
-        #[cfg(unix)]
-        let check_vci_dir = |root: Utf8PathBuf| -> (
-            Option<Utf8PathBuf>,
-            Option<(Utf8PathBuf, fs_cache::EntryStatFp)>,
-        ) {
-            let vci_dir = root.join("vci");
-            if working_tree_roots.iter().any(|r| vci_dir.starts_with(r)) {
-                return (None, None);
-            }
-            let Some(res) = fs_cache::resolve_for_containment_at(&vci_dir, now_sec) else {
-                return (Some(vci_dir), None);
-            };
-            if working_tree_roots
-                .iter()
-                .any(|r| res.resolved.starts_with(r))
-            {
-                return (None, None);
-            }
-            (Some(vci_dir), res.missing_under)
-        };
-        #[cfg(unix)]
         let (explicit_xdg, explicit_xdg_missing_under) = explicit_xdg_cache_root(env)
-            .map(check_vci_dir)
+            .map(|root| Self::check_vci_dir_unix(root, &working_tree_roots))
             .unwrap_or((None, None));
-        #[cfg(unix)]
-        let (default_user, default_user_missing_under) = default_user_cache_root(env)
-            .map(check_vci_dir)
-            .unwrap_or((None, None));
+        #[cfg(not(unix))]
+        let explicit_xdg = explicit_xdg_cache_root(env)
+            .and_then(|root| Self::check_vci_dir_non_unix(root, &working_tree_roots));
 
-        #[cfg(not(unix))]
-        let check_vci_dir = |root: Utf8PathBuf| -> Option<Utf8PathBuf> {
-            let vci_dir = root.join("vci");
-            (!is_inside_any(&vci_dir, &working_tree_roots)).then_some(vci_dir)
-        };
-        #[cfg(not(unix))]
-        let explicit_xdg = explicit_xdg_cache_root(env).and_then(check_vci_dir);
-        #[cfg(not(unix))]
-        let default_user = default_user_cache_root(env).and_then(check_vci_dir);
-
+        let default_user_raw = default_user_cache_root(env);
         let git_common = git_repo.map(|g| g.common_dir.join("vci"));
         Self {
             working_tree_roots,
@@ -6726,10 +6995,61 @@ impl ExternalCacheRoots {
             #[cfg(unix)]
             explicit_xdg_missing_under,
             git_common,
-            default_user,
-            #[cfg(unix)]
-            default_user_missing_under,
+            default_user_raw,
+            default_user_resolved: OnceLock::new(),
         }
+    }
+
+    #[cfg(unix)]
+    fn check_vci_dir_unix(
+        root: Utf8PathBuf,
+        working_tree_roots: &[Utf8PathBuf],
+    ) -> ResolvedDefaultUser {
+        let vci_dir = root.join("vci");
+        if working_tree_roots.iter().any(|r| vci_dir.starts_with(r)) {
+            return (None, None);
+        }
+        let now_sec = fs_cache::now_unix_secs();
+        let Some(res) = fs_cache::resolve_for_containment_at(&vci_dir, now_sec) else {
+            return (Some(vci_dir), None);
+        };
+        if working_tree_roots
+            .iter()
+            .any(|r| res.resolved.starts_with(r))
+        {
+            return (None, None);
+        }
+        (Some(vci_dir), res.missing_under)
+    }
+
+    #[cfg(not(unix))]
+    fn check_vci_dir_non_unix(
+        root: Utf8PathBuf,
+        working_tree_roots: &[Utf8PathBuf],
+    ) -> Option<Utf8PathBuf> {
+        let vci_dir = root.join("vci");
+        (!is_inside_any(&vci_dir, working_tree_roots)).then_some(vci_dir)
+    }
+
+    #[cfg(unix)]
+    fn default_user_dir(&self) -> &ResolvedDefaultUser {
+        self.default_user_resolved.get_or_init(|| {
+            self.default_user_raw
+                .clone()
+                .map(|root| Self::check_vci_dir_unix(root, &self.working_tree_roots))
+                .unwrap_or((None, None))
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn default_user_dir(&self) -> Option<&Utf8PathBuf> {
+        self.default_user_resolved
+            .get_or_init(|| {
+                self.default_user_raw
+                    .clone()
+                    .and_then(|root| Self::check_vci_dir_non_unix(root, &self.working_tree_roots))
+            })
+            .as_ref()
     }
 
     fn bucket_dir(
@@ -6781,13 +7101,18 @@ impl ExternalCacheRoots {
         if let Some(ref d) = self.git_common {
             push_unique(&mut out, d.join(bucket));
         }
-        if let Some(ref d) = self.default_user
-            && let Some(b) = self.bucket_dir(
-                d,
-                #[cfg(unix)]
-                self.default_user_missing_under.as_ref(),
-                bucket,
-            )
+        #[cfg(unix)]
+        {
+            let (default_user, default_user_missing_under) = self.default_user_dir();
+            if let Some(ref d) = *default_user
+                && let Some(b) = self.bucket_dir(d, default_user_missing_under.as_ref(), bucket)
+            {
+                push_unique(&mut out, b);
+            }
+        }
+        #[cfg(not(unix))]
+        if let Some(d) = self.default_user_dir()
+            && let Some(b) = self.bucket_dir(d, bucket)
         {
             push_unique(&mut out, b);
         }
@@ -6806,16 +7131,22 @@ impl ExternalCacheRoots {
         {
             push_unique(&mut out, b);
         }
-        if out.is_empty()
-            && let Some(ref d) = self.default_user
-            && let Some(b) = self.bucket_dir(
-                d,
-                #[cfg(unix)]
-                self.default_user_missing_under.as_ref(),
-                bucket,
-            )
-        {
-            push_unique(&mut out, b);
+        if out.is_empty() {
+            #[cfg(unix)]
+            {
+                let (default_user, default_user_missing_under) = self.default_user_dir();
+                if let Some(ref d) = *default_user
+                    && let Some(b) = self.bucket_dir(d, default_user_missing_under.as_ref(), bucket)
+                {
+                    push_unique(&mut out, b);
+                }
+            }
+            #[cfg(not(unix))]
+            if let Some(d) = self.default_user_dir()
+                && let Some(b) = self.bucket_dir(d, bucket)
+            {
+                push_unique(&mut out, b);
+            }
         }
         if let Some(ref d) = self.git_common {
             push_unique(&mut out, d.join(bucket));
@@ -10405,5 +10736,257 @@ mod tests {
 
         assert!(!env_var_is_on(&env, "MISSING"));
         assert!(!env_var_is_zero(&env, "MISSING"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recheck_plan_wave_shares_prefixes_and_stats_disjointly_from_canon_wave_and_evicts_on_drop() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let real_dir = root.join("real");
+        let sym_dir = root.join("sym");
+        let file = real_dir.join("data.txt");
+        let git_dir = root.join(".git");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(&file, b"v1").unwrap();
+        symlink(&real_dir, &sym_dir).unwrap();
+
+        // Populate normal `CanonWave` + `PlanSnapshotWave` first.
+        {
+            let _canon = CanonWaveGuard::enter(vec![root.clone()]);
+            let _snap = fs_cache::TestPlanSnapshotGuard::enter();
+            assert!(plan_snapshot_wave_active());
+            assert!(!recheck_plan_wave_active());
+
+            let fp_snap = stat_fingerprint(&file).unwrap();
+            assert_eq!(fp_snap.size, 2);
+            let (_, c_real) = stat_meta_fp_and_canonicalize_path_linux(&real_dir).unwrap();
+            assert_eq!(c_real, real_dir);
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(&real_dir),
+                PlanSnapshotLstat::NonSymlink(_)
+            ));
+        }
+
+        // Mutate file on disk before entering `TestRecheckPlanWaveGuard`.
+        std::fs::write(&file, b"v2-longer").unwrap();
+
+        {
+            let _recheck = TestRecheckPlanWaveGuard::enter();
+            assert!(recheck_plan_wave_active());
+            assert!(!plan_snapshot_wave_active());
+
+            // Recheck wave starts completely empty (disjoint from prior normal wave).
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(&real_dir),
+                PlanSnapshotLstat::Miss
+            ));
+
+            // First probe sees live disk state (`v2-longer`) and populates `recheck_canon_wave`.
+            let fp1 = stat_fingerprint(&file).unwrap();
+            assert_eq!(fp1.size, 9);
+            let (meta_real, c_real) = stat_meta_fp_and_canonicalize_path_linux(&real_dir).unwrap();
+            assert_eq!(c_real, real_dir);
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(&real_dir),
+                PlanSnapshotLstat::NonSymlink(fp) if fp == meta_real.fp
+            ));
+
+            // Symlinked worktree-style path resolves to real target and is NEVER recorded
+            // as a non-symlink lstat entry.
+            let (_, c_sym) = stat_meta_fp_and_canonicalize_path_linux(&sym_dir).unwrap();
+            assert_eq!(c_sym, real_dir);
+            assert!(matches!(
+                lookup_plan_snapshot_lstat(&sym_dir),
+                PlanSnapshotLstat::Miss
+            ));
+
+            // Sibling adapter calling `canonicalize_path_cached`, `stat_fingerprint`,
+            // and `find_git_root_fast` reuses verified `recheck_canon_wave` entries
+            // even while `CanonWaveGuard::recheck_bypass()` is active.
+            let _bypass = CanonWaveGuard::recheck_bypass();
+            assert_eq!(canonicalize_path_cached(&real_dir).unwrap(), real_dir);
+            assert_eq!(canonicalize_path_cached(&sym_dir).unwrap(), real_dir);
+            std::fs::write(&file, b"v3-after-first-probe").unwrap();
+            let fp2 = stat_fingerprint(&file).unwrap();
+            assert_eq!(fp2.size, 9);
+            let real_utf8 = Utf8PathBuf::from_path_buf(real_dir.clone()).unwrap();
+            let root_utf8 = Utf8PathBuf::from_path_buf(root.clone()).unwrap();
+            assert_eq!(find_git_root_fast(&real_utf8), Some(root_utf8));
+        }
+
+        // Dropping `TestRecheckPlanWaveGuard` completely clears `recheck_canon_wave`.
+        assert!(!recheck_plan_wave_active());
+        assert!(matches!(
+            lookup_plan_snapshot_lstat(&real_dir),
+            PlanSnapshotLstat::Miss
+        ));
+        let fp_after = stat_fingerprint(&file).unwrap();
+        assert_eq!(fp_after.size, 20);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn walk_suffix_leaf_first_symlink_short_circuit_handles_regular_symlink_intermediate_and_missing()
+     {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let reg_dir = root.join("a/b");
+        let reg_file = reg_dir.join("file.txt");
+        let venv_bin = root.join("venv/bin");
+        let real_py = root.join("opt/python3");
+        let venv_py = venv_bin.join("python");
+        let real_mid = root.join("real_mid/sub");
+        let real_mid_leaf = real_mid.join("leaf.txt");
+        let sym_mid = root.join("sym_mid");
+        let dangling = reg_dir.join("dangling");
+
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::create_dir_all(real_py.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&real_mid).unwrap();
+        std::fs::write(&reg_file, b"hello").unwrap();
+        std::fs::write(&real_py, b"elf").unwrap();
+        std::fs::write(&real_mid_leaf, b"leaf").unwrap();
+        symlink(&real_py, &venv_py).unwrap();
+        symlink(root.join("real_mid"), &sym_mid).unwrap();
+        symlink(root.join("no-such-target"), &dangling).unwrap();
+
+        let _canon = CanonWaveGuard::enter(vec![root.clone()]);
+        let _snap = fs_cache::TestPlanSnapshotGuard::enter();
+
+        // Seed `root` as canonical prefix so all probes enter `walk_suffix` with `total >= 2`.
+        assert_eq!(canonicalize_path_cached(&root).unwrap(), root);
+
+        // 1. Regular non-symlink leaf (`a/b/file.txt`): resolves canonically and
+        //    records verified non-symlink intermediates (`a`, `a/b`).
+        let (reg_meta, reg_canon) = stat_meta_fp_and_canonicalize_path_linux(&reg_file).unwrap();
+        assert_eq!(reg_canon, reg_file);
+        assert_eq!(reg_meta.fp.size, 5);
+        assert!(matches!(
+            lookup_plan_snapshot_lstat(&root.join("a")),
+            PlanSnapshotLstat::NonSymlink(_)
+        ));
+        assert!(matches!(
+            lookup_plan_snapshot_lstat(&reg_dir),
+            PlanSnapshotLstat::NonSymlink(_)
+        ));
+
+        // 2. Symlink leaf (`venv/bin/python -> opt/python3`): short-circuits to
+        //    `O_PATH` without recording `venv/bin/python` as a non-symlink lstat.
+        let (py_meta, py_canon) = stat_meta_fp_and_canonicalize_path_linux(&venv_py).unwrap();
+        assert_eq!(py_canon, real_py);
+        assert_eq!(py_meta.fp.size, 3);
+        assert!(matches!(
+            lookup_plan_snapshot_lstat(&venv_py),
+            PlanSnapshotLstat::Miss
+        ));
+
+        // 3. Symlink intermediate (`sym_mid/sub/leaf.txt -> real_mid/sub/leaf.txt`):
+        //    bails out of `walk_suffix` to `O_PATH` and resolves to canonical target.
+        let via_sym_mid = sym_mid.join("sub/leaf.txt");
+        let (mid_meta, mid_canon) = stat_meta_fp_and_canonicalize_path_linux(&via_sym_mid).unwrap();
+        assert_eq!(mid_canon, real_mid_leaf);
+        assert_eq!(mid_meta.fp.size, 4);
+
+        // 4. Missing leaf & dangling symlink fail closed with `ENOENT`; non-dir
+        //    intermediate fails closed with `ENOTDIR`.
+        let err_missing =
+            stat_meta_fp_and_canonicalize_path_linux(&reg_dir.join("missing.txt")).unwrap_err();
+        assert_eq!(err_missing.raw_os_error(), Some(libc::ENOENT));
+        let err_dangling = stat_meta_fp_and_canonicalize_path_linux(&dangling).unwrap_err();
+        assert_eq!(err_dangling.raw_os_error(), Some(libc::ENOENT));
+        let err_notdir =
+            stat_meta_fp_and_canonicalize_path_linux(&reg_file.join("child")).unwrap_err();
+        assert_eq!(err_notdir.raw_os_error(), Some(libc::ENOTDIR));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_cache_roots_resolves_default_user_lazily_for_xdg_first_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo_root = base.join("repo");
+        let xdg_root = base.join("xdg");
+        let home_root = base.join("home");
+        std::fs::create_dir_all(repo_root.join(".git")).unwrap();
+        std::fs::create_dir_all(&xdg_root).unwrap();
+        std::fs::create_dir_all(home_root.join(".cache")).unwrap();
+
+        let git_repo = GitRepo {
+            root: repo_root.clone(),
+            raw_root: repo_root.clone(),
+            common_dir: repo_root.join(".git"),
+        };
+
+        // Case 1: valid external `XDG_CACHE_HOME` -> `xdg_first_dirs` does NOT touch `default_user`.
+        let env_with_xdg: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), xdg_root.as_str().into()),
+            ("HOME".into(), home_root.as_str().into()),
+        ]);
+        let roots = ExternalCacheRoots::resolve(
+            &repo_root,
+            &repo_root,
+            Some(&git_repo),
+            Some(&git_repo),
+            &env_with_xdg,
+        );
+        assert!(roots.default_user_resolved.get().is_none());
+        let xdg_dirs = roots.xdg_first_dirs("pytest");
+        assert_eq!(
+            xdg_dirs,
+            vec![
+                xdg_root.join("vci/pytest"),
+                repo_root.join(".git/vci/pytest")
+            ]
+        );
+        assert!(
+            roots.default_user_resolved.get().is_none(),
+            "xdg_first_dirs must not eagerly resolve $HOME/.cache/vci when XDG_CACHE_HOME is valid"
+        );
+
+        // `probe_dirs` lazily resolves `default_user` on demand.
+        let probe = roots.probe_dirs("pytest");
+        assert!(roots.default_user_resolved.get().is_some());
+        assert_eq!(
+            probe,
+            vec![
+                xdg_root.join("vci/pytest"),
+                repo_root.join(".git/vci/pytest"),
+                home_root.join(".cache/vci/pytest"),
+            ]
+        );
+
+        // Case 2: `XDG_CACHE_HOME` inside repo working tree -> rejected, `xdg_first_dirs`
+        // falls back lazily to `$HOME/.cache/vci`.
+        let env_inside_xdg: ChildEnv = Some(vec![
+            (
+                "XDG_CACHE_HOME".into(),
+                repo_root.join("nested-xdg").as_str().into(),
+            ),
+            ("HOME".into(), home_root.as_str().into()),
+        ]);
+        let roots_fallback = ExternalCacheRoots::resolve(
+            &repo_root,
+            &repo_root,
+            Some(&git_repo),
+            Some(&git_repo),
+            &env_inside_xdg,
+        );
+        assert!(roots_fallback.default_user_resolved.get().is_none());
+        let fallback_dirs = roots_fallback.xdg_first_dirs("pytest");
+        assert!(roots_fallback.default_user_resolved.get().is_some());
+        assert_eq!(
+            fallback_dirs,
+            vec![
+                home_root.join(".cache/vci/pytest"),
+                repo_root.join(".git/vci/pytest"),
+            ]
+        );
     }
 }

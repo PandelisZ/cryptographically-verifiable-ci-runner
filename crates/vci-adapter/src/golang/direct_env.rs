@@ -339,11 +339,12 @@ fn try_open_exec_file_linux(
     use std::os::fd::FromRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
 
-    if !super::wave::go_wave_recheck_active()
-        && (matches!(
-            super::wave::get_lstat_if_cached(path),
-            Some(super::wave::GoWaveLstat::NotFound)
-        ) || crate::cache_util::lookup_plan_snapshot_follow_absent(path))
+    if matches!(
+        super::wave::get_lstat_if_cached(path),
+        Some(super::wave::GoWaveLstat::NotFound)
+    ) || ((!super::wave::go_wave_recheck_active()
+        || crate::cache_util::recheck_plan_wave_active())
+        && crate::cache_util::lookup_plan_snapshot_follow_absent(path))
     {
         return None;
     }
