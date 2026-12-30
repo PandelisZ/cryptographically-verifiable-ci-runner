@@ -283,6 +283,7 @@ mod linux_x86_64 {
     const PT_DYNAMIC: u32 = 2;
     const PF_X: u32 = 1;
     const PF_W: u32 = 2;
+    const PF_R: u32 = 4;
     const DT_NULL: i64 = 0;
     const DT_NEEDED: i64 = 1;
     const DT_STRTAB: i64 = 5;
@@ -304,6 +305,10 @@ mod linux_x86_64 {
     /// `libLLVM.so` keeps only page 0 hot at offset 0 (BOLT relocates `phdrs`
     /// and `.dynstr`), so keep the head read strictly within page 0.
     const LLVM_HEAD_BYTES: usize = 4096;
+    /// `bin/cargo` places `ehdr` and all program headers inside page 0, so a
+    /// 4 KiB head read parses `PT_LOAD` segments in one `pread64` without
+    /// touching the trailing section-header table.
+    const CARGO_HEAD_BYTES: usize = 4096;
     /// Maximum combined span for page-aligned `[floor_4k(shoff)..shoff+sh_len]`
     /// reads that coalesce `shdrs` + adjacent `shstrtab` with zero extra pages.
     const MAX_SHDR_COALESCE_BYTES: usize = 16 * 1024;
@@ -1134,6 +1139,15 @@ mod linux_x86_64 {
             let (file, stat) = open_regular_file_no_symlink_with_prestat(path, true, pre_stat)?;
             let plan = Self::plan_phdrs_from_open(&file, stat.size, head_bytes)?;
             Self::finish_phdrs(file, stat, plan)
+        }
+
+        /// Upgrade a PHDR-opened `Elf64` in place to full section headers on
+        /// the already-open file descriptor, reusing `self.head` (zero
+        /// duplicate `openat`, `fstat`, `fadvise64`, or offset-0 `pread64`).
+        fn into_shdrs(self, coalesce_shstrtab: bool) -> Option<Self> {
+            let ehdr: &[u8; 64] = self.head.get(..64)?.try_into().ok()?;
+            let plan = Self::plan_shdrs(self.file_len, ehdr, coalesce_shstrtab)?;
+            Self::finish_shdrs_with_head(self.file, self.stat, plan, Some(&self.head))
         }
 
         #[cfg_attr(not(test), allow(dead_code))]
@@ -3322,6 +3336,132 @@ mod linux_x86_64 {
         SF.get_or_init(InspectSingleFlight::new)
     }
 
+    /// Probe `bin/cargo`'s `.comment` stamp and unique 40-hex commit hash
+    /// using only ELF program headers (`ehdr + phdrs` inside page 0), skipping
+    /// the section-header table completely on standard rustup toolchains.
+    /// Returns `Some(commit_hash)` on verified hit, or `None` to fall back
+    /// fail-closed to full `shdrs` + `.shstrtab` inspection on the same fd.
+    fn try_cargo_commit_hash_from_phdrs(
+        elf: &Elf64,
+        rustc_stamp: &str,
+        short_hash: &str,
+    ) -> Option<String> {
+        let needle: &[u8; 9] = short_hash.as_bytes().try_into().ok()?;
+        let load0 = elf.load_phdrs.iter().find(|p| p.p_flags == PF_R)?;
+        let load0_end = load0.offset.checked_add(load0.filesz)?;
+        if load0.filesz < 40 || load0_end > elf.file_len {
+            return None;
+        }
+        let comment_off = elf
+            .load_phdrs
+            .iter()
+            .filter_map(|p| p.offset.checked_add(p.filesz))
+            .max()?;
+        if comment_off >= elf.file_len {
+            return None;
+        }
+        let page_rem = ELF_PAGE_SIZE - (comment_off & (ELF_PAGE_SIZE - 1));
+        let want_comment = if page_rem >= (rustc_stamp.len() as u64).saturating_add(32) {
+            page_rem.min(256)
+        } else {
+            256
+        };
+        let comment_len = usize::try_from((elf.file_len - comment_off).min(want_comment)).ok()?;
+        if comment_len < rustc_stamp.len() {
+            return None;
+        }
+        let est_rel = if load0.filesz >= 6_800_000 {
+            load0.filesz.checked_mul(162)? / 1000 + 1_142_000
+        } else {
+            load0.filesz.checked_mul(4424)? / 10_000
+        };
+        let est = load0.offset.checked_add(est_rel)?;
+        let band_off = (est & !(ELF_PAGE_SIZE - 1)).max(load0.offset);
+        if band_off >= load0_end {
+            return None;
+        }
+        let band_len = usize::try_from(ELF_PAGE_SIZE.min(load0_end - band_off)).ok()?;
+        if band_len < 40 {
+            return None;
+        }
+        let (cargo_comment, band_buf) = pread_two_coalesced_if_same_pages(
+            &elf.file,
+            elf.file_len,
+            comment_off,
+            comment_len,
+            band_off,
+            band_len,
+        )?;
+        if !bytes_contain(&cargo_comment, rustc_stamp.as_bytes()) {
+            return None;
+        }
+        let mut found: Option<[u8; 40]> = None;
+        if !scan_cargo_commit_hash_slice(&band_buf, needle, &mut found) {
+            return None;
+        }
+        let bytes = found?;
+        std::str::from_utf8(&bytes).ok().map(str::to_owned)
+    }
+
+    fn inspect_cargo_elf_for_commit_hash(
+        cargo_path: &Path,
+        cargo_pre_stat: Option<StatFingerprint>,
+        rustc_stamp: &str,
+        short_hash: &str,
+    ) -> Option<(String, StatFingerprint)> {
+        let phdr_elf =
+            Elf64::open_phdrs_with_prestat(cargo_path, CARGO_HEAD_BYTES, cargo_pre_stat)?;
+        if let Some(hash) = try_cargo_commit_hash_from_phdrs(&phdr_elf, rustc_stamp, short_hash) {
+            return Some((hash, phdr_elf.stat));
+        }
+        let cargo_elf = phdr_elf.into_shdrs(false)?;
+        let (comment_sh, rodata, used_fast) = match cargo_elf.find_cargo_comment_and_rodata_fast() {
+            Some((c, r)) => (c, r, true),
+            None => (
+                cargo_elf.find_section_by_name(".comment")?,
+                cargo_elf.find_section_by_name(".rodata")?,
+                false,
+            ),
+        };
+        let (band_start, band_len) =
+            cargo_rodata_step1_band_for_offset(rodata.offset, rodata.size)?;
+        let band_off = rodata.offset.checked_add(band_start)?;
+        let comment_len = usize::try_from(comment_sh.size).ok()?;
+        if comment_len > MAX_COMMENT_BYTES {
+            return None;
+        }
+        let (cargo_comment, band_buf) = pread_two_coalesced_if_same_pages(
+            &cargo_elf.file,
+            cargo_elf.file_len,
+            comment_sh.offset,
+            comment_len,
+            band_off,
+            band_len,
+        )?;
+        if bytes_contain(&cargo_comment, rustc_stamp.as_bytes())
+            && let Some((hash, _)) = find_unique_cargo_commit_hash_with_band(
+                &cargo_elf,
+                rodata,
+                short_hash,
+                Some((band_start, &band_buf)),
+            )
+        {
+            Some((hash, cargo_elf.stat))
+        } else {
+            if !used_fast {
+                return None;
+            }
+            let ref_comment = cargo_elf.read_comment()?;
+            if !bytes_contain(&ref_comment, rustc_stamp.as_bytes()) {
+                return None;
+            }
+            let ref_rodata = cargo_elf.find_section_by_name(".rodata")?;
+            let (hash, _) =
+                find_unique_cargo_commit_hash_with_band(&cargo_elf, ref_rodata, short_hash, None)?;
+            Some((hash, cargo_elf.stat))
+        }
+    }
+
     fn inspect_with_proof_uncached(
         sysroot: &Utf8Path,
         toolchain_name: &str,
@@ -3546,55 +3686,12 @@ mod linux_x86_64 {
             let cargo_pre_stat = precomputed
                 .and_then(|p| p.cargo_stat.clone())
                 .or_else(|| super::super::lookup_wave_stamp_regular_file(cargo_path.as_std_path()));
-            let cargo_elf =
-                Elf64::open_shdrs_with_prestat(cargo_path.as_std_path(), false, cargo_pre_stat)?;
-            let (comment_sh, rodata, used_fast) =
-                match cargo_elf.find_cargo_comment_and_rodata_fast() {
-                    Some((c, r)) => (c, r, true),
-                    None => (
-                        cargo_elf.find_section_by_name(".comment")?,
-                        cargo_elf.find_section_by_name(".rodata")?,
-                        false,
-                    ),
-                };
-            let (band_start, band_len) =
-                cargo_rodata_step1_band_for_offset(rodata.offset, rodata.size)?;
-            let band_off = rodata.offset.checked_add(band_start)?;
-            let comment_len = usize::try_from(comment_sh.size).ok()?;
-            if comment_len > MAX_COMMENT_BYTES {
-                return None;
-            }
-            let (cargo_comment, band_buf) = pread_two_coalesced_if_same_pages(
-                &cargo_elf.file,
-                cargo_elf.file_len,
-                comment_sh.offset,
-                comment_len,
-                band_off,
-                band_len,
-            )?;
-            if bytes_contain(&cargo_comment, m.rustc_stamp.as_bytes())
-                && let Some((hash, _)) = find_unique_cargo_commit_hash_with_band(
-                    &cargo_elf,
-                    rodata,
-                    &m.cshort,
-                    Some((band_start, &band_buf)),
-                )
-            {
-                (hash, cargo_elf.stat)
-            } else {
-                if !used_fast {
-                    return None;
-                }
-                let ref_comment = cargo_elf.read_comment()?;
-                if !bytes_contain(&ref_comment, m.rustc_stamp.as_bytes()) {
-                    return None;
-                }
-                let ref_rodata = cargo_elf.find_section_by_name(".rodata")?;
-                let (hash, _) = find_unique_cargo_commit_hash_with_band(
-                    &cargo_elf, ref_rodata, &m.cshort, None,
-                )?;
-                (hash, cargo_elf.stat)
-            }
+            inspect_cargo_elf_for_commit_hash(
+                cargo_path.as_std_path(),
+                cargo_pre_stat,
+                &m.rustc_stamp,
+                &m.cshort,
+            )?
         };
 
         let sysroot_stat = match precomputed {
@@ -3867,11 +3964,15 @@ mod linux_x86_64 {
         Utf8PathBuf,
         Option<StatFingerprint>,
     )> {
-        // Inside an active wave, `CargoProbeWave::direct_versions_read`
-        // already memoizes this cache hit across all sibling workspaces, so
-        // elide `fstat` via bounded `< 32 KiB` `pread64` (keeping `fstat`
-        // outside waves so `mem_direct_versions_cache` still populates).
-        read_checked_direct_versions_with_opt_stat(dirs, key, !super::super::cargo_wave_active())
+        // Inside an active wave (or recheck, which bypasses the in-memory
+        // cache), elide `fstat` via bounded `< 32 KiB` `pread64` (keeping
+        // `fstat` only outside waves so `mem_direct_versions_cache` still
+        // populates).
+        read_checked_direct_versions_with_opt_stat(
+            dirs,
+            key,
+            !super::super::cargo_wave_active() && !super::super::cargo_wave_recheck_active(),
+        )
     }
 
     fn read_checked_direct_versions_with_opt_stat(
@@ -6398,6 +6499,267 @@ mod linux_x86_64 {
                     "bad rel path {bad:?} must fail closed"
                 );
             }
+        }
+
+        #[test]
+        fn cargo_phdr_first_matches_shdrs_reduces_preads_and_falls_back_fail_closed() {
+            let rustup_home = std::env::var_os("RUSTUP_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".rustup"))
+                });
+            let Some(toolchains_dir) = rustup_home.map(|h| h.join("toolchains")) else {
+                return;
+            };
+            let Ok(rd) = std::fs::read_dir(&toolchains_dir) else {
+                return;
+            };
+            let mut checked = 0usize;
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if !name.ends_with("-x86_64-unknown-linux-gnu") {
+                    continue;
+                }
+                let manifest_path = ent
+                    .path()
+                    .join("lib/rustlib/multirust-channel-manifest.toml");
+                let Some(((_, cshort, _, rver, rshort, rdate), _)) =
+                    read_manifest_versions(&manifest_path)
+                else {
+                    continue;
+                };
+                if parse_three_part_semver(&rver).is_none() {
+                    continue;
+                }
+                let cargo_path = ent.path().join("bin/cargo");
+                let stamp = format!("rustc version {rver} ({rshort} {rdate})");
+
+                reset_elf_pread_stats();
+                let (phdr_hash, _) =
+                    inspect_cargo_elf_for_commit_hash(&cargo_path, None, &stamp, &cshort)
+                        .expect("PHDR-first bin/cargo inspection must succeed");
+                let stats = take_elf_pread_stats();
+                assert!(
+                    stats.pread_calls <= 3,
+                    "expected <= 3 pread64s on PHDR-first bin/cargo path for {name}, got {:?}",
+                    stats
+                );
+
+                // Cross-check exact equality against full section-header reference path.
+                let ref_elf = Elf64::open(&cargo_path).unwrap();
+                let ref_comment = ref_elf.read_comment().unwrap();
+                assert!(bytes_contain(&ref_comment, stamp.as_bytes()));
+                let ref_rodata = ref_elf.find_section_by_name(".rodata").unwrap();
+                let (ref_hash, _) =
+                    find_unique_cargo_commit_hash_with_band(&ref_elf, ref_rodata, &cshort, None)
+                        .unwrap();
+                assert_eq!(phdr_hash, ref_hash, "PHDR-first hash mismatch on {name}");
+
+                // Mismatched stamp or short hash must fail closed (never false-positive).
+                assert!(
+                    inspect_cargo_elf_for_commit_hash(
+                        &cargo_path,
+                        None,
+                        "rustc version 0.0.0 (000000000 1970-01-01)",
+                        &cshort,
+                    )
+                    .is_none()
+                );
+                assert!(
+                    inspect_cargo_elf_for_commit_hash(&cargo_path, None, &stamp, "fffffffff")
+                        .is_none()
+                );
+                checked += 1;
+            }
+            assert!(checked >= 1);
+
+            // Synthetic ELF where `.comment` is placed after a padding gap past
+            // `max(PT_LOAD)` so PHDR-first misses and `into_shdrs` succeeds on
+            // the same open fd without re-opening.
+            let td = tempfile::tempdir().unwrap();
+            let synth = td.path().join("synth-cargo");
+            let stamp = "rustc version 1.95.0 (59807616e 2026-04-14)";
+            let full_hash = "59807616e0123456789abcdef0123456789abcde";
+            let cshort = &full_hash[..9];
+
+            let mut bytes = vec![0u8; 64 * 1024];
+            // ELF64 header
+            bytes[0..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2; // 64-bit
+            bytes[5] = 1; // LE
+            bytes[6] = 1;
+            bytes[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            bytes[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+            let phoff: u64 = 64;
+            let shoff: u64 = 48 * 1024;
+            bytes[32..40].copy_from_slice(&phoff.to_le_bytes());
+            bytes[40..48].copy_from_slice(&shoff.to_le_bytes());
+            bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+            bytes[54..56].copy_from_slice(&(ELF64_PHDR_SIZE as u16).to_le_bytes());
+            bytes[56..58].copy_from_slice(&1u16.to_le_bytes()); // phnum = 1
+            bytes[58..60].copy_from_slice(&(ELF64_SHDR_SIZE as u16).to_le_bytes());
+            bytes[60..62].copy_from_slice(&4u16.to_le_bytes()); // shnum = 4 (null, .rodata, .comment, .shstrtab)
+            bytes[62..64].copy_from_slice(&3u16.to_le_bytes()); // shstrndx = 3
+
+            // One PT_LOAD (PF_R) covering [0..16 KiB)
+            let p0 = phoff as usize;
+            bytes[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            bytes[p0 + 4..p0 + 8].copy_from_slice(&PF_R.to_le_bytes());
+            bytes[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes());
+            bytes[p0 + 16..p0 + 24].copy_from_slice(&0u64.to_le_bytes());
+            bytes[p0 + 32..p0 + 40].copy_from_slice(&(16 * 1024u64).to_le_bytes());
+            bytes[p0 + 40..p0 + 48].copy_from_slice(&(16 * 1024u64).to_le_bytes());
+
+            // `.rodata` at [8 KiB..12 KiB) containing `full_hash`
+            let ro_off: usize = 8 * 1024;
+            let ro_sz: usize = 4 * 1024;
+            bytes[ro_off + 200..ro_off + 200 + full_hash.len()]
+                .copy_from_slice(full_hash.as_bytes());
+
+            // `.comment` intentionally placed at 24 KiB (8 KiB past `max(PT_LOAD)` = 16 KiB)
+            // so `try_cargo_commit_hash_from_phdrs` returns `None` and exercises `into_shdrs`.
+            let cm_off: usize = 24 * 1024;
+            bytes[cm_off..cm_off + stamp.len()].copy_from_slice(stamp.as_bytes());
+            let cm_sz: usize = stamp.len() + 1;
+
+            // `.shstrtab` at 32 KiB
+            let str_off: usize = 32 * 1024;
+            let shstr = b"\0.rodata\0.comment\0.shstrtab\0";
+            bytes[str_off..str_off + shstr.len()].copy_from_slice(shstr);
+
+            let write_shdr = |buf: &mut [u8],
+                              idx: usize,
+                              name_off: u32,
+                              sh_type: u32,
+                              flags: u64,
+                              off: u64,
+                              sz: u64| {
+                let s = shoff as usize + idx * ELF64_SHDR_SIZE;
+                buf[s..s + 4].copy_from_slice(&name_off.to_le_bytes());
+                buf[s + 4..s + 8].copy_from_slice(&sh_type.to_le_bytes());
+                buf[s + 8..s + 16].copy_from_slice(&flags.to_le_bytes());
+                buf[s + 16..s + 24].copy_from_slice(&off.to_le_bytes());
+                buf[s + 24..s + 32].copy_from_slice(&off.to_le_bytes());
+                buf[s + 32..s + 40].copy_from_slice(&sz.to_le_bytes());
+            };
+            write_shdr(
+                &mut bytes,
+                1,
+                1,
+                SHT_PROGBITS,
+                SHF_ALLOC,
+                ro_off as u64,
+                ro_sz as u64,
+            );
+            write_shdr(
+                &mut bytes,
+                2,
+                9,
+                SHT_PROGBITS,
+                SHF_MERGE | SHF_STRINGS,
+                cm_off as u64,
+                cm_sz as u64,
+            );
+            write_shdr(&mut bytes, 3, 18, 3, 0, str_off as u64, shstr.len() as u64);
+
+            std::fs::write(&synth, &bytes).unwrap();
+            let phdr_only = Elf64::open_phdrs_with_prestat(&synth, CARGO_HEAD_BYTES, None).unwrap();
+            assert!(
+                try_cargo_commit_hash_from_phdrs(&phdr_only, stamp, cshort).is_none(),
+                "relocated .comment must miss PHDR fast path"
+            );
+            let (fallback_hash, _) = inspect_cargo_elf_for_commit_hash(&synth, None, stamp, cshort)
+                .expect("into_shdrs fallback must recover relocated .comment");
+            assert_eq!(fallback_hash, full_hash);
+        }
+
+        #[test]
+        fn read_checked_direct_versions_elides_fstat_under_recheck() {
+            let _snap = crate::cache_util::TestPlanSnapshotWaveGuard::enter();
+            let td = tempfile::tempdir().unwrap();
+            let root = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+            let ws = root.join("ws");
+            let bucket = root.join("bucket");
+            let sysroot = root.join("sysroot");
+            let lib_dir = sysroot.join("lib");
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::create_dir_all(&bucket).unwrap();
+            std::fs::create_dir_all(&lib_dir).unwrap();
+
+            let dummy_stat = StatFingerprint {
+                dev: 1,
+                ino: 2,
+                size: 3,
+                mtime_sec: 1_700_000_000,
+                mtime_nsec: 0,
+                ctime_sec: 1_700_000_000,
+                ctime_nsec: 0,
+                mode: 0o100644,
+            };
+            let entry = DirectVersionsCacheEntry {
+                versions: DirectVersions {
+                    cargo_vv: "cargo 1.95.0".to_owned(),
+                    rustc_vv: "rustc 1.95.0".to_owned(),
+                    plain_cfg: None,
+                },
+                proof: DirectVersionsProof {
+                    sysroot: sysroot.to_string(),
+                    toolchain_name: "1.95.0-x86_64-unknown-linux-gnu".to_owned(),
+                    host: "x86_64-unknown-linux-gnu".to_owned(),
+                    sysroot_stat: dummy_stat.clone(),
+                    bin_dir_stat: dummy_stat.clone(),
+                    lib_dir_stat: dummy_stat.clone(),
+                    rustlib_dir_stat: dummy_stat.clone(),
+                    manifest_path: sysroot
+                        .join("lib/rustlib/multirust-channel-manifest.toml")
+                        .to_string(),
+                    manifest_stat: dummy_stat.clone(),
+                    manifest_rustc_stat: dummy_stat.clone(),
+                    manifest_cargo_stat: dummy_stat.clone(),
+                    cargo_path: sysroot.join("bin/cargo").to_string(),
+                    cargo_stat: dummy_stat.clone(),
+                    rustc_path: sysroot.join("bin/rustc").to_string(),
+                    rustc_stat: dummy_stat.clone(),
+                    driver_name: "librustc_driver-test.so".to_owned(),
+                    driver_path: lib_dir.join("librustc_driver-test.so").to_string(),
+                    driver_stat: dummy_stat.clone(),
+                    llvm_name: "libLLVM.so.22.1-rust-1.95.0-stable".to_owned(),
+                    llvm_path: lib_dir
+                        .join("libLLVM.so.22.1-rust-1.95.0-stable")
+                        .to_string(),
+                    llvm_stat: dummy_stat.clone(),
+                    rustlib_host_lib_stat: Some(dummy_stat),
+                },
+            };
+            let key =
+                direct_versions_cache_key(&sysroot, &entry.proof.toolchain_name, &entry.proof.host);
+            let written = write_cache(std::slice::from_ref(&bucket), &entry)
+                .expect("write_cache must succeed");
+            assert!(written.exists());
+
+            // Outside any wave, `read_checked_direct_versions_with_stat` collects `stat`.
+            let (got_outside, _, st_outside) =
+                read_checked_direct_versions_with_stat(std::slice::from_ref(&bucket), &key)
+                    .expect("cache read outside wave must succeed");
+            assert_eq!(got_outside.versions, entry.versions);
+            assert!(st_outside.is_some());
+
+            // Under `VCI_PLAN_RECHECK=1`, `fstat` is elided (`stat == None`).
+            let recheck_env: crate::ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
+            let _rg = crate::cargo::CargoWaveGuard::enter(
+                &ws,
+                std::ffi::OsStr::new("cargo"),
+                &recheck_env,
+            );
+            let (got_recheck, _, st_recheck) =
+                read_checked_direct_versions_with_stat(std::slice::from_ref(&bucket), &key)
+                    .expect("cache read under recheck must succeed");
+            assert_eq!(got_recheck.versions, entry.versions);
+            assert!(
+                st_recheck.is_none(),
+                "VCI_PLAN_RECHECK=1 must elide fstat on bounded direct-versions cache read"
+            );
         }
 
         use camino::Utf8PathBuf;

@@ -2119,7 +2119,7 @@ enum SrcDirOpenResult {
     Present {
         entries: SrcDirEntries,
         dir_fp: Option<StatFingerprint>,
-        dir_file: std::fs::File,
+        dir_file: Option<std::fs::File>,
     },
     Absent,
     FailClosed,
@@ -2403,7 +2403,64 @@ fn scan_pkg_dir_no_symlink(
     Some((entries, dir_fp?, file))
 }
 
+/// Probe `src/` and only the auto-target entries needed (`src/lib.rs`,
+/// `src/main.rs`, `src/bin`) directly through the already-open member
+/// `pkg_dir_fd` via `fstatat(..., AT_SYMLINK_NOFOLLOW)` instead of opening
+/// `src/` and draining `getdents64` + `fstat` + `close`.
 #[cfg(target_os = "linux")]
+fn probe_src_dir_at_no_symlink(
+    pkg_dir_fd: std::os::unix::io::RawFd,
+    src_hint: EntryKind,
+    need_dir_fp: bool,
+    pre_dir_fp: Option<StatFingerprint>,
+    probe_lib: bool,
+    probe_bins: bool,
+) -> SrcDirOpenResult {
+    let dir_fp = if let Some(fp) = pre_dir_fp {
+        Some(fp)
+    } else if need_dir_fp {
+        match fstatat_entry_kind_and_stat_no_symlink(pkg_dir_fd, c"src") {
+            Some(Some((EntryKind::Dir, fp))) => Some(fp),
+            Some(None) if src_hint == EntryKind::Unknown => return SrcDirOpenResult::Absent,
+            _ => return SrcDirOpenResult::FailClosed,
+        }
+    } else {
+        if src_hint == EntryKind::Unknown {
+            match fstatat_entry_kind_no_symlink(pkg_dir_fd, c"src") {
+                Some(Some(EntryKind::Dir)) => {}
+                Some(None) => return SrcDirOpenResult::Absent,
+                _ => return SrcDirOpenResult::FailClosed,
+            }
+        }
+        None
+    };
+
+    let mut entries = SrcDirEntries::default();
+    if probe_lib {
+        match fstatat_entry_kind_no_symlink(pkg_dir_fd, c"src/lib.rs") {
+            Some(kind_opt) => entries.lib_rs = kind_opt,
+            None => return SrcDirOpenResult::FailClosed,
+        }
+    }
+    if probe_bins {
+        match fstatat_entry_kind_no_symlink(pkg_dir_fd, c"src/main.rs") {
+            Some(kind_opt) => entries.main_rs = kind_opt,
+            None => return SrcDirOpenResult::FailClosed,
+        }
+        match fstatat_entry_kind_no_symlink(pkg_dir_fd, c"src/bin") {
+            Some(kind_opt) => entries.bin = kind_opt,
+            None => return SrcDirOpenResult::FailClosed,
+        }
+    }
+
+    SrcDirOpenResult::Present {
+        entries,
+        dir_fp,
+        dir_file: None,
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
 fn scan_src_dir_at_no_symlink(
     pkg_dir_fd: std::os::unix::io::RawFd,
     src_hint: EntryKind,
@@ -2504,7 +2561,7 @@ fn scan_src_dir_at_no_symlink(
     SrcDirOpenResult::Present {
         entries,
         dir_fp,
-        dir_file,
+        dir_file: Some(dir_file),
     }
 }
 
@@ -3887,6 +3944,20 @@ fn discover_targets(
     let autotests = opt_bool(pkg, "autotests", true)?;
     let autobenches = opt_bool(pkg, "autobenches", true)?;
 
+    let has_inferred_bin = tbl
+        .get("bin")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|item| item.as_table().is_some_and(|bt| !bt.contains_key("path")))
+        });
+    let probe_lib = (tbl.get("lib").is_none() && autolib)
+        || tbl.get("lib").and_then(|v| v.as_table()).is_some_and(|lt| {
+            lt.get("path")
+                .and_then(|v| v.as_str())
+                .is_none_or(|p| p == "src/lib.rs")
+        });
+    let probe_bins = autobins || has_inferred_bin;
     let need_auto_src = (tbl.get("lib").is_none() && autolib) || autobins;
     let need_src_dir_fp = tracker.is_cacheable() && autobins;
     let src_scan: Option<SrcDirScan> = if need_auto_src {
@@ -3902,11 +3973,13 @@ fn discover_targets(
                         .then(|| lookup_wave_stamp_dir(src_dir.as_std_path()))
                         .flatten();
                     let had_pre_src_fp = pre_src_fp.is_some();
-                    match scan_src_dir_at_no_symlink(
+                    match probe_src_dir_at_no_symlink(
                         dir_f.as_raw_fd(),
                         src_hint,
                         need_src_dir_fp,
                         pre_src_fp,
+                        probe_lib,
+                        probe_bins,
                     ) {
                         SrcDirOpenResult::Present {
                             entries,
@@ -3924,10 +3997,7 @@ fn discover_targets(
                             } else {
                                 tracker.record_dir_non_symlink(&src_dir);
                             }
-                            Some(SrcDirScan {
-                                entries,
-                                dir_file: Some(dir_file),
-                            })
+                            Some(SrcDirScan { entries, dir_file })
                         }
                         SrcDirOpenResult::Absent => None,
                         SrcDirOpenResult::FailClosed => return None,
@@ -4403,10 +4473,13 @@ fn discover_bin_targets(
         Some(EntryKind::Regular | EntryKind::OtherOrSymlink) => None,
         Some(EntryKind::Dir | EntryKind::Unknown) => {
             #[cfg(target_os = "linux")]
-            let parent_fd = scan.dir_file.as_ref().map(|f| {
+            let parent_fd = {
                 use std::os::unix::io::AsRawFd as _;
-                (f.as_raw_fd(), c"bin")
-            });
+                scan.dir_file
+                    .as_ref()
+                    .map(|f| (f.as_raw_fd(), c"bin"))
+                    .or_else(|| pkg_dir_file.map(|f| (f.as_raw_fd(), c"src/bin")))
+            };
             #[cfg(not(target_os = "linux"))]
             let parent_fd = None;
             let auto = scan_auto_target_dir(
@@ -4560,6 +4633,28 @@ fn infer_bin_path(
             } else {
                 let cs = std::ffi::CString::new(bytes).ok()?;
                 fstatat_entry_kind_no_symlink(sf.as_raw_fd(), &cs)?
+            }
+        } else if let Some(pf) = pkg_dir_file
+            && !rel.as_bytes().contains(&0)
+        {
+            use std::os::unix::io::AsRawFd as _;
+            let bytes = rel.as_bytes();
+            if bytes.len() + 4 < 256 {
+                let mut buf = [0u8; 256];
+                buf[..4].copy_from_slice(b"src/");
+                buf[4..4 + bytes.len()].copy_from_slice(bytes);
+                buf[4 + bytes.len()] = 0;
+                // SAFETY: `buf[..=4 + bytes.len()]` has no interior NUL and ends with NUL.
+                let cs = unsafe {
+                    std::ffi::CStr::from_bytes_with_nul_unchecked(&buf[..=4 + bytes.len()])
+                };
+                fstatat_entry_kind_no_symlink(pf.as_raw_fd(), cs)?
+            } else {
+                let mut full = Vec::with_capacity(4 + bytes.len());
+                full.extend_from_slice(b"src/");
+                full.extend_from_slice(bytes);
+                let cs = std::ffi::CString::new(full).ok()?;
+                fstatat_entry_kind_no_symlink(pf.as_raw_fd(), &cs)?
             }
         } else {
             match std::fs::symlink_metadata(c.as_std_path()) {
@@ -8618,5 +8713,169 @@ path = "tests/integration/run.rs"
             );
             crate::cargo::evict_cargo_process_wave_lstats();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_src_dir_at_no_symlink_reuses_member_dir_fd_and_handles_targets_and_symlinks() {
+        use std::os::unix::io::AsRawFd as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let ws = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/a\", \"crates/b\"]\n",
+        )
+        .unwrap();
+
+        // Member `a`: `lib.rs`, `src/bin/tool.rs`, and inferred `[[bin]] name = "cli"`
+        // (`src/bin/cli/main.rs`) with `autobins = true`.
+        let a_dir = ws.join("crates/a");
+        std::fs::create_dir_all(a_dir.join("src/bin/cli")).unwrap();
+        std::fs::write(
+            a_dir.join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"cli\"\n",
+        )
+        .unwrap();
+        std::fs::write(a_dir.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(a_dir.join("src/bin/tool.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(a_dir.join("src/bin/cli/main.rs"), "fn main() {}\n").unwrap();
+
+        // Member `b`: `autobins = false` with only `src/lib.rs`.
+        let b_dir = ws.join("crates/b");
+        std::fs::create_dir_all(b_dir.join("src")).unwrap();
+        std::fs::write(
+            b_dir.join("Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautobins = false\n",
+        )
+        .unwrap();
+        std::fs::write(b_dir.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+
+        // Direct unit check on `probe_src_dir_at_no_symlink` via open member dir-fd.
+        let (_, _, a_fd_opt) = scan_pkg_dir_no_symlink(a_dir.as_std_path()).unwrap();
+        let a_fd = a_fd_opt.unwrap();
+        let expected_src_fp = stat_fingerprint_from_meta(
+            &std::fs::symlink_metadata(a_dir.join("src").as_std_path()).unwrap(),
+        );
+        let SrcDirOpenResult::Present {
+            entries: a_entries,
+            dir_fp: a_src_fp,
+            dir_file: a_src_file,
+        } = probe_src_dir_at_no_symlink(a_fd.as_raw_fd(), EntryKind::Dir, true, None, true, true)
+        else {
+            panic!("expected Present for member a");
+        };
+        assert!(
+            a_src_file.is_none(),
+            "probe_src_dir_at_no_symlink must not open src/"
+        );
+        assert_eq!(a_src_fp, Some(expected_src_fp));
+        assert_eq!(a_entries.lib_rs, Some(EntryKind::Regular));
+        assert_eq!(a_entries.main_rs, None);
+        assert_eq!(a_entries.bin, Some(EntryKind::Dir));
+
+        // With `probe_bins = false` and `need_dir_fp = false`, `main_rs`/`bin` are not probed.
+        let (_, _, b_fd_opt) = scan_pkg_dir_no_symlink(b_dir.as_std_path()).unwrap();
+        let b_fd = b_fd_opt.unwrap();
+        let SrcDirOpenResult::Present {
+            entries: b_entries,
+            dir_fp: b_src_fp,
+            dir_file: b_src_file,
+        } = probe_src_dir_at_no_symlink(b_fd.as_raw_fd(), EntryKind::Dir, false, None, true, false)
+        else {
+            panic!("expected Present for member b");
+        };
+        assert!(b_src_file.is_none());
+        assert!(b_src_fp.is_none());
+        assert_eq!(b_entries.lib_rs, Some(EntryKind::Regular));
+        assert_eq!(b_entries.main_rs, None);
+        assert_eq!(b_entries.bin, None);
+
+        // Full member parse discovers all targets through member `pkg_dir_file`
+        // and preserves `DirStrict(crates/a/src)` for warm child-stamp folding.
+        let mut tracker = DirectStampTracker::new(&ws);
+        let mut member_dir_fds = MemberDirFds::default();
+        let member_set: BTreeSet<Utf8PathBuf> =
+            [a_dir.clone(), b_dir.clone()].into_iter().collect();
+        let (pkg_a, _) = parse_member_package(
+            &ws,
+            &a_dir,
+            None,
+            None,
+            None,
+            &member_set,
+            false,
+            None,
+            &mut member_dir_fds,
+            &mut tracker,
+        )
+        .expect("member a parse must succeed");
+        let a_bins: Vec<&str> = pkg_a
+            .targets
+            .iter()
+            .filter(|t| t.kind.iter().any(|k| k == "bin"))
+            .map(|t| t.name.as_str())
+            .collect();
+        assert!(
+            a_bins.contains(&"cli"),
+            "inferred [[bin]] cli must be discovered"
+        );
+        assert!(
+            a_bins.contains(&"tool"),
+            "auto src/bin/tool.rs must be discovered"
+        );
+        assert!(
+            matches!(
+                tracker.stamps.get("crates/a/src"),
+                Some(DirectStampKind::DirStrict(_))
+            ),
+            "DirStrict(crates/a/src) stamp must be preserved: {:?}",
+            tracker.stamps
+        );
+        let (pkg_b, _) = parse_member_package(
+            &ws,
+            &b_dir,
+            None,
+            None,
+            None,
+            &member_set,
+            false,
+            None,
+            &mut member_dir_fds,
+            &mut tracker,
+        )
+        .expect("member b parse must succeed");
+        assert_eq!(pkg_b.targets.len(), 1);
+        assert_eq!(pkg_b.targets[0].kind, vec!["lib"]);
+        assert!(
+            !matches!(
+                tracker.stamps.get("crates/b/src"),
+                Some(DirectStampKind::DirStrict(_))
+            ),
+            "autobins=false member b must not require DirStrict on crates/b/src"
+        );
+
+        // Symlink `src/lib.rs` fails closed.
+        let real_lib = b_dir.join("real_lib.rs");
+        std::fs::write(&real_lib, "pub fn sym() {}\n").unwrap();
+        std::fs::remove_file(b_dir.join("src/lib.rs")).unwrap();
+        std::os::unix::fs::symlink(&real_lib, b_dir.join("src/lib.rs")).unwrap();
+        let mut sym_tracker = DirectStampTracker::new(&ws);
+        assert!(
+            parse_member_package(
+                &ws,
+                &b_dir,
+                None,
+                None,
+                None,
+                &member_set,
+                false,
+                None,
+                &mut member_dir_fds,
+                &mut sym_tracker,
+            )
+            .is_none(),
+            "symlink src/lib.rs must fail closed"
+        );
     }
 }
