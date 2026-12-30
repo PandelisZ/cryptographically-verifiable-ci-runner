@@ -393,6 +393,10 @@ mod linux_x86_64 {
         /// `(read_off, read_len, rel_base)` when `.dynstr` is small or tightly
         /// batched so the caller can `POSIX_FADV_WILLNEED` it before draining.
         prefetch: Option<(u64, usize, u64)>,
+        /// Optional same-4 KiB-page window captured alongside `.dynamic` so
+        /// `.dynstr` sharing that page is served with zero extra `pread64` and
+        /// zero extra resident pages.
+        dyn_page_win: Option<(u64, Vec<u8>)>,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -1009,18 +1013,16 @@ mod linux_x86_64 {
             if file_len < 64 {
                 return None;
             }
-            // Compact ELFs that fit inside page 0 coalesce `ehdr` + `shdrs`
-            // (+ `shstrtab` + sections) into a single `pread64` with zero extra pages.
-            if file_len <= ELF_PAGE_SIZE {
-                let head = pread_vec(&file, file_len, 0, usize::try_from(file_len).ok()?)?;
-                let ehdr: [u8; 64] = head[..64].try_into().ok()?;
-                let plan = Self::plan_shdrs(file_len, &ehdr, coalesce_shstrtab)?;
-                return Self::finish_shdrs_with_head(file, stat, plan, Some(head));
-            }
-            let mut ehdr = [0u8; 64];
-            pread_exact(&file, 0, &mut ehdr)?;
+            // Read the full page 0 (<= 4 KiB) in one `pread64`: page 0 is
+            // already faulted by the 64-byte ELF header, so this touches zero
+            // extra resident pages on evicted ELFs while allowing compact ELFs
+            // and any page-0 sections/tables to hit `self.head` with zero extra
+            // `pread64` syscalls.
+            let head_len = usize::try_from(file_len.min(ELF_PAGE_SIZE)).ok()?;
+            let head = pread_vec(&file, file_len, 0, head_len)?;
+            let ehdr: [u8; 64] = head[..64].try_into().ok()?;
             let plan = Self::plan_shdrs(file_len, &ehdr, coalesce_shstrtab)?;
-            Self::finish_shdrs_with_head(file, stat, plan, None)
+            Self::finish_shdrs_with_head(file, stat, plan, Some(head))
         }
 
         fn open_shdrs_with_prestat(
@@ -1094,9 +1096,23 @@ mod linux_x86_64 {
                 if let Some(slice) = slice_in_window(0, &plan.head, plan.phoff, plan.ph_len) {
                     slice
                 } else {
-                    let ph_owned = pread_vec(&file, file_len, plan.phoff, plan.ph_len)?;
-                    tail_win = Some((plan.phoff, ph_owned));
-                    tail_win.as_ref().map_or(&[][..], |(_, v)| v.as_slice())
+                    // Extend to the exact 4 KiB page boundaries already touched
+                    // by `[phoff, phoff + ph_len)` (zero extra resident pages).
+                    let ph_end = plan.phoff.checked_add(plan.ph_len as u64)?;
+                    if ph_end > file_len {
+                        return None;
+                    }
+                    let page_start = (plan.phoff / ELF_PAGE_SIZE) * ELF_PAGE_SIZE;
+                    let page_end = (((ph_end.saturating_sub(1)) / ELF_PAGE_SIZE) + 1)
+                        .saturating_mul(ELF_PAGE_SIZE)
+                        .min(file_len);
+                    let win_len = usize::try_from(page_end.checked_sub(page_start)?).ok()?;
+                    let rel = usize::try_from(plan.phoff.checked_sub(page_start)?).ok()?;
+                    let ph_owned = pread_vec(&file, file_len, page_start, win_len)?;
+                    tail_win = Some((page_start, ph_owned));
+                    tail_win
+                        .as_ref()
+                        .and_then(|(_, v)| v.get(rel..rel.checked_add(plan.ph_len)?))?
                 };
 
             let mut load_phdrs = Vec::new();
@@ -1281,7 +1297,7 @@ mod linux_x86_64 {
             if out.len() != min_len {
                 return None;
             }
-            if let Some(slice) = slice_in_window(0, &self.head, offset, min_len) {
+            if let Some(slice) = self.slice_cached(offset, min_len) {
                 out.copy_from_slice(slice);
                 return Some(());
             }
@@ -1324,7 +1340,7 @@ mod linux_x86_64 {
                     if shstr_len == 0 || shstr_len > MAX_SHSTRTAB_BYTES {
                         return None;
                     }
-                    pread_vec(&self.file, self.file_len, shstr.offset, shstr_len)
+                    self.read_bytes_cached(shstr.offset, shstr_len)
                 })
                 .as_deref()
         }
@@ -1444,7 +1460,7 @@ mod linux_x86_64 {
             if len > max_bytes {
                 return None;
             }
-            pread_vec(&self.file, self.file_len, sh.offset, len)
+            self.read_bytes_cached(sh.offset, len)
         }
 
         fn read_comment(&self) -> Option<Vec<u8>> {
@@ -1463,12 +1479,13 @@ mod linux_x86_64 {
             if avail == 0 {
                 return None;
             }
+            let abs_off = sh.offset.checked_add(str_off)?;
+            if let Some(cached) = self.slice_cached(abs_off, avail) {
+                let end = cached.iter().position(|&b| b == 0)?;
+                return std::str::from_utf8(&cached[..end]).ok().map(str::to_owned);
+            }
             let mut buf = [0u8; MAX_DYNSTR_ENTRY_BYTES];
-            pread_exact(
-                &self.file,
-                sh.offset.checked_add(str_off)?,
-                &mut buf[..avail],
-            )?;
+            pread_exact(&self.file, abs_off, &mut buf[..avail])?;
             let end = buf[..avail].iter().position(|&b| b == 0)?;
             std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
         }
@@ -1498,6 +1515,7 @@ mod linux_x86_64 {
                     str_sh,
                     entries,
                     prefetch: None,
+                    dyn_page_win: None,
                 });
             }
 
@@ -1534,16 +1552,74 @@ mod linux_x86_64 {
                 str_sh,
                 entries,
                 prefetch,
+                dyn_page_win: None,
             })
         }
 
         /// Phase 1 of reading `.dynamic`: parse `DT_NEEDED`/`DT_RUNPATH`/`DT_RPATH`
         /// offsets and compute the single coalesced `.dynstr` read span so callers
         /// can issue `POSIX_FADV_WILLNEED` before draining `.dynstr`.
+        ///
+        /// When `.dynamic` and `.dynstr` share any 4 KiB page and `.dynamic` is
+        /// not already cached in `head`/`tail_win`, reads the exact 4 KiB page(s)
+        /// touched by `.dynamic` (zero extra resident pages) and serves `.dynstr`
+        /// out of `dyn_page_win` with zero extra `pread64` when covered.
         fn prepare_dynamic(&self) -> Option<DynamicPlan> {
             let (dyn_sh, str_sh) = self.dynamic_sections()?;
-            let dyn_bytes = self.read_section(dyn_sh, MAX_DYNAMIC_BYTES)?;
-            Self::prepare_dynamic_from_bytes(str_sh, &dyn_bytes)
+            let dyn_len = usize::try_from(dyn_sh.size).ok()?;
+            if dyn_len == 0 || dyn_len > MAX_DYNAMIC_BYTES {
+                return None;
+            }
+            let dyn_end = dyn_sh.offset.checked_add(dyn_sh.size)?;
+            if dyn_end > self.file_len {
+                return None;
+            }
+            if let Some(cached) = self.slice_cached(dyn_sh.offset, dyn_len) {
+                let mut plan = Self::prepare_dynamic_from_bytes(str_sh, cached)?;
+                if let Some((off, len, _)) = plan.prefetch
+                    && self.slice_cached(off, len).is_some()
+                {
+                    plan.prefetch = None;
+                }
+                return Some(plan);
+            }
+            let dyn_p0 = dyn_sh.offset / ELF_PAGE_SIZE;
+            let dyn_p1 = dyn_end.saturating_sub(1) / ELF_PAGE_SIZE;
+            let str_shares_page = str_sh.size > 0 && {
+                let str_end = str_sh.offset.checked_add(str_sh.size)?;
+                let str_p0 = str_sh.offset / ELF_PAGE_SIZE;
+                let str_p1 = str_end.saturating_sub(1) / ELF_PAGE_SIZE;
+                str_p0 <= dyn_p1 && dyn_p0 <= str_p1
+            };
+            if str_shares_page {
+                let page_start = dyn_p0.saturating_mul(ELF_PAGE_SIZE);
+                let page_end = (dyn_p1.saturating_add(1))
+                    .saturating_mul(ELF_PAGE_SIZE)
+                    .min(self.file_len);
+                let win_len = usize::try_from(page_end.checked_sub(page_start)?).ok()?;
+                let rel = usize::try_from(dyn_sh.offset.checked_sub(page_start)?).ok()?;
+                let win = pread_vec(&self.file, self.file_len, page_start, win_len)?;
+                let dyn_bytes = win.get(rel..rel.checked_add(dyn_len)?)?;
+                let mut plan = Self::prepare_dynamic_from_bytes(str_sh, dyn_bytes)?;
+                let win_covers_prefetch = plan.prefetch.is_some_and(|(off, len, _)| {
+                    slice_in_window(page_start, &win, off, len).is_some()
+                });
+                if win_covers_prefetch {
+                    plan.prefetch = None;
+                    plan.dyn_page_win = Some((page_start, win));
+                } else if plan.prefetch.is_none() {
+                    plan.dyn_page_win = Some((page_start, win));
+                }
+                return Some(plan);
+            }
+            let dyn_bytes = pread_vec(&self.file, self.file_len, dyn_sh.offset, dyn_len)?;
+            let mut plan = Self::prepare_dynamic_from_bytes(str_sh, &dyn_bytes)?;
+            if let Some((off, len, _)) = plan.prefetch
+                && self.slice_cached(off, len).is_some()
+            {
+                plan.prefetch = None;
+            }
+            Some(plan)
         }
 
         fn finish_dynamic_with_pre_read(
@@ -1554,25 +1630,45 @@ mod linux_x86_64 {
             if plan.entries.is_empty() {
                 return Some((Vec::new(), None));
             }
+            let str_sh = plan.str_sh;
+            let dyn_page_win = plan.dyn_page_win;
             let batch_str: Option<(u64, Vec<u8>)> = match (pre_batch, plan.prefetch) {
                 (Some(pre), _) => Some(pre),
                 (None, Some((off, len, rel_base))) => {
-                    let buf = pread_vec(&self.file, self.file_len, off, len)?;
+                    let buf = if let Some((w_off, ref w_buf)) = dyn_page_win
+                        && let Some(slice) = slice_in_window(w_off, w_buf, off, len)
+                    {
+                        slice.to_vec()
+                    } else {
+                        self.read_bytes_cached(off, len)?
+                    };
                     Some((rel_base, buf))
                 }
                 (None, None) => None,
             };
-            let str_sh = plan.str_sh;
             let read_str = |val: u64| -> Option<String> {
                 if let Some((base, buf)) = &batch_str
                     && let Some(rel) = val.checked_sub(*base)
                     && let Ok(off) = usize::try_from(rel)
                     && let Some(s) = cstr_at(buf, off)
                 {
-                    Some(s.to_owned())
-                } else {
-                    self.read_cstr_in_section(str_sh, val)
+                    return Some(s.to_owned());
                 }
+                if let Some((w_off, ref w_buf)) = dyn_page_win
+                    && val < str_sh.size
+                    && let Some(abs_off) = str_sh.offset.checked_add(val)
+                {
+                    let avail =
+                        usize::try_from((str_sh.size - val).min(MAX_DYNSTR_ENTRY_BYTES as u64))
+                            .ok()?;
+                    if avail > 0
+                        && let Some(slice) = slice_in_window(w_off, w_buf, abs_off, avail)
+                        && let Some(s) = cstr_at(slice, 0)
+                    {
+                        return Some(s.to_owned());
+                    }
+                }
+                self.read_cstr_in_section(str_sh, val)
             };
 
             let mut needed = Vec::new();
@@ -1602,14 +1698,38 @@ mod linux_x86_64 {
         }
 
         /// Read `DT_NEEDED` and `DT_RUNPATH`/`DT_RPATH` entries from `PT_DYNAMIC`
-        /// without reading section headers or `.shstrtab`.
+        /// without reading section headers or `.shstrtab`, coalescing `PT_DYNAMIC`
+        /// with any `.dynstr` bytes sharing its exact 4 KiB page(s) (zero extra
+        /// resident pages on cold/evicted ELFs).
         fn read_dynamic_from_phdrs(&self) -> Option<(Vec<String>, Option<String>)> {
             let dyn_ph = self.dyn_phdr?;
             let dyn_len = usize::try_from(dyn_ph.filesz).ok()?;
             if dyn_len == 0 || dyn_len > MAX_DYNAMIC_BYTES {
                 return None;
             }
-            let dyn_bytes = self.read_bytes_cached(dyn_ph.offset, dyn_len)?;
+            let dyn_end = dyn_ph.offset.checked_add(dyn_ph.filesz)?;
+            if dyn_end > self.file_len {
+                return None;
+            }
+            let mut dyn_page_win: Option<(u64, Vec<u8>)> = None;
+            let dyn_bytes: &[u8] = if let Some(cached) = self.slice_cached(dyn_ph.offset, dyn_len) {
+                cached
+            } else {
+                // Read the exact 4 KiB page(s) touched by `PT_DYNAMIC` so
+                // `.dynstr` sharing the same page needs zero extra `pread64`
+                // and zero extra resident pages.
+                let page_start = (dyn_ph.offset / ELF_PAGE_SIZE) * ELF_PAGE_SIZE;
+                let page_end = (((dyn_end.saturating_sub(1)) / ELF_PAGE_SIZE) + 1)
+                    .saturating_mul(ELF_PAGE_SIZE)
+                    .min(self.file_len);
+                let win_len = usize::try_from(page_end.checked_sub(page_start)?).ok()?;
+                let rel = usize::try_from(dyn_ph.offset.checked_sub(page_start)?).ok()?;
+                let win = pread_vec(&self.file, self.file_len, page_start, win_len)?;
+                dyn_page_win = Some((page_start, win));
+                dyn_page_win
+                    .as_ref()
+                    .and_then(|(_, v)| v.get(rel..rel.checked_add(dyn_len)?))?
+            };
             let mut entries: Vec<(i64, u64)> = Vec::new();
             let mut strtab_va: Option<u64> = None;
             let mut strsz: Option<u64> = None;
@@ -1646,9 +1766,19 @@ mod linux_x86_64 {
                 entsize: 0,
             };
 
+            let slice_from_any_win = |off: u64, len: usize| -> Option<&[u8]> {
+                if let Some(s) = self.slice_cached(off, len) {
+                    return Some(s);
+                }
+                if let Some((w_off, ref w_buf)) = dyn_page_win {
+                    return slice_in_window(w_off, w_buf, off, len);
+                }
+                None
+            };
+
             let head_covers_strtab = usize::try_from(strsz)
                 .ok()
-                .and_then(|len| self.slice_cached(str_off, len));
+                .and_then(|len| slice_from_any_win(str_off, len));
             let small_str = if head_covers_strtab.is_none() && strsz <= SMALL_DYNSTR_BYTES {
                 Some(pread_vec(
                     &self.file,
@@ -1676,10 +1806,13 @@ mod linux_x86_64 {
                         .min(strsz);
                     let span_len = span_end.saturating_sub(min_off);
                     if span_len > 0 && span_len <= MAX_DYNSTR_BATCH_BYTES {
-                        let buf = self.read_bytes_cached(
-                            str_off.checked_add(min_off)?,
-                            usize::try_from(span_len).ok()?,
-                        )?;
+                        let req_off = str_off.checked_add(min_off)?;
+                        let req_len = usize::try_from(span_len).ok()?;
+                        let buf = if let Some(s) = slice_from_any_win(req_off, req_len) {
+                            s.to_vec()
+                        } else {
+                            pread_vec(&self.file, self.file_len, req_off, req_len)?
+                        };
                         Some((min_off, buf))
                     } else {
                         None
@@ -1699,6 +1832,14 @@ mod linux_x86_64 {
                     && let Some(rel) = val.checked_sub(*base)
                     && let Ok(off) = usize::try_from(rel)
                     && let Some(s) = cstr_at(buf, off)
+                {
+                    Some(s.to_owned())
+                } else if val < strsz
+                    && let Some(abs_off) = str_off.checked_add(val)
+                    && let Ok(avail) =
+                        usize::try_from((strsz - val).min(MAX_DYNSTR_ENTRY_BYTES as u64))
+                    && avail > 0
+                    && let Some(s) = slice_from_any_win(abs_off, avail).and_then(|b| cstr_at(b, 0))
                 {
                     Some(s.to_owned())
                 } else {
@@ -1917,7 +2058,7 @@ mod linux_x86_64 {
         }
 
         /// Look up an exported dynamic symbol by name using `.gnu.hash` via
-        /// targeted `pread` calls (only ~200 bytes read even on 200 MiB `.so`s).
+        /// same-4 KiB-page coalesced `pread` calls (zero extra resident pages).
         #[cfg(test)]
         fn lookup_gnu_hash_symbol(&self, name: &str) -> Option<(u64, u64)> {
             let gh_sh = self.find_section_by_type(SHT_GNU_HASH)?;
@@ -1927,9 +2068,23 @@ mod linux_x86_64 {
                 return None;
             }
             let num_syms = dynsym_sh.size / ELF64_SYM_SIZE as u64;
+            let gh_end = gh_sh.offset.checked_add(gh_sh.size)?;
+            let dynsym_end = dynsym_sh.offset.checked_add(dynsym_sh.size)?;
+            let dynstr_end = dynstr_sh.offset.checked_add(dynstr_sh.size)?;
+            if gh_end > self.file_len || dynsym_end > self.file_len || dynstr_end > self.file_len {
+                return None;
+            }
 
+            let mut windows: Vec<(u64, Vec<u8>)> = Vec::new();
             let mut hdr = [0u8; 16];
-            pread_exact(&self.file, gh_sh.offset, &mut hdr)?;
+            self.read_cached_or_page_window(
+                &mut windows,
+                gh_sh.offset,
+                16,
+                gh_end,
+                ELF_PAGE_SIZE,
+                &mut hdr,
+            )?;
             let nbuckets = u32_le(&hdr, 0)?;
             let symoffset = u32_le(&hdr, 4)?;
             let bloom_size = u32_le(&hdr, 8)?;
@@ -1943,14 +2098,20 @@ mod linux_x86_64 {
                 .checked_add(16)?
                 .checked_add(u64::from(bloom_size).checked_mul(8)?)?;
             let chains_off = buckets_off.checked_add(u64::from(nbuckets).checked_mul(4)?)?;
-            let gh_end = gh_sh.offset.checked_add(gh_sh.size)?;
-            if chains_off > gh_end || gh_end > self.file_len {
+            if chains_off > gh_end {
                 return None;
             }
 
             let bucket_off = buckets_off.checked_add(u64::from(h % nbuckets).checked_mul(4)?)?;
             let mut bbuf = [0u8; 4];
-            pread_exact(&self.file, bucket_off, &mut bbuf)?;
+            self.read_cached_or_page_window(
+                &mut windows,
+                bucket_off,
+                4,
+                gh_end,
+                ELF_PAGE_SIZE,
+                &mut bbuf,
+            )?;
             let mut idx = u32::from_le_bytes(bbuf);
             if idx < symoffset {
                 return None;
@@ -1970,20 +2131,43 @@ mod linux_x86_64 {
                 if chain_off.checked_add(4)? > gh_end {
                     return None;
                 }
-                pread_exact(&self.file, chain_off, &mut cbuf)?;
+                self.read_cached_or_page_window(
+                    &mut windows,
+                    chain_off,
+                    4,
+                    gh_end,
+                    ELF_PAGE_SIZE,
+                    &mut cbuf,
+                )?;
                 let chain = u32::from_le_bytes(cbuf);
                 if (chain | 1) == (h | 1) {
                     let sym_off = dynsym_sh
                         .offset
                         .checked_add(u64::from(idx).checked_mul(ELF64_SYM_SIZE as u64)?)?;
-                    pread_exact(&self.file, sym_off, &mut sym_buf)?;
+                    self.read_cached_or_page_window(
+                        &mut windows,
+                        sym_off,
+                        ELF64_SYM_SIZE,
+                        dynsym_end,
+                        ELF_PAGE_SIZE,
+                        &mut sym_buf,
+                    )?;
                     let st_name = u32_le(&sym_buf, 0)?;
                     let st_shndx = u16_le(&sym_buf, 6)?;
                     if st_shndx != 0 {
                         let s_off = dynstr_sh.offset.checked_add(u64::from(st_name))?;
                         let s_end = s_off.checked_add(name_buf.len() as u64)?;
-                        if s_end <= dynstr_sh.offset.checked_add(dynstr_sh.size)?
-                            && pread_exact(&self.file, s_off, &mut name_buf).is_some()
+                        if s_end <= dynstr_end
+                            && self
+                                .read_cached_or_page_window(
+                                    &mut windows,
+                                    s_off,
+                                    name_buf.len(),
+                                    dynstr_end,
+                                    ELF_PAGE_SIZE,
+                                    &mut name_buf,
+                                )
+                                .is_some()
                             && &name_buf[..name_bytes.len()] == name_bytes
                             && name_buf[name_bytes.len()] == 0
                         {
@@ -7074,6 +7258,171 @@ mod linux_x86_64 {
             assert_eq!(s0.as_deref(), Some(tail_slice.as_slice()));
             assert_eq!(s1.as_slice(), p2_slice);
             assert_eq!(s2.as_slice(), p3_slice);
+        }
+
+        #[test]
+        fn elf64_same_page_dynamic_dynstr_and_page0_shdrs_coalesce_preads_without_extra_pages() {
+            let tmp = tempfile::tempdir().unwrap();
+            let p = tmp.path().join("same-page-dyn.elf");
+
+            // Build a 16 KiB ELF64 image (> 4 KiB) with:
+            // - Page 0: ehdr + `.comment` (at offset 0x100)
+            // - Page 2 (offset 8192): PT_DYNAMIC / `.dynamic` at 8192 + `.dynstr` at 8448 (same 4 KiB page!)
+            // - Page 3 (offset 12288): phdrs (at 12288) + shdrs + shstrtab (at 12544)
+            let mut img = vec![0u8; 16 * 1024];
+            let comment_off = 0x100u64;
+            let comment_bytes = b"rustc version 1.95.0 (test)\0";
+            img[comment_off as usize..comment_off as usize + comment_bytes.len()]
+                .copy_from_slice(comment_bytes);
+
+            let dyn_off = 8192u64;
+            let dynstr_off = 8448u64;
+            let dynstr_bytes = b"\0libfoo.so.1\0$ORIGIN/../lib\0";
+            img[dynstr_off as usize..dynstr_off as usize + dynstr_bytes.len()]
+                .copy_from_slice(dynstr_bytes);
+            let mut dyn_entries = Vec::new();
+            for (tag, val) in [
+                (DT_NEEDED, 1u64),
+                (DT_RUNPATH, 13u64),
+                (DT_STRTAB, dynstr_off),
+                (DT_STRSZ, dynstr_bytes.len() as u64),
+                (DT_NULL, 0u64),
+            ] {
+                dyn_entries.extend_from_slice(&tag.to_le_bytes());
+                dyn_entries.extend_from_slice(&val.to_le_bytes());
+            }
+            img[dyn_off as usize..dyn_off as usize + dyn_entries.len()]
+                .copy_from_slice(&dyn_entries);
+
+            let phoff = 12288u64;
+            let write_phdr = |buf: &mut [u8], off: usize, p_type: u32, foff: u64, fsz: u64| {
+                buf[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
+                buf[off + 4..off + 8].copy_from_slice(&4u32.to_le_bytes());
+                buf[off + 8..off + 16].copy_from_slice(&foff.to_le_bytes());
+                buf[off + 16..off + 24].copy_from_slice(&foff.to_le_bytes());
+                buf[off + 32..off + 40].copy_from_slice(&fsz.to_le_bytes());
+                buf[off + 40..off + 48].copy_from_slice(&fsz.to_le_bytes());
+            };
+            let img_len = img.len() as u64;
+            write_phdr(&mut img, phoff as usize, PT_LOAD, 0, img_len);
+            write_phdr(
+                &mut img,
+                phoff as usize + ELF64_PHDR_SIZE,
+                PT_DYNAMIC,
+                dyn_off,
+                dyn_entries.len() as u64,
+            );
+
+            let shstr_off = 12544u64;
+            let shstr_bytes = b"\0.shstrtab\0.comment\0.dynamic\0.dynstr\0";
+            img[shstr_off as usize..shstr_off as usize + shstr_bytes.len()]
+                .copy_from_slice(shstr_bytes);
+            let shoff = 12608u64;
+            let write_shdr = |buf: &mut [u8],
+                              idx: usize,
+                              name: u32,
+                              sh_type: u32,
+                              foff: u64,
+                              sz: u64,
+                              link: u32| {
+                let off = shoff as usize + idx * ELF64_SHDR_SIZE;
+                buf[off..off + 4].copy_from_slice(&name.to_le_bytes());
+                buf[off + 4..off + 8].copy_from_slice(&sh_type.to_le_bytes());
+                buf[off + 24..off + 32].copy_from_slice(&foff.to_le_bytes());
+                buf[off + 32..off + 40].copy_from_slice(&sz.to_le_bytes());
+                buf[off + 40..off + 44].copy_from_slice(&link.to_le_bytes());
+            };
+            write_shdr(&mut img, 1, 1, 3, shstr_off, shstr_bytes.len() as u64, 0);
+            write_shdr(
+                &mut img,
+                2,
+                11,
+                1,
+                comment_off,
+                comment_bytes.len() as u64,
+                0,
+            );
+            write_shdr(
+                &mut img,
+                3,
+                20,
+                SHT_DYNAMIC,
+                dyn_off,
+                dyn_entries.len() as u64,
+                4,
+            );
+            write_shdr(&mut img, 4, 29, 3, dynstr_off, dynstr_bytes.len() as u64, 0);
+
+            // ELF64 header
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2; // 64-bit
+            img[5] = 1; // little-endian
+            img[6] = 1; // EV_CURRENT
+            img[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+            img[32..40].copy_from_slice(&phoff.to_le_bytes());
+            img[40..48].copy_from_slice(&shoff.to_le_bytes());
+            img[54..56].copy_from_slice(&(ELF64_PHDR_SIZE as u16).to_le_bytes());
+            img[56..58].copy_from_slice(&2u16.to_le_bytes());
+            img[58..60].copy_from_slice(&(ELF64_SHDR_SIZE as u16).to_le_bytes());
+            img[60..62].copy_from_slice(&5u16.to_le_bytes());
+            img[62..64].copy_from_slice(&1u16.to_le_bytes());
+            std::fs::write(&p, &img).unwrap();
+
+            // 1) `open_shdrs` on >4 KiB ELF caches full page 0 in `head` (0 extra pread64 for page-0 `.comment`)
+            //    and `prepare_dynamic` + `finish_dynamic` coalesce same-page `.dynamic` + `.dynstr` into 1 pread64.
+            reset_elf_pread_stats();
+            let sh_elf = Elf64::open_shdrs(&p, true).unwrap();
+            let open_calls = take_elf_pread_stats().pread_calls;
+            assert_eq!(
+                open_calls, 2,
+                "page-0 head + coalesced shstrtab/shdrs = 2 preads"
+            );
+
+            reset_elf_pread_stats();
+            let comment_sh = sh_elf.find_section_by_name(".comment").unwrap();
+            let c_bytes = sh_elf.read_section(comment_sh, 256).unwrap();
+            assert_eq!(c_bytes, comment_bytes);
+            assert_eq!(
+                take_elf_pread_stats().pread_calls,
+                0,
+                "page-0 section must hit head with 0 pread64"
+            );
+
+            reset_elf_pread_stats();
+            let plan = sh_elf.prepare_dynamic().unwrap();
+            assert!(
+                plan.prefetch.is_none(),
+                "same-page .dynstr must be served from dyn_page_win with no prefetch"
+            );
+            let (needed, runpath) = sh_elf.finish_dynamic(plan).unwrap();
+            assert_eq!(
+                take_elf_pread_stats().pread_calls,
+                1,
+                "same-page .dynamic + .dynstr must coalesce into 1 pread64"
+            );
+            assert_eq!(needed, vec!["libfoo.so.1".to_owned()]);
+            assert_eq!(runpath.as_deref(), Some("$ORIGIN/../lib"));
+
+            // 2) `open_phdrs` with `phoff` on page 3 populates same-page `tail_win`,
+            //    and `read_dynamic_from_phdrs` coalesces page-2 PT_DYNAMIC + `.dynstr` into 1 pread64.
+            reset_elf_pread_stats();
+            let ph_elf = Elf64::open_phdrs(&p, 4096).unwrap();
+            assert_eq!(take_elf_pread_stats().pread_calls, 2);
+            assert!(
+                ph_elf.slice_cached(shstr_off, shstr_bytes.len()).is_some(),
+                "finish_phdrs must cache same-page tail_win without extra pages"
+            );
+
+            reset_elf_pread_stats();
+            let (ph_needed, ph_runpath) = ph_elf.read_dynamic_from_phdrs().unwrap();
+            assert_eq!(
+                take_elf_pread_stats().pread_calls,
+                1,
+                "same-page PT_DYNAMIC + .dynstr must coalesce into 1 pread64"
+            );
+            assert_eq!(ph_needed, vec!["libfoo.so.1".to_owned()]);
+            assert_eq!(ph_runpath.as_deref(), Some("$ORIGIN/../lib"));
         }
 
         use camino::Utf8PathBuf;
