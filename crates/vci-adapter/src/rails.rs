@@ -92,7 +92,10 @@ use crate::rails_probe::{
 #[cfg(unix)]
 use crate::rails_probe::{
     DirentKind, OpenDirStatMode, OpenedDirShared, is_proven_non_symlink_dir_in_wave,
-    open_dir_and_read_at_shared_arc, read_regular_file_at_fd_bytes_follow_or_missing_no_stat,
+    open_dir_and_read_at_shared_arc, open_dir_and_read_at_shared_arc_with_pre_stat,
+    read_regular_file_at_fd_bytes_follow_or_missing_no_stat,
+    read_regular_file_at_fd_with_pre_stat_nonsymlink,
+    read_regular_file_at_fd_with_pre_stat_or_missing_nonsymlink,
     read_regular_file_at_fd_with_stat_nonsymlink,
     read_regular_file_at_fd_with_stat_or_missing_nonsymlink,
 };
@@ -1605,15 +1608,18 @@ impl RailsAdapter {
             if !is_stat_racy(&dir_stat, now) && cached_st == dir_stat {
                 return (Some(names), cached_fd);
             }
-            // Directory mutated or is racy: re-read fail-closed.
+            // Directory mutated or is racy: re-read fail-closed, forwarding
+            // the freshly-fetched `dir_stat` so non-racy `O_NOFOLLOW` opens
+            // elide `fstat_fingerprint_and_uid`.
             #[cfg(unix)]
             let (fresh_stat, fresh_names, dir_fd) = {
-                let (opened, fd) = match open_dir_and_read_at_shared_arc(
+                let (opened, fd) = match open_dir_and_read_at_shared_arc_with_pre_stat(
                     None,
                     self.project_dir.as_std_path(),
                     true,
                     OpenDirStatMode::NeedStat,
                     true,
+                    Some(&dir_stat),
                 ) {
                     (OpenedDirShared::Symlink, _) => open_dir_and_read_at_shared_arc(
                         None,
@@ -1854,6 +1860,7 @@ impl RailsAdapter {
             .lock()
             .ok()
             .and_then(|g| g.get(path).cloned());
+        let mut fresh_pre_stat: Option<StatFingerprint> = None;
         if let Some((cached_st, is_non_symlink, bytes)) = cached {
             if rails_readonly_plan_snapshot_mode() {
                 return Ok(Some((Some((cached_st, is_non_symlink)), bytes)));
@@ -1869,6 +1876,9 @@ impl RailsAdapter {
                 };
                 if cur_st.as_ref() == Some(&cached_st) {
                     return Ok(Some((Some((cached_st, is_non_symlink)), bytes)));
+                }
+                if !lmeta.file_type().is_symlink() {
+                    fresh_pre_stat = cur_st;
                 }
             }
         }
@@ -1896,13 +1906,18 @@ impl RailsAdapter {
         let read_res = match (dir_fd, rel_name) {
             (Some(fd), Some(rel)) => {
                 use std::os::fd::AsRawFd;
-                read_regular_file_at_fd_with_stat_or_missing_nonsymlink(fd.as_raw_fd(), rel, path)
+                read_regular_file_at_fd_with_pre_stat_or_missing_nonsymlink(
+                    fd.as_raw_fd(),
+                    rel,
+                    path,
+                    fresh_pre_stat.as_ref(),
+                )
             }
             _ => read_regular_file_with_stat_or_missing_nonsymlink(path),
         };
         #[cfg(not(unix))]
         let read_res = {
-            let _ = (dir_fd, rel_name);
+            let _ = (dir_fd, rel_name, fresh_pre_stat);
             read_regular_file_with_stat_or_missing_nonsymlink(path)
         };
         match read_res {
@@ -2086,6 +2101,7 @@ impl RailsAdapter {
             .lockfile_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut fresh_pre_stat: Option<StatFingerprint> = None;
         if let Some((cached_p, cached_st, is_non_symlink, bytes)) = guard.as_ref()
             && cached_p == path
         {
@@ -2110,6 +2126,9 @@ impl RailsAdapter {
                         Arc::clone(bytes),
                     ));
                 }
+                if !lmeta.file_type().is_symlink() {
+                    fresh_pre_stat = cur_st;
+                }
             }
         }
         if !need_stat {
@@ -2133,17 +2152,18 @@ impl RailsAdapter {
         let (st, bytes, is_non_symlink) = match (dir_fd, rel_name) {
             (Some(fd), Some(rel)) => {
                 use std::os::fd::AsRawFd;
-                read_regular_file_at_fd_with_stat_nonsymlink(
+                read_regular_file_at_fd_with_pre_stat_nonsymlink(
                     fd.as_raw_fd(),
                     rel,
                     path.as_std_path(),
+                    fresh_pre_stat.as_ref(),
                 )?
             }
             _ => read_regular_file_with_stat_nonsymlink_pub(path.as_std_path())?,
         };
         #[cfg(not(unix))]
         let (st, bytes, is_non_symlink) = {
-            let _ = (dir_fd, rel_name);
+            let _ = (dir_fd, rel_name, fresh_pre_stat);
             read_regular_file_with_stat_nonsymlink_pub(path.as_std_path())?
         };
         let arc = Arc::new(bytes);
