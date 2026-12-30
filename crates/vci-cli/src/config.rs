@@ -1872,9 +1872,9 @@ pub(crate) fn read_working_tree_toml_bytes(root: &Utf8Path) -> Option<Option<Vec
 
 #[cfg(unix)]
 mod wt_cache {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, OnceLock, RwLock};
+    use std::sync::{Arc, RwLock};
 
     use camino::Utf8Path;
     use vci_store::StoreError;
@@ -1895,9 +1895,9 @@ mod wt_cache {
         parsed_store: Option<Option<StoreSettings>>,
     }
 
-    fn cache() -> &'static RwLock<HashMap<PathBuf, Entry>> {
-        static CACHE: OnceLock<RwLock<HashMap<PathBuf, Entry>>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    fn cache() -> &'static RwLock<BTreeMap<PathBuf, Entry>> {
+        static CACHE: RwLock<BTreeMap<PathBuf, Entry>> = RwLock::new(BTreeMap::new());
+        &CACHE
     }
 
     fn store_entry(path: &Path, entry: Entry) {
@@ -1958,6 +1958,37 @@ mod wt_cache {
             .ok()
             .and_then(|g| g.get(norm).filter(|e| e.live_fp.is_some()).cloned())?;
         let cached_fp = cached.live_fp?;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            match crate::externals::file_cache::lstat_nofollow_path(std_path) {
+                Ok(st) if st.is_file => {
+                    if let Some(live_fp) = st.file_fp
+                        && live_fp == cached_fp
+                        && !live_fp.is_racy(now_sec)
+                    {
+                        Some(Ok(cached))
+                    } else {
+                        evict(norm);
+                        None
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict(norm);
+                    Some(Err(()))
+                }
+                _ => {
+                    evict(norm);
+                    None
+                }
+            }
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         match std::fs::symlink_metadata(std_path) {
             Ok(lmeta) if lmeta.file_type().is_file() => {
                 let live_fp = FileFingerprint::from_meta(&lmeta);
@@ -3459,6 +3490,59 @@ libraries = "exact"
             .unwrap()
             .unwrap();
         assert_eq!(s2.backend.as_deref(), Some("git-meta"));
+        assert!(!wt_cache::is_cached(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wt_cache_live_validation_handles_edit_delete_and_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().canonicalize().unwrap()).unwrap();
+        let cfg = root.join(CONFIG_FILE);
+        std::fs::write(&cfg, "[store]\nbackend = \"sqlite\"\n").unwrap();
+
+        let future = crate::externals::file_cache::now_unix_secs() + 3600;
+        let first = working_tree_store_mode(&root, future, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.backend.as_deref(), Some("sqlite"));
+        assert!(wt_cache::is_cached(&root));
+
+        // Unchanged file hits live-validated BTreeMap cache.
+        let second = working_tree_store_mode(&root, future, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.backend.as_deref(), Some("sqlite"));
+
+        // Replace with a symlink: fails closed and reads symlink target.
+        let alt = root.join("alt.toml");
+        std::fs::write(&alt, "[store]\nbackend = \"postgres\"\n").unwrap();
+        std::fs::remove_file(&cfg).unwrap();
+        symlink(&alt, &cfg).unwrap();
+        let third = working_tree_store_mode(&root, future, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.backend.as_deref(), Some("postgres"));
+        assert!(!wt_cache::is_cached(&root));
+
+        // Restore regular file, re-seed, then delete: observes None cleanly.
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::write(&cfg, "[store]\nbackend = \"git-meta\"\n").unwrap();
+        assert_eq!(
+            working_tree_store_mode(&root, future, false, true)
+                .unwrap()
+                .unwrap()
+                .backend
+                .as_deref(),
+            Some("git-meta")
+        );
+        std::fs::remove_file(&cfg).unwrap();
+        assert_eq!(
+            working_tree_store_mode(&root, future, false, true).unwrap(),
+            None
+        );
         assert!(!wt_cache::is_cached(&root));
     }
 }
