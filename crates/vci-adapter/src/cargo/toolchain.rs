@@ -427,6 +427,10 @@ mod linux_x86_64 {
         shstrndx: u16,
         shstrtab: OnceLock<Option<Vec<u8>>>,
         head: Vec<u8>,
+        /// Retained metadata read window (`shdrs`+`shstrtab` or out-of-head
+        /// `phdrs`) so slices already inside that window elide duplicate
+        /// `pread64` syscalls with zero extra page faults.
+        tail_win: Option<(u64, Vec<u8>)>,
         load_phdrs: Vec<Phdr>,
         dyn_phdr: Option<Phdr>,
     }
@@ -469,22 +473,18 @@ mod linux_x86_64 {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .ok()?;
-        let stat = if let Some(st) = pre_stat
-            && st.size >= 64
-            && !super::super::cargo_wave_recheck_active()
-        {
-            st
-        } else {
-            let (st, ftype) = super::super::fstat_fd_with_mode(file.as_raw_fd())?;
-            if ftype != libc::S_IFREG {
-                return None;
-            }
+        let pre_stat = pre_stat
+            .or_else(|| super::super::lookup_wave_stamp_regular_file(path))
+            .filter(|st| st.size >= 64);
+        let had_pre = pre_stat.is_some();
+        let stat =
+            super::super::fstat_fd_with_mode_or_prestat(file.as_raw_fd(), pre_stat, libc::S_IFREG)?;
+        if !had_pre {
             super::super::seed_wave_stamp_lstat(
                 path,
-                super::super::WaveStampLstat::RegularFile(st.clone()),
+                super::super::WaveStampLstat::RegularFile(stat.clone()),
             );
-            st
-        };
+        }
         if random_access && stat.size > FADVISE_RANDOM_MIN_BYTES {
             fadvise_random(&file);
         }
@@ -577,22 +577,18 @@ mod linux_x86_64 {
             let c = std::ffi::CString::new(raw).ok()?;
             open_cstr(&c)?
         };
-        let stat = if let Some(st) = pre_stat
-            && st.size >= 64
-            && !super::super::cargo_wave_recheck_active()
-        {
-            st
-        } else {
-            let (st, ftype) = super::super::fstat_fd_with_mode(file.as_raw_fd())?;
-            if ftype != libc::S_IFREG {
-                return None;
-            }
+        let pre_stat = pre_stat
+            .or_else(|| super::super::lookup_wave_stamp_regular_file(full_path))
+            .filter(|st| st.size >= 64);
+        let had_pre = pre_stat.is_some();
+        let stat =
+            super::super::fstat_fd_with_mode_or_prestat(file.as_raw_fd(), pre_stat, libc::S_IFREG)?;
+        if !had_pre {
             super::super::seed_wave_stamp_lstat(
                 full_path,
-                super::super::WaveStampLstat::RegularFile(st.clone()),
+                super::super::WaveStampLstat::RegularFile(stat.clone()),
             );
-            st
-        };
+        }
         if random_access && stat.size > FADVISE_RANDOM_MIN_BYTES {
             fadvise_random(&file);
         }
@@ -942,18 +938,22 @@ mod linux_x86_64 {
             file: File,
             stat: StatFingerprint,
             plan: ElfShdrPlan,
-            head: Option<&[u8]>,
+            head: Option<Vec<u8>>,
         ) -> Option<Self> {
             let file_len = stat.size;
-            let owned_buf: Vec<u8>;
-            let (win_off, buf): (u64, &[u8]) = if let Some(h) = head
-                && slice_in_window(0, h, plan.read_off, plan.read_len).is_some()
-            {
-                (0, h)
-            } else {
-                owned_buf = pread_vec(&file, file_len, plan.read_off, plan.read_len)?;
-                (plan.read_off, &owned_buf)
-            };
+            let mut tail_win: Option<(u64, Vec<u8>)> = None;
+            let head_vec = head.unwrap_or_default();
+            let (win_off, buf): (u64, &[u8]) =
+                if slice_in_window(0, &head_vec, plan.read_off, plan.read_len).is_some() {
+                    (0, &head_vec)
+                } else {
+                    let owned_buf = pread_vec(&file, file_len, plan.read_off, plan.read_len)?;
+                    tail_win = Some((plan.read_off, owned_buf));
+                    (
+                        plan.read_off,
+                        tail_win.as_ref().map_or(&[][..], |(_, v)| v.as_slice()),
+                    )
+                };
             let sh_bytes = slice_in_window(win_off, buf, plan.shoff, plan.sh_len)?;
             let mut shdrs = Vec::with_capacity(usize::from(plan.shnum));
             for chunk in sh_bytes.as_chunks::<ELF64_SHDR_SIZE>().0 {
@@ -990,7 +990,8 @@ mod linux_x86_64 {
                 shdrs,
                 shstrndx: plan.shstrndx,
                 shstrtab,
-                head: Vec::new(),
+                head: head_vec,
+                tail_win,
                 load_phdrs: Vec::new(),
                 dyn_phdr: None,
             })
@@ -1006,12 +1007,12 @@ mod linux_x86_64 {
                 return None;
             }
             // Compact ELFs that fit inside page 0 coalesce `ehdr` + `shdrs`
-            // (+ `shstrtab`) into a single `pread64` with zero extra pages.
+            // (+ `shstrtab` + sections) into a single `pread64` with zero extra pages.
             if file_len <= ELF_PAGE_SIZE {
                 let head = pread_vec(&file, file_len, 0, usize::try_from(file_len).ok()?)?;
                 let ehdr: [u8; 64] = head[..64].try_into().ok()?;
                 let plan = Self::plan_shdrs(file_len, &ehdr, coalesce_shstrtab)?;
-                return Self::finish_shdrs_with_head(file, stat, plan, Some(&head));
+                return Self::finish_shdrs_with_head(file, stat, plan, Some(head));
             }
             let mut ehdr = [0u8; 64];
             pread_exact(&file, 0, &mut ehdr)?;
@@ -1085,13 +1086,14 @@ mod linux_x86_64 {
 
         fn finish_phdrs(file: File, stat: StatFingerprint, plan: ElfPhdrPlan) -> Option<Self> {
             let file_len = stat.size;
-            let ph_owned: Vec<u8>;
+            let mut tail_win: Option<(u64, Vec<u8>)> = None;
             let ph_bytes: &[u8] =
                 if let Some(slice) = slice_in_window(0, &plan.head, plan.phoff, plan.ph_len) {
                     slice
                 } else {
-                    ph_owned = pread_vec(&file, file_len, plan.phoff, plan.ph_len)?;
-                    &ph_owned
+                    let ph_owned = pread_vec(&file, file_len, plan.phoff, plan.ph_len)?;
+                    tail_win = Some((plan.phoff, ph_owned));
+                    tail_win.as_ref().map_or(&[][..], |(_, v)| v.as_slice())
                 };
 
             let mut load_phdrs = Vec::new();
@@ -1130,6 +1132,7 @@ mod linux_x86_64 {
                 shstrndx: 0,
                 shstrtab: OnceLock::new(),
                 head: plan.head,
+                tail_win,
                 load_phdrs,
                 dyn_phdr,
             })
@@ -1154,9 +1157,9 @@ mod linux_x86_64 {
         /// the already-open file descriptor, reusing `self.head` (zero
         /// duplicate `openat`, `fstat`, `fadvise64`, or offset-0 `pread64`).
         fn into_shdrs(self, coalesce_shstrtab: bool) -> Option<Self> {
-            let ehdr: &[u8; 64] = self.head.get(..64)?.try_into().ok()?;
-            let plan = Self::plan_shdrs(self.file_len, ehdr, coalesce_shstrtab)?;
-            Self::finish_shdrs_with_head(self.file, self.stat, plan, Some(&self.head))
+            let ehdr: [u8; 64] = self.head.get(..64)?.try_into().ok()?;
+            let plan = Self::plan_shdrs(self.file_len, &ehdr, coalesce_shstrtab)?;
+            Self::finish_shdrs_with_head(self.file, self.stat, plan, Some(self.head))
         }
 
         #[cfg_attr(not(test), allow(dead_code))]
@@ -1178,19 +1181,89 @@ mod linux_x86_64 {
             Self::finish_phdrs(file, stat, plan)
         }
 
-        fn read_bytes_cached(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        fn slice_cached(&self, offset: u64, len: usize) -> Option<&[u8]> {
             if let Some(slice) = slice_in_window(0, &self.head, offset, len) {
+                return Some(slice);
+            }
+            if let Some((win_off, ref win)) = self.tail_win
+                && let Some(slice) = slice_in_window(win_off, win, offset, len)
+            {
+                return Some(slice);
+            }
+            None
+        }
+
+        fn read_bytes_cached(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+            if let Some(slice) = self.slice_cached(offset, len) {
                 return Some(slice.to_vec());
             }
             pread_vec(&self.file, self.file_len, offset, len)
         }
 
         fn read_slice_cached(&self, offset: u64, out: &mut [u8]) -> Option<()> {
-            if let Some(slice) = slice_in_window(0, &self.head, offset, out.len()) {
+            if let Some(slice) = self.slice_cached(offset, out.len()) {
                 out.copy_from_slice(slice);
                 return Some(());
             }
             pread_exact(&self.file, offset, out)
+        }
+
+        /// Serve up to three ELF slices from `self.head` / `self.tail_win`
+        /// with zero `pread64` syscalls, coalescing only the uncached subset
+        /// whose 4 KiB page ranges overlap or strictly abut (zero extra
+        /// resident pages on evicted ELFs).
+        fn read_three_coalesced_cached(
+            &self,
+            req0: Option<(u64, usize)>,
+            req1: (u64, usize),
+            req2: (u64, usize),
+        ) -> Option<CoalescedThree> {
+            let mut out: [Option<Vec<u8>>; 3] = [None, None, None];
+            let mut missing: [(usize, u64, usize, u64); 3] = [(0, 0, 0, 0); 3];
+            let mut n_missing = 0usize;
+            let slots: [Option<(usize, u64, usize)>; 3] = [
+                req0.map(|(o, l)| (0, o, l)),
+                Some((1, req1.0, req1.1)),
+                Some((2, req2.0, req2.1)),
+            ];
+            for slot in slots.into_iter().flatten() {
+                let (idx, off, len) = slot;
+                let end = off.checked_add(len as u64)?;
+                if end > self.file_len {
+                    return None;
+                }
+                if len == 0 {
+                    out[idx] = Some(Vec::new());
+                } else if let Some(slice) = self.slice_cached(off, len) {
+                    out[idx] = Some(slice.to_vec());
+                } else {
+                    missing[n_missing] = (idx, off, len, end);
+                    n_missing += 1;
+                }
+            }
+            if n_missing == 1 {
+                let (idx, off, len, _) = missing[0];
+                out[idx] = Some(pread_vec(&self.file, self.file_len, off, len)?);
+            } else if n_missing == 2 {
+                let (i0, o0, l0, _) = missing[0];
+                let (i1, o1, l1, _) = missing[1];
+                let (b0, b1) =
+                    pread_two_coalesced_if_same_pages(&self.file, self.file_len, o0, l0, o1, l1)?;
+                out[i0] = Some(b0);
+                out[i1] = Some(b1);
+            } else if n_missing == 3 {
+                let (b0, b1, b2) = pread_three_coalesced_if_same_pages(
+                    &self.file,
+                    self.file_len,
+                    Some((missing[0].1, missing[0].2)),
+                    (missing[1].1, missing[1].2),
+                    (missing[2].1, missing[2].2),
+                )?;
+                out[missing[0].0] = b0;
+                out[missing[1].0] = Some(b1);
+                out[missing[2].0] = Some(b2);
+            }
+            Some((out[0].take(), out[1].take()?, out[2].take()?))
         }
 
         fn read_cached_or_page_window(
@@ -1572,7 +1645,7 @@ mod linux_x86_64 {
 
             let head_covers_strtab = usize::try_from(strsz)
                 .ok()
-                .and_then(|len| slice_in_window(0, &self.head, str_off, len));
+                .and_then(|len| self.slice_cached(str_off, len));
             let small_str = if head_covers_strtab.is_none() && strsz <= SMALL_DYNSTR_BYTES {
                 Some(pread_vec(
                     &self.file,
@@ -3059,19 +3132,15 @@ mod linux_x86_64 {
             .open(lib_dir)
             .ok()?;
         let fd = dir_file.as_raw_fd();
-        let lib_dir_stat = if let Some(fp) = super::super::lookup_wave_stamp_dir(lib_dir) {
-            fp
-        } else {
-            let (st, ftype) = super::super::fstat_fd_with_mode(fd)?;
-            if ftype != libc::S_IFDIR {
-                return None;
-            }
+        let pre = super::super::lookup_wave_stamp_dir(lib_dir);
+        let had_pre = pre.is_some();
+        let lib_dir_stat = super::super::fstat_fd_with_mode_or_prestat(fd, pre, libc::S_IFDIR)?;
+        if !had_pre {
             super::super::seed_wave_stamp_lstat(
                 lib_dir,
-                super::super::WaveStampLstat::Dir(st.clone()),
+                super::super::WaveStampLstat::Dir(lib_dir_stat.clone()),
             );
-            st
-        };
+        }
         Some((lib_dir_stat, dir_file))
     }
 
@@ -3090,19 +3159,15 @@ mod linux_x86_64 {
             .open(lib_dir)
             .ok()?;
         let fd = dir_file.as_raw_fd();
-        let lib_dir_stat = if let Some(fp) = super::super::lookup_wave_stamp_dir(lib_dir) {
-            fp
-        } else {
-            let (st, ftype) = super::super::fstat_fd_with_mode(fd)?;
-            if ftype != libc::S_IFDIR {
-                return None;
-            }
+        let pre = super::super::lookup_wave_stamp_dir(lib_dir);
+        let had_pre = pre.is_some();
+        let lib_dir_stat = super::super::fstat_fd_with_mode_or_prestat(fd, pre, libc::S_IFDIR)?;
+        if !had_pre {
             super::super::seed_wave_stamp_lstat(
                 lib_dir,
-                super::super::WaveStampLstat::Dir(st.clone()),
+                super::super::WaveStampLstat::Dir(lib_dir_stat.clone()),
             );
-            st
-        };
+        }
 
         let mut llvm_cand: Option<(u32, u32, String)> = None;
         let mut multiple = false;
@@ -3624,10 +3689,8 @@ mod linux_x86_64 {
                 || pages_overlap_or_abut(dyn_sh.offset, dyn_len, rodata_sh.offset, step1_len);
         let (driver_needed, driver_runpath, driver_comment, step1_buf) =
             if dyn_abuts_comment_or_rodata {
-                let (dyn_bytes_opt, driver_comment, step1_buf) =
-                    pread_three_coalesced_if_same_pages(
-                        &driver_elf.file,
-                        driver_elf.file_len,
+                let (dyn_bytes_opt, driver_comment, step1_buf) = driver_elf
+                    .read_three_coalesced_cached(
                         Some((dyn_sh.offset, dyn_len)),
                         (comment_sh.offset, comment_len),
                         (rodata_sh.offset, step1_len),
@@ -3640,10 +3703,8 @@ mod linux_x86_64 {
                 let dyn_plan = driver_elf.prepare_dynamic()?;
                 let dyn_req = dyn_plan.prefetch.map(|(off, len, _)| (off, len));
                 let dyn_rel_base = dyn_plan.prefetch.map(|(_, _, base)| base);
-                let (dyn_batch_buf, driver_comment, step1_buf) =
-                    pread_three_coalesced_if_same_pages(
-                        &driver_elf.file,
-                        driver_elf.file_len,
+                let (dyn_batch_buf, driver_comment, step1_buf) = driver_elf
+                    .read_three_coalesced_cached(
                         dyn_req,
                         (comment_sh.offset, comment_len),
                         (rodata_sh.offset, step1_len),
@@ -3699,7 +3760,8 @@ mod linux_x86_64 {
         let pre_page = llvm_elf
             .llvm_data_producer_page_range()
             .and_then(|(off, len)| {
-                slice_in_window(0, &llvm_elf.head, off, len)
+                llvm_elf
+                    .slice_cached(off, len)
                     .map(|s| s.to_vec())
                     .or_else(|| pread_vec(&llvm_elf.file, llvm_elf.file_len, off, len))
             });
@@ -4477,6 +4539,7 @@ mod linux_x86_64 {
                     shstrndx: 0,
                     shstrtab: OnceLock::new(),
                     head: Vec::new(),
+                    tail_win: None,
                     load_phdrs: Vec::new(),
                     dyn_phdr: None,
                 };
@@ -4521,6 +4584,7 @@ mod linux_x86_64 {
                     shstrndx: 0,
                     shstrtab: OnceLock::new(),
                     head: Vec::new(),
+                    tail_win: None,
                     load_phdrs: Vec::new(),
                     dyn_phdr: None,
                 };
@@ -4701,6 +4765,7 @@ mod linux_x86_64 {
                     shstrndx: 0,
                     shstrtab: OnceLock::new(),
                     head: Vec::new(),
+                    tail_win: None,
                     load_phdrs: Vec::new(),
                     dyn_phdr: None,
                 };
@@ -5674,6 +5739,7 @@ mod linux_x86_64 {
                 shstrndx: 0,
                 shstrtab: OnceLock::new(),
                 head: Vec::new(),
+                tail_win: None,
                 load_phdrs: Vec::new(),
                 dyn_phdr: None,
             };
@@ -5701,6 +5767,7 @@ mod linux_x86_64 {
                 shstrndx: 0,
                 shstrtab: OnceLock::new(),
                 head: Vec::new(),
+                tail_win: None,
                 load_phdrs: Vec::new(),
                 dyn_phdr: None,
             };
@@ -6800,12 +6867,18 @@ mod linux_x86_64 {
                 .expect("write_cache must succeed");
             assert!(written.exists());
 
-            // Outside any wave, `read_checked_direct_versions_with_stat` collects `stat`.
-            let (got_outside, _, st_outside) =
-                read_checked_direct_versions_with_stat(std::slice::from_ref(&bucket), &key)
-                    .expect("cache read outside wave must succeed");
-            assert_eq!(got_outside.versions, entry.versions);
-            assert!(st_outside.is_some());
+            // Verify `need_stat = true` collects `stat` deterministically
+            // (other parallel test threads may transiently hold a process-wide
+            // `CargoWaveGuard`, so calling `read_checked_direct_versions_with_opt_stat`
+            // directly avoids cross-test wave races).
+            let (got_with_stat, _, st_with_stat) = read_checked_direct_versions_with_opt_stat(
+                std::slice::from_ref(&bucket),
+                &key,
+                true,
+            )
+            .expect("cache read with need_stat=true must succeed");
+            assert_eq!(got_with_stat.versions, entry.versions);
+            assert!(st_with_stat.is_some());
 
             // Under `VCI_PLAN_RECHECK=1`, `fstat` is elided (`stat == None`).
             let recheck_env: crate::ChildEnv = Some(vec![("VCI_PLAN_RECHECK".into(), "1".into())]);
@@ -6893,6 +6966,74 @@ mod linux_x86_64 {
                 .expect("prepare_dynamic_from_bytes must parse DT_RUNPATH and DT_NEEDED");
             assert_eq!(plan.entries, vec![(DT_RUNPATH, 1), (DT_NEEDED, 16)]);
             assert_eq!(plan.prefetch, Some((dynstr_off, dynstr_bytes.len(), 0)));
+        }
+
+        #[test]
+        fn elf64_tail_win_and_read_three_coalesced_cached_elide_preads_without_extra_pages() {
+            let tmp = tempfile::tempdir().unwrap();
+            let p = tmp.path().join("cached-win.elf");
+            let mut img = vec![0u8; 32 * 1024];
+            let head_slice = b"HEAD_SLICE_PAGE0";
+            img[128..128 + head_slice.len()].copy_from_slice(head_slice);
+            let tail_off = 24 * 1024u64;
+            let tail_slice = b"TAIL_WIN_SLICE_P6";
+            img[tail_off as usize + 64..tail_off as usize + 64 + tail_slice.len()]
+                .copy_from_slice(tail_slice);
+            let p2_off = 8 * 1024u64 + 100;
+            let p2_slice = b"UNCACHED_P2_SLICE";
+            img[p2_off as usize..p2_off as usize + p2_slice.len()].copy_from_slice(p2_slice);
+            let p3_off = 12 * 1024u64 + 20;
+            let p3_slice = b"ABUTTING_P3_SLICE";
+            img[p3_off as usize..p3_off as usize + p3_slice.len()].copy_from_slice(p3_slice);
+            std::fs::write(&p, &img).unwrap();
+
+            let (file, stat) = open_regular_file_no_symlink(&p).unwrap();
+            let elf = Elf64 {
+                file,
+                file_len: img.len() as u64,
+                stat,
+                phoff: 0,
+                phentsize: 0,
+                phnum: 0,
+                shdrs: Vec::new(),
+                shstrndx: 0,
+                shstrtab: OnceLock::new(),
+                head: img[..4096].to_vec(),
+                tail_win: Some((
+                    tail_off,
+                    img[tail_off as usize..tail_off as usize + 4096].to_vec(),
+                )),
+                load_phdrs: Vec::new(),
+                dyn_phdr: None,
+            };
+
+            // 1) All 3 slices served from `head` + `tail_win` -> strictly 0 `pread64`.
+            reset_elf_pread_stats();
+            let (s0, s1, s2) = elf
+                .read_three_coalesced_cached(
+                    Some((128, head_slice.len())),
+                    (tail_off + 64, tail_slice.len()),
+                    (128, head_slice.len()),
+                )
+                .unwrap();
+            assert_eq!(take_elf_pread_stats().pread_calls, 0);
+            assert_eq!(s0.as_deref(), Some(head_slice.as_slice()));
+            assert_eq!(s1.as_slice(), tail_slice);
+            assert_eq!(s2.as_slice(), head_slice);
+
+            // 2) 1 cached (`tail_win`) + 2 uncached abutting pages (p2 + p3) -> strictly 1 `pread64`.
+            reset_elf_pread_stats();
+            let (s0, s1, s2) = elf
+                .read_three_coalesced_cached(
+                    Some((tail_off + 64, tail_slice.len())),
+                    (p2_off, p2_slice.len()),
+                    (p3_off, p3_slice.len()),
+                )
+                .unwrap();
+            assert_eq!(take_elf_pread_stats().pread_calls, 1);
+            assert_eq!(s0.as_deref(), Some(tail_slice.as_slice()));
+            assert_eq!(s1.as_slice(), p2_slice);
+            assert_eq!(s2.as_slice(), p3_slice);
         }
 
         use camino::Utf8PathBuf;

@@ -5032,6 +5032,29 @@ pub(super) fn fstat_fd_with_mode(
     Some(stat_fingerprint_from_libc_stat(&st))
 }
 
+/// Forward an already-verified wave/snapshot [`StatFingerprint`] (`pre_stat`)
+/// into the `fstat_fd_with_mode` path so callers that already proved
+/// `mode/dev/ino/size/mtime` (outside `VCI_PLAN_RECHECK=1`) skip the redundant
+/// `libc::fstat(fd)` syscall while failing closed on any file-type mismatch.
+#[cfg(target_os = "linux")]
+pub(super) fn fstat_fd_with_mode_or_prestat(
+    fd: std::os::unix::io::RawFd,
+    pre_stat: Option<StatFingerprint>,
+    expected_ftype: libc::mode_t,
+) -> Option<StatFingerprint> {
+    if let Some(fp) = pre_stat
+        && !cargo_wave_recheck_active()
+        && (fp.mode & libc::S_IFMT) == expected_ftype
+    {
+        return Some(fp);
+    }
+    let (fp, ftype) = fstat_fd_with_mode(fd)?;
+    if ftype != expected_ftype {
+        return None;
+    }
+    Some(fp)
+}
+
 /// Stat an already-open [`std::fs::File`] via `libc::fstat(fd)` on Linux
 /// (avoiding Rust std's `statx(fd, "", AT_EMPTY_PATH)`), returning
 /// `(StatFingerprint, is_regular_file, is_dir)`.
@@ -5056,7 +5079,19 @@ fn native_binary_identity_from_canonical_live(canonical: &Path) -> Option<Native
     let f = std::fs::File::open(canonical).ok()?;
     #[cfg(not(unix))]
     let mut f = std::fs::File::open(canonical).ok()?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    let (stat, file_len) = {
+        use std::os::unix::io::AsRawFd as _;
+        let pre = lookup_wave_stamp_regular_file(canonical);
+        let had_pre = pre.is_some();
+        let fp = fstat_fd_with_mode_or_prestat(f.as_raw_fd(), pre, libc::S_IFREG)?;
+        if !had_pre {
+            seed_wave_stamp_lstat(canonical, WaveStampLstat::RegularFile(fp.clone()));
+        }
+        let len = fp.size;
+        (fp, len)
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
     let (stat, file_len) = {
         if let Some(pre) = lookup_wave_stamp_regular_file(canonical)
             && !cargo_wave_recheck_active()
@@ -8593,6 +8628,25 @@ impl CargoProbeWave {
         drop(st);
         {
             let mut sst = self.stamp_write();
+            let mut inherited_sysroots: Vec<PathBuf> = Vec::new();
+            for existing in &sst.scopes {
+                let shares_toolchain = stamp_rh
+                    .as_deref()
+                    .is_some_and(|rh| existing.rustup_home.as_deref() == Some(rh))
+                    || existing.bin_key.as_ref() == Some(&stamp_bin_key);
+                if shares_toolchain {
+                    for sr in &existing.sysroots {
+                        if !inherited_sysroots.iter().any(|s| s == sr) {
+                            inherited_sysroots.push(sr.clone());
+                        }
+                    }
+                    for bd in &existing.bin_dirs {
+                        if !stamp_bin_dirs.iter().any(|d| d == bd) {
+                            stamp_bin_dirs.push(bd.clone());
+                        }
+                    }
+                }
+            }
             sst.scopes.push(WaveStampScope {
                 id,
                 project_dir: project_dir.as_std_path().to_path_buf(),
@@ -8600,7 +8654,7 @@ impl CargoProbeWave {
                 cargo_home: stamp_ch,
                 rustup_home: stamp_rh,
                 bin_key: Some(stamp_bin_key),
-                sysroots: Vec::new(),
+                sysroots: inherited_sysroots,
                 bin_dirs: stamp_bin_dirs,
                 cache_roots: stamp_cache_roots,
             });
@@ -13535,6 +13589,21 @@ pub(super) fn lookup_wave_stamp_dir(path: &Path) -> Option<StatFingerprint> {
     match cargo_probe_wave().lookup_stamp_lstat_kind(path) {
         WaveStampKindLookup::Hit(WaveLstatKind::Dir(fp)) => Some(fp),
         _ => None,
+    }
+}
+
+/// Look up an already-verified wave-owned or process-wave [`WaveStampLstat`]
+/// (`RegularFile`, `Dir`, `NotFound`, or `Other`) without issuing a fresh
+/// syscall (returns `None` on miss, when neither a wave nor a read-only plan
+/// snapshot is active, or under `VCI_PLAN_RECHECK=1`).
+#[cfg(target_os = "linux")]
+pub(super) fn lookup_wave_stamp_lstat(path: &Path) -> Option<WaveStampLstat> {
+    if !cargo_probe_wave().has_active_scope_fast() && !cargo_plan_snapshot_wave_active() {
+        return None;
+    }
+    match cargo_probe_wave().lookup_stamp_lstat_kind(path) {
+        WaveStampKindLookup::Hit(kind) => Some(kind.to_stamp_lstat()),
+        WaveStampKindLookup::OwnedMiss | WaveStampKindLookup::Unowned => None,
     }
 }
 
@@ -23347,6 +23416,109 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(
             lookup_wave_stamp_regular_file(ws1.join("Cargo.lock").as_std_path()).is_none(),
             "VCI_PLAN_RECHECK=1 must strictly bypass WaveStampLstat"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sibling_wave_inherits_sysroot_and_bin_dir_and_fstat_prestat_validates_mode() {
+        use std::os::unix::io::AsRawFd as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let ws1 = root.join("ws1");
+        let ws2 = root.join("ws2");
+        let rustup_home = root.join("rustup");
+        let sysroot = root.join("external-sysroot");
+        let bin_dir = root.join("custom-bin");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+        std::fs::create_dir_all(&rustup_home).unwrap();
+        std::fs::create_dir_all(sysroot.join("lib")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let driver = sysroot.join("lib/librustc_driver.so");
+        let rustc = bin_dir.join("rustc");
+        std::fs::write(&driver, b"driver").unwrap();
+        std::fs::write(&rustc, b"rustc").unwrap();
+
+        let env: ChildEnv = Some(vec![("RUSTUP_HOME".into(), rustup_home.as_str().into())]);
+        let bin_key = WaveBinKey {
+            cargo: OsString::from("cargo"),
+            path_env: None,
+            rustc_env: None,
+        };
+
+        // 1) `ws1` enters, registers `sysroot` + `bin_dir`, and seeds shared stamps.
+        let g1 = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &env);
+        register_wave_sysroot_for(&ws1, sysroot.as_std_path());
+        cargo_probe_wave().register_bin_dir_for_bin_key(&bin_key, bin_dir.as_std_path());
+        let driver_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(driver.as_std_path()).unwrap());
+        let rustc_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(rustc.as_std_path()).unwrap());
+        seed_wave_stamp_lstat(
+            driver.as_std_path(),
+            WaveStampLstat::RegularFile(driver_fp.clone()),
+        );
+        seed_wave_stamp_lstat(
+            rustc.as_std_path(),
+            WaveStampLstat::RegularFile(rustc_fp.clone()),
+        );
+
+        // 2) `ws2` enters AFTER registration and must inherit `sysroot` + `bin_dir` ownership.
+        let g2 = CargoWaveGuard::enter(&ws2, OsStr::new("cargo"), &env);
+
+        // 3) `ws1` exits while `ws2` remains active -> shared sysroot/bin_dir stamps MUST survive.
+        drop(g1);
+        assert_eq!(
+            lookup_wave_stamp_regular_file(driver.as_std_path()),
+            Some(driver_fp.clone()),
+            "sibling ws2 must retain inherited sysroot WaveStampLstat after ws1 exits"
+        );
+        assert_eq!(
+            lookup_wave_stamp_regular_file(rustc.as_std_path()),
+            Some(rustc_fp.clone()),
+            "sibling ws2 must retain inherited bin_dir WaveStampLstat after ws1 exits"
+        );
+
+        // 4) `fstat_fd_with_mode_or_prestat` honors matching mode, rejects wrong mode,
+        //    and bypasses `pre_stat` under `VCI_PLAN_RECHECK=1`.
+        let f = std::fs::File::open(driver.as_std_path()).unwrap();
+        let mut fake_reg = driver_fp.clone();
+        fake_reg.size = 999_999;
+        assert_eq!(
+            fstat_fd_with_mode_or_prestat(f.as_raw_fd(), Some(fake_reg.clone()), libc::S_IFREG),
+            Some(fake_reg),
+            "matching S_IFREG pre_stat must short-circuit libc::fstat"
+        );
+        let dir_fp =
+            stat_fingerprint_from_meta(&std::fs::symlink_metadata(sysroot.as_std_path()).unwrap());
+        assert_eq!(
+            fstat_fd_with_mode_or_prestat(f.as_raw_fd(), Some(dir_fp.clone()), libc::S_IFREG),
+            Some(driver_fp.clone()),
+            "mismatched S_IFDIR pre_stat on S_IFREG fd must fall back to live fstat"
+        );
+        assert!(
+            fstat_fd_with_mode_or_prestat(f.as_raw_fd(), Some(driver_fp.clone()), libc::S_IFDIR)
+                .is_none(),
+            "expecting S_IFDIR on regular file fd must fail closed"
+        );
+
+        drop(g2);
+        assert!(lookup_wave_stamp_regular_file(driver.as_std_path()).is_none());
+        assert!(lookup_wave_stamp_regular_file(rustc.as_std_path()).is_none());
+
+        let recheck_env: ChildEnv = Some(vec![
+            ("RUSTUP_HOME".into(), rustup_home.as_str().into()),
+            ("VCI_PLAN_RECHECK".into(), "1".into()),
+        ]);
+        let _rg = CargoWaveGuard::enter(&ws1, OsStr::new("cargo"), &recheck_env);
+        let mut bogus_reg = driver_fp.clone();
+        bogus_reg.size = 123_456;
+        assert_eq!(
+            fstat_fd_with_mode_or_prestat(f.as_raw_fd(), Some(bogus_reg), libc::S_IFREG),
+            Some(driver_fp),
+            "VCI_PLAN_RECHECK=1 must ignore pre_stat and issue live fstat"
         );
     }
 }
