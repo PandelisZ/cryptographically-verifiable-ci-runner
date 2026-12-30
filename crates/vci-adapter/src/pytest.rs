@@ -823,10 +823,24 @@ impl CanonCache {
                         let is_dir = real_dirs.iter().any(|d| d == &fast);
                         self.seed_canonical(&fast);
                         if let Ok(mut map) = self.entries.lock() {
-                            for (link_p, target_p) in resolved_links {
-                                map.insert(link_p, target_p);
+                            for (link_p, target_p) in &resolved_links {
+                                map.insert(link_p.clone(), target_p.clone());
                             }
                             map.insert(path.to_path_buf(), fast.clone());
+                        }
+                        #[cfg(target_os = "linux")]
+                        for (link_p, target_p) in resolved_links {
+                            if wave.is_shared_path(&link_p) {
+                                let link_target_is_dir = real_dirs.iter().any(|d| d == &target_p);
+                                wave.insert_shared_canon_entry(
+                                    &link_p,
+                                    WaveCanonEntry::Resolved {
+                                        canon: target_p,
+                                        stat: None,
+                                        is_dir: link_target_is_dir,
+                                    },
+                                );
+                            }
                         }
                         if !real_dirs.is_empty()
                             && let Ok(mut dirs) = self.known_real_dirs.lock()
@@ -838,10 +852,24 @@ impl CanonCache {
                     SeededCanon::NotFound { deepest_existing } => {
                         drop(map);
                         if let Ok(mut map) = self.entries.lock() {
-                            for (link_p, target_p) in resolved_links {
-                                map.insert(link_p, target_p);
+                            for (link_p, target_p) in &resolved_links {
+                                map.insert(link_p.clone(), target_p.clone());
                             }
                             Self::insert_canonical_ancestors(&mut map, &deepest_existing);
+                        }
+                        #[cfg(target_os = "linux")]
+                        for (link_p, target_p) in resolved_links {
+                            if wave.is_shared_path(&link_p) {
+                                let link_target_is_dir = real_dirs.iter().any(|d| d == &target_p);
+                                wave.insert_shared_canon_entry(
+                                    &link_p,
+                                    WaveCanonEntry::Resolved {
+                                        canon: target_p,
+                                        stat: None,
+                                        is_dir: link_target_is_dir,
+                                    },
+                                );
+                            }
                         }
                         if !real_dirs.is_empty()
                             && let Ok(mut dirs) = self.known_real_dirs.lock()
@@ -2474,22 +2502,22 @@ fn read_all_from_fd_pread64_linux(
         .ok()
         .filter(|&n| n > 0 && n <= 16 * 1024 * 1024);
     let init = expected.unwrap_or(0).saturating_add(1);
-    let mut buf = vec![0u8; init];
-    let mut filled = 0usize;
+    let mut buf = Vec::<u8>::with_capacity(init);
     let mut off = start_off;
     loop {
-        if filled == buf.len() {
-            buf.resize(buf.len().saturating_add(SMALL_FILE_PREAD_STACK_CAP), 0);
+        if buf.len() == buf.capacity() {
+            buf.reserve(SMALL_FILE_PREAD_STACK_CAP);
         }
         let off_t = libc::off_t::try_from(off).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
         })?;
-        let chunk_len = buf.len() - filled;
-        // SAFETY: `fd` is open and `&mut buf[filled..]` is writable for `chunk_len`.
+        let spare = buf.spare_capacity_mut();
+        let chunk_len = spare.len();
+        // SAFETY: `fd` is open and `spare` is writable for `chunk_len` bytes.
         let n = unsafe {
             libc::pread(
                 fd,
-                buf.as_mut_ptr().add(filled).cast::<libc::c_void>(),
+                spare.as_mut_ptr().cast::<libc::c_void>(),
                 chunk_len,
                 off_t,
             )
@@ -2502,16 +2530,18 @@ fn read_all_from_fd_pread64_linux(
             return Err(err);
         }
         if n == 0 {
-            buf.truncate(filled);
             return Ok(buf);
         }
         let nread =
             usize::try_from(n).map_err(|_| std::io::Error::other("negative pread length"))?;
-        if filled == 0 && expected == Some(nread) {
-            buf.truncate(nread);
+        let prev_len = buf.len();
+        // SAFETY: `pread` initialized `nread <= chunk_len` bytes into `spare`.
+        unsafe {
+            buf.set_len(prev_len + nread);
+        }
+        if prev_len == 0 && expected == Some(nread) {
             return Ok(buf);
         }
-        filled += nread;
         off = off.saturating_add(nread as u64);
     }
 }
@@ -2895,6 +2925,225 @@ fn ensure_dir_and_create_new_file_unix(
 /// (including `st_nlink` for hardlink detection). Fails closed to `fstat_fd_linux`
 /// if `known_st` is empty/racy/`>= 32 KiB` or if the live byte count diverges
 /// from `known_st.st_size`.
+/// Read an open Linux regular file expecting exactly `expected_size` bytes
+/// (`1..=16 MiB`) using `pread64` with zero `fstat`/`statx` syscalls.
+///
+/// Requests `expected_size + 1` bytes so growth past `expected_size` is
+/// detected without a trailing EOF syscall, and EOF before `expected_size`
+/// detects truncation.
+///
+/// Returns:
+/// - `Ok(None)` when `fd` is not a seekable regular file (`ESPIPE`, `EISDIR`,
+///   `EAGAIN`, `ENXIO`).
+/// - `Ok(Some(None))` when the live byte count differs from `expected_size`.
+/// - `Ok(Some(Some(bytes)))` when `bytes.len() == expected_size` and EOF was
+///   reached at `expected_size`.
+#[cfg(target_os = "linux")]
+fn read_open_regular_fd_exact_size_linux(
+    fd: std::os::fd::RawFd,
+    expected_size: usize,
+) -> std::io::Result<Option<Option<Vec<u8>>>> {
+    const MAX_EXACT_PREAD_BYTES: usize = 16 * 1024 * 1024;
+    if expected_size == 0 || expected_size > MAX_EXACT_PREAD_BYTES {
+        return Ok(Some(None));
+    }
+    let probe_len = expected_size + 1;
+    if probe_len <= SMALL_FILE_PREAD_STACK_CAP {
+        let mut stack = std::mem::MaybeUninit::<[u8; SMALL_FILE_PREAD_STACK_CAP]>::uninit();
+        let mut filled = 0usize;
+        loop {
+            let off_t = libc::off_t::try_from(filled).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+            })?;
+            // SAFETY: `fd` is open and `stack[filled..probe_len]` is writable.
+            let n = unsafe {
+                libc::pread(
+                    fd,
+                    stack
+                        .as_mut_ptr()
+                        .cast::<u8>()
+                        .add(filled)
+                        .cast::<libc::c_void>(),
+                    probe_len - filled,
+                    off_t,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ESPIPE | libc::EISDIR | libc::EAGAIN | libc::ENXIO)
+                ) {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                if filled != expected_size {
+                    return Ok(Some(None));
+                }
+                // SAFETY: `pread` initialized `stack[..filled]`.
+                let slice =
+                    unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), filled) };
+                return Ok(Some(Some(slice.to_vec())));
+            }
+            let nread =
+                usize::try_from(n).map_err(|_| std::io::Error::other("negative pread length"))?;
+            // Common single-syscall exact-EOF fast path: requesting `expected_size + 1`
+            // from offset 0 returned `expected_size`, proving EOF at `expected_size`.
+            if filled == 0 && nread == expected_size {
+                // SAFETY: `pread` initialized `stack[..nread]`.
+                let slice =
+                    unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), nread) };
+                return Ok(Some(Some(slice.to_vec())));
+            }
+            filled += nread;
+            if filled > expected_size {
+                return Ok(Some(None));
+            }
+        }
+    }
+
+    let mut buf = Vec::<u8>::with_capacity(probe_len);
+    loop {
+        let filled = buf.len();
+        let remaining = probe_len - filled;
+        let off_t = libc::off_t::try_from(filled).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+        })?;
+        let spare = buf.spare_capacity_mut();
+        debug_assert!(spare.len() >= remaining);
+        // SAFETY: `fd` is open and `spare[..remaining]` is writable.
+        let n = unsafe {
+            libc::pread(
+                fd,
+                spare.as_mut_ptr().cast::<libc::c_void>(),
+                remaining,
+                off_t,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ESPIPE | libc::EISDIR | libc::EAGAIN | libc::ENXIO)
+            ) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return if filled == expected_size {
+                Ok(Some(Some(buf)))
+            } else {
+                Ok(Some(None))
+            };
+        }
+        let nread =
+            usize::try_from(n).map_err(|_| std::io::Error::other("negative pread length"))?;
+        let new_len = filled + nread;
+        // SAFETY: `pread` initialized `nread <= remaining` bytes into `spare`.
+        unsafe {
+            buf.set_len(new_len);
+        }
+        if filled == 0 && nread == expected_size {
+            return Ok(Some(Some(buf)));
+        }
+        if new_len > expected_size {
+            return Ok(Some(None));
+        }
+    }
+}
+
+/// Strictly fail-closed non-symlink regular-file reader pre-sized from a
+/// caller-provided `stat_non_symlink()` [`StatFingerprint`].
+///
+/// On Linux this uses `openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` +
+/// `pread64` sized to `expected_st.size + 1` (zero `statx`, zero `fstat` for
+/// non-empty stable files). Any symlink (`ELOOP`), non-regular target, racy
+/// mtime mismatch, truncation, or growth returns `None`.
+fn read_non_symlink_regular_exact_size_bytes(
+    path: &Path,
+    expected_st: &StatFingerprint,
+) -> Option<Vec<u8>> {
+    const MAX_EXACT_READ_BYTES: u64 = 16 * 1024 * 1024;
+    if !is_stat_reg(expected_st) || expected_st.size > MAX_EXACT_READ_BYTES {
+        return None;
+    }
+    let want = usize::try_from(expected_st.size).ok()?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        let f = open_via_wave_parent_fd_linux(
+            path,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+        .ok()?;
+        let fd = f.as_raw_fd();
+        let is_stable = expected_st.ino != 0
+            && current_unix_time().is_some_and(|now| stat_is_stable_for_cache(expected_st, now));
+        if want == 0 {
+            let st = fstat_fd_linux(fd).ok()?;
+            if !libc_stat_is_reg(&st)
+                || st.st_size != 0
+                || stat_fingerprint_from_libc_stat(&st) != *expected_st
+            {
+                return None;
+            }
+            return Some(Vec::new());
+        }
+        if !is_stable {
+            let st = fstat_fd_linux(fd).ok()?;
+            if !libc_stat_is_reg(&st) || stat_fingerprint_from_libc_stat(&st) != *expected_st {
+                return None;
+            }
+        }
+        match read_open_regular_fd_exact_size_linux(fd, want).ok()? {
+            Some(Some(bytes)) => Some(bytes),
+            Some(None) | None => None,
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() || stat_fingerprint_from_meta(&meta) != *expected_st {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(want.saturating_add(1));
+        f.take(expected_st.size.saturating_add(1))
+            .read_to_end(&mut buf)
+            .ok()?;
+        (buf.len() == want).then_some(buf)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() || stat_fingerprint_from_meta(&meta) != *expected_st {
+            return None;
+        }
+        let buf = std::fs::read(path).ok()?;
+        (buf.len() == want).then_some(buf)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn read_open_small_regular_reusing_known_stat_linux(
     fd: std::os::fd::RawFd,
@@ -2906,18 +3155,17 @@ fn read_open_small_regular_reusing_known_stat_linux(
     let expected_size = u64::try_from(known_st.st_size).unwrap_or(0);
     let known_fp = stat_fingerprint_from_libc_stat(&known_st);
     let can_elide_fstat = expected_size > 0
-        && expected_size < SMALL_FILE_PREAD_STACK_CAP as u64
+        && expected_size <= 16 * 1024 * 1024
         && known_fp.ino != 0
         && current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&known_fp, now));
 
-    if can_elide_fstat {
-        let Some(bytes) = read_open_regular_fd_bytes_no_stat_linux(fd, None)? else {
-            return Ok(None);
-        };
-        if bytes.len() as u64 == expected_size {
-            return Ok(Some((bytes, known_st)));
+    if can_elide_fstat && let Ok(want) = usize::try_from(expected_size) {
+        match read_open_regular_fd_exact_size_linux(fd, want)? {
+            None => return Ok(None),
+            Some(Some(bytes)) => return Ok(Some((bytes, known_st))),
+            // Concurrent size mutation between stat and read: fail closed via live fstat.
+            Some(None) => {}
         }
-        // Concurrent size mutation between stat and read: fail closed via live fstat.
     }
 
     let st = fstat_fd_linux(fd)?;
@@ -2961,7 +3209,7 @@ type ReusedFpRead = (Vec<u8>, StatFingerprint, Option<libc::stat>);
 /// Companion to [`read_open_small_regular_reusing_known_stat_linux`] for
 /// callers that hold a verified non-symlink [`StatFingerprint`] (e.g. from
 /// `PlanSnapshotLstat`) and do not require `st_nlink`. Fails closed to live
-/// `fstat_fd_linux` if `known_fp` is empty/racy/`>= 32 KiB` or if the live
+/// `fstat_fd_linux` if `known_fp` is empty/racy/`> 16 MiB` or if the live
 /// byte count diverges from `known_fp.size`.
 #[cfg(target_os = "linux")]
 fn read_open_small_regular_reusing_known_fp_linux(
@@ -2972,16 +3220,15 @@ fn read_open_small_regular_reusing_known_fp_linux(
         return Ok(None);
     }
     let can_elide_fstat = known_fp.size > 0
-        && known_fp.size < SMALL_FILE_PREAD_STACK_CAP as u64
+        && known_fp.size <= 16 * 1024 * 1024
         && known_fp.ino != 0
         && current_unix_time().is_some_and(|now| stat_is_stable_for_cache(&known_fp, now));
 
-    if can_elide_fstat {
-        let Some(bytes) = read_open_regular_fd_bytes_no_stat_linux(fd, None)? else {
-            return Ok(None);
-        };
-        if bytes.len() as u64 == known_fp.size {
-            return Ok(Some((bytes, known_fp, None)));
+    if can_elide_fstat && let Ok(want) = usize::try_from(known_fp.size) {
+        match read_open_regular_fd_exact_size_linux(fd, want)? {
+            None => return Ok(None),
+            Some(Some(bytes)) => return Ok(Some((bytes, known_fp, None))),
+            Some(None) => {}
         }
     }
 
@@ -4833,6 +5080,7 @@ fn path_is_process_wave_shared_readonly_cacheable(path: &Path, is_not_found: boo
             .windows(b"/uv/python/".len())
             .any(|w| w == b"/uv/python/")
         || bytes.ends_with(b"/uv/python")
+        || bytes.windows(b"/cpython-".len()).any(|w| w == b"/cpython-")
         || (bytes.ends_with(b"/lib") && bytes.windows(b"cpython-".len()).any(|w| w == b"cpython-"));
     let is_external_venv = (bytes.windows(b"/.venv/".len()).any(|w| w == b"/.venv/")
         || bytes.ends_with(b"/.venv"))
@@ -4918,6 +5166,7 @@ fn path_is_phase_probe_cacheable(path: &Path) -> bool {
             .windows(b"/uv/python/".len())
             .any(|w| w == b"/uv/python/")
         || bytes.ends_with(b"/uv/python")
+        || bytes.windows(b"/cpython-".len()).any(|w| w == b"/cpython-")
         || (bytes.ends_with(b"/lib") && bytes.windows(b"cpython-".len()).any(|w| w == b"cpython-"))
         || matches!(bytes, b"/etc/uv/uv.toml" | b"/etc/xdg/uv/uv.toml")
     {
@@ -4948,6 +5197,12 @@ fn path_is_phase_probe_cacheable(path: &Path) -> bool {
             return false;
         };
         if path == ctx.project_dir.as_path() || path == ctx.raw_project_dir.as_path() {
+            return true;
+        }
+        if bytes.ends_with(b"/vci")
+            && !path.starts_with(&ctx.project_dir)
+            && !path.starts_with(&ctx.raw_project_dir)
+        {
             return true;
         }
         let is_volatile_tmp = matches!(bytes, b"/" | b"/tmp" | b"/var/tmp" | b"/private/tmp");
@@ -15092,6 +15347,8 @@ struct PycachePrecompileDoneWriteCtx {
     canon_venv: Utf8PathBuf,
     plugin_vci_dir: Option<Utf8PathBuf>,
     canon_cache: Option<Arc<CanonCache>>,
+    project_dir: Utf8PathBuf,
+    raw_project_dir: Utf8PathBuf,
 }
 
 #[cfg(unix)]
@@ -15700,9 +15957,18 @@ fn write_pycache_precompile_done_stamp(
 /// slot). Strictly read-only with respect to `base_lib_dir`.
 #[cfg(unix)]
 fn try_write_post_run_pycache_done_stamp(ctx: PycachePrecompileDoneWriteCtx) {
-    // Scoped fresh post-run lstat memo (strictly after `pytest` exited and
-    // post-run `invalidate_phase_fstatats()` ran) so the 5 sentinel probes and
-    // stamp write do not re-stat identical stdlib/site-packages/pyvenv paths.
+    // Scoped fresh post-run wave + lstat memo (strictly after `pytest` exited
+    // and post-run `invalidate_phase_fstatats()` evicted all workspace/venv
+    // entries) so the 5 sentinel probes and stamp write reuse strictly
+    // external read-only stdlib/toolchain stats while re-statting workspace
+    // and freshly-written pycache paths live.
+    #[cfg(target_os = "linux")]
+    let _post_run_wave = PytestWaveGuard::enter(
+        &ctx.project_dir,
+        &ctx.raw_project_dir,
+        OsStr::new(""),
+        &None,
+    );
     #[cfg(target_os = "linux")]
     let _post_run_lstat_memo = LocalLstatMemoGuard::enter(&None);
 
@@ -16995,6 +17261,8 @@ impl PytestAdapter {
             canon_venv: venv.canon_venv.clone(),
             plugin_vci_dir: plugin_vci_dir.clone(),
             canon_cache: Some(Arc::clone(&self.canon_cache)),
+            project_dir: self.project_dir.clone(),
+            raw_project_dir: self.raw_project_dir.clone(),
         });
 
         // `(size, path, mtime, allow_shipped, wave, prio_band, seq)`
@@ -19527,8 +19795,11 @@ impl PytestAdapter {
 
     fn verified_direct_venv_for_run(&self, env: &ChildEnv) -> Option<VerifiedDirectVenv> {
         let _wave = PytestWaveGuard::enter(&self.project_dir, &self.raw_project_dir, &self.uv, env);
-        let _lstat_memo =
-            LocalLstatMemoGuard::enter_with_phase_seed(env, &self.phase_site_fstatats);
+        let _lstat_memo = LocalLstatMemoGuard::enter_for_run_with_seeds(
+            env,
+            &self.phase_site_fstatats,
+            &self.list_to_probe_fstatats,
+        );
         if direct_venv_run_disabled(env) {
             return None;
         }
@@ -29093,22 +29364,26 @@ fn read_direct_venv_from_sibling_probe_stat_cache(
             let Some(owner_st) = stat_non_symlink(owner_p.as_std_path()) else {
                 return false;
             };
-            if &owner_st != owner_exp {
+            if !is_stat_reg(&owner_st) || &owner_st != owner_exp {
                 return false;
             }
             let Some(wt_st) = stat_non_symlink(wt_p.as_std_path()) else {
                 return false;
             };
-            if wt_st.size != owner_st.size {
+            if !is_stat_reg(&wt_st) || wt_st.size != owner_st.size {
                 return false;
             }
             if wt_st.dev == owner_st.dev && wt_st.ino == owner_st.ino {
                 return true;
             }
-            let Ok(wt_bytes) = std::fs::read(wt_p.as_std_path()) else {
+            let Some(wt_bytes) =
+                read_non_symlink_regular_exact_size_bytes(wt_p.as_std_path(), &wt_st)
+            else {
                 return false;
             };
-            let Ok(owner_bytes) = std::fs::read(owner_p.as_std_path()) else {
+            let Some(owner_bytes) =
+                read_non_symlink_regular_exact_size_bytes(owner_p.as_std_path(), &owner_st)
+            else {
                 return false;
             };
             wt_bytes == owner_bytes
@@ -30574,9 +30849,7 @@ fn read_file_and_optional_non_symlink_stat(
                         }
                         return Ok((buf, Some(fp)));
                     }
-                    if !wave.has_concurrent_siblings()
-                        && let Some(kfp) = known_snap_fp
-                    {
+                    if let Some(kfp) = known_snap_fp {
                         let Some((buf, fp, live_st)) =
                             read_open_small_regular_reusing_known_fp_linux(f.as_raw_fd(), kfp)?
                         else {
@@ -30584,6 +30857,17 @@ fn read_file_and_optional_non_symlink_stat(
                         };
                         if let Some(st) = live_st {
                             record_lstat_memo_linux(path, WaveLstatEntry::Stat(st));
+                        }
+                        if wave.has_concurrent_siblings() {
+                            wave.insert_wave_non_symlink_stat(path, &fp);
+                            #[allow(clippy::unnecessary_cast)]
+                            let is_hardlinked = live_st.is_some_and(|st| (st.st_nlink as u64) > 1);
+                            wave.insert_shared_file(
+                                path.to_path_buf(),
+                                fp.clone(),
+                                is_hardlinked,
+                                &buf,
+                            );
                         }
                         return Ok((buf, Some(fp)));
                     }
@@ -30731,9 +31015,7 @@ fn read_non_symlink_file_and_stat(path: &Path) -> Result<Option<(Vec<u8>, StatFi
             }
             return Ok(Some((buf, fp)));
         }
-        if !wave.has_concurrent_siblings()
-            && let Some(kfp) = known_snap_fp
-        {
+        if let Some(kfp) = known_snap_fp {
             let Some((buf, fp, live_st)) =
                 read_open_small_regular_reusing_known_fp_linux(f.as_raw_fd(), kfp)
                     .map_err(|_| ())?
@@ -30742,6 +31024,12 @@ fn read_non_symlink_file_and_stat(path: &Path) -> Result<Option<(Vec<u8>, StatFi
             };
             if let Some(st) = live_st {
                 record_lstat_memo_linux(path, WaveLstatEntry::Stat(st));
+            }
+            if wave.has_concurrent_siblings() {
+                wave.insert_wave_non_symlink_stat(path, &fp);
+                #[allow(clippy::unnecessary_cast)]
+                let is_hardlinked = live_st.is_some_and(|st| (st.st_nlink as u64) > 1);
+                wave.insert_shared_file(path.to_path_buf(), fp.clone(), is_hardlinked, &buf);
             }
             return Ok(Some((buf, fp)));
         }
@@ -49696,5 +49984,212 @@ os.utime(os.path.dirname(dst), (1700000000, 1700000000))
         ));
 
         pytest_probe_wave().clear_process_shared_fstatats();
+    }
+
+    #[test]
+    fn read_non_symlink_regular_exact_size_bytes_small_boundary_large_and_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases: &[(&str, Vec<u8>)] = &[
+            ("empty.txt", Vec::new()),
+            ("small.toml", b"[project]\nname = \"demo\"\n".to_vec()),
+            ("edge_32k_m1.dat", vec![b'a'; 32 * 1024 - 1]),
+            ("edge_32k.dat", vec![b'b'; 32 * 1024]),
+            ("large_48k.lock", vec![b'c'; 48 * 1024]),
+        ];
+        for (name, payload) in cases {
+            let p = dir.path().join(name);
+            std::fs::write(&p, payload).unwrap();
+            // Fresh/racy mtime path must still succeed via live verification.
+            let fresh_st = stat_non_symlink(&p).unwrap();
+            assert_eq!(
+                read_non_symlink_regular_exact_size_bytes(&p, &fresh_st).as_deref(),
+                Some(payload.as_slice()),
+                "fresh exact-size read failed for {name}"
+            );
+        }
+        // After waiting past the 20 ms racy window, every real stat is stable.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        for (name, payload) in cases {
+            let p = dir.path().join(name);
+            let stable_st = stat_non_symlink(&p).unwrap();
+            assert_eq!(
+                read_non_symlink_regular_exact_size_bytes(&p, &stable_st).as_deref(),
+                Some(payload.as_slice()),
+                "stable exact-size read failed for {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_non_symlink_regular_exact_size_bytes_fails_closed_on_symlink_dir_and_size_change() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Directory must fail closed.
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        let sub_st = stat_non_symlink(&sub).unwrap();
+        assert!(read_non_symlink_regular_exact_size_bytes(&sub, &sub_st).is_none());
+
+        // 2. Symlink swapped in after `stat_non_symlink` must fail closed (`O_NOFOLLOW`).
+        let target = dir.path().join("target.toml");
+        let victim = dir.path().join("victim.toml");
+        std::fs::write(&target, b"same-len-bytes!").unwrap();
+        std::fs::write(&victim, b"same-len-bytes!").unwrap();
+        let mut victim_st = stat_non_symlink(&victim).unwrap();
+        victim_st.mtime_sec = victim_st.mtime_sec.saturating_sub(60);
+        victim_st.ctime_sec = victim_st.ctime_sec.saturating_sub(60);
+        std::fs::remove_file(&victim).unwrap();
+        std::os::unix::fs::symlink(&target, &victim).unwrap();
+        assert!(
+            read_non_symlink_regular_exact_size_bytes(&victim, &victim_st).is_none(),
+            "symlink swapped in after stat must fail closed"
+        );
+        // Symlink stat itself must fail closed (`!is_stat_reg`).
+        let sym_meta = std::fs::symlink_metadata(&victim).unwrap();
+        let sym_st = stat_fingerprint_from_meta(&sym_meta);
+        assert!(read_non_symlink_regular_exact_size_bytes(&victim, &sym_st).is_none());
+
+        // 3. Truncation and growth must fail closed for empty, small, and >32 KiB files.
+        let empty = dir.path().join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        let empty_st = stat_non_symlink(&empty).unwrap();
+        std::fs::write(&empty, b"x").unwrap();
+        assert!(
+            read_non_symlink_regular_exact_size_bytes(&empty, &empty_st).is_none(),
+            "empty file grown to 1 byte must fail closed"
+        );
+
+        for (label, len) in [("small", 64usize), ("large", 48 * 1024usize)] {
+            let f = dir.path().join(format!("{label}.bin"));
+            std::fs::write(&f, vec![b'z'; len]).unwrap();
+            let mut st = stat_non_symlink(&f).unwrap();
+            st.mtime_sec = st.mtime_sec.saturating_sub(60);
+            st.ctime_sec = st.ctime_sec.saturating_sub(60);
+
+            // Truncate by 1 byte.
+            std::fs::write(&f, vec![b'z'; len - 1]).unwrap();
+            assert!(
+                read_non_symlink_regular_exact_size_bytes(&f, &st).is_none(),
+                "{label} file truncated by 1 byte must fail closed"
+            );
+
+            // Grow by 1 byte.
+            std::fs::write(&f, vec![b'z'; len + 1]).unwrap();
+            assert!(
+                read_non_symlink_regular_exact_size_bytes(&f, &st).is_none(),
+                "{label} file grown by 1 byte must fail closed"
+            );
+        }
+
+        // 4. Racy-mtime inode swap (same size, different inode) must fail closed.
+        let racy = dir.path().join("racy.toml");
+        let repl = dir.path().join("racy.repl");
+        std::fs::write(&racy, b"alpha=1\n").unwrap();
+        let racy_st = stat_non_symlink(&racy).unwrap();
+        std::fs::write(&repl, b"alpha=2\n").unwrap();
+        std::fs::rename(&repl, &racy).unwrap();
+        assert!(
+            read_non_symlink_regular_exact_size_bytes(&racy, &racy_st).is_none(),
+            "racy same-size inode swap must fail closed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_open_reusing_known_fp_handles_large_files_and_size_mutations() {
+        use std::os::fd::AsRawFd as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("uv.lock");
+        let orig = vec![b'L'; 48 * 1024];
+        std::fs::write(&p, &orig).unwrap();
+        let mut stable_fp = stat_non_symlink(&p).unwrap();
+        stable_fp.mtime_sec = stable_fp.mtime_sec.saturating_sub(60);
+        stable_fp.ctime_sec = stable_fp.ctime_sec.saturating_sub(60);
+
+        // Stable >32 KiB regular file elides fstat (`live_st.is_none()`).
+        let f = std::fs::File::open(&p).unwrap();
+        let (bytes, fp, live_st) =
+            read_open_small_regular_reusing_known_fp_linux(f.as_raw_fd(), stable_fp.clone())
+                .unwrap()
+                .unwrap();
+        assert_eq!(bytes, orig);
+        assert_eq!(fp, stable_fp);
+        assert!(
+            live_st.is_none(),
+            "stable >32 KiB regular file should elide fstat when exact size matches"
+        );
+
+        // Grown >32 KiB file falls back to live fstat and returns updated bytes + fp.
+        let grown = vec![b'G'; 48 * 1024 + 512];
+        std::fs::write(&p, &grown).unwrap();
+        let f2 = std::fs::File::open(&p).unwrap();
+        let (bytes2, fp2, live_st2) =
+            read_open_small_regular_reusing_known_fp_linux(f2.as_raw_fd(), stable_fp.clone())
+                .unwrap()
+                .unwrap();
+        assert_eq!(bytes2, grown);
+        assert_eq!(fp2.size, grown.len() as u64);
+        assert!(
+            live_st2.is_some(),
+            "grown file must fall back to live fstat"
+        );
+
+        // Truncated >32 KiB file falls back to live fstat and returns updated bytes + fp.
+        let shrunk = vec![b'S'; 40 * 1024];
+        std::fs::write(&p, &shrunk).unwrap();
+        let f3 = std::fs::File::open(&p).unwrap();
+        let (bytes3, fp3, live_st3) =
+            read_open_small_regular_reusing_known_fp_linux(f3.as_raw_fd(), stable_fp)
+                .unwrap()
+                .unwrap();
+        assert_eq!(bytes3, shrunk);
+        assert_eq!(fp3.size, shrunk.len() as u64);
+        assert!(
+            live_st3.is_some(),
+            "truncated file must fall back to live fstat"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cross_phase_external_cpython_prefix_shared_and_workspace_strictly_rejected() {
+        let _process_wave_lock = lock_process_wave_test();
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(dir.path()).unwrap()).unwrap();
+        let proj = root.join("repo/app");
+        let ext_cpython = root.join("ro-uv-python/cpython-3.14.4-linux-x86_64-gnu");
+        let ws_cpython = proj.join("cpython-3.14.4-local/foo.py");
+        let ext_vci_cache = root.join("xdg/vci");
+        let ws_vci_dir = proj.join("vci");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&ext_cpython).unwrap();
+        std::fs::create_dir_all(ws_cpython.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&ext_vci_cache).unwrap();
+        std::fs::create_dir_all(&ws_vci_dir).unwrap();
+
+        let _wg = PytestWaveGuard::enter(&proj, &proj, OsStr::new("uv"), &None);
+
+        assert!(
+            path_is_process_wave_shared_readonly_cacheable(ext_cpython.as_std_path(), false),
+            "external custom UV_PYTHON_INSTALL_DIR cpython prefix should be shared"
+        );
+        assert!(
+            !path_is_process_wave_shared_readonly_cacheable(ws_cpython.as_std_path(), false),
+            "workspace path containing /cpython- must never enter process_shared_fstatats"
+        );
+        assert!(
+            path_is_phase_probe_cacheable(ext_cpython.as_std_path()),
+            "external cpython prefix should be phase-probe cacheable"
+        );
+        assert!(
+            path_is_phase_probe_cacheable(ext_vci_cache.as_std_path()),
+            "external /vci cache root should be phase-probe cacheable"
+        );
+        assert!(
+            !path_is_phase_probe_cacheable(ws_vci_dir.as_std_path()),
+            "workspace /vci directory must not be treated as external cache root"
+        );
     }
 }
